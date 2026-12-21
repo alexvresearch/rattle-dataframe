@@ -37,8 +37,9 @@ def run_peer(mode, engine, rows, batch):
 
 def sample(args, cwd, mode, engine, expected, nbytes):
     count, check, details = expected
-    if engine == "rattle":
-        cmd = [args.binary, mode, str(args.rows), str(args.batch)]
+    if engine in ("rattle", "rattle_owned"):
+        command = "owned_" + mode if engine == "rattle_owned" else mode
+        cmd = [args.binary, command, str(args.rows), str(args.batch)]
     else:
         cmd = [sys.executable, "-B", SCRIPT, "_peer", mode, engine, str(args.rows), str(args.batch)]
     # The shared gate checks all (index, checksum) pairs on both calls.
@@ -53,13 +54,14 @@ def sample(args, cwd, mode, engine, expected, nbytes):
 def measure(args, cwd, mode, info):
     expected = ADAPTERS[mode].reference(mode, args.rows, args.batch)
     result = {}
-    for engine in ENGINES:
+    engines = (*ENGINES, "rattle_owned") if ADAPTERS[mode] is joins else ENGINES
+    for engine in engines:
         nbytes = None if info.get("bytes_read") == -1 else 0
         result[engine] = dict(count=expected[0], checksum=expected[1], checks=expected[2],
                               bytes_read=nbytes, samples_ns=[], first_ns=[], peak_rss_kib=[])
     for turn in range(-scan.WARMUPS, args.rounds):
-        start = turn % len(ENGINES)
-        for engine in ENGINES[start:] + ENGINES[:start]:
+        start = turn % len(engines)
+        for engine in engines[start:] + engines[:start]:
             record = result[engine]
             nbytes = record["bytes_read"]
             try:
@@ -84,7 +86,8 @@ def measure(args, cwd, mode, info):
     relative = {peer: medians["rattle"] / medians[peer] for peer in ENGINES[1:]}
     return dict(**info, engines=result, rattle_time_over_peer=relative,
                 slower_than=[k for k, ratio in relative.items() if ratio > 1],
-                validated_queries=2 * len(ENGINES) * (args.rounds + scan.WARMUPS))
+                slower_than_pandas=scan.slower_than_pandas(result),
+                validated_queries=2 * len(engines) * (args.rounds + scan.WARMUPS))
 
 
 def main():
