@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use super::{Agg, Column, DataType, Plan, RecordBatch, ReportError, TimeWindowError};
+use crate::report::Measure;
+
+/// Nonempty, left-closed intervals in first-appearance order.
+/// The emitted timestamp is the left boundary in the source unit and zone.
+#[derive(Debug)]
+pub struct Resample {
+    plan: Plan,
+    offset: i64,
+    current: Vec<usize>,
+    groups: Vec<usize>,
+    starts: Vec<Option<i64>>,
+    measures: Vec<Measure>,
+}
+
+impl Resample {
+    pub fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError> {
+        Ok(Self {
+            plan: Plan::new(keys, time, width, aggs)?, offset: 0,
+            current: Vec::new(), groups: Vec::new(), starts: Vec::new(), measures: Vec::new(),
+        })
+    }
+
+    /// Shift epoch alignment by this many ticks. Set before the first update.
+    pub fn offset(mut self, ticks: i64) -> Self {
+        if self.plan.bound.is_some() && self.offset != ticks { self.plan.changed = true; }
+        self.offset = ticks;
+        self
+    }
+
+    pub(crate) fn inputs(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.plan.keys.iter().map(|key| key.as_str()).collect();
+        names.push(&self.plan.time);
+        for agg in &self.plan.aggs {
+            if let Some(name) = agg.input.as_deref() {
+                if !names.contains(&name) { names.push(name); }
+            }
+        }
+        names
+    }
+
+    pub(crate) fn validate_schema(&self, empty: &RecordBatch) -> Result<(), TimeWindowError> {
+        let keys: Vec<&str> = self.plan.keys.iter().map(|key| key.as_str()).collect();
+        Self::new(&keys, &self.plan.time, self.plan.width, &self.plan.aggs)?.offset(self.offset).update(empty)
+    }
+
+    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError> {
+        let result = self.append(batch);
+        if result.is_err() { self.plan.failed = true; }
+        result
+    }
+
+    fn append(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError> {
+        let input = self.plan.bind(batch, false)?;
+        let state = self.plan.bound.as_mut().ok_or(ReportError::Failed)?;
+        if self.measures.is_empty() {
+            for (i, agg) in self.plan.aggs.iter().enumerate() {
+                self.measures.push(Measure::new(agg, input.values[i])?);
+            }
+        }
+        let width = self.plan.width as i128;
+        for row in 0..batch.len() {
+            let global = self.plan.rows + row;
+            let (id, now, _) = state.position(&input, row, global, true)?;
+            // Sorted input permits one active bin per key, with no hash of
+            // (key, timestamp) and no scan over empty intervals.
+            let first = id == self.current.len();
+            if first || now as i128 >= self.starts[self.current[id]].unwrap_or_default() as i128 + width {
+                let delta = (now as i128 - self.offset as i128).rem_euclid(width);
+                let start = i64::try_from(now as i128 - delta).map_err(|_| TimeWindowError::BucketOverflow(global))?;
+                let bin = self.starts.len();
+                if first { self.current.push(bin); } else { self.current[id] = bin; }
+                self.starts.push(Some(start));
+                self.groups.push(id);
+            }
+            let bin = self.current[id];
+            for (i, agg) in self.plan.aggs.iter().enumerate() {
+                self.measures[i].push(agg, input.values[i], bin, row, global)?;
+            }
+        }
+        self.plan.rows += batch.len();
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<RecordBatch, TimeWindowError> {
+        self.plan.check()?;
+        let state = self.plan.bound.ok_or(ReportError::NoBatches)?;
+        let DataType::Timestamp(unit, zone) = state.clock else { return Err(ReportError::Failed.into()); };
+        let mut columns = Vec::new();
+        if !self.plan.keys.is_empty() {
+            let labels = self.plan.keys.into_iter().zip(state.index.finish()?).collect();
+            columns = RecordBatch::new(labels)?.take(&self.groups)?.into_columns();
+        }
+        columns.push((self.plan.time, Column::Timestamp(unit, zone, self.starts)));
+        for (agg, measure) in self.plan.aggs.into_iter().zip(self.measures) {
+            columns.push((agg.output, measure.finish(agg.op)));
+        }
+        Ok(RecordBatch::new(columns)?)
+    }
+}

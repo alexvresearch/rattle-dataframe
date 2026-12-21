@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{Column, Op, Window, WindowError};
+use super::{Column, FloatTotal, Op, Window, WindowError};
 use super::lag::{Lag, delay};
 use std::collections::VecDeque;
 
@@ -13,55 +13,33 @@ struct Integer {
 
 #[derive(Debug, Default)]
 struct Floating {
-    parts: Vec<f64>,
+    sum: FloatTotal,
     count: usize,
     tail: VecDeque<Option<f64>>,
 }
 
 impl Floating {
-    // Keep the rounding residual at each scale. An evicted value may be
-    // much larger than the entire surviving frame. A single correction
-    // can itself lose a reading when several scales coexist.
-    fn add(&mut self, mut value: f64) {
-        let mut kept = 0;
-        for i in 0..self.parts.len() {
-            let mut part = self.parts[i];
-            if value.abs() < part.abs() { std::mem::swap(&mut value, &mut part); }
-            let next = value + part;
-            let low = part - (next - value);
-            if low != 0.0 {
-                self.parts[kept] = low;
-                kept += 1;
-            }
-            value = next;
-        }
-        self.parts.truncate(kept);
-        if value != 0.0 { self.parts.push(value); }
-    }
-
-    fn total(&self) -> f64 { self.parts.iter().copied().sum() }
-
     fn rolling(&mut self, n: usize, value: Option<f64>) -> Option<f64> {
         let old = delay(&mut self.tail, n, value);
         if old.is_some() { self.count -= 1; }
         if self.count == 0 {
             // No previous values remain. Drop any rounding residual too.
-            self.parts.clear();
-            if let Some(x) = value { self.add(x); }
+            self.sum.clear();
+            if let Some(x) = value { self.sum.add(x); }
         } else {
             let remove = -old.unwrap_or(0.0);
             let insert = value.unwrap_or(0.0);
             // Cancel first if an eviction alone would overflow a finite frame.
-            if (self.total() + remove).is_finite() {
-                self.add(remove);
-                self.add(insert);
+            if (self.sum.total() + remove).is_finite() {
+                self.sum.add(remove);
+                self.sum.add(insert);
             } else {
-                self.add(insert);
-                self.add(remove);
+                self.sum.add(insert);
+                self.sum.add(remove);
             }
         }
         if value.is_some() { self.count += 1; }
-        if self.count == 0 { None } else { Some(self.total() / self.count as f64) }
+        if self.count == 0 { None } else { Some(self.sum.total() / self.count as f64) }
     }
 }
 
@@ -156,8 +134,8 @@ impl History {
                 }
                 let result = match window.op {
                     Op::CumulativeSum => value.map(|x| {
-                        g.add(x);
-                        g.total()
+                        g.sum.add(x);
+                        g.sum.total()
                     }),
                     Op::RollingMean(n) => g.rolling(n, value),
                     _ => return Err(WindowError::Failed),
