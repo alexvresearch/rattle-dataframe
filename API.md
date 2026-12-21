@@ -428,6 +428,30 @@ Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical
 
 See [cleaning a batch](docs/columnar.md#clean-and-combine-batches) for a complete example.
 
+## Column selectors
+
+[Selector examples](docs/selectors.md) show how to combine name and
+type tests. `selector.names(&batch)` returns borrowed column names.
+`batch.select_by(&selector)` copies the matching columns. For a deferred
+projection use `scan.select_by(selector)`.
+
+| Selector | Matches |
+| --- | --- |
+| `Selector::all()` | Every column |
+| `Selector::named(name)` | One required, exact name |
+| `starts_with(s)`, `ends_with(s)`, `contains(s)` | Literal case-sensitive name patterns |
+| `of_type(ty)` | An exact `DataType`, including timestamp unit and zone |
+| `integer()`, `float()`, `numeric()` | Signed integers, floats or both |
+| `text()`, `temporal()` | Strings and categories, or dates and timestamps |
+| `a.and(b)`, `a.or(b)`, `a.exclude(b)` | Intersection, union or difference |
+
+`Column::data_type()` returns the logical `DataType`. Its variants match
+the [column types](#typed-columns) without their values. Selectors keep
+schema order and emit a column at most once. An absent explicit name
+returns `BatchError::UnknownColumn`, even in a union. An empty result
+returns `BatchError::NoColumns`. A scan resolves each selector once per
+execution, after earlier operations and before Parquet input pruning.
+
 ## Named column expressions
 
 Build an `Expr` with `dataframe::col(name)` or a literal from `dataframe::expr`.
@@ -457,6 +481,21 @@ Evaluation returns `Result<_, ExprError>`. Errors include `UnknownColumn(name)`,
 `TypeMismatch`, `Batch(BatchError)`, and the zero-based row errors
 `Overflow`, `DivisionByZero`, `NonFinite` and `CastOutOfRange`.
 Both signs of floating-point zero count as zero divisors.
+
+### Conditions and missing values
+
+| Expression | Result |
+| --- | --- |
+| `value.is_null()`, `value.is_not_null()` | A Boolean mask with no null entries |
+| `value.fill_null(replacement)` | Replace missing values from the corresponding row of the replacement |
+| `condition.if_else(yes, no)` | Take `yes` for true and `no` for false or null |
+
+[Conditional expressions](docs/selectors.md#fill-gaps-from-a-backup-column)
+broadcast literals. The condition must be Boolean. Both value operands
+must have the same logical type, including the unit and zone of timestamps.
+Categorical operands may have different dictionaries. Mixing categorical
+and `Utf8` values requires an explicit conversion. Both operands evaluate
+eagerly, in order, even when one supplies no output values.
 
 ### Text and categories
 
@@ -528,6 +567,33 @@ error invalidates the report. Later calls return `Failed`. Without an
 update, `finish` returns `NoBatches`. One typed empty batch suffices for
 a typed empty result.
 
+## Grouped windows
+
+Create `GroupWindow::new(keys, windows)` and pass each owned batch to
+`update(batch)`. The result contains all input rows and columns followed
+by one new column per window, in declaration order. See [examples](docs/windows.md).
+
+| Constructor | Behavior | Result type |
+| --- | --- | --- |
+| `Window::lag(name, offset, alias)` | Return the value that many rows earlier within the group. Missing history gives null. Zero returns the current value. | Same as input |
+| `Window::cumulative_sum(name, alias)` | Add each present numeric value. A missing row emits null and leaves the total unchanged. | `Int64` or `Float64` |
+| `Window::rolling_mean(name, width, alias)` | Average present numeric values over the last `width` positions including this row. Partial frames are valid. No present values gives null. | `Float64` |
+
+The first update binds the input types even when empty. Keys must be
+distinct non-floating columns. Null keys group together in corresponding
+positions. Category keys and lagged categories use labels across dictionaries.
+Every operation reads the original batch. Supply at least one key and one
+window. Use distinct aliases absent from the input, and positive rolling
+widths. Chain two `Scan::window` calls to reference the first set of outputs.
+
+Integer cumulative sums check each prefix for signed 64-bit overflow.
+Integer means widen totals to `i128`. Floating calculations keep rounding
+residuals and reject nonfinite inputs or totals. `WindowError::Overflow`
+and `NonFinite` include the output name and zero-based row across updates.
+An update error invalidates the state. Later calls return `Failed`.
+History grows with observed groups, offsets and window widths. No full
+window allocation is required for a new group.
+
 ## Dates and timestamps
 
 `Column::Date32(values)` counts days since 1970-01-01.
@@ -564,19 +630,24 @@ Cloning a plan lets you create independent branches.
 | Parquet | `visit_parquet`, `collect_parquet` | `Read + Seek` |
 | Arrow IPC file | `visit_arrow_file`, `collect_arrow_file` | `Read + Seek` |
 | Arrow IPC stream | `visit_arrow_stream`, `collect_arrow_stream` | `Read` |
+| JSON Lines | `visit_jsonl`, `collect_jsonl` | `Read`, then schema and batch size as in `jsonl::visit_batches` |
 | CSV | `visit_csv`, `collect_csv` | `Read`, then schema and batch size as in `csv::visit_batches` |
 
 Pass a mutable reader first. A visit takes a final `FnMut(RecordBatch) -> bool`
 and returns the number of nonempty batches delivered, including the one
 that returned `false`. Collect returns a `Vec<RecordBatch>`. Empty inputs
 with a schema and zero limits still validate referenced columns.
-`ScanError` wraps `Expr`, `Batch`, `Parquet`, `Arrow`, `Csv` and `Report` errors.
+`ScanError` wraps `Expr`, `Batch`, `Parquet`, `Arrow`, `Csv`, `JsonLines`,
+`Window` and `Report` errors. `window(keys, windows)` adds [grouped
+windows](#grouped-windows) at the current point. Each execution has
+independent history. A filter after a window still sees the effects of
+earlier rows on that window.
 
 `explain_parquet(&mut reader)` returns a printable `ScanPlan` with
 `read_columns`, `output_columns`, zero-based `candidate_groups`, `limits`
 and an optional inclusive `range`. Parquet can project columns, prune
 groups for leading `eq`, `gt`, `ge`, `lt` and `le` comparisons on one
-integer column and stop at group boundaries. Arrow and CSV apply the
+integer column and stop at group boundaries. Arrow, CSV and JSON Lines apply the
 operations after decoding each batch.
 
 `group_by(keys, aggs)` returns `Result<GroupedScan, ReportError>`.
@@ -678,6 +749,41 @@ Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_f
 
 Files are limited to 4,096 columns and 16,384 column chunks. Slice reads and writes allow 8,388,608 cells. The slice reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
 
+## JSON Lines
+
+The [JSON Lines guide](docs/jsonl.md) includes a streaming file example.
+`jsonl::visit_batches(&mut reader, &schema, batch_rows, visit)` returns
+`Result<usize, jsonl::Error>`. A schema is a nonempty ordered slice of
+`(&str, jsonl::JsonType)` with unique nonempty names. The batch size must
+be positive. Return `false` to stop after the current batch. An empty
+stream yields zero batches.
+
+| `JsonType` | Accepted JSON input |
+| --- | --- |
+| `Int32`, `Int64` | Integer tokens within the declared range |
+| `Float32`, `Float64` | Numbers that convert to finite values |
+| `Boolean`, `Utf8` | Boolean literals or JSON strings, respectively |
+| `Date32`, `Timestamp(unit, zone)` | ISO strings using the [temporal parsers](#dates-and-timestamps) |
+
+Each UTF-8 line must contain one flat object. Absent fields and explicit
+nulls produce null cells. The parser rejects blank lines, a byte order
+mark, nested values, duplicate keys after decoding escapes and unknown
+fields. It accepts LF, CRLF and a final object without a newline.
+`MAX_LINE_BYTES` is 1 MiB excluding the line ending. Reads can buffer up
+to 8 KiB ahead. A partial batch is discarded on error.
+
+`Syntax` gives a one-based line and byte column. `UnknownField`,
+`DuplicateField` and `Conversion` carry the line and name. Other errors
+include `ZeroBatchSize`, `Schema`, `InvalidUtf8`, `LineTooLarge`,
+`UnsupportedType` and `Io`.
+
+`jsonl::write_batch(&mut writer, &batch)` writes one LF-terminated object
+per row in column order, including explicit nulls. Categories use string
+labels. Dates and timestamps use years 0000 through 9999. UTC timestamps
+end in `Z`. Binary columns, nonfinite floats and oversized lines are
+rejected. Writer line numbers start at one per call. A conversion error
+leaves earlier lines written. An I/O failure can also leave a partial line.
+
 ## CSV
 
 ### Typed CSV batches
@@ -751,4 +857,4 @@ Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt
 
 Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
 
-The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, named expressions, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
+The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, selectors, named expressions, grouped windows, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
