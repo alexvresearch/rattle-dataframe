@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+use dataframe::{parquet, Column, RecordBatch};
+use parquet::{Error, visit_file, visit_columns};
+use parquet::{visit_columns_i32_range, visit_columns_i64_range};
+use std::io::{self, Read, Seek, SeekFrom};
+
+struct Source {
+    file: io::Cursor<Vec<u8>>,
+    fetched: usize,
+    eof: Option<u64>,
+    fail_seek: bool,
+}
+
+impl Source {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { file: io::Cursor::new(bytes), fetched: 0, eof: None, fail_seek: false }
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.eof == Some(self.file.position()) { return Ok(0); }
+        let n = output.len().min(3);
+        let n = self.file.read(&mut output[..n])?;
+        self.fetched += n;
+        Ok(n)
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        if self.fail_seek { return Err(io::Error::from(io::ErrorKind::Other)); }
+        self.file.seek(from)
+    }
+}
+
+fn group(id: i64, hour: i32) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("event_id".to_string(), Column::Int64(vec![Some(id), None, Some(id + 1)])),
+        ("hour".to_string(), Column::Int32(vec![Some(hour), Some(hour + 2), None])),
+        ("raw".to_string(), Column::Binary(vec![None, Some(vec![26; 2048]), Some(vec![])])),
+    ]).unwrap()
+}
+
+fn encode(groups: &[RecordBatch]) -> Vec<u8> {
+    parquet::write_file_with_options(groups, parquet::WriteOptions {
+        version: parquet::DataPageVersion::V2, compression: parquet::Compression::Uncompressed,
+        checksum: true,
+    }).unwrap()
+}
+
+fn framing(bytes: &[u8]) -> usize {
+    let end = bytes.len() - 8;
+    let mut raw = [0; 4];
+    raw.copy_from_slice(&bytes[end..end + 4]);
+    u32::from_le_bytes(raw) as usize + 12
+}
+
+fn data_size(groups: &[RecordBatch]) -> usize {
+    let bytes = encode(groups);
+    bytes.len() - framing(&bytes)
+}
+
+fn projected_reads() {
+    let a = group(27, -5);
+    let b = group(48, 9);
+    let groups = [a.clone(), a.slice(0, 0), b];
+    let bytes = encode(&groups);
+    let metadata = framing(&bytes);
+    let mut source = Source::new(bytes.clone());
+    let mut received = Vec::new();
+    let count = visit_file(&mut source, |values| {
+        received.push(values);
+        true
+    });
+    assert_eq!(count, Ok(3));
+    assert_eq!(received, groups);
+    assert_eq!(source.fetched, bytes.len());
+
+    let names = ["hour", "event_id"];
+    let expected = a.project(&names).unwrap();
+    source.fetched = 0;
+    let stop = visit_columns(&mut source, &names, |values| {
+        assert_eq!(values, expected);
+        false
+    });
+    assert_eq!(stop, Ok(1));
+    assert_eq!(source.fetched, metadata + data_size(&[expected]));
+    for invalid in [vec![], vec!["missing"], vec!["hour", "hour"]] {
+        source.fetched = 0;
+        assert_eq!(visit_columns(&mut source, &invalid, |_| true), Err(Error::InvalidSchema));
+        assert_eq!(source.fetched, metadata);
+    }
+}
+
+fn pruning_and_corruption() {
+    let marker = 0x0123456789abcdefi64;
+    let a = group(-3, -5);
+    let b = group(marker, 10);
+    let mut bytes = encode(&[a.clone(), b.clone()]);
+    let metadata = framing(&bytes);
+    let at = bytes.windows(8).position(|w| w == marker.to_le_bytes()).unwrap();
+    bytes[at] ^= 1;
+    let mut source = Source::new(bytes.clone());
+    let mut before_error = 0;
+    assert_eq!(visit_file(&mut source, |_| {
+        before_error += 1;
+        true
+    }), Err(Error::InvalidPage));
+    assert_eq!(before_error, 1);
+    source.fetched = 0;
+    assert_eq!(visit_file(&mut source, |_| false), Ok(1));
+    assert_eq!(source.fetched, metadata + data_size(&[a.clone()]));
+
+    let ids = a.project(&["event_id"]).unwrap();
+    source.fetched = 0;
+    assert_eq!(visit_columns_i32_range(&mut source, &["event_id"], "hour", -4, -4, |batch| {
+        assert_eq!(batch, ids);
+        true
+    }), Ok(1));
+    assert_eq!(source.fetched, metadata + data_size(&[ids]));
+    let hours = b.project(&["hour"]).unwrap();
+    source.fetched = 0;
+    assert_eq!(visit_columns_i64_range(&mut source, &["hour"], "event_id", marker, marker, |batch| {
+        assert_eq!(batch, hours);
+        true
+    }), Ok(1));
+    assert_eq!(source.fetched, metadata + data_size(&[hours]));
+    source.fetched = 0;
+    assert_eq!(visit_columns_i32_range(&mut source, &["hour"], "hour", 0, 1, |_| true), Ok(0));
+    assert_eq!(source.fetched, metadata);
+
+    // Even the last, unselected field path must be valid before callback one.
+    let path = bytes.windows(8).rposition(|w| w == b"event_id").unwrap();
+    bytes[path] = b'X';
+    let mut source = Source::new(bytes);
+    let mut delivered = 0;
+    let result = visit_columns_i32_range(&mut source, &["hour"], "hour", -4, -4, |_| {
+        delivered += 1;
+        false
+    });
+    assert_eq!(result, Err(Error::InvalidSchema));
+    assert_eq!((delivered, source.fetched), (0, metadata));
+}
+
+fn malformed_input() {
+    let mut bytes = encode(&[group(3, 8)]);
+    let end = bytes.len() - 8;
+    let mut source = Source::new(bytes.clone());
+    source.fail_seek = true;
+    assert_eq!(visit_file(&mut source, |_| true), Err(Error::Io));
+    source.fail_seek = false;
+    for position in [0, end, bytes.len() - framing(&bytes) + 4, 4] {
+        source.eof = Some(position as u64);
+        assert_eq!(visit_file(&mut source, |_| true), Err(Error::Truncated));
+    }
+    assert_eq!(visit_file(&mut Source::new(bytes[..11].to_vec()), |_| true), Err(Error::Truncated));
+    for i in [0, end + 4] {
+        bytes[i] ^= 1;
+        assert_eq!(visit_file(&mut Source::new(bytes.clone()), |_| true), Err(Error::InvalidMagic));
+        bytes[i] ^= 1;
+    }
+    bytes[end..end + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(visit_file(&mut Source::new(bytes), |_| true), Err(Error::InvalidMetadata));
+}
+
+fn no_groups() {
+    // PyArrow 27 ParquetWriter closed with a schema and no data.
+    let empty = vec![
+        80, 65, 82, 49, 21, 4, 25, 44, 53, 0, 24, 6, 115, 99, 104, 101, 109, 97, 21, 2,
+        0, 21, 0, 37, 2, 24, 1, 102, 0, 22, 0, 25, 12, 40, 32, 112, 97, 114, 113, 117,
+        101, 116, 45, 99, 112, 112, 45, 97, 114, 114, 111, 119, 32, 118, 101, 114,
+        115, 105, 111, 110, 32, 50, 55, 46, 48, 46, 48, 25, 28, 28, 0, 0, 0, 69, 0,
+        0, 0, 80, 65, 82, 49,
+    ];
+    assert_eq!(visit_file(&mut Source::new(empty), |_| true), Ok(0));
+}
+
+// PyArrow 27 wrote 8,388,610 null booleans in one or two groups. Each group
+// is a single uncompressed V1 page, with no statistics or stored Arrow schema.
+fn group_limits() {
+    let two = vec![
+        80, 65, 82, 49, 21, 0, 21, 18, 21, 18, 44, 21, 130, 128, 128, 4, 21, 0, 21, 6,
+        21, 6, 28, 0, 0, 0, 5, 0, 0, 0, 130, 128, 128, 4, 0, 21, 0, 21, 18, 21,
+        18, 44, 21, 130, 128, 128, 4, 21, 0, 21, 6, 21, 6, 28, 0, 0, 0, 5, 0, 0,
+        0, 130, 128, 128, 4, 0, 21, 4, 25, 44, 53, 0, 24, 6, 115, 99, 104, 101, 109, 97,
+        21, 2, 0, 21, 0, 37, 2, 24, 1, 102, 0, 22, 132, 128, 128, 8, 25, 44, 25, 28,
+        38, 0, 28, 21, 0, 25, 37, 6, 0, 25, 24, 1, 102, 21, 0, 22, 130, 128, 128, 4,
+        22, 62, 22, 62, 38, 8, 73, 28, 21, 0, 21, 0, 21, 2, 0, 60, 41, 6, 25, 38,
+        130, 128, 128, 4, 0, 0, 0, 0, 22, 62, 22, 130, 128, 128, 4, 38, 8, 22, 62, 0,
+        25, 28, 38, 0, 28, 21, 0, 25, 37, 6, 0, 25, 24, 1, 102, 21, 0, 22, 130, 128,
+        128, 4, 22, 62, 22, 62, 38, 70, 73, 28, 21, 0, 21, 0, 21, 2, 0, 60, 41, 6,
+        25, 38, 130, 128, 128, 4, 0, 0, 0, 0, 22, 62, 22, 130, 128, 128, 4, 38, 70, 22,
+        62, 0, 40, 32, 112, 97, 114, 113, 117, 101, 116, 45, 99, 112, 112, 45, 97, 114, 114, 111,
+        119, 32, 118, 101, 114, 115, 105, 111, 110, 32, 50, 55, 46, 48, 46, 48, 25, 28, 28, 0,
+        0, 0, 196, 0, 0, 0, 80, 65, 82, 49,
+    ];
+    assert_eq!(parquet::read_file(&two), Err(Error::Limit));
+    let mut rows = 0;
+    let count = visit_file(&mut Source::new(two), |batch| {
+        rows += batch.len();
+        true
+    });
+    assert_eq!(count, Ok(2));
+    assert_eq!(rows, 8_388_610);
+    let one = vec![
+        80, 65, 82, 49, 21, 0, 21, 18, 21, 18, 44, 21, 132, 128, 128, 8, 21, 0, 21, 6,
+        21, 6, 28, 0, 0, 0, 5, 0, 0, 0, 132, 128, 128, 8, 0, 21, 4, 25, 44, 53,
+        0, 24, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0, 21, 0, 37, 2, 24, 1, 102, 0,
+        22, 132, 128, 128, 8, 25, 28, 25, 28, 38, 0, 28, 21, 0, 25, 37, 6, 0, 25, 24,
+        1, 102, 21, 0, 22, 132, 128, 128, 8, 22, 62, 22, 62, 38, 8, 73, 28, 21, 0, 21,
+        0, 21, 2, 0, 60, 41, 6, 25, 38, 132, 128, 128, 8, 0, 0, 0, 0, 22, 62, 22,
+        132, 128, 128, 8, 38, 8, 22, 62, 0, 40, 32, 112, 97, 114, 113, 117, 101, 116, 45, 99,
+        112, 112, 45, 97, 114, 114, 111, 119, 32, 118, 101, 114, 115, 105, 111, 110, 32, 50, 55, 46,
+        48, 46, 48, 25, 28, 28, 0, 0, 0, 134, 0, 0, 0, 80, 65, 82, 49,
+    ];
+    let metadata = framing(&one);
+    let mut source = Source::new(one);
+    assert_eq!(visit_file(&mut source, |_| true), Err(Error::Limit));
+    assert_eq!(source.fetched, metadata);
+}
+
+fn main() {
+    projected_reads();
+    pruning_and_corruption();
+    malformed_input();
+    no_groups();
+    group_limits();
+    println!("ok seekable Parquet projection, pruning, short reads, early stops and row group limits");
+}

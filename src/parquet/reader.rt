@@ -6,6 +6,7 @@ use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, R
 use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
 use crate::RecordBatch;
 use super::Compression;
+use std::borrow::Cow;
 use std::lang::rust::native::BTreeMap;
 
 struct Field<'a> {
@@ -208,14 +209,41 @@ pub fn read_columns_i64_range(
 fn read(
     bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
 ) -> Result<Vec<RecordBatch>, Error> {
-    if bytes.len() < 12 { return Err(Error::Truncated); }
-    if !bytes.starts_with(b"PAR1") || !bytes.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
-    let end = bytes.len() - 8;
-    let mut trailer = Cursor { rest: &bytes[end..] };
+    let mut batches = Vec::new();
+    scan(bytes.len(), names, range, Budget::File,
+        |start, end| Ok(Cow::Borrowed(&bytes[start..end])),
+        |batch| { batches.push(batch); true })?;
+    Ok(batches)
+}
+
+// Slice reads retain the whole result. Visitors release each group before
+// fetching the next, so they can reset the expansion limits at each group.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Budget { File, Group }
+
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+const MAX_FOOTER: usize = 64 * 1024 * 1024;
+
+pub(super) fn scan<'a, Fetch, F>(
+    len: usize, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
+    scope: Budget, mut fetch: Fetch, mut visit: F,
+) -> Result<usize, Error>
+where
+    Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
+    F: FnMut(RecordBatch) -> bool,
+{
+    if len < 12 { return Err(Error::Truncated); }
+    let end = len - 8;
+    let head = fetch(0, 4)?;
+    let tail = fetch(end, len)?;
+    if !head.starts_with(b"PAR1") || !tail.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
+    let mut trailer = Cursor { rest: &tail };
     let size = trailer.length()?;
     let start = end.checked_sub(size).ok_or(InvalidMetadata)?;
     if start < 4 { return Err(InvalidMetadata); }
-    let mut footer = Cursor { rest: &bytes[start..end] };
+    if scope == Budget::Group && size > MAX_FOOTER { return Err(Limit); }
+    let metadata = fetch(start, end)?;
+    let mut footer = Cursor { rest: &metadata };
     let file = footer.object(1_000_000)?;
     if !footer.rest.is_empty() { return Err(InvalidMetadata); }
     if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
@@ -227,7 +255,8 @@ fn read(
     let groups = file.field(4)?.items(12)?;
     if groups.len() > 16384 / fields.len() { return Err(Limit); }
     let rows = file.large(3)?;
-    if rows > MAX_CELLS / fields.len() { return Err(Limit); }
+    let max_rows = MAX_CELLS / fields.len();
+    if scope == Budget::File && rows > max_rows { return Err(Limit); }
     let mut filter = None;
     if let Some((name, ty, low, high)) = range {
         let index = schema.index(name)?;
@@ -245,17 +274,20 @@ fn read(
     let mut spans = Vec::new();
     let mut plan = Vec::new();
     let mut total = 0;
-    let mut remaining = 512usize * 1024 * 1024;
+    let mut remaining = MAX_BYTES;
     for group in groups {
         let cols = group.field(1)?.items(12)?;
         if cols.len() != fields.len() { return Err(InvalidSchema); }
         let count = group.large(3)?;
         if count > rows - total { return Err(InvalidMetadata); }
+        if count > max_rows { return Err(Limit); }
+        if scope == Budget::Group { remaining = MAX_BYTES; }
         total += count;
         let mut chunks = Vec::new();
         let mut bytes_in_group = 0usize;
         for (field, item) in fields.iter().zip(cols.iter()) {
             let c = chunk(item, field, count, start)?;
+            if scope == Budget::Group && c.end - c.start > MAX_BYTES { return Err(Limit); }
             if c.end > c.start { spans.push((c.start, c.end)); }
             remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
             bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
@@ -277,19 +309,23 @@ fn read(
         previous = to;
     }
 
-    let mut batches = Vec::new();
+    let mut delivered = 0;
     let mut budget = MAX_TEXT;
     for (count, chunks) in plan {
+        if scope == Budget::Group { budget = MAX_TEXT; }
         let mut columns = Vec::with_capacity(selected.len());
         for &i in &selected {
             let field = &fields[i];
             let c = &chunks[i];
             budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
-            let col = pages::decode(&bytes[c.start..c.end], field.ty, field.optional,
+            let bytes = fetch(c.start, c.end)?;
+            let col = pages::decode(&bytes, field.ty, field.optional,
                                     count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
             columns.push((String::from(field.name), col));
         }
-        batches.push(RecordBatch::new(columns).map_err(|_| InvalidSchema)?);
+        let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
+        delivered += 1;
+        if !visit(batch) { break; }
     }
-    Ok(batches)
+    Ok(delivered)
 }
