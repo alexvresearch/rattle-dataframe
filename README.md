@@ -183,7 +183,7 @@ which may have zero rows. See the [supported types](API.md#parquet).
 ./run examples/convert.rt < readings.parquet > copy.arrow
 ```
 
-## Development
+## Contributing
 
 ```sh
 ./run check              # Run tests, examples and AnTT checks
@@ -191,7 +191,7 @@ sh tests/interop/run.sh  # Cross-read files with PyArrow
 ./run benchmark          # Compare with pandas and Polars
 ```
 
-See the [benchmark results](benchmarks/) for query definitions, timings and hardware details.
+See the [contribution guide](CONTRIBUTING.md) for setup, regression tests and pull requests.
 
 ## License
 

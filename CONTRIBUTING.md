@@ -1,0 +1,28 @@
+# Contributing to DataFrames for Rattle
+
+A useful bug report includes a small input, a runnable query, the result you expected and the result you got. For a file format issue, include the producer and version. Use synthetic data when the original file is private.
+
+## Run the library
+
+Start Docker with Linux x86-64 and AVX2 support. The first run downloads the pinned Rattle toolchain. Run these commands from the repository root.
+
+```sh
+./run
+./run tests/rows.rt
+./run check
+```
+
+The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples and the AnTT build. To check only the proofs, run `./run prove`.
+
+## Make a change
+
+1. Fork the repository and branch from `main`.
+2. Add a regression case in `tests/`. Each top-level `.rt` test is an executable program. Run it with `./run tests/your_test.rt`.
+3. Update the implementation and [API reference](API.md) together. Include ordering, empty input, null handling and errors where relevant.
+4. Run `./run check`. In the pull request, explain the behavior change, include a small example and list the checks you ran.
+
+For Arrow or Parquet changes, run `sh tests/interop/run.sh`. It exchanges files with PyArrow and compares schemas and values. Add fixtures in [tests/interop](tests/interop/) when extending the supported formats.
+
+For verified operations, check the contracts in `src/`, the [specifications](specs/Lib.antt) and the [loop invariants](proofs/Invariants.antt). Keep the guarantees in [Proofs](API.md#proofs) aligned with what AnTT checks.
+
+For performance changes, compare the same inputs on the same machine before and after your change. Include the command, software versions and raw results. See [Benchmarks](benchmarks/README.md#reproduce-locally).
