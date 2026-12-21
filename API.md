@@ -21,11 +21,20 @@ Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of r
 | --- | --- |
 | `df.select(project)` | Compute one new row per input row. The output type can differ from `T`. |
 | `df.filter(keep)` | Clone rows that satisfy the predicate, in input order. Requires `T: Clone`. |
+| `df.filter_select(keep, project)` | Project just the matching rows in input order, without cloning or building a filtered table. |
 | `df.filter_map(project)` | Keep the value inside each `Some` and skip each `None`. |
 | `df.try_select(project)` | Collect successful conversions into a table. Stop at the first `Err` and return that error. |
 | `df.sort_by_key(key)` | Consume the table and sort it stably in ascending key order. |
 | `df.unique_by(key)` | Consume the table and keep only the first row for each key, in input order. |
 | `df.concat(other)` | Consume two tables of the same row type. Append the second table after the first. |
+
+Use `filter_select` when you need all the matches. It tests each row once and calls the projection only for matches. Both callbacks accept borrowed rows and can update their own state. Predicates can run ahead of projections within a batch. For row-by-row evaluation or an early limit, use a [lazy query](#lazy-execution).
+
+```rust
+let samples = DataFrame::new(vec![("a", 4), ("b", 0), ("c", 6)]);
+let rates = samples.filter_select(|r| r.1 != 0, |r| (r.0, 12 / r.1));
+assert_eq!(rates.rows(), &[("a", 3), ("c", 2)]);
+```
 
 For a `DataFrame<Option<T>>`, `drop_missing()` removes missing entries and `fill_missing(value)` replaces them. Both return `DataFrame<T>` and require `T: Clone`. To work with one optional field, project it first.
 
