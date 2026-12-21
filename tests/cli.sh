@@ -6,6 +6,10 @@ status=0
 ../run example prove >/dev/null 2>&1 || status=$?
 test "$status" -eq 2
 
+balances=$(../run balances.rt)
+printf '%s\n' "$balances"
+test "$balances" = "$(printf 'Ada owes 750 cents\nBen owes 100 cents')"
+
 sales=$(../run sales.rt)
 printf '%s\n' "$sales"
 test "$sales" = "$(printf 'Unmatched: 5\nRegion Unknown: 11\nRegion West: 30')"
