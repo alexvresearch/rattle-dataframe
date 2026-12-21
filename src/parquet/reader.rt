@@ -6,7 +6,7 @@ use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, R
 use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
 use crate::RecordBatch;
 use super::Compression;
-use std::lang::rust::native::BTreeSet;
+use std::lang::rust::native::BTreeMap;
 
 struct Field<'a> {
     name: &'a str,
@@ -14,7 +14,33 @@ struct Field<'a> {
     optional: bool,
 }
 
-fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
+struct Schema<'a> {
+    fields: Vec<Field<'a>>,
+    indices: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> Schema<'a> {
+    fn index(&self, name: &str) -> Result<usize, Error> {
+        self.indices.get(&name).copied().ok_or(InvalidSchema)
+    }
+
+    fn projection(&self, names: Option<&[&str]>) -> Result<Vec<usize>, Error> {
+        let width = self.fields.len();
+        let Some(names) = names else { return Ok((0..width).collect()); };
+        if names.is_empty() || names.len() > width { return Err(InvalidSchema); }
+        let mut selected = Vec::with_capacity(names.len());
+        let mut seen = vec![false; width];
+        for &name in names {
+            let i = self.index(name)?;
+            if seen[i] { return Err(InvalidSchema); }
+            seen[i] = true;
+            selected.push(i);
+        }
+        Ok(selected)
+    }
+}
+
+fn schema<'a>(file: &Value<'a>) -> Result<Schema<'a>, Error> {
     let nodes = file.field(2)?.items(12)?;
     let (root, leaves) = nodes.split_first().ok_or(InvalidSchema)?;
     if leaves.is_empty() || leaves.len() > 4096 { return Err(InvalidSchema); }
@@ -23,12 +49,12 @@ fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
     }
     root.field(4)?.bytes()?;
     let mut fields = Vec::new();
-    let mut names = BTreeSet::new();
+    let mut indices = BTreeMap::new();
     for node in leaves {
         if node.get(5).is_some() || node.small(3)? > 1 { return Err(Error::UnsupportedNesting); }
         let ty = node.small(1)?;
         let name = std::str::from_utf8(node.field(4)?.bytes()?).map_err(|_| Error::InvalidUtf8)?;
-        if name.is_empty() || !names.insert(name) { return Err(InvalidSchema); }
+        if name.is_empty() || indices.insert(name, fields.len()).is_some() { return Err(InvalidSchema); }
         let converted = match node.get(6) { Some(v) => Some(v.number(5)?), None => None };
         let logical = node.get(10);
         if let Some(value) = logical {
@@ -68,7 +94,7 @@ fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
         };
         fields.push(Field { name, ty, optional: node.small(3)? == 1 });
     }
-    Ok(fields)
+    Ok(Schema { fields, indices })
 }
 
 struct Chunk {
@@ -141,14 +167,20 @@ fn overlaps(
 
 /// Return one batch per row group. Flat V1 and V2 pages are supported.
 pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
-    read(bytes, None)
+    read(bytes, None, None)
+}
+
+/// Decode selected columns in requested order. Every name must exist and occur once.
+/// The reader checks all chunk metadata but does not read skipped pages.
+pub fn read_columns(bytes: &[u8], names: &[&str]) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, Some(names), None)
 }
 
 /// Keep complete groups whose Int32 statistics overlap the inclusive range.
 pub fn read_i32_range(
     bytes: &[u8], column: &str, low: i32, high: i32,
 ) -> Result<Vec<RecordBatch>, Error> {
-    read(bytes, Some((column, DataType::Int32, low as i64, high as i64)))
+    read(bytes, None, Some((column, DataType::Int32, low as i64, high as i64)))
 }
 
 /// Skip groups whose Int64 statistics rule out the inclusive range. Returned
@@ -156,10 +188,26 @@ pub fn read_i32_range(
 pub fn read_i64_range(
     bytes: &[u8], column: &str, low: i64, high: i64,
 ) -> Result<Vec<RecordBatch>, Error> {
-    read(bytes, Some((column, DataType::Int64, low, high)))
+    read(bytes, None, Some((column, DataType::Int64, low, high)))
 }
 
-fn read(bytes: &[u8], range: Option<(&str, DataType, i64, i64)>) -> Result<Vec<RecordBatch>, Error> {
+/// Project complete groups using Int32 statistics. The filter column can be omitted.
+pub fn read_columns_i32_range(
+    bytes: &[u8], names: &[&str], column: &str, low: i32, high: i32,
+) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, Some(names), Some((column, DataType::Int32, low as i64, high as i64)))
+}
+
+/// Project complete groups using Int64 statistics. The filter column can be omitted.
+pub fn read_columns_i64_range(
+    bytes: &[u8], names: &[&str], column: &str, low: i64, high: i64,
+) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, Some(names), Some((column, DataType::Int64, low, high)))
+}
+
+fn read(
+    bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
+) -> Result<Vec<RecordBatch>, Error> {
     if bytes.len() < 12 { return Err(Error::Truncated); }
     if !bytes.starts_with(b"PAR1") || !bytes.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
     let end = bytes.len() - 8;
@@ -173,14 +221,16 @@ fn read(bytes: &[u8], range: Option<(&str, DataType, i64, i64)>) -> Result<Vec<R
     if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
         return Err(UnsupportedFeature);
     }
-    let fields = schema(&file)?;
+    let schema = schema(&file)?;
+    let fields = &schema.fields;
+    let selected = schema.projection(names)?;
     let groups = file.field(4)?.items(12)?;
     if groups.len() > 16384 / fields.len() { return Err(Limit); }
     let rows = file.large(3)?;
     if rows > MAX_CELLS / fields.len() { return Err(Limit); }
     let mut filter = None;
     if let Some((name, ty, low, high)) = range {
-        let index = fields.iter().position(|f| f.name == name).ok_or(InvalidSchema)?;
+        let index = schema.index(name)?;
         if fields[index].ty != ty { return Err(UnsupportedType); }
         if high < low { return Err(InvalidMetadata); }
         let ordered = if let Some(order) = file.get(7) {
@@ -230,8 +280,10 @@ fn read(bytes: &[u8], range: Option<(&str, DataType, i64, i64)>) -> Result<Vec<R
     let mut batches = Vec::new();
     let mut budget = MAX_TEXT;
     for (count, chunks) in plan {
-        let mut columns = Vec::new();
-        for (field, c) in fields.iter().zip(chunks) {
+        let mut columns = Vec::with_capacity(selected.len());
+        for &i in &selected {
+            let field = &fields[i];
+            let c = &chunks[i];
             budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
             let col = pages::decode(&bytes[c.start..c.end], field.ty, field.optional,
                                     count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;

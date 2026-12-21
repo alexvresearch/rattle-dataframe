@@ -135,7 +135,11 @@ def cases():
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
                            compression=codec, use_dictionary=dictionary,
                            data_page_version=version, write_page_checksum=checksum)
-            yield table, len(batches), buf.getvalue()
+            data = buf.getvalue()
+            yield table, len(batches), data
+            # Decode a reordered subset, leaving at least one physical column unread.
+            tag = b"P32!" if "raw" in table.column_names else b"P64!"
+            yield table.select([table.num_columns - 1, 0]), len(batches), tag + data
 
 
 def check(data, expected, groups, codec="GZIP"):

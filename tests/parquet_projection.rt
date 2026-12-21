@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, parquet};
+use parquet::{Compression, DataPageVersion, Error, WriteOptions};
+use parquet::{read_columns, read_columns_i32_range, read_columns_i64_range};
+
+fn group(id: i64, hour: i32, label: &str) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("event_id".to_string(), Column::Int64(vec![Some(id), None, Some(id + 10)])),
+        ("hour".to_string(), Column::Int32(vec![Some(hour), Some(hour + 1), None])),
+        ("label".to_string(), Column::Utf8(vec![Some(label.to_string()), None, Some(String::new())])),
+        ("raw".to_string(), Column::Binary(vec![None, Some(vec![255]), Some(vec![])])),
+    ]).unwrap()
+}
+
+fn projections() {
+    let a = group(-40, -8, "東京");
+    let b = group(50, 9, "Delta");
+    let empty = a.slice(0, 0);
+    let null_key = a.slice(1, 1);
+    let names = ["raw", "label"];
+    let groups = vec![empty, a.clone(), null_key, b.clone()];
+    let expected: Vec<RecordBatch> = groups.iter().map(|g| g.project(&names).unwrap()).collect();
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let options = WriteOptions { version, compression: Compression::Snappy, checksum: true };
+        let file = parquet::write_file_with_options(&groups, options).unwrap();
+        assert_eq!(read_columns(&file, &names).unwrap(), expected);
+        // -35 lies between the bounds, although no individual row equals -35.
+        let wide = read_columns_i64_range(&file, &names, "event_id", -35, -35).unwrap();
+        assert_eq!(wide, vec![a.project(&names).unwrap()]);
+        let narrow = read_columns_i32_range(&file, &["label", "event_id"], "hour", 10, 10).unwrap();
+        assert_eq!(narrow, vec![b.project(&["label", "event_id"]).unwrap()]);
+        let all = read_columns_i64_range(&file, &names, "event_id", i64::MIN, i64::MAX).unwrap();
+        assert_eq!(all, vec![a.project(&names).unwrap(), b.project(&names).unwrap()]);
+        assert!(read_columns_i32_range(&file, &names, "hour", -6, 8).unwrap().is_empty());
+    }
+    println!("ok projection order, nulls, empty batches and complete candidate groups");
+}
+
+fn invalid_names() {
+    let file = parquet::write_file(&[group(10, 1, "test")]).unwrap();
+    assert_eq!(read_columns(&file, &[]).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns(&file, &[""]).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns(&file, &["hour", "label", "hour"]).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns(&file, &["unknown"]).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns_i64_range(&file, &["bad"], "event_id", 0, 1).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns_i32_range(&file, &["raw"], "bad", 0, 1).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_columns_i64_range(&file, &["raw"], "hour", 0, 1).unwrap_err(), Error::UnsupportedType);
+    assert_eq!(read_columns_i32_range(&file, &["raw"], "hour", 1, 0).unwrap_err(), Error::InvalidMetadata);
+    println!("ok projected names and range checks before pruning");
+}
+
+fn skip_pages() {
+    let marker = 0x0123456789abcdefi64;
+    let a = group(marker, 1, "keep");
+    let b = group(0, 10, "other");
+    let options = WriteOptions {
+        version: DataPageVersion::V2, compression: Compression::Uncompressed, checksum: true,
+    };
+    let mut bytes = parquet::write_file_with_options(&[a.clone(), b.clone()], options).unwrap();
+    let at = bytes.windows(8).position(|w| w == marker.to_le_bytes()).unwrap();
+    bytes[at] ^= 1;
+    assert_eq!(parquet::read_file(&bytes).unwrap_err(), Error::InvalidPage);
+    assert_eq!(read_columns(&bytes, &["event_id"]).unwrap_err(), Error::InvalidPage);
+    assert_eq!(read_columns(&bytes, &["label"]).unwrap(),
+        vec![a.project(&["label"]).unwrap(), b.project(&["label"]).unwrap()]);
+    let via_stats = read_columns_i64_range(&bytes, &["label"], "event_id", marker, marker).unwrap();
+    assert_eq!(via_stats, vec![a.project(&["label"]).unwrap()]);
+    let second = read_columns_i32_range(&bytes, &["event_id"], "hour", 10, 10).unwrap();
+    assert_eq!(second, vec![b.project(&["event_id"]).unwrap()]);
+
+    // Corrupt the field path in a pruned group's unselected column chunk.
+    let path = bytes.windows(8).rposition(|w| w == b"event_id").unwrap();
+    bytes[path] = b'X';
+    assert_eq!(read_columns_i32_range(&bytes, &["label"], "hour", 1, 1).unwrap_err(), Error::InvalidSchema);
+    println!("ok skipped pages stay unread but skipped metadata is still validated");
+}
+
+fn main() {
+    projections();
+    invalid_names();
+    skip_pages();
+}
