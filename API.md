@@ -1,5 +1,7 @@
 # DataFrame API
 
+[User guide](docs/README.md) · [Getting started](docs/getting-started.md) · [Examples](examples/)
+
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
 [Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
@@ -377,9 +379,9 @@ assert!(parquet::read_i64_range(&bytes, "id", 30, 50).unwrap().is_empty());
 assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 ```
 
-`read_i32_range(bytes, name, low, high)` and `read_i64_range(bytes, name, low, high)` use row group statistics to skip groups that cannot match the inclusive bounds. Choose the function matching the column width. **Both return complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
+`read_i32_range(bytes, name, low, high)` and `read_i64_range(bytes, name, low, high)` use row group statistics to skip groups that cannot match the inclusive bounds. Choose the function matching the column width. **Both return complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. Both functions trust the producer's statistics.
 
-Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. `write_file_with_options` also selects the data page version and enables CRC32 checksums on data and dictionary pages.
+Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. With `write_file_with_options`, choose the data page version and set `checksum: true` to add CRC32 checksums to data and dictionary pages.
 
 - **Types** include the seven [column types](#typed-columns), required or optional. Nested fields are unsupported.
 - **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
@@ -428,6 +430,8 @@ assert_eq!(numbers.rows(), &[7, 3]);
 [CSV input and output](examples/summarize.rt) · [CSV tests](tests/csv.rt)
 
 ## Proofs
+
+[Learn how to read a contract](docs/verification.md) using a left join as an example.
 
 Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt) and [loop invariants](proofs/Invariants.antt) with Bazel and AnTT.
 
