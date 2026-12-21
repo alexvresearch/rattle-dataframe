@@ -4,9 +4,6 @@
 
 ## 21 December 2026
 
-The first implementation and the following milestones landed on the same day.
-The links below follow their order on `main`.
-
 | Milestone | What changed |
 | --- | --- |
 | Typed tables | [DataFrame and left joins](https://github.com/alexvresearch/rattle-dataframe/commit/c8c3997854bf78aba3894b402e9237d2c6b63a2a) introduced typed rows and checked lookup joins. [Stable partitions](https://github.com/alexvresearch/rattle-dataframe/commit/06f7e98d21fcc97182077b2161cad9eb515983ed) separate rows by key membership. |
@@ -16,9 +13,13 @@ The links below follow their order on `main`.
 | Columnar files | [Nullable record batches](https://github.com/alexvresearch/rattle-dataframe/commit/5de40db09a085399dfc69b5d52f38584dd79ef6a) established the shared representation for [Arrow IPC](https://github.com/alexvresearch/rattle-dataframe/commit/b12a3e6d5f44260eef6936b13a2eff0763dc3521) and [Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/3649e1083aec56715531fd377fdce8fe34c3aaaf). |
 | Joins and statistics | [Many-to-many joins](https://github.com/alexvresearch/rattle-dataframe/commit/b50ec32f309dfb31621b650de594675ad1428073) preserve every matching pair. [Quantiles](https://github.com/alexvresearch/rattle-dataframe/commit/e743a39e8356cd5cf70530f739949d39cc9ebcd4) support several probabilities per sort. |
 | Licensing | The project adopted the [Apache License 2.0](https://github.com/alexvresearch/rattle-dataframe/commit/4d5da3ee82212ec9381bdf482eada962336dc747). |
-| Formal verification | AnTT contracts expanded to [projections](https://github.com/alexvresearch/rattle-dataframe/commit/6a7c3ceed68a88facb98be474c4e4529e61756ec), [slices](https://github.com/alexvresearch/rattle-dataframe/commit/0e223787a4a624d6086df006deba336c673b5408), [binary reads](https://github.com/alexvresearch/rattle-dataframe/commit/edc57dcf707b7b6fd8c2b97e9d5fa4a00a79ab57), [windows](https://github.com/alexvresearch/rattle-dataframe/commit/a28d740dc560de5297e1e8e1a00559b9927669bb) and [filtering](https://github.com/alexvresearch/rattle-dataframe/commit/228d48047ee50af7b8495cbb29b393dff1bcbaa3). See the [checked properties](../API.md#proofs). |
-| File compatibility | [Parquet V2 and CRC32](https://github.com/alexvresearch/rattle-dataframe/commit/2a2e968c788e2c5fa24529e6a279cbcaad8636b0), [Arrow dictionaries](https://github.com/alexvresearch/rattle-dataframe/commit/928ffeec710cf048c682df5cc611ba111e0203be) and LZ4 for [IPC](https://github.com/alexvresearch/rattle-dataframe/commit/557f8cf0427c0ff6bf7cbd7f3d122471fab4eee4) and [Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/deff924e1b985be796fb7bf95cd923f111d25139) expanded the supported file formats. |
-| Column types | [Int32, Float32 and Binary](https://github.com/alexvresearch/rattle-dataframe/commit/24c644df2280a527ccc8d8bf063f6ede00584ed0) preserve numeric widths and arbitrary bytes. Added [32-bit summaries](https://github.com/alexvresearch/rattle-dataframe/commit/fe26595bcdb48ed751fef1d221bed8e8b92f92ea) and [Int32 row group pruning](https://github.com/alexvresearch/rattle-dataframe/commit/b1024dfb981b85bfb272227c1242403a43e1079c). |
+| Row and file contracts | AnTT checks [ordered projections](https://github.com/alexvresearch/rattle-dataframe/commit/6a7c3ceed68a88facb98be474c4e4529e61756ec), [clamped slices](https://github.com/alexvresearch/rattle-dataframe/commit/0e223787a4a624d6086df006deba336c673b5408) and [byte ranges in the Arrow and Parquet readers](https://github.com/alexvresearch/rattle-dataframe/commit/edc57dcf707b7b6fd8c2b97e9d5fa4a00a79ab57). |
+| Parquet pages | [Data Page V2 and CRC32](https://github.com/alexvresearch/rattle-dataframe/commit/2a2e968c788e2c5fa24529e6a279cbcaad8636b0) added a second page layout and optional integrity checks. |
+| Window contracts | [Cumulative sum and rolling window proofs](https://github.com/alexvresearch/rattle-dataframe/commit/a28d740dc560de5297e1e8e1a00559b9927669bb) cover prefix totals, alignment and zero-width errors. |
+| Arrow dictionaries | The [IPC reader](https://github.com/alexvresearch/rattle-dataframe/commit/928ffeec710cf048c682df5cc611ba111e0203be) decodes dictionary values, deltas and stream replacements. |
+| Filter contracts | [Stable filtering](https://github.com/alexvresearch/rattle-dataframe/commit/228d48047ee50af7b8495cbb29b393dff1bcbaa3) preserves the order of matching rows. See the [checked properties](../API.md#proofs). |
+| Compression | [Arrow IPC](https://github.com/alexvresearch/rattle-dataframe/commit/557f8cf0427c0ff6bf7cbd7f3d122471fab4eee4) supports LZ4 frames and [Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/deff924e1b985be796fb7bf95cd923f111d25139) supports raw LZ4 blocks. |
+| Column types | [Int32, Float32 and Binary](https://github.com/alexvresearch/rattle-dataframe/commit/24c644df2280a527ccc8d8bf063f6ede00584ed0) preserve numeric widths and arbitrary bytes. The library also gained [32-bit summaries](https://github.com/alexvresearch/rattle-dataframe/commit/fe26595bcdb48ed751fef1d221bed8e8b92f92ea) and [Int32 row group pruning](https://github.com/alexvresearch/rattle-dataframe/commit/b1024dfb981b85bfb272227c1242403a43e1079c). |
 
 ### Compatibility notes
 
