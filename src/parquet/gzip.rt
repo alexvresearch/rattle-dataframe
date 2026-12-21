@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+
+// GZIP members (RFC 1952) containing DEFLATE blocks (RFC 1951).
+// The tables pair the first value for each symbol with its extra bit count.
+const LENGTH: [(usize, usize); 29] = [
+    (3,0), (4,0), (5,0), (6,0), (7,0), (8,0), (9,0), (10,0),
+    (11,1), (13,1), (15,1), (17,1), (19,2), (23,2), (27,2), (31,2),
+    (35,3), (43,3), (51,3), (59,3), (67,4), (83,4), (99,4), (115,4),
+    (131,5), (163,5), (195,5), (227,5), (258,0),
+];
+const DISTANCE: [(usize, usize); 30] = [
+    (1,0), (2,0), (3,0), (4,0), (5,1), (7,1), (9,2), (13,2),
+    (17,3), (25,3), (33,4), (49,4), (65,5), (97,5), (129,6), (193,6),
+    (257,7), (385,7), (513,8), (769,8), (1025,9), (1537,9), (2049,10),
+    (3073,10), (4097,11), (6145,11), (8193,12), (12289,12), (16385,13), (24577,13),
+];
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut x = i as u32;
+        for _ in 0..8 {
+            x = (x >> 1) ^ if x & 1 == 0 { 0 } else { 0xedb88320 };
+        }
+        *entry = x;
+    }
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ table[((crc as u8) ^ byte) as usize];
+    }
+    !crc
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    pending: usize,
+    available: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let bytes = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(bytes)
+    }
+
+    fn word(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn dword(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn header(&mut self) -> Option<()> {
+        let start = self.pos;
+        let header = self.take(10)?;
+        let flags = header[3];
+        if header[..3] != [31, 139, 8] || flags & 0xe0 != 0 {
+            return None;
+        }
+        if flags & 4 != 0 {
+            let len = self.word()? as usize;
+            self.take(len)?;
+        }
+        for bit in [8u8, 16] {
+            if flags & bit != 0 {
+                let end = self.data[self.pos..].iter().position(|b| *b == 0)?;
+                self.pos += end + 1;
+            }
+        }
+        if flags & 2 != 0 && crc32(&self.data[start..self.pos]) as u16 != self.word()? {
+            return None;
+        }
+        Some(())
+    }
+
+    // At most 13 bits are requested. Never prefetch past the current byte.
+    fn read(&mut self, width: usize) -> Option<usize> {
+        while self.available < width {
+            self.pending |= (*self.data.get(self.pos)? as usize) << self.available;
+            self.pos += 1;
+            self.available += 8;
+        }
+        let value = self.pending & ((1 << width) - 1);
+        self.pending >>= width;
+        self.available -= width;
+        Some(value)
+    }
+
+    fn align(&mut self) {
+        self.pending = 0;
+        self.available = 0;
+    }
+}
+
+// Canonical Huffman order is by width, then symbol. The largest alphabet
+// has 288 symbols and depth 15, independent of the compressed page size.
+struct Codes {
+    counts: [usize; 16],
+    symbols: [u16; 288],
+}
+
+impl Codes {
+    fn new(widths: &[u8], single: bool) -> Option<Self> {
+        let mut counts = [0usize; 16];
+        for &w in widths {
+            if w != 0 {
+                counts[w as usize] += 1;
+            }
+        }
+        let mut available = 1usize;
+        let mut offsets = [0usize; 16];
+        for w in 1..16 {
+            available = (available * 2).checked_sub(counts[w])?;
+            offsets[w] = offsets[w - 1] + counts[w - 1];
+        }
+        if available != 0 && !(single && counts[1] == 1 && counts[2..].iter().all(|n| *n == 0)) {
+            return None;
+        }
+        let mut symbols = [0u16; 288];
+        for (symbol, &w) in widths.iter().enumerate() {
+            if w != 0 {
+                let offset = &mut offsets[w as usize];
+                symbols[*offset] = symbol as u16;
+                *offset += 1;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn symbol(&self, reader: &mut Reader<'_>) -> Option<usize> {
+        let mut start = 0;
+        let mut index = 0;
+        for &n in &self.counts[1..] {
+            index = index * 2 + reader.read(1)?;
+            if index < n {
+                return Some(self.symbols[start + index] as usize);
+            }
+            index -= n;
+            start += n;
+        }
+        None
+    }
+}
+
+fn fixed() -> Option<(Codes, Option<Codes>)> {
+    let mut widths = [8u8; 288];
+    widths[144..256].fill(9);
+    widths[256..280].fill(7);
+    Some((Codes::new(&widths, false)?, Codes::new(&[5; 32], false)))
+}
+
+fn dynamic(reader: &mut Reader<'_>) -> Option<(Codes, Option<Codes>)> {
+    let literals = reader.read(5)? + 257;
+    let distances = reader.read(5)? + 1;
+    let n = reader.read(4)? + 4;
+    if literals > 286 {
+        return None;
+    }
+    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut alphabet = [0u8; 19];
+    for &i in &order[..n] {
+        alphabet[i] = reader.read(3)? as u8;
+    }
+    let code = Codes::new(&alphabet, false)?;
+    let total = literals + distances;
+    let mut widths = [0u8; 318];
+    let mut filled = 0usize;
+    while filled < total {
+        let (width, repeat) = match code.symbol(reader)? {
+            16 => (widths[filled.checked_sub(1)?], 3 + reader.read(2)?),
+            17 => (0, 3 + reader.read(3)?),
+            18 => (0, 11 + reader.read(7)?),
+            w => (w as u8, 1),
+        };
+        if repeat > total - filled {
+            return None;
+        }
+        widths[filled..filled + repeat].fill(width);
+        filled += repeat;
+    }
+    if widths[256] == 0 {
+        return None;
+    }
+    let distance = if distances == 1 && widths[literals] == 0 {
+        None
+    } else {
+        Some(Codes::new(&widths[literals..total], true)?)
+    };
+    Some((Codes::new(&widths[..literals], true)?, distance))
+}
+
+fn inflate(reader: &mut Reader<'_>, out: &mut Vec<u8>, limit: usize) -> Option<()> {
+    let start = out.len();
+    loop {
+        let last = reader.read(1)? != 0;
+        let kind = reader.read(2)?;
+        if kind == 0 {
+            reader.align();
+            let len = reader.word()?;
+            if reader.word()? != !len || len as usize > limit - out.len() {
+                return None;
+            }
+            let bytes = reader.take(len as usize)?;
+            out.try_reserve(bytes.len()).ok()?;
+            out.extend_from_slice(bytes);
+        } else {
+            let (literals, distances) = match kind {
+                1 => fixed()?,
+                2 => dynamic(reader)?,
+                _ => return None,
+            };
+            loop {
+                let symbol = literals.symbol(reader)?;
+                if symbol == 256 {
+                    break;
+                }
+                if symbol < 256 {
+                    if out.len() == limit {
+                        return None;
+                    }
+                    out.try_reserve(1).ok()?;
+                    out.push(symbol as u8);
+                    continue;
+                }
+                let &(base, extra) = LENGTH.get(symbol - 257)?;
+                let len = base + reader.read(extra)?;
+                let code = distances.as_ref()?.symbol(reader)?;
+                let &(base, extra) = DISTANCE.get(code)?;
+                let back = base + reader.read(extra)?;
+                if back > out.len() - start || len > limit - out.len() {
+                    return None;
+                }
+                // The source may overlap the destination and span blocks,
+                // but it must stay within this GZIP member.
+                out.try_reserve(len).ok()?;
+                for _ in 0..len {
+                    out.push(out[out.len() - back]);
+                }
+            }
+        }
+        if last {
+            reader.align();
+            return Some(());
+        }
+    }
+}
+
+pub(super) fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut reader = Reader { data: input, pos: 0, pending: 0, available: 0 };
+    let mut out = Vec::new();
+    while reader.pos < input.len() {
+        reader.header()?;
+        let start = out.len();
+        inflate(&mut reader, &mut out, expected)?;
+        let bytes = &out[start..];
+        if reader.dword()? != crc32(bytes) || reader.dword()? != bytes.len() as u32 {
+            return None;
+        }
+    }
+    if out.len() == expected { Some(out) } else { None }
+}
+
+struct Writer {
+    data: Vec<u8>,
+    pending: usize,
+    used: usize,
+}
+
+impl Writer {
+    fn write(&mut self, value: usize, width: usize) {
+        self.pending |= value << self.used;
+        self.used += width;
+        while self.used >= 8 {
+            self.data.push(self.pending as u8);
+            self.pending >>= 8;
+            self.used -= 8;
+        }
+    }
+
+    // Only Huffman codes are transmitted most significant bit first.
+    fn code(&mut self, value: usize, width: usize) {
+        self.write((value as u16).reverse_bits() as usize >> (16 - width), width);
+    }
+
+    fn literal(&mut self, symbol: usize) {
+        match symbol {
+            0..=143 => self.code(48 + symbol, 8),
+            144..=255 => self.code(400 + symbol - 144, 9),
+            256..=279 => self.code(symbol - 256, 7),
+            _ => self.code(192 + symbol - 280, 8),
+        }
+    }
+
+    fn copy(&mut self, len: usize, back: usize) {
+        let mut i = 0;
+        while i + 1 < LENGTH.len() && len >= LENGTH[i + 1].0 {
+            i += 1;
+        }
+        self.literal(257 + i);
+        self.write(len - LENGTH[i].0, LENGTH[i].1);
+        let mut j = 0;
+        while j + 1 < DISTANCE.len() && back >= DISTANCE[j + 1].0 {
+            j += 1;
+        }
+        self.code(j, 5);
+        self.write(back - DISTANCE[j].0, DISTANCE[j].1);
+    }
+}
+
+// One final fixed-code block. Keep the newest position for each three-byte
+// hash and check the actual bytes before emitting a backward reference.
+pub(super) fn encode(input: &[u8]) -> Vec<u8> {
+    let mut writer = Writer {
+        data: vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 255],
+        pending: 0,
+        used: 0,
+    };
+    writer.write(3, 3);
+    let buckets = input.len().min(16384).next_power_of_two();
+    let mut last = vec![usize::MAX; buckets];
+    let mut pos = 0;
+    while pos < input.len() {
+        let remaining = input.len() - pos;
+        if remaining >= 3 {
+            let prefix = input[pos] as usize * 65521 + input[pos + 1] as usize * 251
+                + input[pos + 2] as usize;
+            let index = prefix & (buckets - 1);
+            let previous = last[index];
+            last[index] = pos;
+            if previous < pos && pos - previous <= 32768 {
+                let mut n = 0;
+                while n < remaining.min(258) && input[previous + n] == input[pos + n] {
+                    n += 1;
+                }
+                if n >= 3 {
+                    writer.copy(n, pos - previous);
+                    pos += n;
+                    continue;
+                }
+            }
+        }
+        writer.literal(input[pos] as usize);
+        pos += 1;
+    }
+    writer.literal(256);
+    if writer.used != 0 {
+        writer.data.push(writer.pending as u8);
+    }
+    writer.data.extend_from_slice(&crc32(input).to_le_bytes());
+    writer.data.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    writer.data
+}

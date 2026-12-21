@@ -41,7 +41,7 @@ def cases():
                 for batch in batches:
                     writer.write_batch(batch)
             yield table, len(batches), buf.getvalue()
-        for codec, dictionary in product(("NONE", "SNAPPY"), (False, True)):
+        for codec, dictionary in product(("NONE", "SNAPPY", "GZIP"), (False, True)):
             buf = io.BytesIO()
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
                            compression=codec, use_dictionary=dictionary,
@@ -49,7 +49,7 @@ def cases():
             yield table, len(batches), buf.getvalue()
 
 
-def check(data, expected, groups):
+def check(data, expected, groups, codec="GZIP"):
     if data.startswith(b"ARROW1"):
         reader = pa.ipc.open_file(data)
         assert reader.num_record_batches == groups
@@ -57,6 +57,7 @@ def check(data, expected, groups):
     elif data.startswith(b"PAR1"):
         reader = pq.ParquetFile(io.BytesIO(data))
         assert reader.num_row_groups == groups
+        assert reader.metadata.row_group(0).column(0).compression == codec
         if len(expected) == 10001:
             assert "RLE_DICTIONARY" in reader.metadata.row_group(0).column(3).encodings
         actual = reader.read()
@@ -85,7 +86,7 @@ if __name__ == "__main__":
             with pa.ipc.new_file(sys.stdout.buffer, sample.schema) as writer:
                 writer.write_table(sample)
         else:
-            check(sys.stdin.buffer.read(), sample, 1)
+            check(sys.stdin.buffer.read(), sample, 1, "SNAPPY")
         sys.exit(0)
     for count, (expected, groups, data) in enumerate(cases(), 1):
         if sys.argv[1] == "write":
