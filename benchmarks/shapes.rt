@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, GroupReport, RecordBatch, col};
+use std::io::{self, Write};
+use std::time::Instant;
+
+// Fold every cell in order, including nulls and the exact bits of each mean.
+// The null marker lies outside the fixture's integer ranges and is a NaN.
+fn fold(hash: u64, cell: Option<u64>) -> u64 {
+    (hash ^ cell.unwrap_or(0x7ff8_0000_0000_0001)).wrapping_mul(1099511628211)
+}
+
+fn group_input(case: &str, rows: usize, batch: usize) -> Vec<RecordBatch> {
+    let mut order: Vec<usize> = (0..rows).collect();
+    if case == "group_shuffled" || case == "group_skewed" {
+        // Fisher-Yates permutes whole rows, preserving the group totals.
+        let mut state = 42u32;
+        for end in (1..rows).rev() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            order.swap(end, (state as usize * (end + 1)) >> 32);
+        }
+    }
+    let mut batches = Vec::new();
+    for block in order.chunks(batch) {
+        let mut sites = Vec::with_capacity(block.len());
+        let mut kinds = Vec::with_capacity(block.len());
+        let mut scores = Vec::with_capacity(block.len());
+        for &i in block {
+            let id = match case {
+                "group_few" => i % 28,
+                "group_many" | "group_shuffled" => i % (rows / 4).max(1),
+                "group_skewed" => if i % 5 < 4 { i % 5 } else { 4 + i / 5 },
+                _ => panic!("unknown group case"),
+            };
+            sites.push(if i % 41 == 0 { None } else { Some((id / 7) as i64) });
+            kinds.push(if i % 67 == 0 { None } else { Some((id % 7) as i64) });
+            scores.push(if i % 13 == 0 { None } else { Some((i * 17 % 1009) as i64 - 504) });
+        }
+        batches.push(RecordBatch::new(vec![
+            ("site".to_string(), Column::Int64(sites)),
+            ("kind".to_string(), Column::Int64(kinds)),
+            ("score".to_string(), Column::Int64(scores)),
+        ]).unwrap());
+    }
+    batches
+}
+
+fn group(batches: &[RecordBatch]) {
+    let start = Instant::now();
+    let mut report = GroupReport::new(&["site", "kind"], &[
+        Agg::sum("score", "total"), Agg::count("score", "valid"), Agg::mean("score", "average"),
+    ]).unwrap();
+    for batch in batches { report.update(batch).unwrap(); }
+    let result = report.finish().unwrap();
+    let ns = start.elapsed().as_nanos();
+
+    let sites = result.int64("site").unwrap();
+    let kinds = result.int64("kind").unwrap();
+    let totals = result.int64("total").unwrap();
+    let counts = result.int64("valid").unwrap();
+    let means = result.float64("average").unwrap();
+    let mut hash = 0;
+    for i in 0..result.len() {
+        for cell in [sites[i], kinds[i], totals[i], counts[i]] {
+            hash = fold(hash, cell.map(|x| x as u64));
+        }
+        hash = fold(hash, means[i].map(|x| x.to_bits()));
+    }
+    println!("{} {} 0 {}", result.len(), hash, ns);
+}
+
+fn text_input(unique: bool, rows: usize) -> RecordBatch {
+    let short = [" Metro ", "West", " MEADOW", "map", "river", " sea ", "Harbor", "Bay "];
+    let cities = [" Málaga", "東京", " Straße", "MÜNCHEN", " القاهرة", "Київ", "İstanbul", " Montréal"];
+    let labels = (0..rows).map(|i| {
+        if i % 13 == 0 { None }
+        else if unique { Some(format!("{}-{}-{} ", cities[i % cities.len()], i, "界".repeat(i % 17))) }
+        else { Some(short[i % short.len()].to_string()) }
+    }).collect();
+    RecordBatch::new(vec![("label".to_string(), Column::Utf8(labels))]).unwrap()
+}
+
+fn text(case: &str, input: &RecordBatch) {
+    let expr = match case {
+        "prefix_short" | "prefix_unique" => col("label").trim().lowercase().starts_with("m"),
+        "length_short" | "length_unique" => col("label").replace("a", "ae").uppercase().len_chars(),
+        _ => panic!("unknown text case"),
+    };
+    let start = Instant::now();
+    let result = input.eval(&expr).unwrap();
+    let ns = start.elapsed().as_nanos();
+
+    let mut hash = 0;
+    let count = match result {
+        Column::Boolean(v) => {
+            for cell in &v { hash = fold(hash, cell.map(|x| x as u64)); }
+            v.len()
+        }
+        Column::Int64(v) => {
+            for cell in &v { hash = fold(hash, cell.map(|x| x as u64)); }
+            v.len()
+        }
+        _ => panic!("unexpected text result"),
+    };
+    println!("{} {} 0 {}", count, hash, ns);
+}
+
+fn pair<F: Fn()>(query: F) {
+    query();
+    io::stdout().flush().unwrap();
+    if io::stdin().read_line(&mut String::new()).unwrap() != 0 { query(); }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let case = args[1].as_str();
+    let rows = args[2].parse::<usize>().unwrap();
+    let batch = args[3].parse::<usize>().unwrap();
+    if case.starts_with("group_") {
+        let input = group_input(case, rows, batch);
+        pair(|| group(&input));
+    } else {
+        let input = text_input(case.ends_with("_unique"), rows);
+        pair(|| text(case, &input));
+    }
+}

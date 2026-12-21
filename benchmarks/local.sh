@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
-    --workflows|--scan|--queries)
+    --workflows|--scan|--queries|--shapes)
         binary=${1#--}
         driver=$binary
         shift
@@ -32,7 +32,23 @@ if git rev-parse --verify HEAD >/dev/null 2>&1 &&
     revision=$(git rev-parse HEAD)
 fi
 set -- "$python_image" python -B /compare.py --binary /query "$@"
-if [ "$binary" = queries ]; then
+if [ "$binary" = shapes ]; then
+    # Compile the same workload and optimization level against both source trees.
+    baseline=3dff42213eef8701eab333030b6c550f8b81e121
+    (
+        old=$(mktemp -d .work/bench/previous.XXXXXX)
+        trap 'rm -rf "$old"' EXIT
+        git archive "$baseline" src > "$old/source.tar"
+        tar -xf "$old/source.tar" -C "$old"
+        cp run "$old/"
+        mkdir "$old/benchmarks"
+        cp benchmarks/shapes.rt "$old/benchmarks/"
+        "$old/run" build-shapes
+        mv "$old/.work/bench/shapes" .work/bench/shapes-before
+    )
+    set -- -v "$PWD/.work/bench/shapes-before:/before:ro" -e "RATTLE_BASELINE=$baseline" "$@"
+fi
+if [ "$binary" = queries ] || [ "$binary" = shapes ]; then
     set -- -v "$PWD/benchmarks/scan.py:/scan.py:ro" "$@"
 fi
 if [ "$binary" != query ]; then
