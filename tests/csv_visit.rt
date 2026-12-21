@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use dataframe::csv::{self, VisitError};
+use std::io::{self, Read};
+
+// Stop the first read at any byte boundary, then supply the rest or an IO error.
+struct Split<'a> {
+    bytes: &'a [u8],
+    split: usize,
+    fail_at_end: bool,
+}
+
+impl Read for Split<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.bytes.is_empty() {
+            if self.fail_at_end {
+                return Err(io::Error::from(io::ErrorKind::Other));
+            }
+            self.fail_at_end = true; // A second read past EOF fails.
+            return Ok(0);
+        }
+        if self.split == 0 {
+            self.split = usize::MAX;
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let n = out.len().min(self.split);
+        self.split = usize::MAX;
+        self.bytes.read(&mut out[..n])
+    }
+}
+
+fn strings(fields: &[&str]) -> Result<Vec<String>, ()> {
+    Ok(fields.iter().map(|s| String::from(*s)).collect())
+}
+
+fn splits() {
+    for input in [
+        "id",
+        "id\n",
+        "name,note,extra\r\nAda,red,\n, blå ,東京\r,,\n",
+        "x\n\n\r\nx\r\r\n\n\"\"",
+        "\"x,\r\ny\",\"a\"\"b\"\r\n\"A\rB\nC\",\"\"\r\n\"é,東\",\"x\"\"y\"\r\n,",
+        "x,y\n\"1\",2\n3,4\n5,6\n7,8\n9,10",
+    ] {
+        let expected = csv::parse_with(input, strings).unwrap();
+        for split in 0..=input.len() {
+            for size in 1..=3usize {
+                let mut reader = Split { bytes: input.as_bytes(), split, fail_at_end: false };
+                let mut rows = Vec::new();
+                let count = csv::visit_with(&mut reader, size, strings, |batch| {
+                    assert_eq!(batch.len(), size.min(expected.len() - rows.len()));
+                    rows.extend(batch.into_rows());
+                    true
+                }).unwrap();
+                assert_eq!(count, (expected.len() + size - 1) / size);
+                assert_eq!(rows.as_slice(), expected.rows());
+            }
+        }
+    }
+    println!("ok CSV batches match parse_with at every split");
+}
+
+fn malformed() {
+    for input in ["", "\n", "a,a\n", "x,y\r\na", "x\n1\r\n2,3\n", "x\n\"a\nb\"\r\nx\"y", "a,b\nb,\"q", "x\n\"a\"b", "x\n\"a\"\"b\"x"] {
+        for split in 1..=input.len() + 1 {
+            let mut reader = Split { bytes: input.as_bytes(), split, fail_at_end: false };
+            let error = csv::visit_with(&mut reader, 1, strings, |_| true).unwrap_err();
+            assert_eq!(error, VisitError::Csv(csv::parse(input).unwrap_err()));
+        }
+    }
+    println!("ok CSV header, quotes and width failures match whole-input parsing");
+}
+
+fn main() {
+    splits();
+    malformed();
+    stop();
+    failures();
+    bounds();
+}
+
+fn stop() {
+    for text in ["x\n1\r", "x\n1\n", "x\n1\r\n", "x\n1\r\n\"not closed"] {
+        let mut reader = Split { bytes: text.as_bytes(), split: text.len(), fail_at_end: true };
+        let mut calls = 0;
+        let delivered = csv::visit_with(&mut reader, 1, |fields| {
+            calls += 1;
+            fields[0].parse::<i64>()
+        }, |batch| {
+            assert_eq!(batch.rows(), &[1i64]);
+            false
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(delivered, 1);
+    }
+    // A bad byte already in the read buffer belongs to the unvisited record.
+    let mut bytes = &b"x\n1\n2\n3\n4\n\xff\n"[..];
+    let mut calls = 0;
+    let delivered = csv::visit_with(&mut bytes, 2, strings, |_| {
+        calls += 1;
+        calls < 2
+    }).unwrap();
+    assert_eq!(delivered, 2);
+    assert_eq!(calls, 2);
+
+    let mut long = b"x\n1\n".to_vec();
+    long.extend(vec![b'a'; 20000]);
+    let mut reader = long.as_slice();
+    assert_eq!(csv::visit_with(&mut reader, 1, strings, |_| false), Ok(1));
+    assert_eq!(long.len() - reader.len(), 8192);
+    println!("ok CSV stop counts its batch and ignores later bytes, errors and reads");
+}
+
+fn failures() {
+    let mut reader = &b"x\n"[..];
+    assert_eq!(csv::visit_with(&mut reader, 0, strings, |_| true), Err(VisitError::ZeroBatchSize));
+    assert_eq!(reader, &b"x\n"[..]);
+
+    let mut partial = Split { bytes: b"x\na\nb\nc\nunfin", split: 2, fail_at_end: true };
+    let mut visits = 0;
+    let error = csv::visit_with(&mut partial, 2, strings, |_| { visits += 1; true }).unwrap_err();
+    assert_eq!(error, VisitError::Io);
+    assert_eq!(visits, 1);
+
+    let mut bytes = &b"n\n1\n2\n\"3\n4\"\n5\n"[..];
+    let mut calls = 0;
+    let mut visits = 0;
+    let error = csv::visit_with(&mut bytes, 2, |fields| {
+        calls += 1;
+        fields[0].parse::<i64>().map_err(|_| "n")
+    }, |_| { visits += 1; true }).unwrap_err();
+    assert_eq!(error, VisitError::Conversion { record: 4, error: "n" });
+    assert_eq!(calls, 3);
+    assert_eq!(visits, 1);
+
+    let mut bytes = &b"n\n\"a\nb\"\n\xc3"[..];
+    let error = csv::visit_with(&mut bytes, 4, strings, |_| true).unwrap_err();
+    assert_eq!(error, VisitError::InvalidUtf8 { record: 3 });
+    let mut header = &b"\xff\n"[..];
+    let error = csv::visit_with(&mut header, 1, strings, |_| true).unwrap_err();
+    assert_eq!(error, VisitError::InvalidUtf8 { record: 1 });
+    println!("ok CSV conversion, IO and UTF-8 errors preserve delivered batches");
+}
+
+fn bounds() {
+    let mut data = b"x\n\"".to_vec();
+    data.extend(vec![b'a'; csv::MAX_RECORD_BYTES - 3]);
+    data.extend_from_slice(b"\n\"\r\n");
+    let count = csv::visit_with(&mut data.as_slice(), usize::MAX, |f| Ok::<_, ()>(f[0].len()), |batch| {
+        assert_eq!(batch.rows(), &[csv::MAX_RECORD_BYTES - 2]);
+        true
+    }).unwrap();
+    assert_eq!(count, 1);
+    data[3] = b'\n';
+    data[2 + csv::MAX_RECORD_BYTES - 1] = b'b';
+    let error = csv::visit_with(&mut data.as_slice(), 1, strings, |_| true).unwrap_err();
+    assert_eq!(error, VisitError::RecordTooLarge { record: 2 });
+    let name = vec![b'a'; csv::MAX_RECORD_BYTES + 1];
+    let error = csv::visit_with(&mut name.as_slice(), 1, strings, |_| true).unwrap_err();
+    assert_eq!(error, VisitError::RecordTooLarge { record: 1 });
+    println!("ok CSV record byte limit includes quoted newlines and excludes terminators");
+}
