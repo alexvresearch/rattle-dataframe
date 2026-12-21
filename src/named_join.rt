@@ -1,9 +1,11 @@
 #![dialect(Rust)]
 
+mod aligned;
 mod index;
 mod gather;
 
 use crate::{BatchError, Column, RecordBatch};
+use gather::Input;
 use std::lang::rust::native::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +67,27 @@ impl RecordBatch {
     pub fn join_with(
         &self, right: &Self, keys: &[(&str, &str)], options: JoinOptions,
     ) -> Result<Self, JoinError> {
+        let plan = self.join_plan(right, keys, options)?;
+        gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan).map_err(JoinError::Batch)
+    }
+
+    /// Consume both inputs. Columns that already follow the output order
+    /// can transfer their existing storage to the result.
+    pub fn into_join_on(self, right: Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError> {
+        let pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+        self.into_join_with(right, &pairs, JoinOptions::new(kind))
+    }
+
+    pub fn into_join_with(
+        self, right: Self, keys: &[(&str, &str)], options: JoinOptions,
+    ) -> Result<Self, JoinError> {
+        let plan = self.join_plan(&right, keys, options)?;
+        gather::materialize(Input::Owned(self), Input::Owned(right), plan).map_err(JoinError::Batch)
+    }
+
+    fn join_plan<'a>(
+        &self, right: &Self, keys: &[(&'a str, &'a str)], options: JoinOptions,
+    ) -> Result<Plan<'a>, JoinError> {
         if keys.is_empty() { return Err(JoinError::NoKeys); }
         let mut lhs = BTreeSet::new();
         let mut rhs = BTreeSet::new();
@@ -87,21 +110,40 @@ impl RecordBatch {
         let mut payload = Vec::new();
         if !membership {
             let mut names = BTreeSet::new();
-            for (name, column) in right.columns() {
-                if shared.contains(&name.as_str()) { continue; }
+            for (name, _) in right.columns() {
+                if shared.contains(&name.as_str()) {
+                    payload.push(None);
+                    continue;
+                }
                 let output = if self.column(name).is_some() {
                     format!("{}{}", name, options.suffix)
                 } else { name.clone() };
                 if self.column(&output).is_some() || !names.insert(output.clone()) {
                     return Err(JoinError::NameCollision(output));
                 }
-                payload.push((output, column));
+                payload.push(Some(output));
             }
         }
-        let pairs = index::join(&columns, &options)?;
-        if membership { return self.take(&pairs.left).map_err(JoinError::Batch); }
-        gather::materialize(self, right, pairs, &shared, payload).map_err(JoinError::Batch)
+        let pairs = if aligned::unique(&columns) {
+            if options.kind == NamedJoin::Anti {
+                Some(Pairs { left: Vec::new(), right: Vec::new(), tail: 0 })
+            } else {
+                if self.len() > options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                None
+            }
+        } else {
+            Some(index::join(&columns, &options)?)
+        };
+        Ok(Plan { shared, payload, pairs })
     }
+}
+
+struct Plan<'a> {
+    shared: BTreeSet<&'a str>,
+    // One entry per right column; shared keys are omitted. Empty for membership.
+    payload: Vec<Option<String>>,
+    // None means an already aligned one-to-one match on every row.
+    pairs: Option<Pairs>,
 }
 
 // A real row position is always strictly less than the input length.

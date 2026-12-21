@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, JoinError, JoinOptions, RecordBatch};
+use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
+
+fn batch(keys: &[Option<i64>], label: &str) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("k".to_string(), Column::Int64(keys.to_vec())),
+        (label.to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn main() {
+    transfers();
+    for keys in [
+        vec![],
+        vec![Some(4)],
+        vec![Some(i64::MIN), Some(0), Some(i64::MAX)],
+        vec![Some(9), Some(6), Some(-1)],
+        vec![Some(9), Some(4), Some(6)],
+        vec![Some(9), Some(4), Some(6), Some(9)],
+        vec![Some(1), Some(1), Some(2)],
+        vec![Some(9), None, Some(8)],
+    ] {
+        let l = batch(&keys, "x");
+        let r = batch(&keys, "y");
+        for kind in [Inner, Left, Right, Full, Semi, Anti] {
+            for nulls in [false, true] {
+                let opts = JoinOptions::new(kind).nulls_equal(nulls);
+                let joined = l.clone().into_join_with(r.clone(), &[("k","k")], opts.clone()).unwrap();
+                assert_eq!(joined, l.join_with(&r, &[("k","k")], opts).unwrap());
+            }
+        }
+    }
+    let l = batch(&[Some(1),Some(3),Some(5)], "x");
+    let r = batch(&[Some(1),Some(2),Some(5)], "x");
+    let diff = l.clone().into_join_on(r.clone(), &["k"], Inner).unwrap();
+    assert_eq!(diff.int64("x_right").unwrap(), &[Some(0), Some(2)]);
+    let opts = JoinOptions::new(Inner).max_output_rows(2);
+    assert_eq!(l.clone().into_join_with(l.clone(), &[("k","k")], opts).unwrap_err(), JoinError::OutputLimit(2));
+    let opts = JoinOptions::new(Anti).max_output_rows(0);
+    assert!(l.clone().into_join_with(l.clone(), &[("k","k")], opts).unwrap().is_empty());
+    let collision = l.clone().with_column("x_right".to_string(), Column::Boolean(vec![None;3])).unwrap();
+    assert_eq!(collision.into_join_on(l, &["k"], Inner).unwrap_err(), JoinError::NameCollision("x_right".to_string()));
+    let nan = || RecordBatch::new(vec![("k".to_string(), Column::Float64(vec![Some(f64::NAN)]))]).unwrap();
+    assert!(nan().into_join_on(nan(), &["k"], Inner).unwrap().is_empty());
+    let repeated = || batch(&[Some(2),Some(3),Some(2)], "x");
+    assert_eq!(repeated().into_join_on(repeated(), &["k"], Inner).unwrap().len(), 5);
+    println!("ok aligned and fallback joins including duplicate, mismatch, NaN, null and cap checks");
+}
+
+fn transfers() {
+    let aligned = [Some(0), Some(3), Some(7)];
+    let l = batch(&aligned, "x");
+    let r = batch(&aligned, "y");
+    let px = l.int64("x").unwrap().as_ptr();
+    let py = r.int64("y").unwrap().as_ptr();
+    let both = l.into_join_on(r, &["k"], Inner).unwrap();
+    assert!(both.int64("x").unwrap().as_ptr() == px);
+    assert!(both.int64("y").unwrap().as_ptr() == py);
+
+    let l = batch(&aligned, "x");
+    let r = batch(&[Some(3), Some(7)], "y");
+    let px = l.int64("x").unwrap().as_ptr();
+    let out = l.into_join_on(r, &["k"], Left).unwrap();
+    assert!(out.int64("x").unwrap().as_ptr() == px);
+    assert_eq!(out.int64("y").unwrap(), &[None, Some(0), Some(1)]);
+    let l = batch(&aligned, "x");
+    let r = batch(&[Some(3), Some(7)], "y");
+    let py = r.int64("y").unwrap().as_ptr();
+    let out = l.into_join_on(r, &["k"], Inner).unwrap();
+    assert!(out.int64("y").unwrap().as_ptr() == py);
+    assert_eq!(out.int64("x").unwrap(), &[Some(1), Some(2)]);
+    println!("ok consuming joins retain aligned buffers on either or both sides");
+}

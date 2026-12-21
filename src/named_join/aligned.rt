@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+use super::Column;
+use std::cmp::Ordering;
+use std::cmp::Ordering::Equal;
+
+// A strict direction proves uniqueness. Refuse nulls even in null-equal
+// mode so that all null and NaN policy stays in the general index.
+fn scalar<T: PartialOrd>(left: &[Option<T>], right: &[Option<T>]) -> bool {
+    let Some(mut previous) = left[0].as_ref() else { return false; };
+    if right[0].as_ref() != Some(previous) { return false; }
+    if left.len() == 1 { return true; }
+    let ascending = left[0] < left[1];
+    for i in 1..left.len() {
+        let Some(value) = left[i].as_ref() else { return false; };
+        if right[i].as_ref() != Some(value) { return false; }
+        if ascending {
+            if previous >= value { return false; }
+        } else if previous <= value { return false; }
+        previous = value;
+    }
+    true
+}
+
+fn text(column: &Column, i: usize) -> Option<&str> {
+    match column {
+        Column::Utf8(v) => v[i].as_deref(),
+        Column::Categorical(v) => v.get(i),
+        _ => None,
+    }
+}
+
+fn step<T: PartialOrd>(a: &[Option<T>], b: &[Option<T>], i: usize) -> Option<Ordering> {
+    let value = a[i].as_ref()?;
+    if b[i].as_ref() != Some(value) { return None; }
+    if i == 0 { Some(Equal) } else { a[i - 1].as_ref()?.partial_cmp(value) }
+}
+
+fn compare(a: &Column, b: &Column, i: usize) -> Option<Ordering> {
+    match (a,b) {
+        (Column::Int64(x), Column::Int64(y)) |
+        (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => step(x, y, i),
+        (Column::Int32(x), Column::Int32(y)) |
+        (Column::Date32(x), Column::Date32(y)) => step(x, y, i),
+        (Column::Float32(x), Column::Float32(y)) => step(x, y, i),
+        (Column::Float64(x), Column::Float64(y)) => step(x, y, i),
+        (Column::Boolean(x), Column::Boolean(y)) => step(x, y, i),
+        (Column::Binary(x), Column::Binary(y)) => step(x, y, i),
+        _ => {
+            let value = text(a, i)?;
+            if value != text(b, i)? { return None; }
+            if i == 0 { Some(Equal) } else { text(a, i - 1)?.partial_cmp(value) }
+        }
+    }
+}
+
+pub(super) fn unique(columns: &[(&Column, &Column)]) -> bool {
+    let n = columns[0].0.len();
+    if n != columns[0].1.len() { return false; }
+    if n == 0 { return true; }
+    if columns.len() == 1 {
+        match columns[0] {
+            (Column::Int64(x), Column::Int64(y)) |
+            (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => return scalar(x, y),
+            (Column::Int32(x), Column::Int32(y)) |
+            (Column::Date32(x), Column::Date32(y)) => return scalar(x, y),
+            _ => {}
+        }
+    }
+    // The first different component sets the lexicographic direction.
+    // Every remaining component must still agree across the two inputs.
+    let mut direction = Equal;
+    for i in 0..n {
+        let mut change = Equal;
+        for &(left, right) in columns {
+            let Some(order) = compare(left, right, i) else { return false; };
+            if change == Equal { change = order; }
+        }
+        if i != 0 {
+            if change == Equal || (direction != Equal && change != direction) { return false; }
+            direction = change;
+        }
+    }
+    true
+}

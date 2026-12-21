@@ -1,8 +1,7 @@
 #![dialect(Rust)]
 
-use super::{BatchError, Column, RecordBatch, Pairs};
+use super::{BatchError, Column, RecordBatch, Plan};
 use crate::{Categorical, DataType};
-use std::lang::rust::native::BTreeSet;
 
 // MISSING is outside the source slice and naturally gathers a typed null.
 fn values<T: Clone>(source: &[Option<T>], rows: &[usize]) -> Vec<Option<T>> {
@@ -35,27 +34,70 @@ fn append_keys(out: &mut Column, more: Column) -> Result<(), BatchError> {
     out.append(more)
 }
 
-pub(super) fn materialize(
-    left: &RecordBatch, right: &RecordBatch, pairs: Pairs,
-    shared: &BTreeSet<&str>, payload: Vec<(String, &Column)>,
-) -> Result<RecordBatch, BatchError> {
-    let mut columns = Vec::with_capacity(left.columns().len() + payload.len());
-    let identity = left.len() == pairs.left.len() && pairs.left.iter().enumerate().all(|(i, &row)| row == i);
-    for (name, source) in left.columns() {
-        let column = if identity {
-            source.clone()
-        } else if pairs.tail < pairs.left.len() && shared.contains(&name.as_str()) {
-            let mut values = gather(source, &pairs.left[..pairs.tail]);
-            let rhs = right.column(name).ok_or(BatchError::SchemaMismatch)?;
-            append_keys(&mut values, gather(rhs, &pairs.right[pairs.tail..]))?;
-            values
-        } else {
-            gather(source, &pairs.left)
-        };
-        columns.push((name.clone(), column));
+
+pub(super) enum Input<'a> {
+    Owned(RecordBatch),
+    Borrowed(&'a RecordBatch),
+}
+
+impl<'a> Input<'a> {
+    fn batch(&self) -> &RecordBatch {
+        match self {
+            Self::Owned(batch) => batch,
+            Self::Borrowed(batch) => *batch,
+        }
     }
-    for (name, source) in payload {
-        columns.push((name, gather(source, &pairs.right)));
+}
+
+fn identity(rows: &[usize], n: usize) -> bool {
+    rows.len() == n && rows.iter().enumerate().all(|(i, &row)| row == i)
+}
+
+pub(super) fn materialize(
+    left: Input<'_>, right: Input<'_>, plan: Plan<'_>,
+) -> Result<RecordBatch, BatchError> {
+    let mut columns = match plan.pairs.as_ref() {
+        Some(pairs) if !identity(&pairs.left, left.batch().len()) => {
+            let mut output = Vec::with_capacity(left.batch().columns().len() + plan.payload.len());
+            for (name, source) in left.batch().columns() {
+                let column = if pairs.tail < pairs.left.len() && plan.shared.contains(&name.as_str()) {
+                    let mut values = gather(source, &pairs.left[..pairs.tail]);
+                    let rhs = right.batch().column(name).ok_or(BatchError::SchemaMismatch)?;
+                    append_keys(&mut values, gather(rhs, &pairs.right[pairs.tail..]))?;
+                    values
+                } else {
+                    gather(source, &pairs.left)
+                };
+                output.push((name.clone(), column));
+            }
+            output
+        }
+        _ => match left {
+            Input::Owned(batch) => batch.into_columns(),
+            Input::Borrowed(batch) => batch.columns().to_vec(),
+        },
+    };
+    if !plan.payload.is_empty() {
+        let indices = plan.pairs.as_ref().map(|p| p.right.as_slice())
+            .filter(|rows| !identity(rows, right.batch().len()));
+        match (right, indices) {
+            (Input::Owned(batch), None) => {
+                for (name, (_, column)) in plan.payload.into_iter().zip(batch.into_columns()) {
+                    if let Some(name) = name { columns.push((name, column)); }
+                }
+            }
+            (source, rows) => {
+                for (name, (_, column)) in plan.payload.into_iter().zip(source.batch().columns()) {
+                    if let Some(name) = name {
+                        let out = match rows {
+                            Some(indices) => gather(column, indices),
+                            None => column.clone(),
+                        };
+                        columns.push((name, out));
+                    }
+                }
+            }
+        }
     }
     RecordBatch::new(columns)
 }
