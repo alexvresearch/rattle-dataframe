@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, RecordBatch, Resample, TimeUnit, TimeWindow, TimeZone};
+use std::time::Instant;
+
+const WIDTH: i64 = 1024;
+const BIN: i64 = 512;
+
+fn inputs(mode: &str, from: usize, to: usize) -> RecordBatch {
+    let mut sites = Vec::with_capacity(to - from);
+    let mut ticks = Vec::with_capacity(to - from);
+    let mut values = Vec::with_capacity(to - from);
+    for i in from..to {
+        let (site, tick) = match mode {
+            "timed_regular" => (i % 32, i as i64 - 1536),
+            "timed_bursty" => (i % 32, (i + i / 191 * 59 + i / 1729 * 2048) as i64 - 1536),
+            "timed_resample" => {
+                let site = if i % 5 == 4 { 1 + i / 5 % 31 } else { 0 };
+                (site, (i + i / 193 * 1328) as i64 - 2120)
+            }
+            _ => panic!("unknown time workload"),
+        };
+        sites.push(Some(site as i64));
+        ticks.push(Some(tick));
+        values.push(Some((i * 17 % 1009 + 1) as i64));
+    }
+    RecordBatch::new(vec![
+        ("site".to_string(), Column::Int64(sites)),
+        ("ts".to_string(), Column::Timestamp(TimeUnit::Millisecond, TimeZone::Naive, ticks)),
+        ("x".to_string(), Column::Int64(values)),
+    ]).unwrap()
+}
+
+fn fold(hash: u64, value: i64) -> u64 {
+    (hash ^ value as u64).wrapping_mul(1099511628211)
+}
+
+fn rolling(mode: &str, rows: usize, batch: usize) {
+    let start = Instant::now();
+    let mut state = TimeWindow::new(&["site"], "ts", WIDTH, &[Agg::mean("x", "avg")]).unwrap();
+    let mut ns = start.elapsed().as_nanos();
+    let mut from = 0usize;
+    let mut check = 0i64;
+    let mut total = 0i64;
+    let mut digest = 0u64;
+    while from < rows {
+        let to = rows.min(from + batch);
+        let input = inputs(mode, from, to);
+        let start = Instant::now();
+        let out = state.update(input).unwrap();
+        ns += start.elapsed().as_nanos();
+        assert_eq!(out.len(), to - from);
+        for (j, value) in out.float64("avg").unwrap().iter().enumerate() {
+            let fixed = (value.unwrap() * 65536.0 + 0.5) as i64;
+            check += fixed * (1 + (from + j) % 997) as i64;
+            total += fixed;
+            digest = fold(digest, fixed);
+        }
+        from = to;
+    }
+    println!("{} {} 0 {}", rows, check, ns);
+    println!("0 {} 1 {}", total, digest);
+}
+
+fn resample(rows: usize, batch: usize) {
+    let start = Instant::now();
+    let mut state = Resample::new(&["site"], "ts", BIN, &[Agg::sum("x", "total")]).unwrap();
+    let mut ns = start.elapsed().as_nanos();
+    let mut from = 0usize;
+    while from < rows {
+        let to = rows.min(from + batch);
+        let input = inputs("timed_resample", from, to);
+        let start = Instant::now();
+        state.update(&input).unwrap();
+        ns += start.elapsed().as_nanos();
+        from = to;
+    }
+    let start = Instant::now();
+    let result = state.finish().unwrap();
+    ns += start.elapsed().as_nanos();
+    let sites = result.int64("site").unwrap();
+    let (unit, zone, ticks) = result.timestamp("ts").unwrap();
+    assert_eq!(unit, TimeUnit::Millisecond);
+    assert_eq!(zone, TimeZone::Naive);
+    let values = result.int64("total").unwrap();
+    let mut check = 0i64;
+    let mut total = 0i64;
+    let mut digest = 0u64;
+    let mut keys = 0i64;
+    let mut times = 0i64;
+    for i in 0..result.len() {
+        let weight = (1 + i % 997) as i64;
+        let site = sites[i].unwrap();
+        let tick = ticks[i].unwrap();
+        let value = values[i].unwrap();
+        check += value * weight;
+        total += value;
+        digest = fold(fold(fold(digest, site), tick), value);
+        keys += site * weight;
+        times += tick * weight;
+    }
+    println!("{} {} 0 {}", result.len(), check, ns);
+    println!("0 {} 1 {} 2 {} 3 {}", total, digest, keys, times);
+}
+
+pub fn query(mode: &str, rows: usize, batch: usize) {
+    match mode {
+        "timed_regular" | "timed_bursty" => rolling(mode, rows, batch),
+        "timed_resample" => resample(rows, batch),
+        _ => panic!("unknown time workload"),
+    }
+}

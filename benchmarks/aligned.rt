@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+use dataframe::{DataType, Input, Scan, Schema};
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub fn query(mode: &str, rows: usize, _batch: usize) {
+    // The Python fixture sets the physical row-group size. The scan visits those groups.
+    let (parts, extra) = match mode {
+        "aligned_few" => (4usize, 1usize),
+        "aligned_many" => (32, 1),
+        "aligned_wide" => (4, 12),
+        _ => panic!("unknown aligned scan"),
+    };
+    let count = parts.min(rows);
+    let paths: Vec<_> = (0..count)
+        .map(|i| PathBuf::from(format!("{mode}-{i:03}.parquet"))).collect();
+    let files: Vec<_> = paths.iter().map(|path| Input::parquet_path(path.as_path())).collect();
+    let names: Vec<_> = (0..extra).map(|i| format!("extra_{i}")).collect();
+    let mut fields = vec![("id", DataType::Int64), ("score", DataType::Int64)];
+    for name in &names { fields.push((name.as_str(), DataType::Int64)); }
+    let schema = Schema::new(&fields).unwrap();
+
+    // Materialize all projected batches, as peers do. File opens belong to the scan.
+    let mut output = Vec::new();
+    let start = Instant::now();
+    Scan::new().select(&["id", "score"]).visit_files(&schema, files, |batch| {
+        output.push(batch);
+        true
+    }).unwrap();
+    let ns = start.elapsed().as_nanos();
+
+    let mut row = 0usize;
+    let mut checksum = 0i64;
+    let mut total = 0i64;
+    let mut valid = 0usize;
+    let mut ids = 0i64;
+    let mut part = 0usize;
+    for batch in &output {
+        assert_eq!(batch.columns().len(), 2);
+        assert_eq!(batch.columns()[0].0.as_str(), "id");
+        assert_eq!(batch.columns()[1].0.as_str(), "score");
+        let id = batch.int64("id").unwrap();
+        let scores = batch.int64("score").unwrap();
+        for j in 0..batch.len() {
+            assert!(row < rows);
+            if row == rows * (part + 1) / count { part += 1; }
+            let expected = if part % 4 == 2 || row % 29 == 0 {
+                None
+            } else {
+                Some(((row * 37 + 11) % 2003) as i64 - 1001)
+            };
+            assert_eq!(id[j], Some((row + 1) as i64));
+            assert_eq!(scores[j], expected);
+            let weight = (row % 997 + 1) as i64;
+            ids += id[j].unwrap() * weight;
+            checksum += scores[j].unwrap_or(-1013) * weight;
+            if let Some(x) = scores[j] {
+                total += x;
+                valid += 1;
+            }
+            row += 1;
+        }
+    }
+    assert_eq!(row, rows);
+    // Path-based readers do not expose physical bytes read.
+    println!("{} {} -1 {}", row, checksum, ns);
+    println!("0 {} 1 {} 2 {}", total, valid, ids);
+}

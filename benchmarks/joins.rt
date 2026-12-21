@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, NamedJoin, RecordBatch};
+use std::time::Instant;
+
+// A permutation for any row count, including multiples of the prime 65537.
+fn slot(i: usize, n: usize) -> usize {
+    let stride = if n % 65537 == 0 { 1 } else { 65537 };
+    (i * stride + n / 3) % n
+}
+
+fn sparse(i: usize) -> i64 {
+    (((i ^ (i >> 7)) as i64 * 679536457903i64) % (1i64 << 40)) - (1i64 << 39)
+}
+
+fn inputs(mode: &str, n: usize, right: bool) -> RecordBatch {
+    let mut id = vec![None; n];
+    let mut kind = Vec::new();
+    let step = 8 * (n / 32).max(1);
+    for i in 0..n {
+        match mode {
+            "joins_dense" => id[i] = Some(i as i64),
+            "joins_sparse" => {
+                let rank = if right && i % 4 == 0 { n + i } else { i };
+                let row = if right { slot(i, n) } else { i };
+                id[row] = Some(sparse(rank));
+            }
+            "joins_skew" => {
+                let hot = if right { i % step == 0 && i < 4 * step } else { i % 8 == 0 };
+                id[i] = Some(if hot { 0 } else { i as i64 });
+            }
+            "joins_nullable" => {
+                let rank = if right { n - 1 - i } else { i };
+                if rank % 13 != 0 { id[i] = Some((rank / 8) as i64); }
+                let gap = if right { 19 } else { 17 };
+                kind.push(if rank % gap == 0 { None } else { Some((rank % 8) as i64) });
+            }
+            _ => panic!("unknown join workload"),
+        }
+    }
+    let mut columns = vec![("id".to_string(), Column::Int64(id))];
+    if mode == "joins_nullable" {
+        columns.push(("kind".to_string(), Column::Int64(kind)));
+    }
+    let name = if right { "y" } else { "x" };
+    let payload = (0..n).map(|i| Some(i as i64)).collect();
+    columns.push((name.to_string(), Column::Int64(payload)));
+    RecordBatch::new(columns).unwrap()
+}
+
+// Walk the exact source positions in expected output order without building a second join.
+fn validate(mode: &str, n: usize, result: &RecordBatch, ns: u128) {
+    let ids = result.int64("id").unwrap();
+    let x = result.int64("x").unwrap();
+    let y = result.int64("y").unwrap();
+    let nullable = mode == "joins_nullable";
+    let columns = result.columns();
+    let width = if nullable { 4usize } else { 3usize };
+    assert_eq!(columns.len(), width);
+    assert_eq!(columns[0].0.as_str(), "id");
+    assert_eq!(columns[columns.len() - 2].0.as_str(), "x");
+    assert_eq!(columns[columns.len() - 1].0.as_str(), "y");
+    let kinds = if nullable {
+        assert_eq!(columns[1].0.as_str(), "kind");
+        Some(result.int64("kind").unwrap())
+    } else { None };
+
+    let step = 8 * (n / 32).max(1);
+    let mut pos = 0usize;
+    let mut left = 0i64;
+    let mut right = 0i64;
+    let mut matches = 0usize;
+    for i in 0..n {
+        let hot = mode == "joins_skew" && i % 8 == 0;
+        let repeats = if hot { (1 + (n - 1) / step).min(4) } else { 1 };
+        let id = if nullable {
+            if i % 13 == 0 { None } else { Some((i / 8) as i64) }
+        } else if mode == "joins_sparse" { Some(sparse(i)) }
+        else if hot { Some(0) } else { Some(i as i64) };
+        for k in 0..repeats {
+            let expected = if nullable {
+                if i % 13 == 0 || i % 17 == 0 || i % 19 == 0 { None }
+                else { Some((n - 1 - i) as i64) }
+            } else if mode == "joins_sparse" {
+                if i % 4 == 0 { None } else { Some(slot(i, n) as i64) }
+            } else if hot { Some((k * step) as i64) } else { Some(i as i64) };
+            assert_eq!(ids[pos], id);
+            if let Some(values) = kinds {
+                let kind = if i % 17 == 0 { None } else { Some((i % 8) as i64) };
+                assert_eq!(values[pos], kind);
+            }
+            assert_eq!(x[pos], Some(i as i64));
+            assert_eq!(y[pos], expected);
+            let weight = (pos + 1) as i64;
+            left += weight * (x[pos].unwrap() + 1);
+            if let Some(value) = y[pos] {
+                right += weight * (value + 1);
+                matches += 1;
+            }
+            pos += 1;
+        }
+    }
+    assert_eq!(result.len(), pos);
+    println!("{} {} 0 {}", pos, right, ns);
+    println!("0 {} 1 {}", left, matches);
+}
+
+pub fn query(mode: &str, rows: usize, _batch: usize) {
+    let left = inputs(mode, rows, false);
+    let right = inputs(mode, rows, true);
+    let keys = if mode == "joins_nullable" { vec!["id", "kind"] } else { vec!["id"] };
+    let how = if mode == "joins_dense" || mode == "joins_skew" {
+        NamedJoin::Inner
+    } else { NamedJoin::Left };
+    let start = Instant::now();
+    let result = left.join_on(&right, &keys, how).unwrap();
+    let ns = start.elapsed().as_nanos();
+    validate(mode, rows, &result, ns);
+}

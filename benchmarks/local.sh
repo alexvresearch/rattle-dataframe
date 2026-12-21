@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
-    --workflows|--scan|--queries|--shapes|--pipelines)
+    --workflows|--scan|--queries|--shapes|--pipelines|--series)
         binary=${1#--}
         driver=$binary
         shift
@@ -51,8 +51,11 @@ fi
 if [ "$binary" = queries ] || [ "$binary" = shapes ] || [ "$binary" = pipelines ]; then
     set -- -v "$PWD/benchmarks/scan.py:/scan.py:ro" "$@"
 fi
+if [ "$binary" = series ]; then
+    set -- -v "$PWD/benchmarks:/bench:ro" "$@"
+fi
 if [ "$binary" != query ]; then
-    set -- -e PYTHONPATH=/deps:/arrow -v "$arrow_deps:/arrow:ro" "$@"
+    set -- -e PYTHONPATH=/deps:/arrow:/bench -v "$arrow_deps:/arrow:ro" "$@"
 else
     set -- -e PYTHONPATH=/deps "$@"
 fi
