@@ -326,7 +326,7 @@ Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice
 - Use `len()`, `is_empty()` and `null_count()` on a column.
 - A batch exposes `len()` and `is_empty()` for rows. `columns()` borrows the named columns in order, `column(name)` returns an optional reference and `into_columns()` takes ownership.
 - `project(&["x", "id"])` copies columns in the requested order. `slice(start, len)` copies up to `len` rows. `filter(mask)` requires one entry per row and keeps only `Some(true)`.
-- `describe_i64` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float errors propagate through `BatchError::Float`.
+- `describe_i32`, `describe_i64`, `describe_f32` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float32 values widen to `f64` before aggregation. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
 
 ## Arrow IPC
