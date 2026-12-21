@@ -1,33 +1,68 @@
 #![dialect(Rust)]
 
 use crate::{DataFrame, SumOverflow};
-use std::lang::rust::native::BTreeMap;
+
+// Multiplying by the 64-bit golden ratio spreads consecutive keys across
+// the high bits. Take log2(capacity) of those bits, then probe linearly.
+#[inline(always)]
+fn position(slots: &[(i64, i64)], group: i64) -> usize {
+    let hash = (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mask = slots.len() - 1;
+    let mut index = (hash >> ((slots.len() as u64).leading_zeros() + 1)) as usize;
+    // The table stays at most half full, so probing always reaches an empty slot.
+    while slots[index].0 != 0 && slots[index].0 != group {
+        index = (index + 1) & mask;
+    }
+    index
+}
 
 impl<T> DataFrame<T> {
     /// Sum by signed integer key, returning sorted totals or the first overflow.
     pub fn group_sum_i64<K: Fn(&T) -> i64, V: Fn(&T) -> i64>(
         &self, key: K, value: V,
     ) -> Result<DataFrame<(i64, i64)>, SumOverflow<i64>> {
-        // A prime just below the slot cap spreads power-of-two strides.
-        // Flip the sign bit to keep adjacent signed keys adjacent across zero.
-        let size = self.len().min(16384).next_power_of_two();
-        let mut slots = vec![None; size];
-        // A slot never changes its key, so a collision always uses the map.
-        let mut collisions: BTreeMap<i64, i64> = BTreeMap::new();
+        let size = self.len().min(16384).max(2).next_power_of_two();
+        let mut slots = vec![(0i64, 0i64); size];
+        let mut used = 0usize;
+        // A zero key marks a vacant slot. Keep the real key zero separately.
+        let mut zero = None;
         for row in self.rows() {
             let group = key(row);
-            let index = ((group as u64) ^ (1u64 << 63)) % 16381;
-            let slot = &mut slots[(index as usize) & (size - 1)];
-            let (stored, sum) = slot.get_or_insert((group, 0i64));
-            let total = if *stored == group { sum } else { collisions.entry(group).or_default() };
-            *total = total.checked_add(value(row)).ok_or(SumOverflow(group))?;
+            let amount = value(row);
+            if group == 0 {
+                let total = zero.get_or_insert(0i64);
+                *total = total.checked_add(amount).ok_or(SumOverflow(group))?;
+                continue;
+            }
+            let i = position(&slots, group);
+            if slots[i].0 == group {
+                slots[i].1 = slots[i].1.checked_add(amount).ok_or(SumOverflow(group))?;
+                continue;
+            }
+            if used == slots.len() / 2 {
+                let mut bigger = vec![(0i64, 0i64); slots.len() * 2];
+                for entry in slots {
+                    if entry.0 != 0 {
+                        let j = position(&bigger, entry.0);
+                        bigger[j] = entry;
+                    }
+                }
+                slots = bigger;
+                let j = position(&slots, group);
+                slots[j] = (group, amount);
+            } else {
+                slots[i] = (group, amount);
+            }
+            used += 1;
         }
-        let mut rows = Vec::new();
-        for pair in slots.into_iter().flatten() {
-            rows.push(pair);
+        let mut rows = Vec::with_capacity(used + 1);
+        if let Some(total) = zero {
+            rows.push((0, total));
         }
-        for pair in collisions {
-            rows.push(pair);
+        for pair in slots {
+            if pair.0 != 0 {
+                rows.push(pair);
+            }
         }
         rows.sort_unstable_by_key(|r| r.0);
         Ok(DataFrame::new(rows))
