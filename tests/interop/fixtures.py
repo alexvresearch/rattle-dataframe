@@ -1,0 +1,80 @@
+"""Cross-read flat nullable records with the independent PyArrow implementation."""
+import io
+import struct
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+def tables():
+    schema = pa.schema([("id", pa.int64()), ("value", pa.float64()),
+                        ("ok", pa.bool_()), ("地名", pa.string())])
+    samples = [[-(2**63), 2**63 - 1, None, -7, 0],
+               [None, -0.0, -2.25, 0.125, 1e16],
+               [True, False, None, False, True],
+               ["", "X\0Y", "Å", None, "東京"]]
+    for n in (0, 1, 7, 8, 9, 65, 10001):
+        columns = [pa.array((values * (n // 5 + 1))[:n], type=field.type)
+                   for values, field in zip(samples, schema)]
+        yield pa.table(columns, schema=schema)
+    yield pa.table([pa.nulls(31, type=f.type) for f in schema], schema=schema)
+    required = pa.schema([pa.field(f.name, f.type, nullable=False) for f in schema])
+    yield pa.table([[v for v in column if v is not None] for column in samples],
+                   schema=required)
+
+
+def cases():
+    for table in tables():
+        batches = table.to_batches(max_chunksize=4000)
+        if not batches:
+            batches = [pa.record_batch([pa.array([], type=f.type) for f in table.schema],
+                                       schema=table.schema)]
+        for new in (pa.ipc.new_file, pa.ipc.new_stream):
+            buf = io.BytesIO()
+            with new(buf, table.schema) as writer:
+                for batch in batches:
+                    writer.write_batch(batch)
+            yield table, len(batches), buf.getvalue()
+        for dictionary in (False, True):
+            buf = io.BytesIO()
+            pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
+                           compression="NONE", use_dictionary=dictionary,
+                           data_page_version="1.0")
+            yield table, len(batches), buf.getvalue()
+
+
+def check(data, expected, groups):
+    if data.startswith(b"ARROW1"):
+        reader = pa.ipc.open_file(data)
+        assert reader.num_record_batches == groups
+        actual = reader.read_all()
+    elif data.startswith(b"PAR1"):
+        reader = pq.ParquetFile(io.BytesIO(data))
+        assert reader.num_row_groups == groups
+        actual = reader.read()
+    else:
+        batches = list(pa.ipc.open_stream(data))
+        assert len(batches) == groups
+        actual = pa.Table.from_batches(batches)
+    actual.validate(full=True)
+    # RecordBatch represents every field as nullable, including required inputs.
+    nullable = pa.schema([pa.field(f.name, f.type) for f in expected.schema])
+    assert actual.equals(expected.cast(nullable)), (actual, expected)
+    for a, b in zip(actual["value"].to_pylist(), expected["value"].to_pylist()):
+        if b is not None:
+            assert struct.pack("<d", a) == struct.pack("<d", b)
+
+
+if __name__ == "__main__":
+    for count, (expected, groups, data) in enumerate(cases(), 1):
+        if sys.argv[1] == "write":
+            sys.stdout.buffer.write(struct.pack("<I", len(data)) + data)
+        else:
+            size, = struct.unpack("<I", sys.stdin.buffer.read(4))
+            result = sys.stdin.buffer.read(size)
+            assert len(result) == size
+            check(result, expected, groups)
+    if sys.argv[1] == "check":
+        assert not sys.stdin.buffer.read(1)
+        print(f"ok {count} cross-format cases with PyArrow {pa.__version__}")
