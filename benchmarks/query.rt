@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use dataframe::{csv, DataFrame};
+use std::io::{self, Write};
+use std::time::Instant;
+
+fn parse(text: &str) -> DataFrame<(i64, i64)> {
+    csv::parse(text).unwrap().rows.select(|r| {
+        (r[0].parse::<i64>().unwrap(), r[1].parse::<i64>().unwrap())
+    })
+}
+
+// The Python driver checks every value after the clock stops.
+fn reply(ns: u128, bytes: &[u8]) {
+    println!("{} {}", ns, bytes.len());
+    io::stdout().write_all(bytes).unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    let text = std::fs::read_to_string("data.csv").unwrap();
+    let frame = parse(&text);
+    for line in io::stdin().lines() {
+        let command = line.unwrap();
+        match command.as_str() {
+            "lazy" | "eager" => {
+                let lazy = command == "lazy";
+                let start = Instant::now();
+                let result = if lazy {
+                    frame.lazy().filter(|r| r.1 > 0).select(|r| r.1 * 3 + r.0).collect()
+                } else {
+                    frame.filter(|r| r.1 > 0).select(|r| r.1 * 3 + r.0)
+                };
+                let ns = start.elapsed().as_nanos();
+                let mut bytes = Vec::with_capacity(8 * result.len());
+                for value in result.rows() {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                reply(ns, &bytes);
+            }
+            "group" | "csv" => {
+                let csv = command == "csv";
+                let start = Instant::now();
+                let result = if csv {
+                    parse(&text).group_sum(|r| r.0, |r| r.1).unwrap()
+                } else {
+                    frame.group_sum(|r| r.0, |r| r.1).unwrap()
+                };
+                let ns = start.elapsed().as_nanos();
+                let mut bytes = Vec::with_capacity(16 * result.len());
+                for (key, total) in result.rows() {
+                    bytes.extend_from_slice(&key.to_le_bytes());
+                    bytes.extend_from_slice(&total.to_le_bytes());
+                }
+                reply(ns, &bytes);
+            }
+            _ => panic!("unknown query"),
+        }
+    }
+}
