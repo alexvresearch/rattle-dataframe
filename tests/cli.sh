@@ -9,3 +9,19 @@ test "$status" -eq 2
 sales=$(../run sales.rt)
 printf '%s\n' "$sales"
 test "$sales" = "$(printf 'Unmatched: 5\nRegion Unknown: 11\nRegion West: 30')"
+
+report=$(../run reconcile.rt < invoices.txt)
+printf '%s\n' "$report"
+test "$report" = "$(printf 'open 7 1500\npaid 42 2200\norphan 99')"
+
+errors=$(mktemp)
+trap 'rm -f "$errors"' EXIT
+check_failure() {
+    status=0
+    output=$(printf '%b' "$1" | ../run reconcile.rt 2>"$errors") || status=$?
+    test "$status" -eq 1
+    test -z "$output"
+    grep -F "$2" "$errors"
+}
+check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CENTS or paid ID'
+check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range'
