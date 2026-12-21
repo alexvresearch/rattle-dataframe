@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, BatchError, Column, DataType, RecordBatch};
+
+fn rows() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int32(vec![Some(-7), Some(i32::MIN), None])),
+        ("score".to_string(), Column::Int64(vec![None, Some(0), Some(14)])),
+        ("empty".to_string(), Column::Int64(vec![None; 3])),
+    ]).unwrap()
+}
+
+fn retained() {
+    let table = {
+        let row = rows();
+        let stream = arrow::write_stream(&[row.clone(), row.slice(0, 0), row]).unwrap();
+        arrow::read_integer_stream(&mut &stream[..]).unwrap()
+    };
+    assert_eq!(table.len(), 6);
+    assert_eq!(table.fields(), &[("id".to_string(), DataType::Int32),
+        ("score".to_string(), DataType::Int64), ("empty".to_string(), DataType::Int64)]);
+    assert_eq!(table.null_count("score"), Ok(2));
+    assert_eq!(table.get("score", 0), Ok(None));
+    assert_eq!(table.get("score", 4), Ok(Some(0)));
+    assert_eq!(table.get("id", 4), Ok(Some(i32::MIN as i64)));
+    assert_eq!(table.get("id", 6), Err(BatchError::IndexOutOfBounds { index: 6, len: 6 }));
+    assert_eq!(table.get("?", 1), Err(BatchError::UnknownColumn("?".to_string())));
+    assert_eq!(table.sum("score"), Ok(Some(28)));
+    assert_eq!(table.sum("id"), Ok(Some(2 * (i32::MIN as i64 - 7))));
+    assert_eq!(table.sum("empty"), Ok(None));
+    println!("ok retained integer buffers, typed fields and nullable indexed reads");
+}
+
+fn sums() {
+    let first = RecordBatch::new(vec![
+        ("x".to_string(), Column::Int64(vec![None, Some(i64::MAX)])),
+    ]).unwrap();
+    let second = RecordBatch::new(vec![
+        ("x".to_string(), Column::Int64(vec![None, Some(1), Some(-1)])),
+    ]).unwrap();
+    let bytes = arrow::write_stream(&[first, second]).unwrap();
+    let table = arrow::read_integer_stream(&mut &bytes[..]).unwrap();
+    assert_eq!(table.sum("x"), Err(BatchError::SumOverflow { name: "x".to_string(), row: 3 }));
+    let stream = arrow::write_stream(&[rows().slice(0, 0)]).unwrap();
+    let empty = arrow::read_integer_stream(&mut &stream[..]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.sum("score"), Ok(None));
+    assert_eq!(empty.get("score", 0), Err(BatchError::IndexOutOfBounds { index: 0, len: 0 }));
+    println!("ok checked sums across batch boundaries and empty results");
+}
+
+fn compressed() {
+    let batch = RecordBatch::new(vec![
+        ("score".to_string(), Column::Int64(vec![Some(-1); 2048])),
+        ("code".to_string(), Column::Int32((0..2048).map(|i| {
+            if i % 2 == 0 { Some(3) } else { None }
+        }).collect())),
+    ]).unwrap();
+    let mut stream = arrow::write_stream_with_compression(
+        &[batch.clone(), batch.slice(0, 1)], arrow::Compression::Lz4,
+    ).unwrap();
+    let table = arrow::read_integer_stream(&mut &stream[..]).unwrap();
+    assert_eq!(table.len(), 2049);
+    assert_eq!(table.sum("score"), Ok(Some(-2049)));
+    assert_eq!(table.get("code", 2047), Ok(None));
+    assert_eq!(table.get("code", 2048), Ok(Some(3)));
+    assert_eq!(table.sum("code"), Ok(Some(3075)));
+    let frame = stream.windows(4).position(|w| w == [4, 34, 77, 24]).unwrap();
+    stream[frame] = 0;
+    assert!(matches!(arrow::read_integer_stream(&mut &stream[..]), Err(arrow::Error::InvalidBuffer)));
+    stream[frame - 8..frame].copy_from_slice(&i64::MAX.to_le_bytes());
+    assert!(matches!(arrow::read_integer_stream(&mut &stream[..]), Err(arrow::Error::LimitExceeded)));
+    println!("ok IPC integer LZ4 and raw buffers with malformed frame rejection");
+}
+
+fn malformed() {
+    let batch = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(1), None])),
+    ]).unwrap();
+    let mut stream = arrow::write_stream(&[batch]).unwrap();
+    let end = stream.len();
+    assert!(matches!(arrow::read_integer_stream(&mut &stream[..end - 9]), Err(arrow::Error::Truncated)));
+    // The last message contains an 8-byte padded bitmap and two i64 values.
+    let bitmap = end - 8 - 16 - 8;
+    stream[bitmap] = 3;
+    assert!(matches!(arrow::read_integer_stream(&mut &stream[..]), Err(arrow::Error::InvalidBuffer)));
+    stream[bitmap] = 1;
+    stream[bitmap - 8..bitmap].copy_from_slice(&15i64.to_le_bytes());
+    assert!(matches!(arrow::read_integer_stream(&mut &stream[..]), Err(arrow::Error::InvalidBuffer)));
+    let other = RecordBatch::new(vec![("x".to_string(), Column::Float64(vec![]))]).unwrap();
+    let bytes = arrow::write_stream(&[other]).unwrap();
+    assert!(matches!(arrow::read_integer_stream(&mut &bytes[..]), Err(arrow::Error::UnsupportedType)));
+    println!("ok IPC integer validation of schema, lengths and ownership");
+}
+
+fn main() {
+    malformed();
+    compressed();
+    sums();
+    retained();
+}

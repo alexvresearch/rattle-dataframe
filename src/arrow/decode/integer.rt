@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use super::{bit, null_count, payload, visit, Budget, Buffer, DataType, Error, BATCH};
+use crate::BatchError;
+use std::io::Read;
+
+/// All rows of a signed Int32/Int64 IPC stream, stored as little-endian values
+/// and validity bitmaps. No input lifetime or per-cell Option storage is needed.
+pub struct IntegerTable {
+    fields: Vec<(String, DataType)>,
+    nulls: Vec<usize>,
+    rows: usize,
+    blocks: Vec<Block>,
+}
+
+struct Block {
+    start: usize,
+    len: usize,
+    body: Vec<u8>,
+    columns: Vec<(Storage, Storage)>,
+}
+
+enum Storage {
+    Range(usize, usize),
+    Owned(Vec<u8>),
+}
+
+impl Storage {
+    fn retain(buffer: Buffer<'_>, end: usize, keep_body: bool, size: usize) -> Self {
+        match buffer {
+            Buffer::Decoded(bytes) => Self::Owned(bytes),
+            Buffer::Raw(bytes) if keep_body => Self::Range(end - bytes.len(), end),
+            Buffer::Raw(bytes) => Self::Owned(bytes[..size].to_vec()),
+        }
+    }
+
+    fn bytes<'a>(&'a self, body: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Range(start, end) => &body[*start..*end],
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+impl Block {
+    fn add<const N: usize, F: Fn([u8; N]) -> i64>(
+        &self, name: &str, column: usize, mut sum: i64, decode: F,
+    ) -> Result<i64, BatchError> {
+        let (validity, data) = self.buffers(column);
+        let rows = &data.as_chunks::<N>().0[..self.len];
+        for (i, row) in rows.iter().enumerate() {
+            if !validity.is_empty() && !bit(validity, i) { continue; }
+            sum = sum.checked_add(decode(*row)).ok_or_else(|| BatchError::SumOverflow {
+                name: name.to_string(), row: self.start + i,
+            })?;
+        }
+        Ok(sum)
+    }
+
+    fn buffers(&self, column: usize) -> (&[u8], &[u8]) {
+        let (bitmap, data) = &self.columns[column];
+        (bitmap.bytes(&self.body), data.bytes(&self.body))
+    }
+}
+
+impl IntegerTable {
+    pub fn len(&self) -> usize { self.rows }
+
+    pub fn is_empty(&self) -> bool { self.rows == 0 }
+
+    pub fn fields(&self) -> &[(String, DataType)] { &self.fields }
+
+    fn index(&self, name: &str) -> Result<usize, BatchError> {
+        self.fields.iter().position(|(field, _)| field == name)
+            .ok_or_else(|| BatchError::UnknownColumn(name.to_string()))
+    }
+
+    pub fn null_count(&self, name: &str) -> Result<usize, BatchError> {
+        Ok(self.nulls[self.index(name)?])
+    }
+
+    /// Sum present values in row order, reporting the first i64 overflow.
+    /// Empty and entirely null columns return Ok(None).
+    pub fn sum(&self, name: &str) -> Result<Option<i64>, BatchError> {
+        let column = self.index(name)?;
+        if self.nulls[column] == self.rows { return Ok(None); }
+        let mut sum = 0i64;
+        for block in &self.blocks {
+            sum = if self.fields[column].1 == DataType::Int32 {
+                block.add(name, column, sum, |b| i32::from_le_bytes(b) as i64)?
+            } else {
+                block.add(name, column, sum, i64::from_le_bytes)?
+            };
+        }
+        Ok(Some(sum))
+    }
+
+    /// Get a zero-based row, widening Int32 to i64. Only a null cell returns Ok(None).
+    pub fn get(&self, name: &str, row: usize) -> Result<Option<i64>, BatchError> {
+        let column = self.index(name)?;
+        if row >= self.rows {
+            return Err(BatchError::IndexOutOfBounds { index: row, len: self.rows });
+        }
+        let index = self.blocks.partition_point(|b| b.start + b.len <= row);
+        let block = &self.blocks[index];
+        let i = row - block.start;
+        let (validity, data) = block.buffers(column);
+        if !validity.is_empty() && !bit(validity, i) {
+            return Ok(None);
+        }
+        Ok(Some(if self.fields[column].1 == DataType::Int32 {
+            i32::from_le_bytes(data.as_chunks::<4>().0[i]) as i64
+        } else {
+            i64::from_le_bytes(data.as_chunks::<8>().0[i])
+        }))
+    }
+}
+
+/// Collect one complete Arrow stream up to EOS or a clean EOF. Supports plain
+/// and LZ4 Int32/Int64 batches. Reject dictionary encoding and other types.
+pub fn read_integer_stream<R: Read>(reader: &mut R) -> Result<IntegerTable, Error> {
+    let mut metadata = Vec::new();
+    let schema = visit::fields(reader, &mut metadata)?;
+    let mut fields = Vec::with_capacity(schema.len());
+    let mut names = 0usize;
+    for field in &schema {
+        if field.encoding.is_some() { return Err(Error::UnsupportedEncoding); }
+        if !matches!(field.ty, DataType::Int32 | DataType::Int64) { return Err(Error::UnsupportedType); }
+        names += field.name.len();
+        fields.push((field.name.to_string(), field.ty));
+    }
+    let mut nulls = vec![0usize; fields.len()];
+    let mut blocks = Vec::new();
+    let mut rows = 0;
+    let mut budget = Budget::new();
+    let mut scratch = visit::Scratch::new();
+    while let Some(msg) = scratch.next(reader, 0)? {
+        if msg.tag != BATCH { return Err(Error::UnsupportedEncoding); }
+        let (n, nodes, mut buffers) = payload(msg.header, msg.body, fields.len(), names, &mut budget)?;
+        // Preserve ordinary bodies in place. Discard compressed payloads and
+        // excessive padding so retained raw storage is bounded by the cell cap.
+        let keep_body = !buffers.compressed && msg.body.len() <= n * fields.len() * 16;
+        let mut columns = Vec::with_capacity(fields.len());
+        for (i, field) in schema.iter().enumerate() {
+            let missing = null_count(nodes, i, n)?;
+            if !field.nullable && missing != 0 { return Err(Error::InvalidMetadata); }
+            nulls[i] += missing;
+            let bitmap = buffers.validity(n, missing)?;
+            let size = if missing == 0 { 0 } else { (n + 7) / 8 };
+            let validity = Storage::retain(bitmap, buffers.end, keep_body, size);
+            let values = buffers.take()?;
+            let len = n * if field.ty == DataType::Int32 { 4 } else { 8 };
+            if values.bytes().len() < len { return Err(Error::InvalidBuffer); }
+            columns.push((validity, Storage::retain(values, buffers.end, keep_body, len)));
+        }
+        if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+        if n != 0 {
+            let body = if keep_body { std::mem::take(&mut scratch.body) } else { Vec::new() };
+            blocks.push(Block { start: rows, len: n, body, columns });
+            rows += n;
+        }
+    }
+    Ok(IntegerTable { fields, nulls, rows, blocks })
+}
