@@ -229,7 +229,8 @@ def main():
                 .read_text().splitlines() if row.startswith("model name")), "unknown")
     binary = args.binary.resolve(strict=True)
     report = dict(
-        revision=os.getenv("GITHUB_SHA"), run_id=os.getenv("GITHUB_RUN_ID"),
+        revision=os.getenv("RATTLE_REVISION") or os.getenv("GITHUB_SHA"),
+        run_id=os.getenv("GITHUB_RUN_ID"), host_arch=os.getenv("RATTLE_HOST_ARCH"),
         cpu=cpu, system=platform.system(), arch=platform.machine(), kernel=platform.release(),
         available_cpus=len(cpus), pinned_cpu=min(cpus), load_before=os.getloadavg(),
         python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__,
