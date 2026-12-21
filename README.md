@@ -93,16 +93,38 @@ assert_eq!(warm.rows(), &[19.0, 22.0]);
 
 ### Formal verification
 
-The library includes [AnTT proofs](API.md#proofs) for concatenation, left joins,
-key partitions and the generic `group_sum` method. For example, a successful left join
+The library includes [AnTT proofs](API.md#proofs) for concatenation, `left_join`,
+key partitions and the generic `group_sum` method. A successful `left_join`
 preserves every left row in its original order. A duplicate key in the lookup
-table returns `DuplicateKey`.
+table returns `DuplicateKey`. Use [`join`](API.md#many-to-many-joins) to keep every matching pair.
 
-## Integer grouping performance
+## Performance
+
+The tables show median milliseconds for **one million rows** on one logical CPU.
+Lower is faster. Rattle, pandas 3.1.2 and Polars 2.2.0 ran in Linux x86-64 Docker
+under Rosetta on an Apple M4 Pro.
+
+### Filtering and summaries
+
+The filter keeps 499,554 rows with a positive value and computes `3 * value + key`.
+The summary returns count, sum, minimum, maximum and mean. Each timing covers 20 runs.
+
+| Query | Rattle | pandas | Polars |
+| --- | ---: | ---: | ---: |
+| Filter and project with `filter_select` | 1.45 | 3.04 | 1.91 |
+| Read CSV, filter and project | 20.43 | 36.45 | 26.76 |
+| Float summary with `describe_f64` | 1.59 | 4.87 | 1.00 |
+| Float summary with `describe_f64_pairwise` | 0.55 | 4.87 | 1.00 |
+
+The default summary uses compensated summation. The [pairwise method](API.md#numeric-summaries)
+can lose precision under cancellation. All engines returned identical results for the exact
+binary fractions in this dataset. The [filter benchmarks](benchmarks/README.md#filtering)
+also compare eager and lazy queries at three selectivities.
+
+### Integer grouping
 
 The query sums an `i64` column by integer ID and returns the totals in ascending ID order.
-Each library starts with **one million rows in memory**. The table shows median milliseconds
-over 12 runs on one logical CPU. Lower is faster.
+These [earlier measurements](benchmarks/README.md#integer-grouping) use 12 runs per distribution.
 
 | Distinct IDs | Distribution | Rattle | pandas | Polars |
 | ---: | --- | ---: | ---: | ---: |
@@ -114,10 +136,8 @@ over 12 runs on one logical CPU. Lower is faster.
 Rattle uses [`group_sum_i64`](API.md#checked-group-sums). The widely spaced case multiplies
 each ID by 1,000,003 without changing which rows belong to each group.
 
-All three libraries ran in a Linux x86-64 Docker container under Rosetta on an Apple M4 Pro.
-These results cover this single-CPU query with pandas 3.1.2 and Polars 2.2.0.
-See the [benchmark report](benchmarks/README.md#integer-grouping) for ranges, raw samples,
-CSV queries and reproduction commands.
+See the [benchmark report](benchmarks/) for measured revisions, ranges, raw samples and
+reproduction commands. These results cover single-CPU execution under translation.
 
 ## Installation
 
@@ -155,7 +175,8 @@ The [CSV example](examples/summarize.rt) reads a table from standard input.
 ```
 
 The [file converter](examples/convert.rt) reads an Arrow IPC file and writes Snappy-compressed
-Parquet, or performs the reverse conversion. See the [supported types](API.md#parquet).
+Parquet, or performs the reverse conversion. It needs at least one batch or row group,
+which may have zero rows. See the [supported types](API.md#parquet).
 
 ```sh
 ./run examples/convert.rt < readings.arrow > readings.parquet
@@ -165,9 +186,9 @@ Parquet, or performs the reverse conversion. See the [supported types](API.md#pa
 ## Development
 
 ```sh
-./run check       # Run tests, examples and AnTT checks
+./run check              # Run tests, examples and AnTT checks
 sh tests/interop/run.sh  # Cross-read files with PyArrow
-./run benchmark   # Compare with pandas and Polars
+./run benchmark          # Compare with pandas and Polars
 ```
 
 See the [benchmark results](benchmarks/) for query definitions, timings and hardware details.
