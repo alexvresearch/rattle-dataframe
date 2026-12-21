@@ -44,13 +44,21 @@ def reference(raw):
     if next(records) != ["key", "value"]:
         raise ValueError("unexpected header")
     projected, totals = [], {}
+    count = 0
+    smallest, largest = float("inf"), float("-inf")
     for row in records:
         key, value = map(int, row)
+        count += 1
+        smallest = min(smallest, value)
+        largest = max(largest, value)
         if value > 0:
             projected.append(3 * value + key)
         totals[key] = totals.get(key, 0) + value
+    total = sum(totals.values())
+    summary = [[count, total / 16, smallest / 16, largest / 16, total / (16 * count)]]
     return (np.array(projected, dtype=np.int64).reshape(-1, 1),
-            np.array(sorted(totals.items()), dtype=np.int64).reshape(-1, 2))
+            np.array(sorted(totals.items()), dtype=np.int64).reshape(-1, 2),
+            np.array(summary, dtype=np.float64))
 
 
 def pandas_read(raw):
@@ -80,11 +88,21 @@ def polars_sum(frame):
             .sort("key").collect())
 
 
+def pandas_summary(values):
+    return values.count(), values.sum(), values.min(), values.max(), values.mean()
+
+
+def polars_summary(frame):
+    col = pl.col("value")
+    return frame.select(count=col.count(), total=col.sum(), smallest=col.min(),
+                        largest=col.max(), mean=col.mean())
+
+
 def timed(fn, *args):
     start = time.perf_counter_ns()
     result = fn(*args)
     ns = time.perf_counter_ns() - start
-    values = result.to_numpy()
+    values = np.asarray([result]) if isinstance(result, tuple) else result.to_numpy()
     if values.ndim == 1:
         values = values[:, None]
     return ns, values
@@ -100,12 +118,12 @@ def rattle(proc, command, expected):
     if length != expected.nbytes:
         raise ValueError(f"{command} returned {length} bytes, expected {expected.nbytes}")
     data = proc.stdout.read(length)
-    return ns, np.frombuffer(data, dtype="<i8").reshape(expected.shape)
+    return ns, np.frombuffer(data, dtype=expected.dtype.newbyteorder("<")).reshape(expected.shape)
 
 
 def queries(proc, raw):
     pdf, pldf = pandas_read(raw), polars_read(raw)
-    projected, totals = reference(raw)
+    projected, totals, summary = reference(raw)
     yield "filter_project", projected, {
         "rattle_eager": lambda: rattle(proc, "eager", projected),
         "rattle_lazy": lambda: rattle(proc, "lazy", projected),
@@ -121,6 +139,13 @@ def queries(proc, raw):
         "rattle": lambda: rattle(proc, "csv", totals),
         "pandas": lambda: timed(lambda: pandas_sum(pandas_read(raw))),
         "polars": lambda: timed(lambda: polars_sum(polars_read(raw))),
+    }
+    pd_values = pdf["value"] / 16.0
+    pl_values = pldf.select(pl.col("value") / 16.0)
+    yield "float_summary", summary, {
+        "rattle": lambda: rattle(proc, "summary", summary),
+        "pandas": lambda: timed(pandas_summary, pd_values),
+        "polars": lambda: timed(polars_summary, pl_values),
     }
 
 
