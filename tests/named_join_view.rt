@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, JoinError, JoinOptions, RecordBatch};
+use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
+
+fn batch(keys: &[Option<i64>], label: &str) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(keys.to_vec())),
+        (label.to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn main() {
+    let ids = [Some(-3), Some(4), Some(9)];
+    let left = batch(&ids, "x");
+    let right = batch(&ids, "y");
+    let view = left.join_view_on(&right, &["id"], Inner).unwrap();
+    assert!(view.is_borrowed());
+    assert_eq!(view.len(), 3);
+    assert!(view.int64("id").unwrap().as_ptr() == left.int64("id").unwrap().as_ptr());
+    assert!(view.int64("x").unwrap().as_ptr() == left.int64("x").unwrap().as_ptr());
+    assert!(view.int64("y").unwrap().as_ptr() == right.int64("y").unwrap().as_ptr());
+    assert_eq!(view.into_batch(), left.join_on(&right, &["id"], Inner).unwrap());
+    println!("ok aligned join view borrows key and both payload buffers");
+    fallback();
+    options();
+    limits();
+}
+
+fn fallback() {
+    let left = batch(&[Some(8), None, Some(3), Some(8)], "x");
+    let right = batch(&[Some(8), Some(8), None, Some(7)], "y");
+    for kind in [Inner, Left, Right, Full, Semi, Anti] {
+        for nulls in [false, true] {
+            let opts = JoinOptions::new(kind).nulls_equal(nulls);
+            let keys = [("id", "id")];
+            let expected = left.join_with(&right, &keys, opts.clone()).unwrap();
+            let view = left.join_view_with(&right, &keys, opts).unwrap();
+            assert!(!view.is_borrowed());
+            assert_eq!(view.len(), expected.len());
+            assert_eq!(view.column("y"), expected.column("y"));
+            let ptr = view.int64("x").unwrap().as_ptr();
+            let owned = view.into_batch();
+            assert!(owned.int64("x").unwrap().as_ptr() == ptr);
+            assert_eq!(owned, expected);
+        }
+    }
+    let aligned = batch(&[Some(1), None, Some(3)], "x");
+    let opts = JoinOptions::new(Inner).nulls_equal(true);
+    let matched = aligned.join_view_with(&aligned, &[("id", "id")], opts).unwrap();
+    assert!(!matched.is_borrowed());
+    assert_eq!(matched.len(), 3);
+    assert_eq!(aligned.join_view_on(&aligned, &["id"], Inner).unwrap().len(), 2);
+    println!("ok joined fallback values, null policies, membership and buffer transfer");
+}
+
+fn options() {
+    let descending = [Some(8), Some(2), Some(-1)];
+    let left = batch(&descending, "x");
+    let right = batch(&descending, "x").rename("id", "key".to_string()).unwrap()
+        .with_column("b".to_string(), Column::Boolean(vec![Some(true), None, Some(false)])).unwrap();
+    let opts = JoinOptions::new(Full).suffix("_r");
+    let pairs = [("id", "key")];
+    let view = left.join_view_with(&right, &pairs, opts.clone()).unwrap();
+    assert!(view.is_borrowed());
+    assert_eq!(view.columns().len(), 5);
+    assert!(view.int64("x_r").unwrap().as_ptr() == right.int64("x").unwrap().as_ptr());
+    assert!(view.int64("key").unwrap().as_ptr() == right.int64("key").unwrap().as_ptr());
+    assert_eq!(view.column("b"), right.column("b"));
+    assert_eq!(view.int64("b").unwrap_err(), BatchError::TypeMismatch {
+        name: "b".to_string(), expected: "Int64",
+    });
+    assert_eq!(view.int64("absent").unwrap_err(), BatchError::UnknownColumn("absent".to_string()));
+    assert_eq!(view.into_batch(), left.join_with(&right, &pairs, opts).unwrap());
+    let only = left.join_view_on(&left, &["id"], Semi).unwrap();
+    assert!(only.is_borrowed());
+    assert_eq!(only.into_batch(), left);
+    assert!(left.join_view_on(&left, &["id"], Anti).unwrap().is_empty());
+    println!("ok descending keys, renames, suffixes, typed access and membership");
+}
+
+fn limits() {
+    let aligned = batch(&[Some(2), Some(8)], "x");
+    let repeated = batch(&[Some(1), Some(1)], "x");
+    for table in [&aligned, &repeated] {
+        let opts = JoinOptions::new(Inner).max_output_rows(1);
+        assert_eq!(table.join_view_with(table, &[("id", "id")], opts).unwrap_err(),
+                   JoinError::OutputLimit(1));
+    }
+    let empty = batch(&[], "x");
+    let opts = JoinOptions::new(Full).max_output_rows(0);
+    let view = empty.join_view_with(&empty, &[("id", "id")], opts).unwrap();
+    assert!(view.is_empty());
+    assert!(view.is_borrowed());
+    assert_eq!(empty.join_view_on(&empty, &[], Inner).unwrap_err(), JoinError::NoKeys);
+    let collision = aligned.clone().with_column("x_right".to_string(), Column::Int64(vec![None; 2])).unwrap();
+    assert_eq!(collision.join_view_on(&aligned, &["id"], Inner).unwrap_err(),
+               JoinError::NameCollision("x_right".to_string()));
+    println!("ok output limits, empty inputs and schema errors");
+}

@@ -15,6 +15,8 @@ fn main() {
     integers();
     stride();
     validation();
+    categories();
+    typed();
     let opts = JoinOptions::new(Left).suffix("_lookup");
     let index = JoinIndex::new(ids(&[Some(1), Some(2), Some(1)]), &[("id", "id")], opts).unwrap();
     let left = ids(&[Some(9), Some(1)]);
@@ -134,4 +136,57 @@ fn validation() {
     assert_eq!(index.output_names(&conflict).unwrap_err(), JoinError::NameCollision("pos_right".to_string()));
     assert_eq!(index.probe(conflict, 0).unwrap_err(), JoinError::NameCollision("pos_right".to_string()));
     println!("ok join kind, names, keys and types validated even without input rows");
+}
+
+fn categories() {
+    let text = |v: &[Option<&str>]| Column::Utf8(v.iter().map(|x| x.map(|s| s.to_string())).collect());
+    let left = RecordBatch::new(vec![
+        ("site".to_string(), text(&[Some("ab"), Some("a"), Some("a"), Some(""), None])),
+        ("bytes".to_string(), Column::Binary(vec![Some(vec![99]), Some(vec![98,99]),
+            Some(vec![99]), Some(vec![]), Some(vec![])])),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("dim".to_string(), text(&[Some("a"), Some("ab"), None, Some(""), Some("ab")])),
+        ("bytes".to_string(), Column::Binary(vec![Some(vec![98,99]), Some(vec![99]),
+            Some(vec![]), Some(vec![]), Some(vec![99])])),
+        ("value".to_string(), Column::Int32(vec![Some(1), Some(2), Some(3), Some(4), Some(5)])),
+    ]).unwrap();
+    for table in [right.clone(), right.categorize("dim").unwrap()] {
+        for equal in [false, true] {
+            let opts = JoinOptions::new(Left).nulls_equal(equal);
+            let index = JoinIndex::new(table.clone(), &[("site", "dim"), ("bytes", "bytes")], opts).unwrap();
+            assert_eq!(index.keys(), vec!["site", "bytes"]);
+            for input in [left.clone(), left.clone().categorize("site").unwrap()] {
+                let actual = index.probe(input, 6).unwrap();
+                let last = if equal { Some(3) } else { None };
+                assert_eq!(actual.int32("value").unwrap(), &[Some(2), Some(5), Some(1), None, Some(4), last]);
+            }
+        }
+    }
+    println!("ok label-safe lookup, distinct byte boundaries and null versus empty text");
+}
+
+fn typed() {
+    let batch = |zero: f64, zone| RecordBatch::new(vec![
+        ("small".to_string(), Column::Int32(vec![Some(-5), Some(6), None])),
+        ("day".to_string(), Column::Date32(vec![Some(-3), Some(8), None])),
+        ("at".to_string(), Column::Timestamp(TimeUnit::Microsecond, zone,
+            vec![Some(1), Some(i64::MIN), None])),
+        ("ok".to_string(), Column::Boolean(vec![Some(true), Some(false), None])),
+        ("f".to_string(), Column::Float32(vec![Some(zero as f32), Some(f32::NAN), None])),
+        ("g".to_string(), Column::Float64(vec![Some(zero), Some(f64::NAN), None])),
+        ("n".to_string(), Column::Int64(vec![Some(7), Some(8), Some(9)])),
+    ]).unwrap();
+    for name in ["small", "day", "at", "ok", "f", "g"] {
+        let opts = JoinOptions::new(Left).nulls_equal(true);
+        let index = JoinIndex::new(batch(0.0, TimeZone::Utc), &[(name, name)], opts).unwrap();
+        let result = index.probe(batch(-0.0, TimeZone::Utc), 3).unwrap();
+        let middle = if name == "f" || name == "g" { None } else { Some(8) };
+        assert_eq!(result.int64("n_right").unwrap(), &[Some(7), middle, Some(9)]);
+        if name == "at" {
+            assert_eq!(index.probe(batch(0.0, TimeZone::Naive), 3).unwrap_err(),
+                JoinError::TypeMismatch { left: "at".to_string(), right: "at".to_string() });
+        }
+    }
+    println!("ok nullable typed keys, timestamp zones, signed zero and non-matching NaNs");
 }
