@@ -198,20 +198,23 @@ impl CompactBatch {
 }
 
 // Null payloads are zeroed. Allocate no persistent validity buffer for dense inputs.
-fn encode<T: Copy, F: Fn(&mut [u8], usize, T)>(
-    ty: DataType, input: &[Option<T>], put: F,
+fn encode<T: Copy, const W: usize, F: Fn(T) -> [u8; W]>(
+    ty: DataType, input: &[Option<T>], bytes: F,
 ) -> Result<CompactColumn, CompactError> {
     let len = input.len();
-    let mut values = vec![0u8; size(ty, len)?];
-    let mut validity = vec![0u8; bitmap_len(len)];
+    let mut values = Vec::with_capacity(size(ty, len)?);
+    let mut validity = Vec::with_capacity(bitmap_len(len));
     let mut dense = true;
-    for (i, value) in input.iter().enumerate() {
-        if let Some(x) = value {
-            put(&mut values, i, *x);
-            set_bit(&mut validity, i);
-        } else {
-            dense = false;
+    for group in input.chunks(8) {
+        let mut mask = 0u8;
+        for (j, v) in group.iter().enumerate() {
+            let word = match v {
+                Some(x) => { mask |= 1 << j; bytes(*x) }
+                None => { dense = false; [0u8; W] }
+            };
+            values.extend_from_slice(&word);
         }
+        validity.push(mask);
     }
     if dense { validity = Vec::new(); }
     Ok(CompactColumn { ty, len, validity, values })
@@ -221,40 +224,46 @@ impl CompactColumn {
     pub fn pack(column: &Column) -> Result<Self, CompactError> {
         let ty = column.data_type();
         match column {
-            Column::Int32(v) | Column::Date32(v) => encode(ty, v, |buf, i, x| {
-                buf[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
-            }),
-            Column::Int64(v) | Column::Timestamp(_, _, v) => encode(ty, v, |buf, i, x| {
-                buf[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
-            }),
-            Column::Float32(v) => encode(ty, v, |buf, i, x| {
-                buf[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
-            }),
-            Column::Float64(v) => encode(ty, v, |buf, i, x| {
-                buf[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
-            }),
-            Column::Boolean(v) => encode(ty, v, |buf, i, x| {
-                if x { set_bit(buf, i); }
-            }),
+            Column::Int32(v) | Column::Date32(v) => encode(ty, v, i32::to_le_bytes),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => encode(ty, v, i64::to_le_bytes),
+            Column::Float32(v) => encode(ty, v, f32::to_le_bytes),
+            Column::Float64(v) => encode(ty, v, f64::to_le_bytes),
+            Column::Boolean(v) => {
+                let mut values = vec![0; bitmap_len(v.len())];
+                let mut validity = vec![0; values.len()];
+                let mut dense = true;
+                for (i, value) in v.iter().enumerate() {
+                    if let Some(x) = value {
+                        set_bit(&mut validity, i);
+                        if *x { set_bit(&mut values, i); }
+                    } else { dense = false; }
+                }
+                if dense { validity = Vec::new(); }
+                Self::from_buffers(ty, v.len(), validity, values)
+            }
             _ => Err(CompactError::UnsupportedType(ty)),
         }
     }
 
-    fn decode<T, F: Fn(usize) -> T>(&self, read: F) -> Vec<Option<T>> {
-        (0..self.len).map(|i| if self.present(i) { Some(read(i)) } else { None }).collect()
+    fn decode<T, const W: usize, F: Fn([u8; W]) -> T>(&self, read: F) -> Vec<Option<T>> {
+        let chunks = self.values.as_chunks::<W>().0;
+        if self.validity.is_empty() { return chunks.iter().map(|x| Some(read(*x))).collect(); }
+        chunks.iter().enumerate().map(|(i, x)| {
+            if bit(&self.validity, i) { Some(read(*x)) } else { None }
+        }).collect()
     }
 
     pub fn to_column(&self) -> Column {
-        let v = &self.values;
         match self.ty {
-            DataType::Int32 => Column::Int32(self.decode(|i| i32::from_le_bytes(word32(v, i)))),
-            DataType::Int64 => Column::Int64(self.decode(|i| i64::from_le_bytes(word64(v, i)))),
-            DataType::Float32 => Column::Float32(self.decode(|i| f32::from_le_bytes(word32(v, i)))),
-            DataType::Float64 => Column::Float64(self.decode(|i| f64::from_le_bytes(word64(v, i)))),
-            DataType::Date32 => Column::Date32(self.decode(|i| i32::from_le_bytes(word32(v, i)))),
-            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone,
-                self.decode(|i| i64::from_le_bytes(word64(v, i)))),
-            DataType::Boolean => Column::Boolean(self.decode(|i| bit(v, i))),
+            DataType::Int32 => Column::Int32(self.decode(i32::from_le_bytes)),
+            DataType::Int64 => Column::Int64(self.decode(i64::from_le_bytes)),
+            DataType::Float32 => Column::Float32(self.decode(f32::from_le_bytes)),
+            DataType::Float64 => Column::Float64(self.decode(f64::from_le_bytes)),
+            DataType::Date32 => Column::Date32(self.decode(i32::from_le_bytes)),
+            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, self.decode(i64::from_le_bytes)),
+            DataType::Boolean => Column::Boolean((0..self.len).map(|i| {
+                if self.present(i) { Some(bit(&self.values, i)) } else { None }
+            }).collect()),
             _ => unreachable!("only fixed-width types are accepted"),
         }
     }
@@ -276,12 +285,13 @@ impl CompactBatch {
 }
 
 impl CompactColumn {
-    fn sum<F: Fn(usize) -> i64>(&self, read: F) -> Result<Option<i64>, CompactError> {
+    fn sum<const W: usize, F: Fn([u8; W]) -> i64>(&self, read: F) -> Result<Option<i64>, CompactError> {
         let mut total = 0i64;
         let mut any = false;
-        for i in 0..self.len {
+        let words = self.values.as_chunks::<W>().0;
+        for (i, word) in words.iter().enumerate() {
             if self.present(i) {
-                total = total.checked_add(read(i)).ok_or(CompactError::SumOverflow(i))?;
+                total = total.checked_add(read(*word)).ok_or(CompactError::SumOverflow(i))?;
                 any = true;
             }
         }
@@ -291,8 +301,8 @@ impl CompactColumn {
     /// Sum present integer values in row order, reporting the first overflowing row.
     pub fn sum_i64(&self) -> Result<Option<i64>, CompactError> {
         match self.ty {
-            DataType::Int32 => self.sum(|i| i32::from_le_bytes(word32(&self.values, i)) as i64),
-            DataType::Int64 => self.sum(|i| i64::from_le_bytes(word64(&self.values, i))),
+            DataType::Int32 => self.sum(|word| i32::from_le_bytes(word) as i64),
+            DataType::Int64 => self.sum(i64::from_le_bytes),
             _ => Err(CompactError::TypeMismatch),
         }
     }
