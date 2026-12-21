@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+use super::{Executor, Scan, ScanError};
+use crate::{RecordBatch, Schema, arrow, csv, jsonl, parquet};
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+
+trait SeekRead: Read + Seek {}
+impl<T: Read + Seek> SeekRead for T {}
+
+enum Stream<'a> {
+    Arrow,
+    Csv(&'a [(&'a str, csv::CsvType)], usize),
+    JsonLines(&'a [(&'a str, jsonl::JsonType)], usize),
+}
+
+enum Format<'a> { Parquet, ArrowFile, Sequential(Stream<'a>) }
+
+enum Source<'a> {
+    Seekable(&'a mut dyn SeekRead, Format<'a>),
+    Sequential(&'a mut dyn Read, Stream<'a>),
+    Path(PathBuf, Format<'a>),
+    Batch(RecordBatch),
+}
+
+/// A borrowed reader, a lazily opened path or an owned batch in an ordered scan.
+pub struct Input<'a>(Source<'a>);
+
+impl<'a> Input<'a> {
+    pub fn parquet<R: Read + Seek>(reader: &'a mut R) -> Self {
+        Self(Source::Seekable(reader, Format::Parquet))
+    }
+
+    pub fn arrow_file<R: Read + Seek>(reader: &'a mut R) -> Self {
+        Self(Source::Seekable(reader, Format::ArrowFile))
+    }
+
+    pub fn arrow_stream<R: Read>(reader: &'a mut R) -> Self {
+        Self(Source::Sequential(reader, Stream::Arrow))
+    }
+
+    pub fn csv<R: Read>(reader: &'a mut R, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self {
+        Self(Source::Sequential(reader, Stream::Csv(fields, rows)))
+    }
+
+    pub fn jsonl<R: Read>(reader: &'a mut R, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self {
+        Self(Source::Sequential(reader, Stream::JsonLines(fields, rows)))
+    }
+
+    pub fn batch(batch: RecordBatch) -> Self { Self(Source::Batch(batch)) }
+
+    pub fn parquet_path(path: &Path) -> Self {
+        Self(Source::Path(path.to_owned(), Format::Parquet))
+    }
+
+    pub fn arrow_file_path(path: &Path) -> Self {
+        Self(Source::Path(path.to_owned(), Format::ArrowFile))
+    }
+
+    pub fn arrow_stream_path(path: &Path) -> Self {
+        Self(Source::Path(path.to_owned(), Format::Sequential(Stream::Arrow)))
+    }
+
+    pub fn csv_path(path: &Path, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self {
+        Self(Source::Path(path.to_owned(), Format::Sequential(Stream::Csv(fields, rows))))
+    }
+
+    pub fn jsonl_path(path: &Path, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self {
+        Self(Source::Path(path.to_owned(), Format::Sequential(Stream::JsonLines(fields, rows))))
+    }
+}
+
+impl Scan {
+    pub fn visit_files<'a, I, F>(&self, schema: &Schema, files: I, visit: F) -> Result<usize, ScanError>
+    where I: IntoIterator<Item = Input<'a>>, F: FnMut(RecordBatch) -> bool {
+        let mut exec = self.executor(visit);
+        exec.validate(&schema.empty_batch())?;
+        if exec.done() { return exec.finish(); }
+        for (index, input) in files.into_iter().enumerate() {
+            let result = match input.0 {
+                Source::Batch(batch) => {
+                    exec.aligned(schema, batch);
+                    Ok(())
+                }
+                Source::Sequential(mut reader, format) => exec.stream(schema, &mut reader, format),
+                Source::Seekable(mut reader, format) => exec.read(schema, &mut reader, format),
+                Source::Path(path, format) => match File::open(&path) {
+                    Ok(mut file) => exec.read(schema, &mut file, format),
+                    Err(error) => Err(ScanError::Open { path, kind: error.kind() }),
+                },
+            };
+            if let Some(error) = exec.error.take().or(result.err()) {
+                return Err(ScanError::File { index, error: Box::new(error) });
+            }
+            if exec.done() { break; }
+        }
+        exec.finish()
+    }
+
+    pub fn collect_files<'a, I>(&self, schema: &Schema, files: I) -> Result<Vec<RecordBatch>, ScanError>
+    where I: IntoIterator<Item = Input<'a>> {
+        let mut batches = Vec::new();
+        self.visit_files(schema, files, |batch| { batches.push(batch); true })?;
+        Ok(batches)
+    }
+}
+
+impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
+    fn aligned(&mut self, schema: &Schema, batch: RecordBatch) -> bool {
+        match schema.align(batch) {
+            Ok(batch) => self.accept(batch),
+            Err(error) => { self.error = Some(ScanError::Schema(error)); false }
+        }
+    }
+
+    fn arrow_input(&mut self, schema: &Schema, input: arrow::Input) -> bool {
+        match input {
+            arrow::Input::Rows(batch) => self.aligned(schema, batch),
+            arrow::Input::Schema(empty) => {
+                self.error = schema.validate(&empty).err().map(ScanError::Schema);
+                self.error.is_none()
+            }
+        }
+    }
+
+    fn stream<R: Read>(&mut self, schema: &Schema, reader: &mut R, format: Stream<'_>) -> Result<(), ScanError> {
+        match format {
+            Stream::Arrow => {
+                arrow::scan_stream(reader, true, |e| self.arrow_input(schema, e)).map_err(ScanError::Arrow)?;
+            }
+            Stream::Csv(fields, rows) => {
+                schema.validate(&csv::empty_batch(fields).map_err(ScanError::Csv)?).map_err(ScanError::Schema)?;
+                csv::visit_batches(reader, fields, rows, |b| self.aligned(schema, b)).map_err(ScanError::Csv)?;
+            }
+            Stream::JsonLines(fields, rows) => {
+                schema.validate(&jsonl::empty_batch(fields).map_err(ScanError::JsonLines)?).map_err(ScanError::Schema)?;
+                jsonl::visit_batches(reader, fields, rows, |b| self.aligned(schema, b)).map_err(ScanError::JsonLines)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read<R: Read + Seek>(&mut self, schema: &Schema, reader: &mut R, format: Format<'_>) -> Result<(), ScanError> {
+        match format {
+            Format::Sequential(stream) => self.stream(schema, reader, stream),
+            Format::ArrowFile => {
+                arrow::scan_file(reader, true, |e| self.arrow_input(schema, e)).map_err(ScanError::Arrow)?;
+                Ok(())
+            }
+            Format::Parquet => self.parquet(schema, reader),
+        }
+    }
+
+    fn parquet<R: Read + Seek>(&mut self, schema: &Schema, reader: &mut R) -> Result<(), ScanError> {
+        let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
+        let metadata = footer.parse().map_err(ScanError::Parquet)?;
+        let actual = metadata.empty_batch().map_err(ScanError::Parquet)?;
+        schema.validate(&actual).map_err(ScanError::Schema)?;
+
+        // A checked conversion must run before a filter could hide a bad row.
+        let logical = schema.empty_batch();
+        let casts = actual.columns().iter().any(|(name, c)| {
+            logical.column(name).is_some_and(|target| c.data_type() != target.data_type())
+        });
+        let needed = self.scan.inputs(&logical, &self.state);
+        let physical: Vec<&str> = needed.iter().filter(|s| actual.column(s).is_some()).map(|s| s.as_str()).collect();
+        let bounds = self.scan.range().filter(|(name, _, lo, hi)| !casts && lo <= hi && actual.column(name).is_some());
+        if casts || physical.is_empty() {
+            // A projection made entirely of missing fields still needs the file's height.
+            let plan = metadata.plan(None, bounds).map_err(ScanError::Parquet)?;
+            plan.visit(reader, |b| self.aligned(schema, b)).map_err(ScanError::Parquet)?;
+        } else {
+            let names: Vec<&str> = needed.iter().map(|name| name.as_str()).collect();
+            let target = schema.project(&names).map_err(ScanError::Schema)?;
+            let plan = metadata.plan(Some(&physical), bounds).map_err(ScanError::Parquet)?;
+            plan.visit(reader, |b| self.aligned(&target, b)).map_err(ScanError::Parquet)?;
+        }
+        Ok(())
+    }
+}
