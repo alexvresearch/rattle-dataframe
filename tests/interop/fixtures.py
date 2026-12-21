@@ -79,7 +79,8 @@ def dictionary_cases():
             # The second batch extends the dictionary. Streams also allow replacement.
             labels = [["Kyoto", None, "Bern"], ["Kyoto", None, "Bern", "Oslo"]]
             if new is pa.ipc.new_stream:
-                labels.append(["東京", "Lima"])
+                # Reorder old labels, assign two codes to Kyoto, then replace both.
+                labels.extend([["Bern", "Kyoto", "Kyoto"], ["東京", "Lima"]])
             for values in labels:
                 keys = pa.array([len(values) - 1, None, 1, 0], type=index)
                 cities = pa.DictionaryArray.from_arrays(keys, pa.array(values))

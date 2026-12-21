@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use dataframe::{arrow, parquet, RecordBatch};
+use dataframe::{Agg, Scan, arrow, col, parquet, RecordBatch};
 use std::io::{self, Read, Write};
 
 // Re-encode both outputs to compare schema, batch boundaries and float bits,
@@ -8,6 +8,27 @@ use std::io::{self, Read, Write};
 fn same(batches: &[RecordBatch], streamed: Vec<RecordBatch>, count: usize) {
     assert_eq!(count, batches.len());
     assert_eq!(arrow::write_file(batches).unwrap(), arrow::write_file(&streamed).unwrap());
+}
+
+// Exercise label identity across a delta, reordered duplicate labels and
+// full replacement, using dictionaries written by PyArrow.
+fn check_cities(bytes: &[u8], file: bool) {
+    let scan = Scan::new().with_expr("city", col("city").categorize())
+        .group_by(&["city"], &[Agg::size("rows")]).unwrap();
+    let report = if file {
+        scan.collect_arrow_file(&mut io::Cursor::new(bytes)).unwrap()
+    } else {
+        scan.collect_arrow_stream(&mut &bytes[..]).unwrap()
+    };
+    let mut cities = vec![Some("Bern"), None, Some("Kyoto"), Some("Oslo")];
+    let counts = if file { vec![1, 4, 2, 1] } else {
+        cities.extend([Some("Lima"), Some("東京")]);
+        vec![2, 6, 4, 1, 2, 1]
+    };
+    let keys = report.categorical("city").unwrap();
+    assert_eq!(keys.len(), cities.len());
+    for (i, city) in cities.iter().enumerate() { assert_eq!(keys.get(i), *city); }
+    assert_eq!(report.int64("rows").unwrap(), counts.into_iter().map(Some).collect::<Vec<Option<i64>>>());
 }
 
 // Each length-prefixed case crosses formats so the two sides use different codecs.
@@ -53,6 +74,7 @@ fn main() {
             arrow::write_file_with_compression(&batches, arrow::Compression::Lz4).unwrap()
         } else if bytes.starts_with(b"ARROW1") {
             let batches = arrow::read_file(bytes).unwrap();
+            if batches.iter().any(|b| b.column("city").is_some()) { check_cities(bytes, true); }
             let mut streamed = Vec::new();
             let n = arrow::visit_file(&mut io::Cursor::new(bytes), |b| {
                 streamed.push(b);
@@ -67,6 +89,7 @@ fn main() {
                 (bytes, parquet::Compression::Gzip)
             };
             let batches = arrow::read_stream(input).unwrap();
+            if batches.iter().any(|b| b.column("city").is_some()) { check_cities(input, false); }
             let mut streamed = Vec::new();
             let n = arrow::visit_stream(&mut io::Cursor::new(input), |b| {
                 streamed.push(b);
