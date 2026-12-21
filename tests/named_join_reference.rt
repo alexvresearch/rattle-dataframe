@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, JoinOptions, NamedJoin, RecordBatch, TimeUnit, TimeZone};
+use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
+
+fn inputs(lo: i64, hi: i64) -> Vec<Vec<Option<i64>>> {
+    let mut out = vec![Vec::new()];
+    let mut first = 0;
+    for _ in 0..3 {
+        let end = out.len();
+        for i in first..end {
+            for value in [None, Some(lo), Some(hi)] {
+                let mut row = out[i].clone();
+                row.push(value);
+                out.push(row);
+            }
+        }
+        first = end;
+    }
+    out
+}
+
+fn batch(keys: &[Option<i64>], name: &str) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(keys.to_vec())),
+        (name.to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn reference(
+    a: &[Option<i64>], b: &[Option<i64>], kind: NamedJoin, nulls: bool,
+) -> RecordBatch {
+    let mut matched = vec![false; b.len()];
+    let mut ids = Vec::new();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let membership = kind == Semi || kind == Anti;
+    for (i, x) in a.iter().enumerate() {
+        let mut found = false;
+        for (j, y) in b.iter().enumerate() {
+            if x == y && (nulls || x.is_some()) {
+                found = true;
+                matched[j] = true;
+                if !membership {
+                    ids.push(*x);
+                    left.push(Some(i as i64));
+                    right.push(Some(j as i64));
+                }
+            }
+        }
+        if (kind == Semi && found) || (kind == Anti && !found)
+            || (!found && (kind == Left || kind == Full)) {
+            ids.push(*x);
+            left.push(Some(i as i64));
+            right.push(None);
+        }
+    }
+    if kind == Right || kind == Full {
+        for (j, y) in b.iter().enumerate() {
+            if !matched[j] {
+                ids.push(*y);
+                left.push(None);
+                right.push(Some(j as i64));
+            }
+        }
+    }
+    let mut cols = vec![
+        ("id".to_string(), Column::Int64(ids)),
+        ("l".to_string(), Column::Int64(left)),
+    ];
+    if !membership { cols.push(("r".to_string(), Column::Int64(right))); }
+    RecordBatch::new(cols).unwrap()
+}
+
+fn all_orders() {
+    let mut cases = 0;
+    for (low, high) in [(-2, 0), (i64::MIN, i64::MAX)] {
+        let sets = inputs(low, high);
+        for a in &sets {
+            let left = batch(a, "l");
+            for b in &sets {
+                let right = batch(b, "r");
+                for nulls in [false, true] {
+                    for kind in [Inner, Left, Right, Full, Semi, Anti] {
+                        let expected = reference(a, b, kind, nulls);
+                        let options = JoinOptions::new(kind).nulls_equal(nulls).max_output_rows(expected.len());
+                        let got = left.join_with(&right, &[("id","id")], options).unwrap();
+                        assert_eq!(got, expected);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 38400);
+    println!("ok {cases} named joins checked against a nested loop");
+}
+
+fn mixed_types() {
+    let left = RecordBatch::new(vec![
+        ("x".to_string(), Column::Float64(vec![Some(-0.0), Some(f64::NAN), None])),
+        ("k".to_string(), Column::Binary(vec![Some(vec![0,1]), Some(vec![0,1]), None])),
+        ("tag".to_string(), Column::Boolean(vec![Some(false), Some(true), None])),
+        ("day".to_string(), Column::Date32(vec![None, Some(7), Some(42)])),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("x".to_string(), Column::Float64(vec![None, Some(0.0), Some(f64::NAN), Some(0.0)])),
+        ("k".to_string(), Column::Binary(vec![None, Some(vec![0,1]), Some(vec![0,1]), Some(vec![1])])),
+        ("stamp".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc,
+            vec![Some(1), Some(2), Some(3), Some(4)])),
+        ("v".to_string(), Column::Float32(vec![Some(1.0), Some(0.5), Some(0.0), None])),
+    ]).unwrap();
+    let keys = [("x","x"),("k","k")];
+    let joined = left.join_with(&right, &keys, JoinOptions::new(Full).nulls_equal(true)).unwrap();
+    assert_eq!(joined.timestamp("stamp").unwrap(), (TimeUnit::Microsecond, TimeZone::Utc,
+        &[Some(2),None,Some(1),Some(3),Some(4)][..]));
+    assert_eq!(joined.float32("v").unwrap(), &[Some(0.5), None, Some(1.0), Some(0.0), None]);
+    assert_eq!(joined.date32("day").unwrap(), &[None, Some(7), Some(42), None, None]);
+    assert_eq!(joined.boolean("tag").unwrap(), &[Some(false), Some(true), None, None, None]);
+    assert_eq!(joined.binary("k").unwrap()[4], Some(vec![1]));
+    assert!(joined.float64("x").unwrap()[1].unwrap().is_nan());
+    assert!(joined.float64("x").unwrap()[3].unwrap().is_nan());
+    let mismatch = right.clone().with_column("stamp".to_string(), Column::Timestamp(
+        TimeUnit::Millisecond, TimeZone::Utc, vec![None; 4],
+    )).unwrap();
+    assert!(right.join_on(&mismatch, &["stamp"], Inner).is_err());
+    println!("ok binary, temporal and nullable typed gathers, signed zero and NaN");
+}
+
+fn main() {
+    all_orders();
+    mixed_types();
+}

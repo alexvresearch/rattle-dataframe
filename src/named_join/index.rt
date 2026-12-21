@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
+use std::collections::HashMap;
+
+// Build from back to front. Each slot points to the first matching right
+// row and duplicates link forward in input order, without a Vec per key.
+struct Links {
+    next: Vec<usize>,
+    rows: usize,
+    membership: bool,
+}
+
+impl Links {
+    fn add(&mut self, row: usize, previous: usize) {
+        if previous != MISSING && !self.membership {
+            if self.next.is_empty() { self.next.resize(self.rows, MISSING); }
+            self.next[row] = previous;
+        }
+    }
+
+    fn probe<F: FnMut(usize) -> usize>(
+        self, left_rows: usize, options: &JoinOptions, mut first: F,
+    ) -> Result<Pairs, JoinError> {
+        let keep_left = matches!(options.kind, NamedJoin::Left | NamedJoin::Full);
+        let keep_right = matches!(options.kind, NamedJoin::Right | NamedJoin::Full);
+        let capacity = left_rows.min(options.max_rows);
+        let mut left = Vec::with_capacity(capacity);
+        let mut right = if self.membership { Vec::new() } else { Vec::with_capacity(capacity) };
+        let mut used = if keep_right { vec![false; self.rows] } else { Vec::new() };
+        for i in 0..left_rows {
+            let mut j = first(i);
+            if self.membership {
+                if (options.kind == NamedJoin::Semi) == (j != MISSING) {
+                    if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                    left.push(i);
+                }
+                continue;
+            }
+            if j == MISSING && !keep_left { continue; }
+            loop {
+                if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                left.push(i);
+                right.push(j);
+                if j == MISSING { break; }
+                if keep_right { used[j] = true; }
+                if self.next.is_empty() { break; }
+                j = self.next[j];
+                if j == MISSING { break; }
+            }
+        }
+        let tail = left.len();
+        for (j, matched) in used.into_iter().enumerate() {
+            if !matched {
+                if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                left.push(MISSING);
+                right.push(j);
+            }
+        }
+        Ok(Pairs { left, right, tail })
+    }
+}
+
+fn integers<L: Fn(usize) -> Option<i64>, R: Fn(usize) -> Option<i64>>(
+    len: usize, mut links: Links, options: &JoinOptions, left: L, right: R,
+) -> Result<Pairs, JoinError> {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for j in 0..links.rows {
+        if let Some(n) = right(j) {
+            low = low.min(n);
+            high = high.max(n);
+        }
+    }
+    let span = low.abs_diff(high);
+    let mut null = MISSING;
+    if span < (links.rows as u64).saturating_mul(2) {
+        let mut slots = vec![MISSING; span as usize + 1];
+        // Unsigned subtraction also handles probes below low and opposite signed extremes.
+        let slot = |n: i64| (n as u64).wrapping_sub(low as u64) as usize;
+        for j in (0..links.rows).rev() {
+            let head = match right(j) {
+                Some(n) => &mut slots[slot(n)],
+                None if options.nulls_equal => &mut null,
+                None => continue,
+            };
+            links.add(j, *head);
+            *head = j;
+        }
+        links.probe(len, options, |i| match left(i) {
+            Some(n) => slots.get(slot(n)).copied().unwrap_or(MISSING),
+            None => null,
+        })
+    } else {
+        let mut slots = HashMap::with_capacity(links.rows);
+        for j in (0..links.rows).rev() {
+            if let Some(n) = right(j) {
+                if let Some(prev) = slots.insert(n, j) { links.add(j, prev); }
+            } else if options.nulls_equal {
+                links.add(j, null);
+                null = j;
+            }
+        }
+        links.probe(len, options, |i| match left(i) {
+            Some(n) => slots.get(&n).copied().unwrap_or(MISSING),
+            None => null,
+        })
+    }
+}
+
+// Key positions have compatible types. Byte slices compare by length and
+// contents, so composite keys never need delimiters or temporary strings.
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Part<'a> { Null, Bits(u64), Bytes(&'a [u8]) }
+
+fn part(column: &Column, row: usize) -> Option<Part<'_>> {
+    let value = match column {
+        Column::Int32(v) | Column::Date32(v) => v[row].map(|x| Part::Bits(x as u64)),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => v[row].map(|x| Part::Bits(x as u64)),
+        Column::Boolean(v) => v[row].map(|x| Part::Bits(x as u64)),
+        Column::Float32(v) => match v[row] {
+            Some(x) if x.is_nan() => return None,
+            x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() as u64 })),
+        },
+        Column::Float64(v) => match v[row] {
+            Some(x) if x.is_nan() => return None,
+            x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() })),
+        },
+        Column::Binary(v) => v[row].as_ref().map(|x| Part::Bytes(x.as_slice())),
+        Column::Utf8(v) => v[row].as_ref().map(|x| Part::Bytes(x.as_bytes())),
+        Column::Categorical(v) => v.get(row).map(|x| Part::Bytes(x.as_bytes())),
+    };
+    Some(value.unwrap_or(Part::Null))
+}
+
+fn key<'a>(
+    result: &mut Vec<Part<'a>>, columns: &[(&'a Column, &'a Column)],
+    row: usize, left: bool, nulls_equal: bool,
+) -> bool {
+    result.clear();
+    for &(a, b) in columns {
+        match part(if left { a } else { b }, row) {
+            None => return false,
+            Some(Part::Null) if !nulls_equal => return false,
+            Some(value) => result.push(value),
+        }
+    }
+    true
+}
+
+pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Result<Pairs, JoinError> {
+    let len = columns[0].0.len();
+    let mut links = Links {
+        rows: columns[0].1.len(), next: Vec::new(),
+        membership: matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti),
+    };
+    if columns.len() == 1 {
+        match columns[0] {
+            (Column::Int64(l), Column::Int64(r)) |
+            (Column::Timestamp(_, _, l), Column::Timestamp(_, _, r)) =>
+                return integers(len, links, options, |i| l[i], |j| r[j]),
+            (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
+                return integers(len, links, options,
+                    |i| l[i].map(|x| x as i64), |j| r[j].map(|x| x as i64)),
+            _ => {}
+        }
+    }
+    let mut slots = HashMap::new();
+    let mut probe = Vec::with_capacity(columns.len());
+    for j in (0..links.rows).rev() {
+        if !key(&mut probe, columns, j, false, options.nulls_equal) { continue; }
+        if let Some(head) = slots.get_mut(&probe) {
+            links.add(j, *head);
+            *head = j;
+        } else {
+            slots.insert(probe.clone(), j);
+        }
+    }
+    links.probe(len, options, |i| {
+        if !key(&mut probe, columns, i, true, options.nulls_equal) { return MISSING; }
+        slots.get(&probe).copied().unwrap_or(MISSING)
+    })
+}

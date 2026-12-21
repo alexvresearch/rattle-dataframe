@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+use super::{BatchError, Column, RecordBatch, Pairs};
+use crate::{Categorical, DataType};
+use std::lang::rust::native::BTreeSet;
+
+// MISSING is outside the source slice and naturally gathers a typed null.
+fn values<T: Clone>(source: &[Option<T>], rows: &[usize]) -> Vec<Option<T>> {
+    rows.iter().map(|&i| source.get(i).cloned().flatten()).collect()
+}
+
+fn gather(source: &Column, rows: &[usize]) -> Column {
+    match source {
+        Column::Int32(v) => Column::Int32(values(v, rows)),
+        Column::Int64(v) => Column::Int64(values(v, rows)),
+        Column::Date32(v) => Column::Date32(values(v, rows)),
+        Column::Timestamp(unit, zone, v) => Column::Timestamp(*unit, *zone, values(v, rows)),
+        Column::Float32(v) => Column::Float32(values(v, rows)),
+        Column::Float64(v) => Column::Float64(values(v, rows)),
+        Column::Boolean(v) => Column::Boolean(values(v, rows)),
+        Column::Binary(v) => Column::Binary(values(v, rows)),
+        Column::Utf8(v) => Column::Utf8(values(v, rows)),
+        Column::Categorical(v) => Column::Categorical(v.with_codes(values(v.codes(), rows))),
+    }
+}
+
+// Right-only keys use the left column's type. Column::append translates
+// dictionary codes when the two sides use different categorical labels.
+fn append_keys(out: &mut Column, more: Column) -> Result<(), BatchError> {
+    let more = match (out.data_type(), more) {
+        (DataType::Utf8, Column::Categorical(c)) => Column::Utf8(c.decode()),
+        (DataType::Categorical, Column::Utf8(v)) => Column::Categorical(Categorical::try_encode(&v)?),
+        (_, other) => other,
+    };
+    out.append(more)
+}
+
+pub(super) fn materialize(
+    left: &RecordBatch, right: &RecordBatch, pairs: Pairs,
+    shared: &BTreeSet<&str>, payload: Vec<(String, &Column)>,
+) -> Result<RecordBatch, BatchError> {
+    let mut columns = Vec::with_capacity(left.columns().len() + payload.len());
+    let identity = left.len() == pairs.left.len() && pairs.left.iter().enumerate().all(|(i, &row)| row == i);
+    for (name, source) in left.columns() {
+        let column = if identity {
+            source.clone()
+        } else if pairs.tail < pairs.left.len() && shared.contains(&name.as_str()) {
+            let mut values = gather(source, &pairs.left[..pairs.tail]);
+            let rhs = right.column(name).ok_or(BatchError::SchemaMismatch)?;
+            append_keys(&mut values, gather(rhs, &pairs.right[pairs.tail..]))?;
+            values
+        } else {
+            gather(source, &pairs.left)
+        };
+        columns.push((name.clone(), column));
+    }
+    for (name, source) in payload {
+        columns.push((name, gather(source, &pairs.right)));
+    }
+    RecordBatch::new(columns)
+}

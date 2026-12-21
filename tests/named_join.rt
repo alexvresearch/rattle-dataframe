@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, JoinError, JoinOptions, RecordBatch};
+use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
+
+fn ints(keys: &[Option<i64>], label: &str) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(keys.to_vec())),
+        (label.to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn main() {
+    let a = ints(&[Some(7), None, Some(2), Some(7)], "x");
+    let b = ints(&[Some(7), Some(9), Some(7), None], "y");
+    let full = a.join_on(&b, &["id"], Full).unwrap();
+    assert_eq!(full.int64("id").unwrap(), &[Some(7), Some(7), None, Some(2), Some(7), Some(7), Some(9), None]);
+    assert_eq!(full.int64("x").unwrap(), &[Some(0), Some(0), Some(1), Some(2), Some(3), Some(3), None, None]);
+    assert_eq!(full.int64("y").unwrap(), &[Some(0), Some(2), None, None, Some(0), Some(2), Some(1), Some(3)]);
+    assert_eq!(a.join_on(&b, &["id"], Semi).unwrap(), a.take(&[0, 3]).unwrap());
+    assert_eq!(a.join_on(&b, &["id"], Anti).unwrap(), a.take(&[1, 2]).unwrap());
+    let options = JoinOptions::new(Inner).nulls_equal(true);
+    let joined = a.join_with(&b, &[("id", "id")], options).unwrap();
+    assert_eq!(joined.int64("y").unwrap(), &[Some(0), Some(2), Some(3), Some(0), Some(2)]);
+    println!("ok named joins: full outer order, nulls, many-to-many and membership");
+    names();
+    limits();
+    categories();
+}
+
+fn names() {
+    let a = ints(&[Some(1), Some(3)], "x");
+    let b = ints(&[Some(1), Some(4)], "x");
+    let rhs = b.clone().rename("id", "r".to_string()).unwrap();
+    let output = a.join_with(&rhs, &[("id", "r")], JoinOptions::new(Full).suffix("_r")).unwrap();
+    assert_eq!(output.int64("id").unwrap(), &[Some(1), Some(3), None]);
+    assert_eq!(output.int64("r").unwrap(), &[Some(1), None, Some(4)]);
+    assert_eq!(output.int64("x_r").unwrap(), &[Some(0), None, Some(1)]);
+    assert_eq!(a.join_on(&b, &["id"], Left).unwrap().int64("x_right").unwrap(), &[Some(0), None]);
+    let conflict = a.clone().with_column("x_right".to_string(), Column::Boolean(vec![None;2])).unwrap();
+    assert_eq!(conflict.join_on(&b, &["id"], Inner).unwrap_err(), JoinError::NameCollision("x_right".to_string()));
+    assert_eq!(b.join_on(&conflict, &["id"], Full).unwrap_err(), JoinError::NameCollision("x_right".to_string()));
+    assert!(a.join_with(&b, &[("id", "id")], JoinOptions::new(Inner).suffix("")).is_err());
+    assert!(a.join_on(&b, &[], Inner).is_err());
+    assert!(a.join_on(&b, &["id", "id"], Inner).is_err());
+    assert!(a.join_with(&b, &[("id","id"), ("x","id")], JoinOptions::new(Inner)).is_err());
+    assert!(a.join_on(&rhs, &["id"], Inner).is_err());
+    assert!(rhs.join_on(&a, &["id"], Inner).is_err());
+    let mistyped = b.clone().with_column("id".to_string(), Column::Int32(vec![None; 2])).unwrap();
+    assert!(a.join_on(&mistyped, &["id"], Left).is_err());
+    println!("ok renamed keys, suffix collision, invalid keys and type mismatches");
+}
+
+fn limits() {
+    let left = ints(&vec![Some(-8); 4096], "x");
+    let right = ints(&vec![Some(-8); 4096], "y");
+    let opts = JoinOptions::new(Full).max_output_rows(64);
+    assert_eq!(left.join_with(&right, &[("id","id")], opts).unwrap_err(), JoinError::OutputLimit(64));
+    let opts = JoinOptions::new(Semi).max_output_rows(4096);
+    assert_eq!(left.join_with(&right, &[("id","id")], opts).unwrap(), left);
+    let empty = ints(&[], "x");
+    for kind in [Inner, Left, Right, Full, Semi, Anti] {
+        let opts = JoinOptions::new(kind).max_output_rows(0);
+        assert!(empty.join_with(&empty, &[("id","id")], opts).unwrap().is_empty());
+    }
+    let opts = JoinOptions::new(Right).max_output_rows(1);
+    assert_eq!(empty.join_with(&right, &[("id","id")], opts).unwrap_err(), JoinError::OutputLimit(1));
+    println!("ok named join output limits across duplicate products and unmatched rows");
+}
+
+fn categories() {
+    let labels = |values: &[&str]| Column::Utf8(values.iter().map(|s| Some(s.to_string())).collect());
+    let a = RecordBatch::new(vec![
+        ("site".to_string(), labels(&["b", "a", "a"])),
+        ("kind".to_string(), Column::Int32(vec![Some(3), None, Some(8)])),
+    ]).unwrap().categorize("site").unwrap();
+    let b = RecordBatch::new(vec![
+        ("site".to_string(), labels(&["a", "a", "b", "c"])),
+        ("kind".to_string(), Column::Int32(vec![Some(8), None, Some(3), Some(7)])),
+        ("value".to_string(), Column::Int32(vec![Some(9), Some(1), Some(4), Some(5)])),
+    ]).unwrap();
+    let keys = [("site","site"), ("kind","kind")];
+    let options = || JoinOptions::new(Full).nulls_equal(true);
+    let expected = a.join_with(&b, &keys, options()).unwrap();
+    assert_eq!(expected.int32("value").unwrap(), &[Some(4), Some(1), Some(9), Some(5)]);
+    let actual = a.join_with(&b.categorize("site").unwrap(), &keys, options()).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.categorical("site").unwrap().get(3), Some("c"));
+    assert_eq!(actual.int32("kind").unwrap(), &[Some(3), None, Some(8), Some(7)]);
+    println!("ok composite keys and independently encoded categories");
+}

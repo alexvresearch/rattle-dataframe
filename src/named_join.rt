@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+mod index;
+mod gather;
+
+use crate::{BatchError, Column, RecordBatch};
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NamedJoin { Inner, Left, Right, Full, Semi, Anti }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinOptions {
+    kind: NamedJoin,
+    nulls_equal: bool,
+    suffix: String,
+    max_rows: usize,
+}
+
+impl JoinOptions {
+    /// By default nulls never match, colliding right columns use "_right",
+    /// and a single result can contain up to 16,777,216 rows.
+    pub fn new(kind: NamedJoin) -> Self {
+        Self { kind, nulls_equal: false, suffix: "_right".to_string(), max_rows: 16_777_216 }
+    }
+
+    pub fn nulls_equal(mut self, equal: bool) -> Self {
+        self.nulls_equal = equal;
+        self
+    }
+
+    pub fn suffix(mut self, suffix: &str) -> Self {
+        self.suffix = suffix.to_string();
+        self
+    }
+
+    pub fn max_output_rows(mut self, max: usize) -> Self {
+        self.max_rows = max;
+        self
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum JoinError {
+    NoKeys,
+    MissingLeft(String),
+    MissingRight(String),
+    DuplicateLeftKey(String),
+    DuplicateRightKey(String),
+    TypeMismatch { left: String, right: String },
+    NameCollision(String),
+    OutputLimit(usize),
+    Batch(BatchError),
+}
+
+impl RecordBatch {
+    /// Match equally named columns. A key appears once in the result.
+    pub fn join_on(&self, right: &Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError> {
+        let pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+        self.join_with(right, &pairs, JoinOptions::new(kind))
+    }
+
+    /// Rows follow left order, then right order within each match. Right and
+    /// full joins append unmatched right rows. Differently named keys are retained.
+    pub fn join_with(
+        &self, right: &Self, keys: &[(&str, &str)], options: JoinOptions,
+    ) -> Result<Self, JoinError> {
+        if keys.is_empty() { return Err(JoinError::NoKeys); }
+        let mut lhs = BTreeSet::new();
+        let mut rhs = BTreeSet::new();
+        let mut shared = BTreeSet::new();
+        let mut columns = Vec::with_capacity(keys.len());
+        for &(a, b) in keys {
+            if !lhs.insert(a) { return Err(JoinError::DuplicateLeftKey(a.to_string())); }
+            if !rhs.insert(b) { return Err(JoinError::DuplicateRightKey(b.to_string())); }
+            let l = self.column(a).ok_or_else(|| JoinError::MissingLeft(a.to_string()))?;
+            let r = right.column(b).ok_or_else(|| JoinError::MissingRight(b.to_string()))?;
+            if l.wire_type() != r.wire_type() {
+                return Err(JoinError::TypeMismatch { left: a.to_string(), right: b.to_string() });
+            }
+            if a == b { shared.insert(a); }
+            columns.push((l, r));
+        }
+
+        // Resolve suffix collisions before building the index or expanding matches.
+        let membership = matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti);
+        let mut payload = Vec::new();
+        if !membership {
+            let mut names = BTreeSet::new();
+            for (name, column) in right.columns() {
+                if shared.contains(&name.as_str()) { continue; }
+                let output = if self.column(name).is_some() {
+                    format!("{}{}", name, options.suffix)
+                } else { name.clone() };
+                if self.column(&output).is_some() || !names.insert(output.clone()) {
+                    return Err(JoinError::NameCollision(output));
+                }
+                payload.push((output, column));
+            }
+        }
+        let pairs = index::join(&columns, &options)?;
+        if membership { return self.take(&pairs.left).map_err(JoinError::Batch); }
+        gather::materialize(self, right, pairs, &shared, payload).map_err(JoinError::Batch)
+    }
+}
+
+// A real row position is always strictly less than the input length.
+const MISSING: usize = usize::MAX;
+
+struct Pairs {
+    left: Vec<usize>,
+    right: Vec<usize>,
+    tail: usize,
+}
