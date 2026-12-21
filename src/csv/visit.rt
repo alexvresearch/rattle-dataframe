@@ -26,24 +26,43 @@ pub fn visit_with<R: Read, T, E, F: FnMut(&[&str]) -> Result<T, E>, V: FnMut(Dat
     if batch_rows == 0 {
         return Err(VisitError::ZeroBatchSize);
     }
+    let mut delivered = 0;
+    let mut rows = Vec::new();
+    records(reader, |_| Ok(true), |_, fields| {
+        rows.push(convert(fields)?);
+        if rows.len() < batch_rows { return Ok(true); }
+        delivered += 1;
+        Ok(visit(DataFrame::new(std::mem::take(&mut rows))))
+    })?;
+    if !rows.is_empty() {
+        delivered += 1;
+        visit(DataFrame::new(rows));
+    }
+    Ok(delivered)
+}
+
+// Both row and column visitors see the same checked, borrowed fields.
+// Returning false from the header check skips the body entirely.
+pub(super) fn records<R: Read, E, H: FnOnce(&[String]) -> Result<bool, E>,
+    F: FnMut(usize, &[&str]) -> Result<bool, E>>(
+    reader: &mut R, header_check: H, mut push: F,
+) -> Result<(), VisitError<E>> {
     let mut input = Input { bytes: [0; 8192], pos: 0, end: 0, skip_lf: false, done: false };
     let mut raw = Vec::new();
     let header = input.next(reader, 1, &mut raw)?.ok_or(VisitError::Csv(CsvError::MissingHeader))?;
     let (columns, _) = read_record(header, 1).map_err(VisitError::Csv)?;
     validate_header(&columns).map_err(VisitError::Csv)?;
+    if !header_check(&columns).map_err(|error| VisitError::Conversion { record: 1, error })? {
+        return Ok(());
+    }
     let width = columns.len();
-    let mut delivered = 0;
     let mut record = 2;
-    let mut rows = Vec::new();
     loop {
         let current = record;
         let mut emit = |index: usize, fields: &[&str]| {
             check_width(index, width, fields.len()).map_err(VisitError::Csv)?;
-            rows.push(convert(fields).map_err(|error| VisitError::Conversion { record: index, error })?);
             record = index + 1;
-            if rows.len() < batch_rows { return Ok(true); }
-            delivered += 1;
-            Ok(visit(DataFrame::new(std::mem::take(&mut rows))))
+            push(index, fields).map_err(|error| VisitError::Conversion { record: index, error })
         };
         if let Some(body) = input.plain_records() {
             // A complete unquoted run needs one field buffer and one UTF-8 check.
@@ -56,7 +75,7 @@ pub fn visit_with<R: Read, T, E, F: FnMut(&[&str]) -> Result<T, E>, V: FnMut(Dat
                 fields.push(&body[start..i]);
                 start = i + 1;
                 if b == b',' { continue; }
-                if !emit(index, &fields)? { return Ok(delivered); }
+                if !emit(index, &fields)? { return Ok(()); }
                 index += 1;
                 fields.clear();
                 if b == b'\r' && bytes.get(start) == Some(&b'\n') { start += 1; }
@@ -72,13 +91,9 @@ pub fn visit_with<R: Read, T, E, F: FnMut(&[&str]) -> Result<T, E>, V: FnMut(Dat
         } else {
             text.split(',').collect()
         };
-        if !emit(current, &fields)? { return Ok(delivered); }
+        if !emit(current, &fields)? { return Ok(()); }
     }
-    if !rows.is_empty() {
-        delivered += 1;
-        visit(DataFrame::new(rows));
-    }
-    Ok(delivered)
+    Ok(())
 }
 
 struct Input {

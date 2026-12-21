@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use super::{CsvError, VisitError, check_width, visit::records};
+use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, temporal};
+use std::io::Read;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CsvType {
+    Int32, Int64, Float32, Float64, Boolean, Utf8, Date32, Timestamp(TimeUnit, TimeZone),
+}
+
+/// Positions are one-based. The header is record 1.
+#[derive(Debug, PartialEq)]
+pub enum BatchReadError {
+    ZeroBatchSize,
+    Io,
+    InvalidUtf8 { record: usize },
+    RecordTooLarge { record: usize },
+    Csv(CsvError),
+    Schema(BatchError),
+    Header { field: usize, expected: String, actual: String },
+    Conversion { record: usize, field: usize },
+}
+
+fn source_error(err: VisitError<BatchReadError>) -> BatchReadError {
+    match err {
+        VisitError::ZeroBatchSize => BatchReadError::ZeroBatchSize,
+        VisitError::Io => BatchReadError::Io,
+        VisitError::InvalidUtf8 { record } => BatchReadError::InvalidUtf8 { record },
+        VisitError::RecordTooLarge { record } => BatchReadError::RecordTooLarge { record },
+        VisitError::Csv(error) => BatchReadError::Csv(error),
+        VisitError::Conversion { error, .. } => error,
+    }
+}
+
+fn new_columns(schema: &[(&str, CsvType)]) -> Vec<(String, Column)> {
+    schema.iter().map(|&(name, kind)| {
+        let column = match kind {
+            CsvType::Int32 => Column::Int32(Vec::new()),
+            CsvType::Int64 => Column::Int64(Vec::new()),
+            CsvType::Float32 => Column::Float32(Vec::new()),
+            CsvType::Float64 => Column::Float64(Vec::new()),
+            CsvType::Boolean => Column::Boolean(Vec::new()),
+            CsvType::Utf8 => Column::Utf8(Vec::new()),
+            CsvType::Date32 => Column::Date32(Vec::new()),
+            CsvType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
+        };
+        (String::from(name), column)
+    }).collect()
+}
+
+pub(crate) fn empty_batch(schema: &[(&str, CsvType)]) -> Result<RecordBatch, BatchReadError> {
+    RecordBatch::new(new_columns(schema)).map_err(BatchReadError::Schema)
+}
+
+fn nullable<T, F: Fn(&str) -> Option<T>>(values: &mut Vec<Option<T>>, text: &str, parse: F) -> Option<()> {
+    values.push(if text.is_empty() { None } else { Some(parse(text)?) });
+    Some(())
+}
+
+fn append(column: &mut Column, text: &str) -> Option<()> {
+    match column {
+        Column::Int32(v) => nullable(v, text, |s| s.parse::<i32>().ok()),
+        Column::Int64(v) => nullable(v, text, |s| s.parse::<i64>().ok()),
+        Column::Float32(v) => nullable(v, text, |s| s.parse::<f32>().ok().filter(|x| x.is_finite())),
+        Column::Float64(v) => nullable(v, text, |s| s.parse::<f64>().ok().filter(|x| x.is_finite())),
+        Column::Boolean(v) => nullable(v, text, |s| s.parse::<bool>().ok()),
+        Column::Date32(v) => nullable(v, text, |s| temporal::parse_date(s).ok()),
+        Column::Timestamp(unit, zone, v) => nullable(v, text, |s| temporal::parse_timestamp(s, *unit, *zone).ok()),
+        Column::Utf8(v) => {
+            v.push(Some(String::from(text)));
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Read named columns in exact header order. Empty cells are null except in
+/// Utf8, where they are empty strings. Return false to stop after a batch.
+pub fn visit_batches<R: Read, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, schema: &[(&str, CsvType)], batch_rows: usize, visit: F,
+) -> Result<usize, BatchReadError> {
+    visit_typed(reader, schema, batch_rows, false, visit)
+}
+
+pub(crate) fn visit_typed<R: Read, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, schema: &[(&str, CsvType)], batch_rows: usize, schema_only: bool, mut visit: F,
+) -> Result<usize, BatchReadError> {
+    if batch_rows == 0 {
+        return Err(BatchReadError::ZeroBatchSize);
+    }
+    let mut columns = empty_batch(schema)?.into_columns();
+    let mut delivered = 0;
+    let mut count = 0;
+    records(reader, |header| {
+        check_width(1, schema.len(), header.len()).map_err(BatchReadError::Csv)?;
+        for (i, &(name, _)) in schema.iter().enumerate() {
+            if name != header[i].as_str() {
+                return Err(BatchReadError::Header {
+                    field: i + 1, expected: String::from(name), actual: header[i].clone(),
+                });
+            }
+        }
+        Ok(!schema_only)
+    }, |record, fields| {
+        if columns.is_empty() { columns = new_columns(schema); }
+        for (i, (_, column)) in columns.iter_mut().enumerate() {
+            append(column, fields[i]).ok_or(BatchReadError::Conversion { record, field: i + 1 })?;
+        }
+        count += 1;
+        if count < batch_rows { return Ok(true); }
+        count = 0;
+        delivered += 1;
+        Ok(visit(RecordBatch::new(std::mem::take(&mut columns)).map_err(BatchReadError::Schema)?))
+    }).map_err(source_error)?;
+    if count > 0 {
+        delivered += 1;
+        visit(RecordBatch::new(columns).map_err(BatchReadError::Schema)?);
+    }
+    Ok(delivered)
+}
