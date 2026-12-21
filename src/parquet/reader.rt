@@ -231,10 +231,10 @@ fn read(
     Ok(batches)
 }
 
-// Slice reads retain the whole result. Visitors release each group before
-// fetching the next, so they can reset the expansion limits at each group.
+// Slice and compact reads retain the whole result. Seek readers also bound
+// encoded buffers before allocating. Only visitors reset limits per group.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Budget { File, Group }
+pub(super) enum Budget { File, Group, Compact }
 
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_FOOTER: usize = 64 * 1024 * 1024;
@@ -260,7 +260,7 @@ where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
     let size = trailer.length()?;
     let start = end.checked_sub(size).ok_or(InvalidMetadata)?;
     if start < 4 { return Err(InvalidMetadata); }
-    if scope == Budget::Group && size > MAX_FOOTER { return Err(Limit); }
+    if scope != Budget::File && size > MAX_FOOTER { return Err(Limit); }
     let metadata = fetch(start, end)?;
     Ok(Footer { metadata, start, scope })
 }
@@ -298,11 +298,16 @@ impl<'a> Metadata<'a> {
         let Metadata { file, schema, start, scope } = self;
         let fields = &schema.fields;
         let selected = schema.projection(names)?;
+        if scope == Budget::Compact {
+            for &i in &selected {
+                crate::compact::size(fields[i].ty, 1).map_err(|_| UnsupportedType)?;
+            }
+        }
         let groups = file.field(4)?.items(12)?;
         if groups.len() > 16384 / fields.len() { return Err(Limit); }
         let rows = file.large(3)?;
         let max_rows = MAX_CELLS / fields.len();
-        if scope == Budget::File && rows > max_rows { return Err(Limit); }
+        if scope != Budget::Group && rows > max_rows { return Err(Limit); }
         let mut filter = None;
         if let Some((name, ty, low, high)) = range {
             let index = schema.index(name)?;
@@ -333,7 +338,7 @@ impl<'a> Metadata<'a> {
             let mut bytes_in_group = 0usize;
             for (field, item) in fields.iter().zip(cols.iter()) {
                 let c = chunk(item, field, count, start)?;
-                if scope == Budget::Group && c.end - c.start > MAX_BYTES { return Err(Limit); }
+                if scope != Budget::File && c.end - c.start > MAX_BYTES { return Err(Limit); }
                 if c.end > c.start { spans.push((c.start, c.end)); }
                 remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
                 bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
@@ -375,10 +380,24 @@ impl<'a> Plan<'a> {
         self.groups.iter().map(|group| group.0).collect()
     }
 
-    pub(super) fn decode<'b, Fetch, F>(self, mut fetch: Fetch, mut visit: F) -> Result<usize, Error>
+    pub(super) fn decode<'b, Fetch, F>(self, fetch: Fetch, mut visit: F) -> Result<usize, Error>
     where
         Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error>,
         F: FnMut(RecordBatch) -> bool,
+    {
+        self.decode_columns(fetch, pages::decode, |columns| {
+            let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
+            Ok(visit(batch))
+        })
+    }
+
+    pub(super) fn decode_columns<'b, Fetch, C, Decode, F>(
+        self, mut fetch: Fetch, decode: Decode, mut visit: F,
+    ) -> Result<usize, Error>
+    where
+        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error>,
+        Decode: Fn(&[u8], DataType, bool, usize, usize, Compression, usize, &mut usize) -> Result<C, Error>,
+        F: FnMut(Vec<(String, C)>) -> Result<bool, Error>,
     {
         let Plan { fields, selected, groups, scope } = self;
         let mut delivered = 0;
@@ -394,17 +413,16 @@ impl<'a> Plan<'a> {
                 let c = &chunks[i];
                 budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
                 let bytes = fetch(c.start, c.end, scratch)?;
-                let col = pages::decode(&bytes, field.ty, field.optional,
-                                        count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
+                let col = decode(&bytes, field.ty, field.optional, count,
+                                 c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
                 scratch = match bytes {
                     Cow::Owned(buffer) => buffer,
                     Cow::Borrowed(_) => Vec::new(),
                 };
                 columns.push((String::from(field.name), col));
             }
-            let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
             delivered += 1;
-            if !visit(batch) { break; }
+            if !visit(columns)? { break; }
         }
         Ok(delivered)
     }

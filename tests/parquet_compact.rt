@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, CompactBatch, RecordBatch, TimeUnit, TimeZone, parquet};
+use parquet::{Compression, DataPageVersion, Error, WriteOptions, read_compact, read_compact_columns};
+use std::io::{self, Read, Seek, SeekFrom};
+
+fn batch(n: usize, nullable: bool) -> RecordBatch {
+    let ints: Vec<Option<i32>> = (0..n).map(|i| {
+        if nullable && i % 5 == 1 { None } else { Some(i as i32 - 50) }
+    }).collect();
+    let wide: Vec<_> = ints.iter().map(|n| n.map(|v| (v as i64) << 38)).collect();
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(wide.clone())),
+        ("date".to_string(), Column::Date32(ints.clone())),
+        ("temp".to_string(), Column::Float64(ints.iter().map(|n| n.map(|v| v as f64 / 4.0)).collect())),
+        ("x".to_string(), Column::Int32(ints.clone())),
+        ("ts".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, wide)),
+        ("y".to_string(), Column::Float32(ints.iter().map(|n| n.map(|v| v as f32 / 8.0)).collect())),
+        ("ok".to_string(), Column::Boolean(ints.iter().map(|n| n.map(|v| v % 2 == 0)).collect())),
+    ]).unwrap()
+}
+
+fn pages() {
+    let nulls = batch(9, true).slice(1, 1);
+    let groups = vec![batch(0, false), batch(9, true), batch(193, false), batch(4097, true), nulls];
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for compression in [Compression::Uncompressed, Compression::Snappy, Compression::Gzip, Compression::Lz4Raw] {
+            let options = WriteOptions { version, compression, checksum: true };
+            let file = parquet::write_file_with_options(&groups, options).unwrap();
+            let packed = read_compact(&mut io::Cursor::new(file)).unwrap();
+            assert_eq!(packed.len(), groups.len());
+            for (actual, expected) in packed.iter().zip(groups.iter()) {
+                assert_eq!(actual.to_batch(), *expected);
+                assert_eq!(actual, &CompactBatch::pack(expected).unwrap());
+            }
+            let id = packed[2].column("id").unwrap();
+            assert!(id.validity().is_empty());
+            assert_eq!(id.buffer_bytes(), 193 * 8);
+        }
+    }
+}
+
+struct Source {
+    inner: io::Cursor<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Read for Source {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let size = dst.len().min(7);
+        let n = self.inner.read(&mut dst[..size])?;
+        self.bytes += n;
+        Ok(n)
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.inner.seek(pos) }
+}
+
+fn projection() {
+    let payload = Column::Binary(vec![Some(vec![0x5a; 4096]); 9]);
+    let all = batch(9, true).with_column("payload".to_string(), payload).unwrap();
+    let options = WriteOptions {
+        version: DataPageVersion::V2, compression: Compression::Uncompressed, checksum: true,
+    };
+    let mut bytes = parquet::write_file_with_options(&[all.clone()], options).unwrap();
+    let payload = bytes.windows(16).position(|w| w == [0x5a; 16]).unwrap();
+    bytes[payload] ^= 1;
+    let mut source = Source { inner: io::Cursor::new(bytes.clone()), bytes: 0 };
+    let names = ["temp", "date"];
+    let compact = read_compact_columns(&mut source, &names).unwrap();
+    assert_eq!(compact[0].to_batch(), all.project(&names).unwrap());
+    let projected = source.bytes;
+    assert!(projected < bytes.len() - 4096);
+    source.bytes = 0;
+    parquet::visit_columns(&mut source, &names, |_| true).unwrap();
+    assert_eq!(projected, source.bytes);
+    assert_eq!(read_compact(&mut source), Err(Error::UnsupportedType));
+    assert_eq!(read_compact_columns(&mut source, &["payload"]), Err(Error::UnsupportedType));
+    for invalid in [vec![], vec!["missing"], vec!["id", "id"]] {
+        assert_eq!(read_compact_columns(&mut source, &invalid), Err(Error::InvalidSchema));
+    }
+
+    // Selected CRC failures and unselected malformed metadata must still fail.
+    let id = bytes.windows(8).position(|w| w == (-50i64 << 38).to_le_bytes()).unwrap();
+    bytes[id] ^= 1;
+    assert_eq!(read_compact_columns(&mut io::Cursor::new(&bytes), &["id"]), Err(Error::InvalidPage));
+    let path = bytes.windows(7).rposition(|w| w == b"payload").unwrap();
+    bytes[path] = b'X';
+    assert_eq!(read_compact_columns(&mut io::Cursor::new(&bytes), &names), Err(Error::InvalidSchema));
+}
+
+fn main() {
+    pages();
+    projection();
+    println!("ok fixed-width compact Parquet, V1 and V2 codecs, nulls, projection and checksums");
+}

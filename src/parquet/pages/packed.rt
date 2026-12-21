@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use super::{Compression, Cursor, DataType, Error, InvalidPage, PLAIN, RLE, Page, UnsupportedEncoding};
+use super::{walk, boolean_values, dictionary_ids};
+use crate::CompactColumn;
+use crate::compact::{bit, bitmap_len, set_bit};
+
+fn size(ty: DataType, count: usize) -> Result<usize, Error> {
+    crate::compact::size(ty, count).map_err(|_| Error::UnsupportedType)
+}
+
+fn check_plain(data: &[u8], ty: DataType, count: usize) -> Result<(), Error> {
+    let expected = size(ty, count)?;
+    if data.len() < expected { return Err(Error::Truncated); }
+    if data.len() > expected { return Err(InvalidPage); }
+    Ok(())
+}
+
+pub(crate) fn decode_compact(
+    input: &[u8], ty: DataType, optional: bool, count: usize, data_offset: usize,
+    compression: Compression, uncompressed: usize, _budget: &mut usize,
+) -> Result<CompactColumn, Error> {
+    let bits_only = ty == DataType::Boolean;
+    let width = size(ty, 1)?;
+    let mut values = Vec::with_capacity(size(ty, count)?);
+    let mut validity = Vec::new();
+    let mut dictionary = None;
+    let mut offset = 0;
+    walk(input, optional, count, data_offset, compression, uncompressed, |page, levels, bytes| {
+        let n = levels.len();
+        let encoding = match page {
+            Page::Dictionary => {
+                check_plain(bytes, ty, n)?;
+                dictionary = Some((n, bytes.to_vec()));
+                return Ok(());
+            }
+            Page::Data(encoding) => encoding,
+        };
+        let present = n - levels.null_count();
+        let mut source = Cursor { rest: bytes };
+        let mut ids = None;
+        let mut bits = None;
+        let mut payload = bytes;
+        match encoding {
+            PLAIN => {
+                check_plain(bytes, ty, present)?;
+                // Parquet and Arrow store fixed-width numbers in little-endian order.
+                if !bits_only && present == n {
+                    values.extend_from_slice(bytes);
+                    offset += n;
+                    return Ok(());
+                }
+            }
+            RLE if bits_only => bits = Some(boolean_values(&mut source, present)?),
+            2 | 8 => {
+                let (entries, data) = dictionary.as_ref().ok_or(InvalidPage)?;
+                let indices = dictionary_ids(&mut source, present)?;
+                if indices.iter().any(|i| *i as usize >= *entries) { return Err(InvalidPage); }
+                payload = data;
+                ids = Some(indices);
+            }
+            _ => return Err(UnsupportedEncoding),
+        }
+
+        // A null consumes a position in Arrow but no encoded Parquet value.
+        // Initialize earlier rows as valid if the first null appears on a later page.
+        if present != n && validity.is_empty() { validity = vec![255u8; bitmap_len(count)]; }
+        values.resize(size(ty, offset + n)?, 0);
+        let mut next = 0;
+        for i in 0..n {
+            let row = offset + i;
+            if !levels.present(i) {
+                validity[row / 8] &= !(1 << (row % 8));
+                continue;
+            }
+            let index = match &ids { Some(v) => v[next] as usize, None => next };
+            if bits_only {
+                let value = match &bits { Some(v) => v[index] == 1, None => bit(payload, index) };
+                if value { set_bit(&mut values, row); }
+            } else {
+                values[row * width..(row + 1) * width]
+                    .copy_from_slice(&payload[index * width..(index + 1) * width]);
+            }
+            next += 1;
+        }
+        offset += n;
+        Ok(())
+    })?;
+    if !validity.is_empty() && count % 8 != 0 {
+        validity[count / 8] &= (1 << (count % 8)) - 1;
+    }
+    CompactColumn::from_buffers(ty, count, validity, values).map_err(|_| InvalidPage)
+}

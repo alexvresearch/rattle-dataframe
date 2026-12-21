@@ -8,6 +8,9 @@ use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature};
 use super::compact::{Cursor, Value};
 use std::borrow::Cow;
 
+mod packed;
+pub(super) use packed::decode_compact;
+
 // Decode a complete hybrid stream, excluding any length prefix. Only the
 // final group of eight packed values may contain padding.
 fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
@@ -208,15 +211,17 @@ fn lookup<T: Clone, F: FnMut(&T) -> Result<(), Error>>(
     Ok(())
 }
 
+fn dictionary_ids(source: &mut Cursor<'_>, count: usize) -> Result<Vec<u32>, Error> {
+    if count == 0 && source.rest.is_empty() { return Ok(Vec::new()); }
+    let width = source.byte()? as usize;
+    hybrid(source.rest, count, width)
+}
+
 fn indexed(
     out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &Levels<'_>, budget: &mut usize,
 ) -> Result<(), Error> {
     let count = levels.len() - levels.null_count();
-    if count == 0 && source.rest.is_empty() {
-        return plain(out, &[], levels, budget);
-    }
-    let width = source.byte()? as usize;
-    let ids = hybrid(source.rest, count, width)?;
+    let ids = dictionary_ids(source, count)?;
     match (out, dictionary) {
         (Column::Date32(v), Column::Date32(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
         (Column::Timestamp(u, z, v), Column::Timestamp(unit, zone, d))
@@ -238,12 +243,16 @@ fn indexed(
     }
 }
 
+fn boolean_values(source: &mut Cursor<'_>, count: usize) -> Result<Vec<u32>, Error> {
+    let size = source.length()?;
+    if size != source.rest.len() { return Err(InvalidPage); }
+    hybrid(source.rest, count, 1)
+}
+
 fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &Levels<'_>) -> Result<(), Error> {
     let Column::Boolean(out) = column else { return Err(UnsupportedEncoding); };
     let count = levels.len() - levels.null_count();
-    let size = source.length()?;
-    if size != source.rest.len() { return Err(InvalidPage); }
-    let values = hybrid(source.rest, count, 1)?;
+    let values = boolean_values(source, count)?;
     let mut bits = values.iter();
     for i in 0..levels.len() {
         if !levels.present(i) {
@@ -329,14 +338,16 @@ fn data_levels<'a>(
     Ok((encoding, levels))
 }
 
-pub(super) fn decode(
-    input: &[u8], ty: DataType, optional: bool, count: usize, data_offset: usize,
-    compression: Compression, mut uncompressed: usize, budget: &mut usize,
-) -> Result<Column, Error> {
-    let mut column = ty.empty();
+enum Page { Dictionary, Data(usize) }
+
+// Both output formats validate identical framing, levels, checksums and page sizes.
+fn walk<F: FnMut(Page, &Levels<'_>, &[u8]) -> Result<(), Error>>(
+    input: &[u8], optional: bool, count: usize, data_offset: usize,
+    compression: Compression, mut uncompressed: usize, mut accept: F,
+) -> Result<(), Error> {
     let mut pages = Cursor { rest: input };
-    let mut dictionary = None;
     let mut first_data = true;
+    let mut rows = 0;
     while !pages.rest.is_empty() {
         let offset = input.len() - pages.rest.len();
         let header = pages.object(512)?;
@@ -355,33 +366,53 @@ pub(super) fn decode(
                 let len = dict.small(1)?;
                 if len > MAX_CELLS { return Err(Limit); }
                 if !matches!(dict.small(2)?, PLAIN | 2) { return Err(UnsupportedEncoding); }
-                let mut values = ty.empty();
-                // The temporary dictionary is dropped after this chunk. Charge
-                // expanded bytes to the file budget when resolving the indices.
-                let mut dictionary_budget = super::MAX_TEXT;
-                plain(&mut values, source.rest, &Levels::Present(len), &mut dictionary_budget)?;
-                dictionary = Some(values);
+                accept(Page::Dictionary, &Levels::Present(len), source.rest)?;
             }
             0 | 3 => {
                 if first_data && offset != data_offset { return Err(InvalidPage); }
+                first_data = false;
                 let (encoding, levels) = data_levels(
-                    &header, body.levels, &mut source, optional, count - column.len(),
+                    &header, body.levels, &mut source, optional, count - rows,
                 )?;
-                if first_data {
-                    reserve_numeric(&mut column, count);
-                    first_data = false;
-                }
-                match encoding {
-                    PLAIN => plain(&mut column, source.rest, &levels, budget)?,
-                    RLE => boolean_rle(&mut column, &mut source, &levels)?,
-                    2 | 8 => indexed(&mut column, dictionary.as_ref().ok_or(InvalidPage)?,
-                                      &mut source, &levels, budget)?,
-                    _ => return Err(UnsupportedEncoding),
-                }
+                rows += levels.len();
+                accept(Page::Data(encoding), &levels, source.rest)?;
             }
             _ => return Err(UnsupportedFeature),
         }
     }
-    if uncompressed != 0 || column.len() != count { return Err(InvalidPage); }
+    if uncompressed != 0 || rows != count { return Err(InvalidPage); }
+    Ok(())
+}
+
+pub(super) fn decode(
+    input: &[u8], ty: DataType, optional: bool, count: usize, data_offset: usize,
+    compression: Compression, uncompressed: usize, budget: &mut usize,
+) -> Result<Column, Error> {
+    let mut column = ty.empty();
+    let mut dictionary = None;
+    walk(input, optional, count, data_offset, compression, uncompressed, |page, levels, bytes| {
+        let mut source = Cursor { rest: bytes };
+        match page {
+            Page::Dictionary => {
+                let mut values = ty.empty();
+                // Dictionary expansion is charged when resolving indices.
+                let mut dictionary_budget = super::MAX_TEXT;
+                plain(&mut values, bytes, levels, &mut dictionary_budget)?;
+                dictionary = Some(values);
+                Ok(())
+            }
+            Page::Data(encoding) => {
+                if column.is_empty() { reserve_numeric(&mut column, count); }
+                match encoding {
+                    PLAIN => plain(&mut column, bytes, levels, budget),
+                    RLE => boolean_rle(&mut column, &mut source, levels),
+                    2 | 8 => indexed(&mut column, dictionary.as_ref().ok_or(InvalidPage)?,
+                                      &mut source, levels, budget),
+                    _ => Err(UnsupportedEncoding),
+                }
+            }
+        }
+    })?;
+    if column.len() != count { return Err(InvalidPage); }
     Ok(column)
 }

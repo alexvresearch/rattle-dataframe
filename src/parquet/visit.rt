@@ -1,10 +1,38 @@
 #![dialect(Rust)]
 
-use super::{Error, reader};
-use crate::RecordBatch;
+use super::{Error, reader, pages};
+use crate::{RecordBatch, CompactBatch};
 use crate::batch::DataType;
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, ErrorKind};
+
+/// Read all fixed-width columns into one compact batch per row group.
+pub fn read_compact<R: Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+    compact(reader, None)
+}
+
+/// Decode only selected fixed-width columns, in projection order.
+pub fn read_compact_columns<R: Read + Seek>(
+    reader: &mut R, names: &[&str],
+) -> Result<Vec<CompactBatch>, Error> {
+    compact(reader, Some(names))
+}
+
+fn compact<R: Read + Seek>(
+    reader: &mut R, names: Option<&[&str]>,
+) -> Result<Vec<CompactBatch>, Error> {
+    let footer = open_with(reader, reader::Budget::Compact)?;
+    let plan = footer.parse()?.plan(names, None)?;
+    let mut output = Vec::new();
+    plan.decode_columns(
+        |start, end, scratch| fetch(reader, start, end, scratch),
+        pages::decode_compact, |columns| {
+            output.push(CompactBatch::new(columns).map_err(|_| Error::InvalidSchema)?);
+            Ok(true)
+        },
+    )?;
+    Ok(output)
+}
 
 /// Validate the footer and all chunk ranges, then visit one row group at a time.
 /// Return the number delivered, including the group that stopped the scan.
@@ -66,9 +94,13 @@ fn fetch<R: Read + Seek>(
 }
 
 pub(crate) fn open<R: Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
+    open_with(reader, reader::Budget::Group)
+}
+
+fn open_with<R: Read + Seek>(reader: &mut R, scope: reader::Budget) -> Result<reader::Footer<'static>, Error> {
     let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
     let len = usize::try_from(len).map_err(|_| Error::Limit)?;
-    reader::footer(len, reader::Budget::Group, &mut |start, end| fetch(reader, start, end, Vec::new()))
+    reader::footer(len, scope, &mut |start, end| fetch(reader, start, end, Vec::new()))
 }
 
 impl<'a> reader::Plan<'a> {
