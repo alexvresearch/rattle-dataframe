@@ -70,6 +70,14 @@ def check(data, expected, groups):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] in ("example", "verify"):
+        sample = list(tables())[5]
+        if sys.argv[1] == "example":
+            with pa.ipc.new_file(sys.stdout.buffer, sample.schema) as writer:
+                writer.write_table(sample)
+        else:
+            check(sys.stdin.buffer.read(), sample, 1)
+        sys.exit(0)
     for count, (expected, groups, data) in enumerate(cases(), 1):
         if sys.argv[1] == "write":
             sys.stdout.buffer.write(struct.pack("<I", len(data)) + data)

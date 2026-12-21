@@ -38,3 +38,6 @@ check_failure() {
 check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CENTS or paid ID' reconcile.rt
 check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range' reconcile.rt
 check_failure 'group,value\na,4\nb,x\n' 'expected an integer' summarize.rt
+check_failure 'unknown' 'expected an Arrow IPC or Parquet file' convert.rt
+check_failure 'PAR1' 'Parquet input' convert.rt
+check_failure 'ARROW1' 'Arrow input' convert.rt
