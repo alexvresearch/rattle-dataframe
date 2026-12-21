@@ -4,7 +4,7 @@ mod edit;
 mod missing;
 mod reduce;
 
-use crate::{DataFrame, FloatError, FloatSummary, Summary, TimeUnit, TimeZone};
+use crate::{Categorical, DataFrame, FloatError, FloatSummary, Summary, TimeUnit, TimeZone};
 use std::lang::rust::native::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,12 +20,13 @@ pub enum Column {
     Boolean(Vec<Option<bool>>),
     Binary(Vec<Option<Vec<u8>>>),
     Utf8(Vec<Option<String>>),
+    Categorical(Categorical),
 }
 
 // Keep widths and logical types distinct even when a file format shares wire tags.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum DataType {
-    Int32, Int64, Date32, Timestamp(TimeUnit, TimeZone), Float32, Float64, Boolean, Binary, Utf8,
+    Int32, Int64, Date32, Timestamp(TimeUnit, TimeZone), Float32, Float64, Boolean, Binary, Utf8, Categorical,
 }
 
 impl DataType {
@@ -39,6 +40,7 @@ impl DataType {
             Self::Float64 => Column::Float64(Vec::new()),
             Self::Boolean => Column::Boolean(Vec::new()),
             Self::Binary => Column::Binary(Vec::new()),
+            Self::Categorical => Column::Categorical(Categorical::encode(&[])),
             Self::Utf8 => Column::Utf8(Vec::new()),
         }
     }
@@ -51,6 +53,7 @@ pub enum BatchError {
     DuplicateName(String),
     UnknownColumn(String),
     SchemaMismatch,
+    TooManyCategories,
     TypeMismatch { name: String, expected: &'static str },
     Float(FloatError),
     SumOverflow { name: String, row: usize },
@@ -69,6 +72,14 @@ fn count_nulls<T>(values: &[Option<T>]) -> usize {
 }
 
 impl Column {
+    // Both file formats expose the strings, never the local category numbers.
+    pub(crate) fn wire_type(&self) -> DataType {
+        match self {
+            Self::Categorical(_) => DataType::Utf8,
+            _ => self.data_type(),
+        }
+    }
+
     pub(crate) fn data_type(&self) -> DataType {
         match self {
             Self::Int32(_) => DataType::Int32,
@@ -79,6 +90,7 @@ impl Column {
             Self::Float64(_) => DataType::Float64,
             Self::Boolean(_) => DataType::Boolean,
             Self::Binary(_) => DataType::Binary,
+            Self::Categorical(_) => DataType::Categorical,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -91,6 +103,7 @@ impl Column {
             Self::Float64(v) => v.len(),
             Self::Boolean(v) => v.len(),
             Self::Binary(v) => v.len(),
+            Self::Categorical(v) => v.len(),
             Self::Utf8(v) => v.len(),
         }
     }
@@ -105,6 +118,7 @@ impl Column {
             Self::Float64(v) => count_nulls(v),
             Self::Boolean(v) => count_nulls(v),
             Self::Binary(v) => count_nulls(v),
+            Self::Categorical(v) => count_nulls(v.codes()),
             Self::Utf8(v) => count_nulls(v),
         }
     }
@@ -200,6 +214,7 @@ impl RecordBatch {
                 Column::Float64(v) => Column::Float64(selection.apply(v)),
                 Column::Boolean(v) => Column::Boolean(selection.apply(v)),
                 Column::Binary(v) => Column::Binary(selection.apply(v)),
+                Column::Categorical(v) => Column::Categorical(v.with_codes(selection.apply(v.codes()))),
                 Column::Utf8(v) => Column::Utf8(selection.apply(v)),
             };
             columns.push((name.clone(), selected));
@@ -285,6 +300,27 @@ impl RecordBatch {
             Column::Binary(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Binary" }),
         }
+    }
+
+    pub fn categorical(&self, name: &str) -> Result<&Categorical, BatchError> {
+        match self.require(name)? {
+            Column::Categorical(v) => Ok(v),
+            _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Categorical" }),
+        }
+    }
+
+    /// Intern a UTF-8 column, preserving row order, names and null positions.
+    pub fn categorize(mut self, name: &str) -> Result<Self, BatchError> {
+        for (key, column) in &mut self.columns {
+            if key != name { continue; }
+            match column {
+                Column::Categorical(_) => {}
+                Column::Utf8(v) => *column = Column::Categorical(Categorical::try_encode(v)?),
+                _ => return Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Utf8" }),
+            }
+            return Ok(self);
+        }
+        Err(BatchError::UnknownColumn(name.to_string()))
     }
 
     pub fn utf8(&self, name: &str) -> Result<&[Option<String>], BatchError> {

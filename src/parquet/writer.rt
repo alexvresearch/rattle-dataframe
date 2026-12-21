@@ -79,7 +79,7 @@ fn schema(file: &mut Message, batch: &RecordBatch) -> Result<(), Error> {
         leaf.binary(4, name.as_bytes());
         let mut logical = Message::new();
         match col {
-            Column::Utf8(_) => {
+            Column::Utf8(_) | Column::Categorical(_) => {
                 leaf.small(6, 0); // UTF8
                 logical.nested(1, Message::new()); // STRING
             }
@@ -131,6 +131,11 @@ fn levels<T>(values: &[Option<T>]) -> Vec<u8> {
     packed
 }
 
+fn append_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
 fn plain_values(col: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     match col {
@@ -147,15 +152,14 @@ fn plain_values(col: &Column) -> Vec<u8> {
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
         Column::Binary(values) => {
-            for s in values.iter().flatten() {
-                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                out.extend_from_slice(s.as_slice());
-            }
+            for bytes in values.iter().flatten() { append_bytes(&mut out, bytes); }
         }
         Column::Utf8(values) => {
-            for s in values.iter().flatten() {
-                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                out.extend_from_slice(s.as_bytes());
+            for text in values.iter().flatten() { append_bytes(&mut out, text.as_bytes()); }
+        }
+        Column::Categorical(v) => {
+            for code in v.codes().iter().flatten() {
+                append_bytes(&mut out, v.label(*code).as_bytes());
             }
         }
         Column::Boolean(values) => {
@@ -296,6 +300,7 @@ fn write_column(
     let start = out.len();
     let mut uncompressed = 0;
     let dictionary = match col {
+        Column::Categorical(v) => dictionary(v.codes(), true, |code| v.label(*code).as_bytes()),
         Column::Utf8(values) => dictionary(values, true, |s| s.as_bytes()),
         Column::Binary(values) => dictionary(values, true, |b| b.as_slice()),
         Column::Int32(values) | Column::Date32(values) => dictionary(values, false, |n| n.to_le_bytes()),
@@ -322,6 +327,7 @@ fn write_column(
         Column::Float32(values) => levels(values),
         Column::Float64(values) => levels(values),
         Column::Binary(values) => levels(values),
+        Column::Categorical(v) => levels(v.codes()),
         Column::Utf8(values) => levels(values),
         Column::Boolean(values) => levels(values),
     };
@@ -409,9 +415,12 @@ pub fn write_file_with_options(
         let mut uncompressed = 0;
         for (i, (name, col)) in batch.columns().iter().enumerate() {
             let (expected, ty) = &first.columns()[i];
-            if name != expected || col.data_type() != ty.data_type() { return Err(Error::SchemaMismatch); }
+            if name != expected || col.wire_type() != ty.wire_type() { return Err(Error::SchemaMismatch); }
             text = text.checked_sub(name.len()).ok_or(Error::Limit)?;
             let bytes = match col {
+                Column::Categorical(v) => v.codes().iter().flatten().fold(0usize, |n, &code| {
+                    n.saturating_add(v.label(code).len())
+                }),
                 Column::Utf8(values) => values.iter().flatten().map(|v| v.len()).sum(),
                 Column::Binary(values) => values.iter().flatten().map(|v| v.len()).sum(),
                 _ => 0,

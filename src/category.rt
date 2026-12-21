@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+use crate::BatchError;
+use std::lang::rust::native::BTreeMap;
+
+/// Nullable strings stored as indices into a per-column dictionary.
+/// Codes are meaningful only together with the labels of this column.
+#[derive(Clone, Debug)]
+pub struct Categorical {
+    labels: Vec<String>,
+    codes: Vec<Option<u32>>,
+}
+
+impl PartialEq for Categorical {
+    fn eq(&self, other: &Self) -> bool {
+        if self.labels == other.labels { return self.codes == other.codes; }
+        self.len() == other.len() && (0..self.len()).all(|i| self.get(i) == other.get(i))
+    }
+}
+
+fn intern<'a>(
+    index: &mut BTreeMap<&'a str, u32>, added: &mut Vec<String>, label: &'a str,
+) -> Result<u32, BatchError> {
+    if let Some(code) = index.get(&label) { return Ok(*code); }
+    let code = u32::try_from(index.len()).map_err(|_| BatchError::TooManyCategories)?;
+    index.insert(label, code);
+    added.push(label.to_string());
+    Ok(code)
+}
+
+impl Categorical {
+    /// Assign codes to distinct labels in first appearance order.
+    /// Panics if more than 2^32 distinct labels are supplied.
+    pub fn encode(values: &[Option<String>]) -> Self {
+        Self::try_encode(values).expect("more than 2^32 distinct labels")
+    }
+
+    pub fn try_encode(values: &[Option<String>]) -> Result<Self, BatchError> {
+        let mut index = BTreeMap::new();
+        let mut labels = Vec::new();
+        let mut codes = Vec::with_capacity(values.len());
+        for value in values {
+            codes.push(match value {
+                Some(label) => Some(intern(&mut index, &mut labels, label)?),
+                None => None,
+            });
+        }
+        Ok(Self { labels, codes })
+    }
+
+    /// Codes refer to the supplied dictionary. Equal labels are merged in first occurrence order.
+    pub fn from_codes(labels: Vec<String>, codes: Vec<Option<u32>>) -> Result<Self, BatchError> {
+        let mut values = Self { labels: Vec::new(), codes: Vec::new() };
+        values.extend(&labels, codes)?;
+        Ok(values)
+    }
+
+    pub fn labels(&self) -> &[String] { &self.labels }
+    pub fn codes(&self) -> &[Option<u32>] { &self.codes }
+    pub fn len(&self) -> usize { self.codes.len() }
+    pub fn is_empty(&self) -> bool { self.codes.is_empty() }
+
+    /// Return None for either a null row or a row outside the column.
+    pub fn get(&self, row: usize) -> Option<&str> {
+        let code = self.codes.get(row)?.as_ref()?;
+        Some(&self.labels[*code as usize])
+    }
+
+    pub fn decode(&self) -> Vec<Option<String>> {
+        self.codes.iter().map(|code| code.map(|i| self.labels[i as usize].clone())).collect()
+    }
+
+    // These codes always come from this column's validated indices.
+    pub(crate) fn label(&self, code: u32) -> &str { &self.labels[code as usize] }
+
+    // Selection, fill and grouping only copy existing codes from this dictionary.
+    pub(crate) fn with_codes(&self, codes: Vec<Option<u32>>) -> Self {
+        Self { labels: self.labels.clone(), codes }
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) -> Result<(), BatchError> {
+        if self.labels == other.labels {
+            self.codes.append(&mut other.codes);
+            return Ok(());
+        }
+        self.extend(&other.labels, other.codes)
+    }
+
+    // Translate the incoming dictionary once, then append numeric codes.
+    fn extend(&mut self, labels: &[String], mut codes: Vec<Option<u32>>) -> Result<(), BatchError> {
+        let mut index = BTreeMap::new();
+        for (i, label) in self.labels.iter().enumerate() {
+            index.insert(label.as_str(), i as u32);
+        }
+        let mut added = Vec::new();
+        let mut remap = Vec::with_capacity(labels.len());
+        for label in labels {
+            remap.push(intern(&mut index, &mut added, label)?);
+        }
+        for code in codes.iter_mut().flatten() {
+            let i = *code as usize;
+            *code = *remap.get(i).ok_or(BatchError::IndexOutOfBounds { index: i, len: labels.len() })?;
+        }
+        self.labels.append(&mut added);
+        self.codes.append(&mut codes);
+        Ok(())
+    }
+}

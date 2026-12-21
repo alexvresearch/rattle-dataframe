@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Categorical, Column, RecordBatch, arrow, parquet};
+
+fn labels(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+fn dictionary() {
+    let empty = Categorical::encode(&[]);
+    assert!(empty.is_empty());
+    assert!(empty.labels().is_empty());
+    assert_eq!(empty.get(0), None);
+    assert_eq!(Categorical::from_codes(vec![], vec![None, None]).unwrap().decode(), vec![None, None]);
+    let data = vec![Some("B".to_string()), None, Some("β".to_string()),
+        Some("B".to_string()), Some("b".to_string()), Some(String::new())];
+    let values = Categorical::encode(&data);
+    assert_eq!(values.len(), data.len());
+    assert_eq!(values.labels(), labels(&["B", "β", "b", ""]).as_slice());
+    assert_eq!(values.codes(), &[Some(0), None, Some(1), Some(0), Some(2), Some(3)]);
+    assert_eq!(values.get(0), Some("B"));
+    assert_eq!(values.get(1), None);
+    assert_eq!(values.get(5), Some(""));
+    assert_eq!(values.get(usize::MAX), None);
+    assert_eq!(values.decode(), data);
+
+    let remapped = Categorical::from_codes(labels(&["β", "B", "β", "b", ""]),
+        vec![Some(1), None, Some(2), Some(1), Some(3), Some(4)]).unwrap();
+    assert_eq!(remapped.labels(), labels(&["β", "B", "b", ""]).as_slice());
+    assert_eq!(remapped.codes(), &[Some(1), None, Some(0), Some(1), Some(2), Some(3)]);
+    assert_eq!(remapped, values);
+    assert_eq!(Categorical::from_codes(labels(&["a", "a"]), vec![None, Some(2)]).unwrap_err(),
+        BatchError::IndexOutOfBounds { index: 2, len: 2 });
+    assert!(Categorical::from_codes(vec![], vec![Some(u32::MAX)]).is_err());
+    println!("ok checked dictionary imports, duplicate labels and nullable codes");
+}
+
+fn batch(names: &[&str], codes: Vec<Option<u32>>, values: Vec<Option<i64>>) -> RecordBatch {
+    let keys = Categorical::from_codes(labels(names), codes).unwrap();
+    RecordBatch::new(vec![
+        ("station".to_string(), Column::Categorical(keys)),
+        ("trips".to_string(), Column::Int64(values)),
+    ]).unwrap()
+}
+
+fn operations() {
+    let a = batch(&["B", "A"], vec![Some(1), None, Some(0)], vec![Some(3), Some(2), Some(4)]);
+    let b = batch(&["A", "C", "B"], vec![Some(0), Some(1), Some(2), None],
+        vec![Some(7), None, Some(5), None]);
+    let all = a.clone().concat(b.clone()).unwrap();
+    let key = all.categorical("station").unwrap();
+    assert_eq!(key.labels(), labels(&["B", "A", "C"]).as_slice());
+    assert_eq!(key.codes(), &[Some(1), None, Some(0), Some(1), Some(2), Some(0), None]);
+    assert_eq!(all.null_counts(), vec![("station", 2), ("trips", 2)]);
+    assert_eq!(all.drop_nulls(&["station"]).unwrap(), all.take(&[0, 2, 3, 4, 5]).unwrap());
+    let selected = a.filter(&[Some(true), None, Some(false)]).unwrap();
+    assert_eq!(selected.categorical("station").unwrap().labels(), labels(&["B", "A"]).as_slice());
+    let projected = b.project(&["station"]).unwrap().take(&[2, 0, 2]).unwrap();
+    assert_eq!(projected.categorical("station").unwrap().codes(), &[Some(2), Some(0), Some(2)]);
+    assert_eq!(a.column("station").unwrap().forward_fill(),
+        a.take(&[0, 0, 2]).unwrap().column("station").unwrap().clone());
+    assert_eq!(a.column("station").unwrap().backward_fill(),
+        a.take(&[0, 2, 2]).unwrap().column("station").unwrap().clone());
+    let sum = all.group_sum("station", "trips").unwrap();
+    let mean = all.group_mean("station", "trips").unwrap();
+    assert_eq!(sum.categorical("station").unwrap().codes(), &[Some(1), None, Some(0), Some(2)]);
+    assert_eq!(sum.int64("trips").unwrap(), &[Some(10), Some(2), Some(9), None]);
+    assert_eq!(mean.categorical("station").unwrap(), sum.categorical("station").unwrap());
+    assert_eq!(mean.float64("trips").unwrap(), &[Some(5.0), Some(2.0), Some(4.5), None]);
+    assert!(all.slice(0, 0).group_sum("station", "trips").unwrap().is_empty());
+    println!("ok category selection, fills, dictionary reconciliation and grouped values");
+}
+
+fn io() {
+    let plain = RecordBatch::new(vec![
+        ("city".to_string(), Column::Utf8(vec![Some("東京".to_string()), None, Some(String::new())])),
+        ("n".to_string(), Column::Int32(vec![Some(1), None, Some(2)])),
+    ]).unwrap();
+    let cat = plain.clone().categorize("city").unwrap();
+    assert_eq!(cat.clone().categorize("city").unwrap(), cat);
+    assert!(cat.clone().categorize("n").is_err());
+    assert_eq!(cat.clone().categorize("missing").unwrap_err(), BatchError::UnknownColumn("missing".to_string()));
+    assert!(plain.categorical("city").is_err());
+    assert!(cat.utf8("city").is_err());
+    assert_eq!(cat.clone().concat(plain.clone()).unwrap_err(), BatchError::SchemaMismatch);
+    let indices = vec![0; 256];
+    let data = vec![cat.slice(0, 0), cat.clone(), cat.take(&indices).unwrap()];
+    let expected = vec![plain.slice(0, 0), plain.clone(), plain.take(&indices).unwrap()];
+    let file = arrow::write_file(&data).unwrap();
+    assert_eq!(file, arrow::write_file(&expected).unwrap());
+    assert_eq!(arrow::read_file(&file).unwrap(), expected);
+    let stream = arrow::write_stream_with_compression(&data, arrow::Compression::Lz4).unwrap();
+    assert_eq!(arrow::read_stream(&stream).unwrap(), expected);
+    let pq = parquet::write_file(&data).unwrap();
+    assert_eq!(pq, parquet::write_file(&expected).unwrap());
+    assert_eq!(parquet::read_file(&pq).unwrap(), expected);
+    let mixed = [cat, plain.clone()];
+    let expected = vec![plain.clone(), plain];
+    assert_eq!(arrow::read_file(&arrow::write_file(&mixed).unwrap()).unwrap(), expected);
+    assert_eq!(parquet::read_file(&parquet::write_file(&mixed).unwrap()).unwrap(), expected);
+    println!("ok categorical conversion and UTF-8 Arrow and Parquet output");
+}
+
+fn limits() {
+    let label = "x".repeat(1024 * 1024);
+    let key = Categorical::from_codes(vec![label], vec![Some(0); 2048]).unwrap();
+    let b = RecordBatch::new(vec![("city".to_string(), Column::Categorical(key))]).unwrap();
+    assert_eq!(parquet::write_file(&[b.clone()]).unwrap_err(), parquet::Error::Limit);
+    assert_eq!(arrow::write_file(&[b]).unwrap_err(), arrow::Error::LimitExceeded);
+    println!("ok expanded label sizes checked before serialization");
+}
+
+fn main() {
+    limits();
+    dictionary();
+    operations();
+    io();
+}
