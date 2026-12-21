@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+use super::{JoinError, Links, NamedJoin, Pairs, MISSING};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub(super) enum Integers {
+    Direct { low: i64, step: u64, slots: Vec<usize>, null: usize },
+    Sparse { slots: HashMap<i64, usize>, null: usize },
+}
+
+// Preserve a compact direct table for keys on a regular grid, including
+// gaps and duplicates. A later difference can only reduce the GCD, so
+// stop as soon as the table would exceed twice the number of right rows.
+fn grid<F: Fn(usize) -> Option<i64>>(rows: usize, right: &F) -> Option<(i64, u64, usize)> {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for j in 0..rows {
+        if let Some(n) = right(j) {
+            low = low.min(n);
+            high = high.max(n);
+        }
+    }
+    if low > high { return Some((0, 1, 0)); }
+    let cap = (rows as u64).saturating_mul(2);
+    let span = high.abs_diff(low);
+    if span < cap { return Some((low, 1, span as usize + 1)); }
+    let mut step = span;
+    for j in 0..rows {
+        if let Some(n) = right(j) {
+            let mut distance = n.abs_diff(low) % step;
+            if distance == 0 { continue; }
+            while distance != 0 {
+                let remainder = step % distance;
+                step = distance;
+                distance = remainder;
+            }
+            if span / step >= cap { return None; }
+        }
+    }
+    Some((low, step, (span / step) as usize + 1))
+}
+
+fn slot(slots: &[usize], index: u64) -> usize {
+    if index < slots.len() as u64 { slots[index as usize] } else { MISSING }
+}
+
+impl Integers {
+    pub(super) fn build<F: Fn(usize) -> Option<i64>>(
+        links: &mut Links, nulls_equal: bool, right: F,
+    ) -> Self {
+        let mut null = MISSING;
+        if let Some((low, step, size)) = grid(links.rows, &right) {
+            let mut slots = vec![MISSING; size];
+            for j in (0..links.rows).rev() {
+                let head = match right(j) {
+                    Some(n) if step == 1 => &mut slots[n.abs_diff(low) as usize],
+                    Some(n) => &mut slots[(n.abs_diff(low) / step) as usize],
+                    None if nulls_equal => &mut null,
+                    None => continue,
+                };
+                links.add(j, *head);
+                *head = j;
+            }
+            Self::Direct { low, step, slots, null }
+        } else {
+            let mut slots = HashMap::with_capacity(links.rows);
+            for j in (0..links.rows).rev() {
+                if let Some(n) = right(j) {
+                    if let Some(prev) = slots.insert(n, j) { links.add(j, prev); }
+                } else if nulls_equal {
+                    links.add(j, null);
+                    null = j;
+                }
+            }
+            Self::Sparse { slots, null }
+        }
+    }
+
+    pub(super) fn probe<F: Fn(usize) -> Option<i64>>(
+        &self, links: &Links, len: usize, kind: NamedJoin, max: usize, limit: usize, left: F,
+    ) -> Result<Pairs, JoinError> {
+        match self {
+            Self::Direct { low, step: 1, slots, null } => {
+                links.probe_limit(len, kind, max, limit, |i| match left(i) {
+                    Some(n) => {
+                        let k = (n as u64).wrapping_sub(*low as u64);
+                        slot(slots, k)
+                    }
+                    None => *null,
+                })
+            }
+            Self::Direct { low, step, slots, null } => {
+                links.probe_limit(len, kind, max, limit, |i| match left(i) {
+                    Some(n) if n >= *low => {
+                        let offset = n.abs_diff(*low);
+                        if offset % *step != 0 { return MISSING; }
+                        slot(slots, offset / *step)
+                    }
+                    Some(_) => MISSING,
+                    None => *null,
+                })
+            }
+            Self::Sparse { slots, null } => {
+                links.probe_limit(len, kind, max, limit, |i| match left(i) {
+                    Some(n) => slots.get(&n).copied().unwrap_or(MISSING),
+                    None => *null,
+                })
+            }
+        }
+    }
+}

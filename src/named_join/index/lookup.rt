@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+use super::{part, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, Part, MISSING};
+use crate::named_join::{gather, validate_names, Input, RecordBatch};
+use std::collections::HashMap;
+
+/// A right-hand table indexed once for independent left batches. Right and
+/// full joins require end-of-input tracking and are rejected on construction.
+#[derive(Clone, Debug)]
+pub struct JoinIndex {
+    right: RecordBatch,
+    pairs: Vec<(String, String)>,
+    options: JoinOptions,
+    links: Links,
+    slots: Slots,
+}
+
+#[derive(Clone, Debug)]
+enum Slots {
+    Integer(Integers),
+    Composite(HashMap<Vec<u8>, usize>),
+}
+
+impl JoinIndex {
+    pub fn new(
+        right: RecordBatch, pairs: &[(&str, &str)], options: JoinOptions,
+    ) -> Result<Self, JoinError> {
+        if matches!(options.kind, NamedJoin::Right | NamedJoin::Full) {
+            return Err(JoinError::UnsupportedKind(options.kind));
+        }
+        validate_names(pairs)?;
+        let mut columns = Vec::with_capacity(pairs.len());
+        for &(_, name) in pairs {
+            columns.push(right.column(name).ok_or_else(|| JoinError::MissingRight(name.to_string()))?);
+        }
+        let mut links = Links {
+            rows: right.len(), next: Vec::new(),
+            membership: matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti),
+        };
+        let slots = match columns.as_slice() {
+            [Column::Int64(v)] | [Column::Timestamp(_, _, v)] =>
+                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| v[i])),
+            [Column::Int32(v)] | [Column::Date32(v)] =>
+                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| v[i].map(i64::from))),
+            _ => Slots::Composite(composite(&mut links, &columns, options.nulls_equal)),
+        };
+        let pairs = pairs.iter().map(|&(a, b)| (a.to_string(), b.to_string())).collect();
+        Ok(Self { right, pairs, options, links, slots })
+    }
+
+    pub fn keys(&self) -> Vec<&str> {
+        self.pairs.iter().map(|(a, _)| a.as_str()).collect()
+    }
+
+    pub fn max_output_rows(&self) -> usize { self.options.max_rows }
+
+    fn pairs(&self) -> Vec<(&str, &str)> {
+        self.pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+    }
+
+    /// Validate the left schema and resolve all output names without matching rows.
+    pub fn output_names(&self, left: &RecordBatch) -> Result<Vec<String>, JoinError> {
+        let (plan, _) = left.join_layout(&self.right, &self.pairs(), &self.options)?;
+        let mut names: Vec<_> = left.columns().iter().map(|(name, _)| name.clone()).collect();
+        names.extend(plan.payload.into_iter().flatten());
+        Ok(names)
+    }
+
+    /// The caller tracks the query budget, subtracting each successful batch's
+    /// length from remaining. Probes never change the index.
+    pub fn probe(&self, left: RecordBatch, remaining: usize) -> Result<RecordBatch, JoinError> {
+        self.probe_limit(left, remaining, None)
+    }
+
+    /// Request an output prefix. Stop as soon as enough matches are available,
+    /// even within one duplicate chain. A smaller safety budget still errors.
+    pub fn probe_limit(
+        &self, left: RecordBatch, remaining: usize, limit: Option<usize>,
+    ) -> Result<RecordBatch, JoinError> {
+        let options = &self.options;
+        let max = options.max_rows.min(remaining);
+        let limit = limit.unwrap_or(usize::MAX);
+        let (mut plan, columns) = left.join_layout(&self.right, &self.pairs(), options)?;
+        let kind = options.kind;
+        plan.pairs = Some(match &self.slots {
+            Slots::Integer(table) => match columns[0].0 {
+                Column::Int64(v) | Column::Timestamp(_, _, v) =>
+                    table.probe(&self.links, left.len(), kind, max, limit, |i| v[i]),
+                Column::Int32(v) | Column::Date32(v) =>
+                    table.probe(&self.links, left.len(), kind, max, limit, |i| v[i].map(i64::from)),
+                _ => unreachable!(),
+            },
+            Slots::Composite(slots) => {
+                let keys: Vec<_> = columns.iter().map(|&(a, _)| a).collect();
+                let mut key = Vec::new();
+                self.links.probe_limit(left.len(), kind, max, limit, |i| {
+                    if !encode(&mut key, &keys, i, options.nulls_equal) { return MISSING; }
+                    slots.get(&key).copied().unwrap_or(MISSING)
+                })
+            }
+        }?);
+        gather::materialize(Input::Owned(left), Input::Borrowed(&self.right), plan).map_err(JoinError::Batch)
+    }
+}
+
+fn composite(links: &mut Links, columns: &[&Column], nulls_equal: bool) -> HashMap<Vec<u8>, usize> {
+    let mut slots = HashMap::new();
+    let mut key = Vec::new();
+    for j in (0..links.rows).rev() {
+        if !encode(&mut key, columns, j, nulls_equal) { continue; }
+        if let Some(head) = slots.get_mut(&key) {
+            links.add(j, *head);
+            *head = j;
+        } else {
+            slots.insert(key.clone(), j);
+        }
+    }
+    slots
+}
+
+// Wire types are checked per key position. A presence byte and lengths for
+// variable-width parts distinguish null, empty, and every tuple boundary.
+// Only distinct right keys need owned storage; probes reuse one scratch buffer.
+fn encode(key: &mut Vec<u8>, columns: &[&Column], row: usize, nulls_equal: bool) -> bool {
+    key.clear();
+    for &column in columns {
+        match part(column, row) {
+            None => return false,
+            Some(Part::Null) if !nulls_equal => return false,
+            Some(Part::Null) => key.push(0),
+            Some(Part::Bits(n)) => {
+                key.push(1);
+                key.extend_from_slice(&n.to_le_bytes());
+            }
+            Some(Part::Bytes(bytes)) => {
+                key.push(1);
+                key.extend_from_slice(&bytes.len().to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
+        }
+    }
+    true
+}

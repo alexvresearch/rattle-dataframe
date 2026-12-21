@@ -6,6 +6,8 @@ pub use asof::{GroupAsOf, GroupAsOfError};
 mod index;
 mod gather;
 
+pub use index::JoinIndex;
+
 use crate::{BatchError, Column, RecordBatch};
 use gather::Input;
 use std::lang::rust::native::BTreeSet;
@@ -47,6 +49,7 @@ impl JoinOptions {
 #[derive(Debug, PartialEq)]
 pub enum JoinError {
     NoKeys,
+    UnsupportedKind(NamedJoin),
     MissingLeft(String),
     MissingRight(String),
     DuplicateLeftKey(String),
@@ -90,14 +93,27 @@ impl RecordBatch {
     fn join_plan<'a>(
         &self, right: &Self, keys: &[(&'a str, &'a str)], options: JoinOptions,
     ) -> Result<Plan<'a>, JoinError> {
-        if keys.is_empty() { return Err(JoinError::NoKeys); }
-        let mut lhs = BTreeSet::new();
-        let mut rhs = BTreeSet::new();
+        validate_names(keys)?;
+        let (mut plan, columns) = self.join_layout(right, keys, &options)?;
+        plan.pairs = if aligned::unique(&columns) {
+            if options.kind == NamedJoin::Anti {
+                Some(Pairs { left: Vec::new(), right: Vec::new(), tail: 0 })
+            } else {
+                if self.len() > options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                None
+            }
+        } else {
+            Some(index::join(&columns, &options)?)
+        };
+        Ok(plan)
+    }
+
+    fn join_layout<'a, 'b>(
+        &'b self, right: &'b Self, keys: &[(&'a str, &'a str)], options: &JoinOptions,
+    ) -> Result<(Plan<'a>, Vec<(&'b Column, &'b Column)>), JoinError> {
         let mut shared = BTreeSet::new();
         let mut columns = Vec::with_capacity(keys.len());
         for &(a, b) in keys {
-            if !lhs.insert(a) { return Err(JoinError::DuplicateLeftKey(a.to_string())); }
-            if !rhs.insert(b) { return Err(JoinError::DuplicateRightKey(b.to_string())); }
             let l = self.column(a).ok_or_else(|| JoinError::MissingLeft(a.to_string()))?;
             let r = right.column(b).ok_or_else(|| JoinError::MissingRight(b.to_string()))?;
             if l.wire_type() != r.wire_type() {
@@ -126,18 +142,19 @@ impl RecordBatch {
                 payload.push(Some(output));
             }
         }
-        let pairs = if aligned::unique(&columns) {
-            if options.kind == NamedJoin::Anti {
-                Some(Pairs { left: Vec::new(), right: Vec::new(), tail: 0 })
-            } else {
-                if self.len() > options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
-                None
-            }
-        } else {
-            Some(index::join(&columns, &options)?)
-        };
-        Ok(Plan { shared, payload, pairs })
+        Ok((Plan { shared, payload, pairs: None }, columns))
     }
+}
+
+fn validate_names(keys: &[(&str, &str)]) -> Result<(), JoinError> {
+    if keys.is_empty() { return Err(JoinError::NoKeys); }
+    let mut lhs = BTreeSet::new();
+    let mut rhs = BTreeSet::new();
+    for &(a, b) in keys {
+        if !lhs.insert(a) { return Err(JoinError::DuplicateLeftKey(a.to_string())); }
+        if !rhs.insert(b) { return Err(JoinError::DuplicateRightKey(b.to_string())); }
+    }
+    Ok(())
 }
 
 struct Plan<'a> {

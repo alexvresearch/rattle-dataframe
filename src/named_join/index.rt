@@ -1,12 +1,18 @@
 #![dialect(Rust)]
 
+mod integer;
 mod pair;
+mod lookup;
+
+pub use lookup::JoinIndex;
+use integer::Integers;
 
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
 use std::collections::HashMap;
 
 // Build from back to front. Each slot points to the first matching right
 // row and duplicates link forward in input order, without a Vec per key.
+#[derive(Clone, Debug)]
 struct Links {
     next: Vec<usize>,
     rows: usize,
@@ -22,39 +28,47 @@ impl Links {
     }
 
     fn probe<F: FnMut(usize) -> usize>(
-        self, left_rows: usize, options: &JoinOptions, mut first: F,
+        &self, left_rows: usize, options: &JoinOptions, first: F,
     ) -> Result<Pairs, JoinError> {
-        let keep_left = matches!(options.kind, NamedJoin::Left | NamedJoin::Full);
-        let keep_right = matches!(options.kind, NamedJoin::Right | NamedJoin::Full);
-        let capacity = left_rows.min(options.max_rows);
+        self.probe_limit(left_rows, options.kind, options.max_rows, usize::MAX, first)
+    }
+
+    fn probe_limit<F: FnMut(usize) -> usize>(
+        &self, left_rows: usize, kind: NamedJoin, max: usize, limit: usize, mut first: F,
+    ) -> Result<Pairs, JoinError> {
+        let keep_left = matches!(kind, NamedJoin::Left | NamedJoin::Full);
+        let keep_right = matches!(kind, NamedJoin::Right | NamedJoin::Full);
+        let capacity = left_rows.min(max).min(limit);
         let mut left = Vec::with_capacity(capacity);
         let mut right = if self.membership { Vec::new() } else { Vec::with_capacity(capacity) };
         let mut used = if keep_right { vec![false; self.rows] } else { Vec::new() };
         for i in 0..left_rows {
+            if left.len() == limit { break; }
             let mut j = first(i);
             if self.membership {
-                if (options.kind == NamedJoin::Semi) == (j != MISSING) {
-                    if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                if (kind == NamedJoin::Semi) == (j != MISSING) {
+                    if left.len() == max { return Err(JoinError::OutputLimit(max)); }
                     left.push(i);
                 }
                 continue;
             }
             if j == MISSING && !keep_left { continue; }
             loop {
-                if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                if left.len() == max { return Err(JoinError::OutputLimit(max)); }
                 left.push(i);
                 right.push(j);
                 if j == MISSING { break; }
                 if keep_right { used[j] = true; }
-                if self.next.is_empty() { break; }
+                if self.next.is_empty() || left.len() == limit { break; }
                 j = self.next[j];
                 if j == MISSING { break; }
             }
         }
         let tail = left.len();
         for (j, matched) in used.into_iter().enumerate() {
+            if left.len() == limit { break; }
             if !matched {
-                if left.len() == options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
+                if left.len() == max { return Err(JoinError::OutputLimit(max)); }
                 left.push(MISSING);
                 right.push(j);
             }
@@ -66,48 +80,8 @@ impl Links {
 fn integers<L: Fn(usize) -> Option<i64>, R: Fn(usize) -> Option<i64>>(
     len: usize, mut links: Links, options: &JoinOptions, left: L, right: R,
 ) -> Result<Pairs, JoinError> {
-    let mut low = i64::MAX;
-    let mut high = i64::MIN;
-    for j in 0..links.rows {
-        if let Some(n) = right(j) {
-            low = low.min(n);
-            high = high.max(n);
-        }
-    }
-    let span = low.abs_diff(high);
-    let mut null = MISSING;
-    if span < (links.rows as u64).saturating_mul(2) {
-        let mut slots = vec![MISSING; span as usize + 1];
-        // Unsigned subtraction also handles probes below low and opposite signed extremes.
-        let slot = |n: i64| (n as u64).wrapping_sub(low as u64) as usize;
-        for j in (0..links.rows).rev() {
-            let head = match right(j) {
-                Some(n) => &mut slots[slot(n)],
-                None if options.nulls_equal => &mut null,
-                None => continue,
-            };
-            links.add(j, *head);
-            *head = j;
-        }
-        links.probe(len, options, |i| match left(i) {
-            Some(n) => slots.get(slot(n)).copied().unwrap_or(MISSING),
-            None => null,
-        })
-    } else {
-        let mut slots = HashMap::with_capacity(links.rows);
-        for j in (0..links.rows).rev() {
-            if let Some(n) = right(j) {
-                if let Some(prev) = slots.insert(n, j) { links.add(j, prev); }
-            } else if options.nulls_equal {
-                links.add(j, null);
-                null = j;
-            }
-        }
-        links.probe(len, options, |i| match left(i) {
-            Some(n) => slots.get(&n).copied().unwrap_or(MISSING),
-            None => null,
-        })
-    }
+    let table = Integers::build(&mut links, options.nulls_equal, right);
+    table.probe(&links, len, options.kind, options.max_rows, usize::MAX, left)
 }
 
 // Key positions have compatible types. Byte slices compare by length and
