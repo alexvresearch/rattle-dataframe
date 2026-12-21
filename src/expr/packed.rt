@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+mod binary;
+mod unary;
+
+use super::{check, Column, Expr, ExprError, Step};
+use crate::{CompactBatch, CompactColumn, CompactError, DataType, RecordBatch};
+use crate::compact::{bit, bitmap_len};
+use std::borrow::Cow;
+
+fn error(e: CompactError) -> ExprError {
+    match e {
+        CompactError::Batch(b) => ExprError::Batch(b),
+        _ => ExprError::TypeMismatch,
+    }
+}
+
+fn valid(mask: &[u8], i: usize) -> bool { mask.is_empty() || bit(mask, i) }
+
+fn build(
+    ty: DataType, n: usize, mut validity: Vec<u8>, mut values: Vec<u8>,
+) -> Result<CompactColumn, ExprError> {
+    // Match CompactColumn::pack for both null payload bits and unused tail bits.
+    let tail = if n % 8 == 0 { 255 } else { (1u8 << (n % 8)) - 1 };
+    if let Some(last) = validity.last_mut() {
+        *last &= tail;
+        if *last == tail && validity[..validity.len() - 1].iter().all(|&b| b == 255) {
+            validity = Vec::new();
+        }
+    }
+    if ty == DataType::Boolean {
+        for (value, &mask) in values.iter_mut().zip(&validity) { *value &= mask; }
+        if let Some(last) = values.last_mut() { *last &= tail; }
+    }
+    CompactColumn::from_buffers(ty, n, validity, values).map_err(error)
+}
+
+// Only a literal or a unary operation on a literal can still be scalar here.
+fn broadcast(c: &CompactColumn, n: usize) -> Result<CompactColumn, ExprError> {
+    let values = if c.data_type() == DataType::Boolean {
+        vec![if bit(c.values(), 0) { 255 } else { 0 }; bitmap_len(n)]
+    } else {
+        c.values().repeat(n)
+    };
+    build(c.data_type(), n, Vec::new(), values)
+}
+
+impl CompactBatch {
+    fn execute<'a>(&'a self, expr: &Expr) -> Result<Cow<'a, CompactColumn>, ExprError> {
+        // Variable-width literals can produce fixed-width results (e.g. lengths).
+        if expr.steps.iter().any(|s| matches!(s, Step::Literal(Column::Utf8(_)))) {
+            let names = expr.input_names();
+            let mut columns = Vec::new();
+            for (name, column) in self.columns() {
+                if names.contains(&name.as_str()) { columns.push((name.clone(), column.to_column())); }
+            }
+            // A literal-only expression still needs the original batch length.
+            if columns.is_empty() {
+                let (name, column) = &self.columns()[0];
+                columns.push((name.clone(), column.to_column()));
+            }
+            let batch = RecordBatch::new(columns).map_err(ExprError::Batch)?;
+            return Ok(Cow::Owned(CompactColumn::pack(&batch.eval(expr)?).map_err(error)?));
+        }
+        let mut stack: Vec<Cow<'_, CompactColumn>> = Vec::new();
+        for step in &expr.steps {
+            let result = match step {
+                Step::Name(name) => {
+                    let column = self.column(name).ok_or_else(|| ExprError::UnknownColumn(name.clone()))?;
+                    unary::check_finite(column)?;
+                    Cow::Borrowed(column)
+                }
+                Step::Literal(column) if self.is_empty() => {
+                    Cow::Owned(build(column.data_type(), 0, Vec::new(), Vec::new())?)
+                }
+                Step::Literal(column) => {
+                    check(column)?;
+                    Cow::Owned(CompactColumn::pack(column).map_err(error)?)
+                }
+                Step::Calculate(_) | Step::Compare(_) | Step::FillNull | Step::IfElse => {
+                    let y = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    let x = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    Cow::Owned(match step {
+                        Step::Calculate(op) => binary::calculate(&x, &y, *op, self.len())?,
+                        Step::Compare(op) => binary::compare(&x, &y, *op, self.len())?,
+                        _ => {
+                            let mask = if matches!(step, Step::IfElse) {
+                                Some(stack.pop().ok_or(ExprError::TypeMismatch)?)
+                            } else { None };
+                            binary::conditional(mask.as_deref(), &x, &y, self.len())?
+                        }
+                    })
+                }
+                Step::IsNull | Step::IsNotNull => {
+                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    Cow::Owned(unary::nulls(&input, matches!(step, Step::IsNull))?)
+                }
+                Step::Bucket(period) => {
+                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    Cow::Owned(unary::bucket(&input, *period)?)
+                }
+                Step::Cast(target) => {
+                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    unary::cast(input, *target)?
+                }
+                Step::Text(_) => return Err(ExprError::TypeMismatch),
+            };
+            stack.push(result);
+        }
+        let result = stack.pop().ok_or(ExprError::TypeMismatch)?;
+        if result.len() == self.len() { Ok(result) }
+        else { Ok(Cow::Owned(broadcast(&result, self.len())?)) }
+    }
+
+    /// Evaluate a fixed-width result in expression order, with checked arithmetic.
+    pub fn eval(&self, expr: &Expr) -> Result<CompactColumn, ExprError> {
+        Ok(self.execute(expr)?.into_owned())
+    }
+
+    /// Keep rows whose predicate is true. Null and false both drop the row.
+    pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError> {
+        let mask = self.execute(expr)?;
+        if mask.data_type() != DataType::Boolean { return Err(ExprError::TypeMismatch); }
+        let mut columns = Vec::with_capacity(self.columns().len());
+        for (name, col) in self.columns() {
+            columns.push((name.clone(), col.filter(&mask).map_err(error)?));
+        }
+        Self::new(columns).map_err(error)
+    }
+
+    /// Evaluate against the original columns, then replace in place or append.
+    pub fn with_expr(self, name: String, expr: &Expr) -> Result<Self, ExprError> {
+        let result = self.eval(expr)?;
+        let mut columns = self.into_columns();
+        if let Some((_, old)) = columns.iter_mut().find(|(n, _)| *n == name) {
+            *old = result;
+        } else {
+            columns.push((name, result));
+        }
+        Self::new(columns).map_err(error)
+    }
+}

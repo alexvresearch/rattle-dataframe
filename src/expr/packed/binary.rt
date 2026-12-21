@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use super::{CompactColumn, DataType, ExprError, build, valid};
+use super::super::{arithmetic, comparison, Arithmetic, Comparison};
+use crate::compact::{bit, bitmap_len, set_bit};
+use std::lang::rust::native::PartialOrd;
+
+// A single-row literal stays scalar until a kernel reads it.
+fn byte(bits: &[u8], len: usize, i: usize) -> u8 {
+    if bits.is_empty() { return 255; }
+    if len == 1 { return if bit(bits, 0) { 255 } else { 0 }; }
+    bits[i]
+}
+
+fn present(c: &CompactColumn, i: usize) -> u8 { byte(c.validity(), c.len(), i) }
+fn boolean(c: &CompactColumn, i: usize) -> u8 { byte(c.values(), c.len(), i) }
+
+fn intersection(x: &CompactColumn, y: &CompactColumn, n: usize) -> Vec<u8> {
+    if x.validity().is_empty() && y.validity().is_empty() { return Vec::new(); }
+    (0..bitmap_len(n)).map(|i| present(x, i) & present(y, i)).collect()
+}
+
+fn zip<const W: usize, F: Fn([u8; W], [u8; W], usize) -> Result<[u8; W], ExprError>>(
+    x: &CompactColumn, y: &CompactColumn, n: usize, f: F,
+) -> Result<CompactColumn, ExprError> {
+    let mask = intersection(x, y, n);
+    let xs = x.values().as_chunks::<W>().0;
+    let ys = y.values().as_chunks::<W>().0;
+    let mut values = Vec::with_capacity(n * W);
+    for i in 0..n {
+        let bytes = if valid(&mask, i) {
+            let a = xs[if xs.len() == 1 { 0 } else { i }];
+            let b = ys[if ys.len() == 1 { 0 } else { i }];
+            f(a, b, i)?
+        } else { [0; W] };
+        values.extend_from_slice(&bytes);
+    }
+    build(x.data_type(), n, mask, values)
+}
+
+pub(super) fn calculate(
+    x: &CompactColumn, y: &CompactColumn, op: Arithmetic, n: usize,
+) -> Result<CompactColumn, ExprError> {
+    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
+    match x.data_type() {
+        DataType::Int32 => zip(x, y, n, |a, b, i| {
+            Ok(arithmetic::int32(i32::from_le_bytes(a), i32::from_le_bytes(b), op, i)?.to_le_bytes())
+        }),
+        DataType::Int64 => zip(x, y, n, |a, b, i| {
+            Ok(arithmetic::int64(i64::from_le_bytes(a), i64::from_le_bytes(b), op, i)?.to_le_bytes())
+        }),
+        DataType::Float32 => zip(x, y, n, |a, b, i| {
+            Ok(arithmetic::float32(f32::from_le_bytes(a), f32::from_le_bytes(b), op, i)?.to_le_bytes())
+        }),
+        DataType::Float64 => zip(x, y, n, |a, b, i| {
+            Ok(arithmetic::float64(f64::from_le_bytes(a), f64::from_le_bytes(b), op, i)?.to_le_bytes())
+        }),
+        _ => Err(ExprError::TypeMismatch),
+    }
+}
+
+fn mask<T: PartialOrd, const W: usize, F: Fn([u8; W]) -> T>(
+    x: &CompactColumn, y: &CompactColumn, n: usize, op: Comparison, decode: F,
+) -> Vec<u8> {
+    let xs = x.values().as_chunks::<W>().0;
+    let ys = y.values().as_chunks::<W>().0;
+    let mut out = vec![0; bitmap_len(n)];
+    for i in 0..n {
+        let a = decode(xs[if xs.len() == 1 { 0 } else { i }]);
+        let b = decode(ys[if ys.len() == 1 { 0 } else { i }]);
+        if comparison::test(&a, &b, op) { set_bit(&mut out, i); }
+    }
+    out
+}
+
+pub(super) fn compare(
+    x: &CompactColumn, y: &CompactColumn, op: Comparison, n: usize,
+) -> Result<CompactColumn, ExprError> {
+    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
+    let bits = match x.data_type() {
+        DataType::Int32 | DataType::Date32 => mask(x, y, n, op, i32::from_le_bytes),
+        DataType::Int64 | DataType::Timestamp(_, _) => mask(x, y, n, op, i64::from_le_bytes),
+        DataType::Float32 => mask(x, y, n, op, f32::from_le_bytes),
+        DataType::Float64 => mask(x, y, n, op, f64::from_le_bytes),
+        DataType::Boolean if matches!(op, Comparison::Eq | Comparison::Ne) =>
+            (0..bitmap_len(n)).map(|i| {
+                let different = boolean(x, i) ^ boolean(y, i);
+                if matches!(op, Comparison::Eq) { !different } else { different }
+            }).collect(),
+        _ => return Err(ExprError::TypeMismatch),
+    };
+    build(DataType::Boolean, n, intersection(x, y, n), bits)
+}
+
+fn choose<const W: usize>(
+    pick: &[u8], validity: &[u8], x: &CompactColumn, y: &CompactColumn, n: usize,
+) -> Vec<u8> {
+    let xs = x.values().as_chunks::<W>().0;
+    let ys = y.values().as_chunks::<W>().0;
+    let mut out = Vec::with_capacity(n * W);
+    for i in 0..n {
+        if !valid(validity, i) {
+            out.extend_from_slice(&[0; W]);
+            continue;
+        }
+        let source = if bit(pick, i) { xs } else { ys };
+        out.extend_from_slice(&source[if source.len() == 1 { 0 } else { i }]);
+    }
+    out
+}
+
+pub(super) fn conditional(
+    mask: Option<&CompactColumn>, x: &CompactColumn, y: &CompactColumn, n: usize,
+) -> Result<CompactColumn, ExprError> {
+    if x.data_type() != y.data_type() || mask.is_some_and(|m| m.data_type() != DataType::Boolean) {
+        return Err(ExprError::TypeMismatch);
+    }
+    let mut pick = Vec::with_capacity(bitmap_len(n));
+    let mut validity = Vec::with_capacity(bitmap_len(n));
+    for i in 0..bitmap_len(n) {
+        // A missing condition takes the false branch. fill_null selects x whenever present.
+        let left = match mask {
+            Some(m) => present(m, i) & boolean(m, i),
+            None => present(x, i),
+        };
+        pick.push(left);
+        validity.push((left & present(x, i)) | (!left & present(y, i)));
+    }
+    let values = match x.data_type() {
+        DataType::Int32 | DataType::Date32 | DataType::Float32 => choose::<4>(&pick, &validity, x, y, n),
+        DataType::Int64 | DataType::Timestamp(_, _) | DataType::Float64 => choose::<8>(&pick, &validity, x, y, n),
+        DataType::Boolean => pick.iter().enumerate().map(|(i, &a)| {
+            (a & boolean(x, i)) | (!a & boolean(y, i))
+        }).collect(),
+        _ => return Err(ExprError::TypeMismatch),
+    };
+    build(x.data_type(), n, validity, values)
+}

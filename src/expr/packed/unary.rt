@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+use super::{CompactColumn, DataType, ExprError, build, valid};
+use super::super::{NumericType, cast as convert};
+use crate::compact::bitmap_len;
+use crate::temporal::{CalendarUnit, date_bucket, timestamp_bucket};
+use std::borrow::Cow;
+
+// Check named operands when pushed, before any operation can mask a bad value.
+pub(super) fn check_finite(c: &CompactColumn) -> Result<(), ExprError> {
+    let mask = c.validity();
+    let index = match c.data_type() {
+        DataType::Float32 => c.values().as_chunks::<4>().0.iter().enumerate()
+            .position(|(i, &v)| valid(mask, i) && !f32::from_le_bytes(v).is_finite()),
+        DataType::Float64 => c.values().as_chunks::<8>().0.iter().enumerate()
+            .position(|(i, &v)| valid(mask, i) && !f64::from_le_bytes(v).is_finite()),
+        _ => None,
+    };
+    if let Some(i) = index { return Err(ExprError::NonFinite(i)); }
+    Ok(())
+}
+
+pub(super) fn nulls(c: &CompactColumn, invert: bool) -> Result<CompactColumn, ExprError> {
+    let values = if c.validity().is_empty() {
+        vec![if invert { 0 } else { 255 }; bitmap_len(c.len())]
+    } else {
+        c.validity().iter().map(|&byte| if invert { !byte } else { byte }).collect()
+    };
+    build(DataType::Boolean, c.len(), Vec::new(), values)
+}
+
+fn map<const W: usize, const V: usize, F: Fn([u8; W]) -> Option<[u8; V]>>(
+    c: &CompactColumn, ty: DataType, f: F,
+) -> Result<CompactColumn, ExprError> {
+    let mut out = Vec::with_capacity(c.len() * V);
+    for (i, &word) in c.values().as_chunks::<W>().0.iter().enumerate() {
+        let bytes = if valid(c.validity(), i) {
+            f(word).ok_or(ExprError::CastOutOfRange(i))?
+        } else { [0; V] };
+        out.extend_from_slice(&bytes);
+    }
+    build(ty, c.len(), c.validity().to_vec(), out)
+}
+
+pub(super) fn bucket(c: &CompactColumn, period: CalendarUnit) -> Result<CompactColumn, ExprError> {
+    match c.data_type() {
+        DataType::Date32 => map(c, DataType::Int64, |v|
+            Some(date_bucket(i32::from_le_bytes(v), period).to_le_bytes())),
+        DataType::Timestamp(unit, _) => map(c, DataType::Int64, |v|
+            Some(timestamp_bucket(i64::from_le_bytes(v), unit, period).to_le_bytes())),
+        _ => Err(ExprError::TypeMismatch),
+    }
+}
+
+pub(super) fn cast<'a>(
+    c: Cow<'a, CompactColumn>, target: NumericType,
+) -> Result<Cow<'a, CompactColumn>, ExprError> {
+    use DataType::{Int32, Int64, Float32, Float64};
+    let ty = match target {
+        NumericType::Int32 => Int32,
+        NumericType::Int64 => Int64,
+        NumericType::Float32 => Float32,
+        NumericType::Float64 => Float64,
+    };
+    if c.data_type() == ty { return Ok(c); }
+    Ok(Cow::Owned(match (c.data_type(), ty) {
+        (Int32, Int64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as i64).to_le_bytes()))?,
+        (Int32, Float32) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as f32).to_le_bytes()))?,
+        (Int32, Float64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as f64).to_le_bytes()))?,
+        (Int64, Int32) => map(&c, ty, |v| Some(i32::try_from(i64::from_le_bytes(v)).ok()?.to_le_bytes()))?,
+        (Int64, Float32) => map(&c, ty, |v| Some((i64::from_le_bytes(v) as f32).to_le_bytes()))?,
+        (Int64, Float64) => map(&c, ty, |v| Some((i64::from_le_bytes(v) as f64).to_le_bytes()))?,
+        (Float32, Int32) => map(&c, ty, |v| Some(convert::int32(f32::from_le_bytes(v) as f64)?.to_le_bytes()))?,
+        (Float32, Int64) => map(&c, ty, |v| Some(convert::int64(f32::from_le_bytes(v) as f64)?.to_le_bytes()))?,
+        (Float32, Float64) => map(&c, ty, |v| Some((f32::from_le_bytes(v) as f64).to_le_bytes()))?,
+        (Float64, Int32) => map(&c, ty, |v| Some(convert::int32(f64::from_le_bytes(v))?.to_le_bytes()))?,
+        (Float64, Int64) => map(&c, ty, |v| Some(convert::int64(f64::from_le_bytes(v))?.to_le_bytes()))?,
+        (Float64, Float32) => map(&c, ty, |v| {
+            let x = f64::from_le_bytes(v) as f32;
+            if x.is_finite() { Some(x.to_le_bytes()) } else { None }
+        })?,
+        _ => return Err(ExprError::TypeMismatch),
+    }))
+}

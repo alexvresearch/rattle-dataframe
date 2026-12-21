@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+use dataframe::{col, Column, CompactBatch, CompactColumn, DataType, Expr, ExprError, NumericType, RecordBatch, TimeUnit, TimeZone};
+use dataframe::expr::{lit_bool, lit_date32, lit_f32, lit_f64, lit_i32, lit_i64, lit_timestamp, lit_utf8};
+use dataframe::temporal::CalendarUnit;
+
+fn compare(batch: &RecordBatch, expressions: &[Expr]) {
+    let packed = CompactBatch::pack(batch).unwrap();
+    for expr in expressions {
+        let actual = packed.eval(expr);
+        let expected = batch.eval(expr).map(|c| CompactColumn::pack(&c).unwrap());
+        assert_eq!(actual, expected);
+        if let (Ok(actual), Ok(expected)) = (actual, expected) {
+            assert_eq!(actual.validity(), expected.validity());
+            assert_eq!(actual.values(), expected.values());
+        }
+    }
+}
+
+fn samples(n: usize) -> RecordBatch {
+    let a = (0..n).map(|i| if i % 5 == 2 { None } else { Some(i as i64 - 7) }).collect();
+    let b = (0..n).map(|i| if i % 7 == 0 { None } else { Some(i as i64 + 1) }).collect();
+    let ok = (0..n).map(|i| if i % 3 == 0 { None } else { Some(i % 2 == 0) }).collect();
+    RecordBatch::new(vec![
+        ("a".to_string(), Column::Int64(a)),
+        ("b".to_string(), Column::Int64(b)),
+        ("ok".to_string(), Column::Boolean(ok)),
+    ]).unwrap()
+}
+
+fn boundaries() {
+    for n in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 515] {
+        let batch = samples(n);
+        let packed = CompactBatch::pack(&batch).unwrap();
+        let cost = col("a").fill_null(lit_i64(3)).mul(col("b")).sub(lit_i64(1));
+        compare(&batch, &[
+            cost.clone(), col("a").add(col("b")), lit_i64(8).div(col("b")),
+            col("a").eq(col("b")), col("a").ne(lit_i64(5)), lit_i64(3).lt(col("a")),
+            col("b").le(lit_i64(2)), col("a").gt(col("b")), col("b").ge(lit_i64(5)),
+            col("ok").ne(lit_bool(false)), lit_bool(true).eq(col("ok")), col("ok").lt(lit_bool(true)),
+            col("a").is_null(), col("ok").is_not_null(), lit_i64(3).is_null(),
+            col("ok").if_else(col("a"), col("b")), col("ok").fill_null(lit_bool(true)),
+            col("ok").if_else(lit_bool(false), col("ok")), lit_bool(true).if_else(lit_i64(2), col("b")),
+            col("a").fill_null(col("b")).is_not_null(), lit_i64(8), lit_bool(true), lit_i64(9).add(lit_i64(-3)),
+            col("a").cast(NumericType::Float64).div(col("b").cast(NumericType::Float64)),
+            lit_utf8("ß").uppercase().len_bytes(), col("a").is_null().add(lit_bool(true)),
+        ]);
+        for mask in [col("ok"), col("a").is_null(), cost.clone().ge(lit_i64(5)), lit_bool(false), lit_bool(true)] {
+            assert_eq!(packed.filter_expr(&mask).unwrap().to_batch(), batch.filter_expr(&mask).unwrap());
+        }
+        assert_eq!(packed.filter_expr(&col("a")).unwrap_err(), ExprError::TypeMismatch);
+        for name in ["a", "total", ""] {
+            let actual = packed.clone().with_expr(name.to_string(), &cost).map(|b| b.to_batch());
+            assert_eq!(actual, batch.clone().with_expr(name.to_string(), &cost));
+        }
+    }
+}
+
+fn errors() {
+    let batch = RecordBatch::new(vec![
+        ("n".to_string(), Column::Int64(vec![None, Some(i64::MIN), Some(i64::MAX)])),
+        ("d".to_string(), Column::Int64(vec![Some(0), Some(-1), Some(0)])),
+        ("x".to_string(), Column::Int32(vec![Some(i32::MIN), Some(12), None])),
+        ("bad".to_string(), Column::Float64(vec![Some(2.5), None, Some(f64::NAN)])),
+        ("f".to_string(), Column::Float32(vec![Some(0.5), Some(f32::MAX), None])),
+    ]).unwrap();
+    let expressions = [
+        col("n").div(col("d")), col("n").add(lit_i64(1)), col("n").mul(lit_i64(-1)),
+        col("n").div(lit_i64(0)).add(col("missing")), col("bad").eq(col("unknown")),
+        col("missing").eq(col("bad")), col("bad").is_null(), col("n").add(col("x")),
+        col("x").div(lit_i32(-1)), col("x").sub(lit_i32(1)), col("f").mul(lit_f32(2.0)),
+        col("f").gt(lit_f32(0.5)), col("n").cast(NumericType::Int32),
+        lit_f32(f32::NAN), lit_f64(f64::INFINITY), lit_f64(f64::MAX).mul(lit_f64(2.0)),
+        lit_f64(3.0).div(lit_f64(-0.0)), lit_i32(1).div(lit_i32(0)),
+        lit_bool(false).if_else(col("n").div(col("d")), col("n")),
+        col("n").if_else(col("d"), col("n")), col("n").fill_null(col("x")),
+    ];
+    compare(&batch, &expressions);
+    compare(&batch.slice(0, 0), &expressions);
+}
+
+fn casts() {
+    use NumericType::{Int32, Int64, Float32, Float64};
+    let batch = samples(17);
+    for from in [Int32, Int64, Float32, Float64] {
+        for to in [Int32, Int64, Float32, Float64] {
+            let x = col("a").cast(from).cast(to);
+            let y = col("b").cast(to);
+            compare(&batch, &[
+                x.clone(), x.clone().lt(y.clone()), x.clone().mul(y.clone()), x.clone().div(y.clone()),
+                col("ok").if_else(x, y),
+            ]);
+        }
+    }
+    compare(&batch, &[
+        lit_f64(9223372036854775808.0).cast(Int64), lit_f64(-9223372036854775808.0).cast(Int64),
+        lit_f32(2147483648.0).cast(Int32), lit_f64(f64::MAX).cast(Float32), lit_f64(-3.7).cast(Int64),
+        lit_bool(true).cast(Int32), lit_i64(i64::MAX).cast(Int32),
+        lit_utf8("a").eq(lit_utf8("a")).if_else(col("a"), col("b")),
+        col("missing").add(lit_utf8("x").len_bytes()), col("a").trim().len_bytes(),
+    ]);
+}
+
+fn temporal() {
+    let unit = TimeUnit::Microsecond;
+    let zone = TimeZone::Utc;
+    let batch = RecordBatch::new(vec![
+        ("day".to_string(), Column::Date32(vec![Some(-1), None, Some(0)])),
+        ("t".to_string(), Column::Timestamp(unit, zone, vec![None, Some(-1), Some(23)])),
+    ]).unwrap();
+    compare(&batch, &[
+        col("day").ge(lit_date32(-1)), col("t").lt(lit_timestamp(unit, zone, 0)),
+        col("t").eq(lit_timestamp(unit, TimeZone::Naive, 0)), col("day").add(lit_date32(1)),
+        col("day").bucket(CalendarUnit::Month), col("t").bucket(CalendarUnit::Week),
+    ]);
+}
+
+fn main() {
+    boundaries();
+    errors();
+    temporal();
+    casts();
+    // The NaN in the masked slot is inert. High padding bits have no rows.
+    let mut raw = f64::NAN.to_le_bytes().to_vec();
+    raw.extend_from_slice(&2.5f64.to_le_bytes());
+    let f = CompactColumn::from_buffers(DataType::Float64, 2, vec![254], raw).unwrap();
+    let b = CompactBatch::new(vec![("f".to_string(), f)]).unwrap();
+    assert_eq!(b.eval(&col("f").mul(lit_f64(2.0))).unwrap().to_column(),
+        Column::Float64(vec![None, Some(5.0)]));
+    println!("ok packed expressions against RecordBatch across bitmap boundaries, nulls and ordered errors");
+}
