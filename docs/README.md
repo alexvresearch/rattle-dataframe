@@ -13,6 +13,9 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
 | Read, validate and write flat JSON objects | [JSON Lines](jsonl.md) |
 | Choose columns by name or type and fill missing values | [Selectors and conditions](selectors.md) |
+| Match nullable tables on one or more keys | [Named joins](named-joins.md) |
+| Combine reordered and missing fields across files | [Multi-file scans](files.md) |
+| Calculate trailing means and resample irregular observations | [Time-based windows](time-windows.md) |
 | Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |

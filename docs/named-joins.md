@@ -1,0 +1,79 @@
+# Join tables by column name
+
+[User guide](README.md) · [API reference](../API.md#named-joins) · [Row joins and pivots](joins.md)
+
+Match observations to a station directory by network and station number.
+A left join keeps an observation when the directory lacks a station.
+Multiple directory entries produce multiple rows in directory order.
+
+```rust
+use dataframe::{Column, NamedJoin, RecordBatch};
+
+let readings = RecordBatch::new(vec![
+    ("network".into(), Column::Int32(vec![Some(2), Some(3), Some(2)])),
+    ("station".into(), Column::Int64(vec![Some(7), Some(7), None])),
+]).unwrap();
+let sites = RecordBatch::new(vec![
+    ("network".into(), Column::Int32(vec![Some(2), Some(2), Some(2)])),
+    ("station".into(), Column::Int64(vec![Some(7), Some(7), None])),
+    ("sensor".into(), Column::Int64(vec![Some(12), Some(15), Some(18)])),
+]).unwrap();
+
+let keys = ["network", "station"];
+let out = readings.join_on(&sites, &keys, NamedJoin::Left).unwrap();
+assert_eq!(out.int64("sensor").unwrap(), &[Some(12), Some(15), None, None]);
+let missing = readings.join_on(&sites, &keys, NamedJoin::Anti).unwrap();
+assert_eq!(missing.len(), 2);
+```
+
+## Choose the rows to keep
+
+| `NamedJoin` | Result |
+| --- | --- |
+| `Inner` | Every matching pair |
+| `Left` | Matching pairs plus one row for each unmatched left row |
+| `Right` | Matching pairs plus one row for each unmatched right row |
+| `Full` | Matching pairs and all unmatched rows |
+| `Semi` | Each left row with at least one match, once |
+| `Anti` | Each left row without a match, once |
+
+All six follow left input order. Right and full joins append unmatched
+right rows in their original order. Semi and anti joins return only left
+columns. Other joins put the left columns first. Identically named key
+pairs share one column, including the right-only keys of an outer join.
+
+## Map different names and match missing keys
+
+By default any null component prevents a match. Enable `nulls_equal`
+to match nulls at the same positions in a key. Both columns survive
+when the key names differ. A suffix resolves other name collisions.
+
+```rust
+use dataframe::{Column, JoinOptions, NamedJoin, RecordBatch};
+
+let a = RecordBatch::new(vec![
+    ("station".into(), Column::Int64(vec![None, Some(4)])),
+    ("code".into(), Column::Int32(vec![Some(7), Some(8)])),
+]).unwrap();
+let b = RecordBatch::new(vec![
+    ("id".into(), Column::Int64(vec![None, Some(5)])),
+    ("code".into(), Column::Int32(vec![Some(2), Some(3)])),
+]).unwrap();
+let options = JoinOptions::new(NamedJoin::Full)
+    .nulls_equal(true).suffix("_site").max_output_rows(100);
+let out = a.join_with(&b, &[("station", "id")], options).unwrap();
+assert_eq!(out.int32("code_site").unwrap(), &[Some(2), None, Some(3)]);
+assert_eq!(out.int64("id").unwrap(), &[None, None, Some(5)]);
+```
+
+## Limit duplicate expansion
+
+A key repeated `m` times on the left and `n` times on the right produces
+`m × n` matching pairs. The default ceiling is 16,777,216 output rows.
+`JoinError::OutputLimit` stops expansion before gathering the columns.
+Use semi or anti joins for membership tests.
+
+The index covers the right table. Dense integer domains can use direct
+slots. Sparse domains use a hash table. The result owns its columns, so
+the row ceiling alone cannot bound the bytes in repeated strings.
+[Compare key distributions](../benchmarks/README.md).

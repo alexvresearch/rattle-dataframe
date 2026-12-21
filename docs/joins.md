@@ -2,6 +2,9 @@
 
 [DataFrames for Rattle](README.md) · [API reference](../API.md#joins)
 
+For nullable `RecordBatch` columns, see [named joins](named-joins.md).
+The examples here use typed rows.
+
 Each weather reading records a station code, an hour and a temperature in
 degrees Celsius. Choose a join by deciding how many rows you want for each
 reading.

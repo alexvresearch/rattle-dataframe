@@ -24,5 +24,5 @@ awk '
         if (body || !count) exit 1
         print "println!(\"ok " count " guide and API examples\");\n}"
     }
-' API.md docs/csv.md docs/queries.md docs/statistics.md docs/joins.md docs/columnar.md docs/expressions.md docs/dates.md docs/reading.md docs/scans.md docs/reports.md docs/text.md docs/selectors.md docs/windows.md docs/jsonl.md docs/verification.md > "$work/examples.rt"
+' API.md docs/csv.md docs/queries.md docs/statistics.md docs/joins.md docs/columnar.md docs/expressions.md docs/dates.md docs/reading.md docs/scans.md docs/reports.md docs/text.md docs/selectors.md docs/windows.md docs/named-joins.md docs/files.md docs/time-windows.md docs/jsonl.md docs/verification.md > "$work/examples.rt"
 ./run "$work/examples.rt"

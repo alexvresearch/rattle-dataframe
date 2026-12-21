@@ -13,7 +13,7 @@
 
 **rattle-dataframe** is an independent DataFrame library for [Rattle](https://github.com/anthropics/rattle).
 Read CSV, JSON Lines, Apache Arrow IPC and Parquet. Run lazy queries,
-join tables and analyze time series.
+[join tables by column name](docs/named-joins.md) and [resample time series](docs/time-windows.md).
 
 A `DataFrame<T>` uses your row type as its schema. Write filters and
 aggregations as Rattle functions, with field names and types checked at
@@ -21,7 +21,7 @@ compile time. Use [named expressions](docs/expressions.md) on nullable
 `RecordBatch` columns to clean [text and categories](docs/text.md) or group
 by [calendar period](docs/dates.md). A [lazy file query](docs/scans.md)
 can skip Parquet row groups and build a [report](docs/reports.md)
-across batches.
+across [files with different schemas](docs/files.md).
 
 ## Installation
 
@@ -77,6 +77,10 @@ and computes a lag and rolling mean across batches.
 ```sh
 ./run examples/delays.rt < examples/arrivals.jsonl
 ```
+
+The [station example](examples/stations.rt) combines two file formats,
+computes a five-minute mean for each station and joins the readings to
+a city directory. Run it with `./run examples/stations.rt`.
 
 ## Documentation
 
