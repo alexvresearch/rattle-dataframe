@@ -13,45 +13,46 @@ struct Integer {
 
 #[derive(Debug, Default)]
 struct Floating {
-    sum: f64,
-    correction: f64,
+    parts: Vec<f64>,
     count: usize,
     tail: VecDeque<Option<f64>>,
 }
 
 impl Floating {
-    // Neumaier compensation applies to both entry and eviction.
-    fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        self.correction += if self.sum.abs() >= value.abs() {
-            (self.sum - next) + value
-        } else {
-            (value - next) + self.sum
-        };
-        // An eviction can leave the largest surviving terms in the
-        // correction. Keep the small residual separate for the next step.
-        if self.correction.abs() > next.abs() {
-            let high = self.correction + next;
-            self.correction = (self.correction - high) + next;
-            self.sum = high;
-        } else {
-            self.sum = next;
+    // Keep the rounding residual at each scale. An evicted value may be
+    // much larger than the entire surviving frame. A single correction
+    // can itself lose a reading when several scales coexist.
+    fn add(&mut self, mut value: f64) {
+        let mut kept = 0;
+        for i in 0..self.parts.len() {
+            let mut part = self.parts[i];
+            if value.abs() < part.abs() { std::mem::swap(&mut value, &mut part); }
+            let next = value + part;
+            let low = part - (next - value);
+            if low != 0.0 {
+                self.parts[kept] = low;
+                kept += 1;
+            }
+            value = next;
         }
+        self.parts.truncate(kept);
+        if value != 0.0 { self.parts.push(value); }
     }
+
+    fn total(&self) -> f64 { self.parts.iter().copied().sum() }
 
     fn rolling(&mut self, n: usize, value: Option<f64>) -> Option<f64> {
         let old = delay(&mut self.tail, n, value);
         if old.is_some() { self.count -= 1; }
         if self.count == 0 {
             // No previous values remain. Drop any rounding residual too.
-            self.sum = 0.0;
-            self.correction = 0.0;
+            self.parts.clear();
             if let Some(x) = value { self.add(x); }
         } else {
             let remove = -old.unwrap_or(0.0);
             let insert = value.unwrap_or(0.0);
             // Cancel first if an eviction alone would overflow a finite frame.
-            if (self.sum + remove).is_finite() {
+            if (self.total() + remove).is_finite() {
                 self.add(remove);
                 self.add(insert);
             } else {
@@ -60,7 +61,7 @@ impl Floating {
             }
         }
         if value.is_some() { self.count += 1; }
-        if self.count == 0 { None } else { Some((self.sum + self.correction) / self.count as f64) }
+        if self.count == 0 { None } else { Some(self.total() / self.count as f64) }
     }
 }
 
@@ -156,7 +157,7 @@ impl History {
                 let result = match window.op {
                     Op::CumulativeSum => value.map(|x| {
                         g.add(x);
-                        g.sum + g.correction
+                        g.total()
                     }),
                     Op::RollingMean(n) => g.rolling(n, value),
                     _ => return Err(WindowError::Failed),
