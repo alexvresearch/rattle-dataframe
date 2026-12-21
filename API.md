@@ -4,7 +4,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Expressions](#named-column-expressions) · [Dates](#dates-and-timestamps) · [Bounded reads](#bounded-reads) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Named joins](#named-joins) · [Multi-file scans](#multi-file-scans) · [Time windows](#time-based-windows) · [Typed columns](#typed-columns) · [Expressions](#named-column-expressions) · [Dates](#dates-and-timestamps) · [Bounded reads](#bounded-reads) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -370,6 +370,30 @@ assert_eq!(values.rows(), &[None, Some(19), None, Some(25)]);
 
 Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or `AsOfError::UnsortedRight(i)` identifies a zero-based index where time decreases. The join takes linear time in the combined row counts and constant space apart from the output.
 
+### Named joins
+
+[Join nullable columns](docs/named-joins.md) on at least one key. Both
+methods borrow two `RecordBatch` values and return `Result<RecordBatch, JoinError>`.
+
+| Call | Meaning |
+| --- | --- |
+| `left.join_on(&right, names, kind)` | Match each name in `&[&str]` to the same name on the right. |
+| `left.join_with(&right, pairs, options)` | Match `&[(&str, &str)]` pairs of left and right key names. |
+| `JoinOptions::new(kind)` | Choose `NamedJoin::Inner`, `Left`, `Right`, `Full`, `Semi` or `Anti`. |
+| `.nulls_equal(bool)` | Default false. When true, null matches null in the same key position. |
+| `.suffix(text)` | Append `_right` by default to conflicting right names. |
+| `.max_output_rows(n)` | Allow at most `n` result rows. Default 16,777,216. |
+
+Each side must have distinct key names. Types must agree, except that
+`Utf8` and `Categorical` compare by label. Floating signed zeros compare
+equal and NaNs never match. Equal-name keys coalesce in the left type.
+Unresolved name conflicts return `NameCollision` before matching.
+
+Pair joins expand duplicates in left order, then right order within
+each left row. Right and full joins append unmatched right rows. Absent
+payloads are null. Semi and anti joins retain left rows once according
+to membership. `OutputLimit(n)` returns no partial table.
+
 ## Typed columns
 
 A `RecordBatch` owns one nullable vector per column. Names must be unique and nonempty. Supply at least one column and give every column the same number of rows. Zero rows are valid.
@@ -594,6 +618,35 @@ An update error invalidates the state. Later calls return `Failed`.
 History grows with observed groups, offsets and window widths. No full
 window allocation is required for a new group.
 
+## Time-based windows
+
+[Time windows](docs/time-windows.md) accept `keys: &[&str]`, `time: &str`,
+`width: i64` and `aggs: &[Agg]`. Pass `&[]` for a single partition.
+Widths must be positive and use the timestamp column's unit.
+
+| Operation | Result |
+| --- | --- |
+| `TimeWindow::new(keys, time, width, aggs)?` | Stateful trailing window. `update(batch)?` consumes a batch and appends one column per alias. |
+| `.closed(Closed::Right)` | Default `(t-w, t]`. `Left` includes only the lower boundary, `Both` includes both, `Neither` excludes both. |
+| `Resample::new(keys, time, width, aggs)?` | Accumulate `update(&batch)?` calls. `finish()?` consumes the state and returns keys, bin start and aggregates. |
+| `.offset(ticks)` | Shift left-closed, right-open bins from the Unix epoch. Default zero. |
+| `scan.time_window(keys, time, width, aggs)` | Append a window to a reusable scan. `time_window_closed` takes a final `Closed`. |
+| `scan.resample(keys, time, width, aggs)?` | Create a terminal `GroupedScan`. `resample_offset(keys, time, width, offset, aggs)?` changes the origin. |
+
+Use [report reductions](#grouped-reports) for size, valid count, sum,
+mean, minimum and maximum. Size and count return zero on an empty
+frame. The other reductions return null when there are no valid values.
+Output aliases for trailing windows must be new names. Input order
+breaks ties. Only rows seen so far can contribute. Resampling omits
+empty bins and emits occupied bins in first appearance order, preserving
+the timestamp unit and zone.
+
+`TimeWindowError` reports invalid widths, null or decreasing timestamps
+within a key, an unrepresentable bin start, changes to the configuration
+after binding and underlying `ReportError` values. Row indices are
+zero-based across updates. Discard a state after an update error.
+Pass a typed empty batch to bind an empty resampling result.
+
 ## Dates and timestamps
 
 `Column::Date32(values)` counts days since 1970-01-01.
@@ -638,7 +691,7 @@ and returns the number of nonempty batches delivered, including the one
 that returned `false`. Collect returns a `Vec<RecordBatch>`. Empty inputs
 with a schema and zero limits still validate referenced columns.
 `ScanError` wraps `Expr`, `Batch`, `Parquet`, `Arrow`, `Csv`, `JsonLines`,
-`Window` and `Report` errors. `window(keys, windows)` adds [grouped
+`Window`, `TimeWindow`, `Schema` and `Report` errors. Multi-file queries can also return `File` and `Open`. `window(keys, windows)` adds [grouped
 windows](#grouped-windows) at the current point. Each execution has
 independent history. A filter after a window still sees the effects of
 earlier rows on that window.
@@ -655,6 +708,41 @@ The grouped plan exposes the same collect methods. Each consumes the
 plan and yields a single [report](#grouped-reports), even when no rows
 match. Its Parquet explanation shows the input to the aggregation.
 Collection automatically requests the key and measure inputs.
+
+## Multi-file scans
+
+[Align files by name](docs/files.md) against the same logical `Schema`.
+
+| Method | Behavior |
+| --- | --- |
+| `Schema::new(&[(&str, DataType)])?` | Declare a nonempty, ordered set of distinct nonempty names. |
+| `Schema::union(&[&RecordBatch])?`, `Schema::union_schemas(&[&Schema])?` | Union compatible fields in first-seen order. Reapply any cast permissions after a union. |
+| `schema.fields()`, `schema.empty_batch()` | Borrow names and types or build a typed zero-row batch. |
+| `schema.project(names)?` | Return a reordered subset with any existing cast permissions. |
+| `schema.allow_numeric_cast(name)?` | Consume and return the schema with checked conversion to that field's target type enabled. Floating conversions may round, and conversion to integers truncates toward zero. |
+| `schema.validate(&batch)?` | Check the names and types of the supplied fields. Extra columns fail. Missing columns are allowed. |
+| `schema.align(batch)?` | Check values during permitted casts, move matching buffers and fill missing fields with typed nulls. |
+
+Schema operations use `SchemaError`. A failed cast identifies the
+column and the underlying expression error. Date and timestamp types
+require an exact match. Categorical codes remain local to each batch.
+
+`scan.visit_files(&schema, inputs, visit)?` returns the number of batches
+delivered. `scan.collect_files(&schema, inputs)?` returns a vector of
+batches. `GroupedScan::collect_files` consumes the plan and returns one
+batch. Inputs implement `IntoIterator<Item = Input<'a>>`.
+
+- `Input::batch(batch)` takes ownership of a `RecordBatch`.
+- `Input::parquet(&mut reader)` and `Input::arrow_file(&mut reader)` require `Read + Seek`.
+- `Input::arrow_stream(&mut reader)`, `Input::csv(&mut reader, fields, rows)` and `Input::jsonl(&mut reader, fields, rows)` require `Read`. Text readers use the source fields and batch size.
+- `parquet_path`, `arrow_file_path`, `arrow_stream_path`, `csv_path` and `jsonl_path` take `&Path` in place of the reader. Each opens only when reached.
+
+A shared executor binds selectors to the target schema once and carries
+limits, windows and reductions in iterator order. A zero limit still
+checks the logical plan. `ScanError::File { index, error }` identifies
+the zero-based source of an open, read, alignment or intermediate scan
+error. `Open` retains the path and I/O error kind. Plan errors and terminal
+report errors use the enclosing scan's error variants directly.
 
 ## Bounded reads
 
@@ -708,6 +796,33 @@ Supported IPC messages use V5 metadata, little-endian buffers, the continuation 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
 The following cumulative limits apply to slice reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings and binary values have a separate 64 MiB budget.
+
+### Compact Arrow integer streams
+
+`arrow::read_integer_stream(&mut reader)?` collects a signed `Int32` or
+`Int64` IPC stream in an owned `arrow::IntegerTable`. It retains the
+value buffers and null maps after the reader closes. Plain and LZ4
+batches can mix. Dictionary arrays and other types are rejected.
+The cumulative IPC limits above apply.
+
+```rust
+use dataframe::{arrow, Column, RecordBatch};
+let batch = RecordBatch::new(vec![
+    ("n".into(), Column::Int32(vec![Some(5), None, Some(-2)])),
+]).unwrap();
+let bytes = arrow::write_stream(&[batch]).unwrap();
+let table = arrow::read_integer_stream(&mut bytes.as_slice()).unwrap();
+assert_eq!(table.get("n", 1).unwrap(), None);
+assert_eq!(table.null_count("n").unwrap(), 1);
+assert_eq!(table.sum("n").unwrap(), Some(3));
+```
+
+`fields()` returns names and types in input order. `len()` and `is_empty()`
+describe the complete table. `get(name, row)` widens a single present
+value to `i64`. Out-of-range rows and unknown columns return `BatchError`.
+`sum(name)` returns `None` for an empty or all-null column. The first
+overflow identifies the column and the global zero-based row.
+Use `read_stream` for full `RecordBatch` operations on mixed types.
 
 ## Parquet
 
