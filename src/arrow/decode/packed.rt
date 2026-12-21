@@ -39,7 +39,7 @@ struct Body<'a> {
 }
 
 impl<'a> Body<'a> {
-    fn take<R: Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget)
+    fn take<R: Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget, spare: Vec<u8>)
         -> Result<Vec<u8>, Error> {
         let prev = self.end;
         let (offset, len) = descriptor(&mut self.descriptors, &mut self.end)?;
@@ -48,7 +48,11 @@ impl<'a> Body<'a> {
         // Plain data goes straight into its final vector. A compressed buffer
         // needs the entire frame, including the eight-byte Arrow prefix.
         let read = if self.compressed { len } else { len.min(expected) };
-        let mut data = Vec::zeroed(read.min(1024 * 1024));
+        // Bound retained slack on shrinking or unrelated batches. read_bytes
+        // overwrites every byte before it becomes visible to the caller.
+        let mut data = if !self.compressed && spare.capacity() >= read &&
+            spare.capacity() <= read.saturating_mul(2) { spare }
+        else { Vec::zeroed(read.min(1024 * 1024)) };
         if visit::read_bytes(reader, &mut data, read)? != read { return Err(Error::Truncated); }
         discard(reader, len - read)?;
         if self.compressed && len != 0 {
@@ -65,7 +69,8 @@ impl<'a> Body<'a> {
 }
 
 fn batch<R: Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
-    fields: &[Field<'_>], names: usize, budget: &mut Budget) -> Result<CompactBatch, Error> {
+    fields: &[Field<'_>], names: usize, budget: &mut Budget, spare: Option<CompactBatch>,
+) -> Result<CompactBatch, Error> {
     let (tag, table, len) = header(metadata)?;
     if tag != BATCH { return Err(Error::UnsupportedEncoding); }
     if len > visit::MAX_BODY { return Err(Error::LimitExceeded); }
@@ -77,11 +82,13 @@ fn batch<R: Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
     let (n, nodes, descriptors, compressed) = layout(table, fields.len(), names, budget)?;
     let mut body = Body { descriptors, end: 0, len, compressed };
     let mut columns = Vec::with_capacity(fields.len());
+    let mut buffers = spare.map(CompactBatch::into_columns).unwrap_or_default().into_iter();
     for (i, field) in fields.iter().enumerate() {
         let nulls = field_nulls(field, nodes, i, n)?;
-        let validity = body.take(reader, bitmap_len(n), budget)?;
+        let (bits, data) = buffers.next().map(|(_, c)| c.into_buffers()).unwrap_or_default();
+        let validity = body.take(reader, bitmap_len(n), budget, bits)?;
         let width = size(field.ty, n).map_err(|_| Error::LimitExceeded)?;
-        let values = body.take(reader, width, budget)?;
+        let values = body.take(reader, width, budget, data)?;
         let column = CompactColumn::from_buffers(field.ty, n, validity, values)
             .map_err(|_| Error::InvalidBuffer)?;
         if column.null_count() != nulls { return Err(Error::InvalidBuffer); }
@@ -95,6 +102,14 @@ fn batch<R: Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
 /// Read one stream into packed fixed-width columns. Stop at EOS or clean EOF.
 /// Plain and LZ4 batches are supported. Dictionary encoding is unsupported.
 pub fn read_compact_stream<R: Read>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+    read_compact_stream_reusing(reader, Vec::new())
+}
+
+/// Read a new stream using allocations from a previous result when possible.
+pub fn read_compact_stream_reusing<R: Read>(
+    reader: &mut R, previous: Vec<CompactBatch>,
+) -> Result<Vec<CompactBatch>, Error> {
+    let mut spare = previous.into_iter();
     let mut schema = Vec::new();
     let fields = visit::fields(reader, &mut schema)?;
     let names = schema_size(&fields)?;
@@ -102,7 +117,7 @@ pub fn read_compact_stream<R: Read>(reader: &mut R) -> Result<Vec<CompactBatch>,
     let mut metadata = Vec::new();
     let mut budget = Budget::new();
     while visit::next_metadata(reader, &mut metadata)? {
-        result.push(batch(reader, &metadata, None, &fields, names, &mut budget)?);
+        result.push(batch(reader, &metadata, None, &fields, names, &mut budget, spare.next())?);
     }
     Ok(result)
 }
@@ -110,6 +125,15 @@ pub fn read_compact_stream<R: Read>(reader: &mut R) -> Result<Vec<CompactBatch>,
 /// Validate the footer and load fixed-width record batches in file order.
 /// Uses the same cumulative limits and encodings as read_compact_stream.
 pub fn read_compact_file<R: Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+    read_compact_file_reusing(reader, Vec::new())
+}
+
+/// Reuse only storage, even when rereading the same file. Revalidate its
+/// footer, schema, descriptors, null counts and buffers on every call.
+pub fn read_compact_file_reusing<R: Read + Seek>(
+    reader: &mut R, previous: Vec<CompactBatch>,
+) -> Result<Vec<CompactBatch>, Error> {
+    let mut spare = previous.into_iter();
     let mut schema = Vec::new();
     let mut footer = Vec::new();
     let (fields, defs, records) = visit::file_schema(reader, &mut schema, &mut footer)?;
@@ -123,7 +147,7 @@ pub fn read_compact_file<R: Read + Seek>(reader: &mut R) -> Result<Vec<CompactBa
         visit::seek(reader, block.offset)?;
         let mut limited = reader.take((block.metadata + block.body) as u64);
         if !visit::next_metadata(&mut limited, &mut metadata)? { return Err(Error::InvalidMetadata); }
-        result.push(batch(&mut limited, &metadata, Some(block), &fields, names, &mut budget)?);
+        result.push(batch(&mut limited, &metadata, Some(block), &fields, names, &mut budget, spare.next())?);
     }
     Ok(result)
 }

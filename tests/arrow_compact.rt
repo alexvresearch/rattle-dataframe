@@ -118,7 +118,32 @@ fn invalid_streams() {
     println!("ok packed IPC rejects unsupported or partial input and stops at EOS");
 }
 
+fn reuse() {
+    let a = sample();
+    let b = a.slice(1, 2);
+    let file = arrow::write_file(&[a.clone(), a.clone()]).unwrap();
+    let prev = arrow::read_compact_file(&mut io::Cursor::new(file)).unwrap();
+    let ptr = prev[0].column("qty").unwrap().values().as_ptr();
+    let file = arrow::write_file(&[b.clone()]).unwrap();
+    let next = arrow::read_compact_file_reusing(&mut io::Cursor::new(file), prev).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].to_batch(), b);
+    assert!(next[0].column("qty").unwrap().values().as_ptr() == ptr);
+    let file = arrow::write_file(&[a.clone(), a.clone(), a.clone()]).unwrap();
+    let grown = arrow::read_compact_file_reusing(&mut io::Cursor::new(file), next).unwrap();
+    assert_eq!(grown.len(), 3);
+    for batch in &grown { assert_eq!(batch.to_batch(), a); }
+    let changed = RecordBatch::new(vec![("key".into(), Column::Boolean(vec![None, Some(true)]))]).unwrap();
+    let stream = arrow::write_stream(&[changed.clone()]).unwrap();
+    let last = arrow::read_compact_stream_reusing(&mut &stream[..], grown).unwrap();
+    assert_eq!(last[0].to_batch(), changed);
+    let mut truncated = &stream[..stream.len() - 10];
+    assert!(arrow::read_compact_stream_reusing(&mut truncated, last).is_err());
+    println!("ok reuse across changing lengths, values, schemas and truncation");
+}
+
 fn main() {
+    reuse();
     files();
     bitmaps();
     compression();

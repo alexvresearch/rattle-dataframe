@@ -103,6 +103,8 @@ impl CompactColumn {
     pub fn data_type(&self) -> DataType { self.ty }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
+    /// Transfer both buffers in validity, values order.
+    pub fn into_buffers(self) -> (Vec<u8>, Vec<u8>) { (self.validity, self.values) }
     pub fn validity(&self) -> &[u8] { &self.validity }
     pub fn values(&self) -> &[u8] { &self.values }
     pub fn buffer_bytes(&self) -> usize { self.validity.len() + self.values.len() }
@@ -245,27 +247,42 @@ impl CompactColumn {
         }
     }
 
-    fn decode<T, const W: usize, F: Fn([u8; W]) -> T>(&self, read: F) -> Vec<Option<T>> {
-        let chunks = self.values.as_chunks::<W>().0;
-        if self.validity.is_empty() { return chunks.iter().map(|x| Some(read(*x))).collect(); }
-        chunks.iter().enumerate().map(|(i, x)| {
-            if bit(&self.validity, i) { Some(read(*x)) } else { None }
-        }).collect()
+    fn decode<T, const W: usize, F: Fn([u8; W]) -> T>(&self, out: &mut Vec<Option<T>>, read: F) {
+        let words = self.values.as_chunks::<W>().0;
+        out.clear();
+        out.reserve(words.len());
+        if self.validity.is_empty() {
+            out.extend(words.iter().map(|word| Some(read(*word))));
+        } else {
+            out.extend(words.iter().enumerate().map(|(i, word)| {
+                if bit(&self.validity, i) { Some(read(*word)) } else { None }
+            }));
+        }
+    }
+
+    /// Replace a column of the same logical type. Retain capacity across batches.
+    pub fn unpack_into(&self, column: &mut Column) -> Result<(), CompactError> {
+        if self.ty != column.data_type() { return Err(CompactError::TypeMismatch); }
+        match column {
+            Column::Int32(v) | Column::Date32(v) => self.decode(v, i32::from_le_bytes),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => self.decode(v, i64::from_le_bytes),
+            Column::Float32(v) => self.decode(v, f32::from_le_bytes),
+            Column::Float64(v) => self.decode(v, f64::from_le_bytes),
+            Column::Boolean(v) => {
+                v.clear();
+                v.extend((0..self.len).map(|i| {
+                    if self.present(i) { Some(bit(&self.values, i)) } else { None }
+                }));
+            }
+            _ => return Err(CompactError::UnsupportedType(self.ty)),
+        }
+        Ok(())
     }
 
     pub fn to_column(&self) -> Column {
-        match self.ty {
-            DataType::Int32 => Column::Int32(self.decode(i32::from_le_bytes)),
-            DataType::Int64 => Column::Int64(self.decode(i64::from_le_bytes)),
-            DataType::Float32 => Column::Float32(self.decode(f32::from_le_bytes)),
-            DataType::Float64 => Column::Float64(self.decode(f64::from_le_bytes)),
-            DataType::Date32 => Column::Date32(self.decode(i32::from_le_bytes)),
-            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, self.decode(i64::from_le_bytes)),
-            DataType::Boolean => Column::Boolean((0..self.len).map(|i| {
-                if self.present(i) { Some(bit(&self.values, i)) } else { None }
-            }).collect()),
-            _ => unreachable!("only fixed-width types are accepted"),
-        }
+        let mut column = self.ty.empty();
+        self.unpack_into(&mut column).expect("validated fixed-width column");
+        column
     }
 }
 
