@@ -58,7 +58,9 @@ month,litres
 
 The report keeps readings of at least 10 litres per hour and totals their
 volumes by UTC month. It reduces each block with [named expressions](expressions.md),
-then keeps one running total per month. Only the completed report is printed.
+then keeps one checked `i64` total per month. A total outside that range
+fails the report. Integer division keeps the positive threshold exact, even
+for volumes beyond the precision of `Float64`. Only the completed report is printed.
 The first timestamp falls in February after applying the offset.
 
 ## Reduce an Arrow stream

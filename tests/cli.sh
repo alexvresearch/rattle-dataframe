@@ -33,6 +33,7 @@ monthly=$(awk 'BEGIN {
     for (i=0; i<1023; i++) print "2024-03-01T00:03:00Z,9,1"
     print "2024-02-29T23:59:00Z,10,1"
     print "2024-03-01T00:03:00Z,60,3"
+    print "2024-01-01T00:00:00Z,9999999999999999,1000000000000000"
 }' | ../run monthly.rt)
 test "$monthly" = "$(printf 'month,litres\n2024-02,35\n2024-03,60')"
 echo 'ok monthly UTC report across CSV blocks'
@@ -50,6 +51,14 @@ check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CEN
 check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range' reconcile.rt
 check_failure 'group,value\na,4\nb,x\n' 'expected an integer' summarize.rt
 check_failure 'time,litres,hours\n2024-01-01T00:00:00Z,1,0\n' 'hours must be positive' monthly.rt
+# Each block fits in i64, but their combined volume does not.
+overflow=$(awk 'BEGIN {
+    print "time,litres,hours"
+    print "2024-01-01T00:00:00Z,9223372036854775807,1"
+    for (i=0; i<1023; i++) print "2024-01-01T00:00:00Z,0,1"
+    print "2024-01-01T00:00:00Z,10,1"
+}')
+check_failure "$overflow" 'monthly total outside i64 range' monthly.rt
 check_failure 'unknown' 'expected an Arrow IPC or Parquet file' convert.rt
 check_failure 'PAR1' 'Parquet input' convert.rt
 check_failure 'ARROW1' 'Arrow input' convert.rt

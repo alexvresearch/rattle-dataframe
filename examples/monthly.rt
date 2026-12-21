@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-use dataframe::{col, csv, Column, DataFrame, ExprError, NumericType, RecordBatch, TimeUnit, TimeZone};
-use dataframe::expr::lit_f64;
+use dataframe::{col, csv, Column, DataFrame, ExprError, RecordBatch, TimeUnit, TimeZone};
+use dataframe::expr::lit_i64;
 use dataframe::temporal::{parse_timestamp, date_parts, CalendarUnit};
 use std::lang::rust::native::BTreeMap;
 use std::{io, process};
@@ -32,9 +32,10 @@ fn summarize(rows: DataFrame<Reading>) -> Result<RecordBatch, ExprError> {
         ("litres".to_string(), Column::Int64(volumes)),
         ("hours".to_string(), Column::Int64(durations)),
     ]).map_err(ExprError::Batch)?;
-    let rate = col("litres").cast(NumericType::Float64)
-        .div(col("hours").cast(NumericType::Float64));
-    b.filter_expr(&rate.ge(lit_f64(10.0)))?
+    // For positive hours and a positive integer cutoff, truncation preserves
+    // the comparison even when the volume cannot be represented exactly as f64.
+    let rate = col("litres").div(col("hours"));
+    b.filter_expr(&rate.ge(lit_i64(10)))?
         .with_expr("month".to_string(), &col("time").bucket(CalendarUnit::Month))?
         .group_sum("month", "litres").map_err(ExprError::Batch)
 }
@@ -51,8 +52,9 @@ fn main() {
         let months = groups.int64("month").unwrap();
         let volumes = groups.int64("litres").unwrap();
         for i in 0..groups.len() {
-            let total = totals.entry(months[i].unwrap()).or_insert(0i128);
-            *total += volumes[i].unwrap() as i128;
+            let total = totals.entry(months[i].unwrap()).or_insert(0i64);
+            *total = total.checked_add(volumes[i].unwrap())
+                .unwrap_or_else(|| fail("monthly total outside i64 range"));
         }
         true
     }).unwrap_or_else(|err| fail(&format!("{err:?}")));
