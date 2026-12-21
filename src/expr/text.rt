@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use super::{Column, Expr, ExprError, Step};
+
+#[derive(Clone, Debug)]
+pub(super) enum Op {
+    Transform(Transform),
+    StartsWith(String),
+    Contains(String),
+    EndsWith(String),
+    LenChars,
+    LenBytes,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Transform {
+    Trim,
+    Lowercase,
+    Uppercase,
+    StripPrefix(String),
+    StripSuffix(String),
+    Replace(String, String),
+}
+
+impl Expr {
+    fn text(mut self, op: Op) -> Self {
+        self.steps.push(Step::Text(op));
+        self
+    }
+
+    /// Count Unicode scalar values, including each combining mark.
+    pub fn len_chars(self) -> Self { self.text(Op::LenChars) }
+    /// Count UTF-8 bytes.
+    pub fn len_bytes(self) -> Self { self.text(Op::LenBytes) }
+
+    pub fn starts_with(self, prefix: &str) -> Self { self.text(Op::StartsWith(prefix.to_string())) }
+    /// Match a literal, case-sensitive substring. Empty patterns match every non-null string.
+    pub fn contains(self, pattern: &str) -> Self { self.text(Op::Contains(pattern.to_string())) }
+    pub fn ends_with(self, suffix: &str) -> Self { self.text(Op::EndsWith(suffix.to_string())) }
+
+    /// Remove leading and trailing Unicode whitespace.
+    pub fn trim(self) -> Self { self.text(Op::Transform(Transform::Trim)) }
+    pub fn lowercase(self) -> Self { self.text(Op::Transform(Transform::Lowercase)) }
+    pub fn uppercase(self) -> Self { self.text(Op::Transform(Transform::Uppercase)) }
+
+    /// Remove one matching prefix. Unmatched text is unchanged.
+    pub fn strip_prefix(self, prefix: &str) -> Self {
+        self.text(Op::Transform(Transform::StripPrefix(prefix.to_string())))
+    }
+
+    /// Remove one matching suffix. Unmatched text is unchanged.
+    pub fn strip_suffix(self, suffix: &str) -> Self {
+        self.text(Op::Transform(Transform::StripSuffix(suffix.to_string())))
+    }
+
+    /// Replace every non-overlapping literal match.
+    pub fn replace(self, pattern: &str, replacement: &str) -> Self {
+        self.text(Op::Transform(Transform::Replace(pattern.to_string(), replacement.to_string())))
+    }
+}
+
+impl Transform {
+    pub(super) fn apply(&self, s: &str) -> String {
+        match self {
+            Self::Trim => s.trim().to_string(),
+            Self::Lowercase => s.to_lowercase(),
+            Self::Uppercase => s.to_uppercase(),
+            Self::StripPrefix(p) => s.strip_prefix(p.as_str()).unwrap_or(s).to_string(),
+            Self::StripSuffix(p) => s.strip_suffix(p.as_str()).unwrap_or(s).to_string(),
+            Self::Replace(old, new) => s.replace(old.as_str(), new.as_str()),
+        }
+    }
+}
+
+fn map<T: Clone, F: Fn(&str) -> T>(input: &Column, f: F) -> Result<Vec<Option<T>>, ExprError> {
+    match input {
+        Column::Utf8(v) => Ok(v.iter().map(|x| x.as_deref().map(|s| f(s))).collect()),
+        _ => Err(ExprError::TypeMismatch),
+    }
+}
+
+pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
+    Ok(match op {
+        Op::LenChars => Column::Int64(map(input, |s| s.chars().count() as i64)?),
+        Op::LenBytes => Column::Int64(map(input, |s| s.len() as i64)?),
+        Op::StartsWith(p) => Column::Boolean(map(input, |s| s.starts_with(p.as_str()))?),
+        Op::Contains(p) => Column::Boolean(map(input, |s| s.contains(p.as_str()))?),
+        Op::EndsWith(p) => Column::Boolean(map(input, |s| s.ends_with(p.as_str()))?),
+        Op::Transform(kind) => Column::Utf8(map(input, |s| kind.apply(s))?),
+    })
+}

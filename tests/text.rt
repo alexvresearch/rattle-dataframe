@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use dataframe::{col, Column, ExprError, RecordBatch};
+use dataframe::expr::{lit_i64, lit_utf8};
+
+fn strings(values: &[Option<&str>]) -> Column {
+    Column::Utf8(values.iter().map(|v| v.map(|s| s.to_string())).collect())
+}
+
+fn sample() -> RecordBatch {
+    RecordBatch::new(vec![("name".to_string(), strings(&[
+        Some("\u{2003}Straße\u{a0}"), None, Some("東京"), Some(""), Some("İ"), Some("ΟΣ"),
+    ]))]).unwrap()
+}
+
+fn unicode() {
+    let batch = sample();
+    let clean = col("name").trim();
+    assert_eq!(batch.eval(&clean.clone().lowercase()).unwrap(), strings(&[
+        Some("straße"), None, Some("東京"), Some(""), Some("i\u{307}"), Some("ος"),
+    ]));
+    assert_eq!(batch.eval(&clean.uppercase()).unwrap(), strings(&[
+        Some("STRASSE"), None, Some("東京"), Some(""), Some("İ"), Some("ΟΣ"),
+    ]));
+    assert_eq!(batch, sample());
+}
+
+fn predicates() {
+    let batch = sample();
+    let clean = col("name").trim().lowercase();
+    let prefix = clean.clone().starts_with("str");
+    assert_eq!(batch.eval(&prefix).unwrap(),
+        Column::Boolean(vec![Some(true), None, Some(false), Some(false), Some(false), Some(false)]));
+    assert_eq!(batch.filter_expr(&prefix).unwrap(), batch.slice(0, 1));
+    assert_eq!(batch.filter_expr(&clean.clone().contains("京")).unwrap(), batch.slice(2, 1));
+    assert_eq!(batch.filter_expr(&clean.clone().ends_with("ße")).unwrap(), batch.slice(0, 1));
+    assert_eq!(batch.filter_expr(&clean.clone().eq(lit_utf8("ος"))).unwrap(), batch.slice(5, 1));
+    assert_eq!(batch.filter_expr(&clean.clone().contains(".*")).unwrap(), batch.slice(0, 0));
+    for expr in [col("name").starts_with(""), col("name").ends_with(""), col("name").contains("")] {
+        assert_eq!(batch.filter_expr(&expr).unwrap(), batch.take(&[0, 2, 3, 4, 5]).unwrap());
+    }
+    assert_eq!(batch.filter_expr(&lit_utf8("ß").uppercase().contains("SS")).unwrap(), batch);
+    assert_eq!(batch.eval(&prefix.clone().trim()).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(batch.eval(&lit_i64(1).contains("1")).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(batch.slice(0, 0).eval(&prefix).unwrap(), Column::Boolean(vec![]));
+}
+
+fn lengths() {
+    let batch = sample();
+    let clean = col("name").trim();
+    let chars = clean.clone().len_chars();
+    let bytes = clean.clone().len_bytes();
+    assert_eq!(batch.eval(&chars).unwrap(), Column::Int64(vec![Some(6), None, Some(2), Some(0), Some(1), Some(2)]));
+    assert_eq!(batch.eval(&bytes).unwrap(), Column::Int64(vec![Some(7), None, Some(6), Some(0), Some(2), Some(4)]));
+    assert_eq!(batch.filter_expr(&chars.ge(lit_i64(2))).unwrap(), batch.take(&[0, 2, 5]).unwrap());
+    let decomposed = lit_utf8("e\u{301}🦀");
+    assert_eq!(batch.eval(&decomposed.clone().len_chars()).unwrap(), Column::Int64(vec![Some(3); 6]));
+    assert_eq!(batch.eval(&decomposed.clone().len_bytes()).unwrap(), Column::Int64(vec![Some(7); 6]));
+    assert_eq!(batch.eval(&bytes.len_chars()).unwrap_err(), ExprError::TypeMismatch);
+    let empty = batch.slice(0, 0);
+    assert_eq!(empty.eval(&decomposed.len_chars()).unwrap(), Column::Int64(vec![]));
+    assert_eq!(empty.eval(&lit_i64(4).len_bytes()).unwrap_err(), ExprError::TypeMismatch);
+}
+
+fn edits() {
+    let batch = RecordBatch::new(vec![("v".to_string(), strings(&[
+        Some("京京ABC京"), None, Some("xyz"), Some("京"), Some(""),
+    ]))]).unwrap();
+    let value = col("v");
+    let stripped = value.clone().strip_prefix("京").strip_suffix("京");
+    let next = batch.clone().with_expr("short".to_string(), &stripped).unwrap();
+    assert_eq!(next.column("short"), Some(&strings(&[
+        Some("京ABC"), None, Some("xyz"), Some(""), Some(""),
+    ])));
+    assert_eq!(batch.eval(&value.clone().replace("京", "京都")).unwrap(), strings(&[
+        Some("京都京都ABC京都"), None, Some("xyz"), Some("京都"), Some(""),
+    ]));
+    let unchanged = value.clone().strip_prefix("").strip_suffix("");
+    assert_eq!(batch.eval(&unchanged), batch.eval(&value));
+    assert_eq!(batch.eval(&lit_utf8("東京").replace("", "_")).unwrap(),
+        Column::Utf8(vec![Some("_東_京_".to_string()); 5]));
+    assert_eq!(batch.eval(&lit_utf8("aaa").replace("aa", "b")).unwrap(),
+        Column::Utf8(vec![Some("ba".to_string()); 5]));
+}
+
+fn main() {
+    edits();
+    lengths();
+    predicates();
+    unicode();
+    println!("ok Unicode text expressions, edits, lengths and masks");
+}
