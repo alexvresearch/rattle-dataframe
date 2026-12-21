@@ -212,7 +212,7 @@ def sample(binary, cwd, kind, engine, batch, size, expected, months):
                 raise ValueError(f"{tag} unexpected byte count")
         elif nbytes <= 0 or nbytes > size:
             raise ValueError(f"{tag} read {nbytes} bytes from a {size}-byte file")
-        if engine == "rattle_full" or (engine == "rattle_scan" and kind != "parquet"):
+        if engine == "rattle_full" or (engine in ("rattle_scan", "rattle_collect") and kind != "parquet"):
             if nbytes != size:
                 raise ValueError(f"{tag} read {nbytes} bytes instead of {size}")
     elif nbytes != (0 if kind == 'report' else -1):
@@ -232,7 +232,8 @@ def measure(binary, directory, kind, rows, batch, rounds):
         info = dict(input="Date32 and two i64 columns in memory, rate >= 100, monthly sum")
     else:
         months = None
-        engines, arg = ENGINES, batch
+        engines = ENGINES if kind == "csv" else (*ENGINES, "rattle_collect")
+        arg = batch
         path = Path(directory, FILES[kind])
         size = path.stat().st_size
         # Hashing streams the full input through the OS page cache before warmup.
@@ -306,7 +307,8 @@ def main():
                                           args.rounds) for fmt in FILES}
         report["report"] = measure(binary, directory, "report", args.rows, args.batch, args.rounds)
     report["load_after"] = os.getloadavg()
-    report["validated_queries"] = 2 * (len(FILES) * len(ENGINES) + len(REPORT_ENGINES)) * (args.rounds + WARMUPS)
+    jobs = sum(len(item["engines"]) for item in report["formats"].values()) + len(REPORT_ENGINES)
+    report["validated_queries"] = 2 * jobs * (args.rounds + WARMUPS)
     print(json.dumps(report, indent=2))
 
 
