@@ -818,7 +818,7 @@ assert_eq!(table.sum("n").unwrap(), Some(3));
 ```
 
 `fields()` returns names and types in input order. `len()` and `is_empty()`
-describe the complete table. `get(name, row)` widens a single present
+describe the complete table. `buffer_capacity()` reports retained buffer capacity in bytes, excluding metadata. `get(name, row)` widens a single present
 value to `i64`. Out-of-range rows and unknown columns return `BatchError`.
 `sum(name)` returns `None` for an empty or all-null column. The first
 overflow identifies the column and the global zero-based row.

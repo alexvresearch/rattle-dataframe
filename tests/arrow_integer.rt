@@ -93,7 +93,25 @@ fn malformed() {
     println!("ok IPC integer validation of schema, lengths and ownership");
 }
 
+// A short plain record after a large compressed batch must not inherit its scratch capacity.
+fn mixed_storage() {
+    let batch = RecordBatch::new(vec![("id".into(), Column::Int64(
+        (0..32768).map(|i| Some(i * 1037)).collect(),
+    ))]).unwrap();
+    let big = arrow::write_stream_with_compression(&[batch.clone()], arrow::Compression::Lz4).unwrap();
+    let small = arrow::write_stream(&[batch.slice(0, 1)]).unwrap();
+    let mut mixed = big[..big.len() - 8].to_vec();
+    let schema = u32::from_le_bytes(small[4..8].try_into().unwrap()) as usize;
+    mixed.extend_from_slice(&small[8 + schema..]);
+    let before = arrow::read_integer_stream(&mut &big[..]).unwrap();
+    let after = arrow::read_integer_stream(&mut &mixed[..]).unwrap();
+    assert_eq!(after.get("id", 32768), Ok(Some(0)));
+    assert!(after.buffer_capacity() <= before.buffer_capacity() + 16);
+    println!("ok tiny IPC batches release oversized scratch allocations");
+}
+
 fn main() {
+    mixed_storage();
     malformed();
     compressed();
     sums();

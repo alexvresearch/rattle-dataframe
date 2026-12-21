@@ -68,6 +68,19 @@ impl IntegerTable {
 
     pub fn is_empty(&self) -> bool { self.rows == 0 }
 
+    /// Retained value, validity and body buffer capacities in bytes, excluding metadata.
+    pub fn buffer_capacity(&self) -> usize {
+        let mut bytes = 0;
+        for block in &self.blocks {
+            bytes += block.body.capacity();
+            for (validity, values) in &block.columns {
+                if let Storage::Owned(v) = validity { bytes += v.capacity(); }
+                if let Storage::Owned(v) = values { bytes += v.capacity(); }
+            }
+        }
+        bytes
+    }
+
     pub fn fields(&self) -> &[(String, DataType)] { &self.fields }
 
     fn index(&self, name: &str) -> Result<usize, BatchError> {
@@ -155,7 +168,15 @@ pub fn read_integer_stream<R: Read>(reader: &mut R) -> Result<IntegerTable, Erro
         }
         if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
         if n != 0 {
-            let body = if keep_body { std::mem::take(&mut scratch.body) } else { Vec::new() };
+            let body = if !keep_body {
+                Vec::new()
+            } else if scratch.body.capacity() > n * fields.len() * 16 {
+                // A preceding compressed or padded batch can leave a much larger
+                // allocation in scratch even after the next read truncates it.
+                scratch.body.to_vec()
+            } else {
+                std::mem::take(&mut scratch.body)
+            };
             blocks.push(Block { start: rows, len: n, body, columns });
             rows += n;
         }
