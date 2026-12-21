@@ -1,6 +1,6 @@
 # DataFrames for Rattle documentation
 
-[Project home](../README.md) · [API reference](../API.md) · [Examples](../examples/) · [Project history](history.md)
+[Project home](../README.md) · [API reference](../API.md) · [Examples](../examples/) · [Roadmap](../ROADMAP.md) · [Project history](history.md)
 
 [Get started](getting-started.md) with a temperature summary, then run a query of
 your own. Each guide includes examples you can [run locally](getting-started.md#run-a-guide-example).

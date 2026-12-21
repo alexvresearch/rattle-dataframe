@@ -7,6 +7,7 @@
   <a href="API.md">API reference</a> ·
   <a href="examples/">Examples</a> ·
   <a href="benchmarks/README.md">Benchmarks</a> ·
+  <a href="ROADMAP.md">Roadmap</a> ·
   <a href="docs/history.md">Project history</a>
 </p>
 

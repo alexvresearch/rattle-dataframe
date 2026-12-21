@@ -1,6 +1,6 @@
 # Project history
 
-[DataFrames for Rattle](README.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
+[DataFrames for Rattle](README.md) · [Roadmap](../ROADMAP.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
 
 ## 21 December 2026
 
