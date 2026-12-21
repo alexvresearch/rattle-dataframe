@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+use super::{Column, Op, Window, WindowError};
+use super::lag::{Lag, delay};
+use std::collections::VecDeque;
+
+#[derive(Debug)]
+struct Integer {
+    sum: i128,
+    count: usize,
+    tail: VecDeque<Option<i64>>,
+}
+
+#[derive(Debug, Default)]
+struct Floating {
+    sum: f64,
+    correction: f64,
+    count: usize,
+    tail: VecDeque<Option<f64>>,
+}
+
+impl Floating {
+    // Neumaier compensation applies to both entry and eviction.
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        // An eviction can leave the largest surviving terms in the
+        // correction. Keep the small residual separate for the next step.
+        if self.correction.abs() > next.abs() {
+            let high = self.correction + next;
+            self.correction = (self.correction - high) + next;
+            self.sum = high;
+        } else {
+            self.sum = next;
+        }
+    }
+
+    fn rolling(&mut self, n: usize, value: Option<f64>) -> Option<f64> {
+        let old = delay(&mut self.tail, n, value);
+        if old.is_some() { self.count -= 1; }
+        if self.count == 0 {
+            // No previous values remain. Drop any rounding residual too.
+            self.sum = 0.0;
+            self.correction = 0.0;
+            if let Some(x) = value { self.add(x); }
+        } else {
+            let remove = -old.unwrap_or(0.0);
+            let insert = value.unwrap_or(0.0);
+            // Cancel first if an eviction alone would overflow a finite frame.
+            if (self.sum + remove).is_finite() {
+                self.add(remove);
+                self.add(insert);
+            } else {
+                self.add(insert);
+                self.add(remove);
+            }
+        }
+        if value.is_some() { self.count += 1; }
+        if self.count == 0 { None } else { Some((self.sum + self.correction) / self.count as f64) }
+    }
+}
+
+#[derive(Debug)]
+enum State {
+    Lag(Lag),
+    Integer(Vec<Integer>),
+    Float(Vec<Floating>),
+}
+
+#[derive(Debug)]
+pub(super) struct History {
+    schema: Column,
+    state: State,
+}
+
+impl History {
+    pub(super) fn new(window: &Window, input: &Column) -> Result<Self, WindowError> {
+        let state = match (window.op, input) {
+            (Op::Lag(_), _) => State::Lag(Lag::new(input)),
+            (_, Column::Int32(_)) | (_, Column::Int64(_)) => State::Integer(Vec::new()),
+            (_, Column::Float32(_)) | (_, Column::Float64(_)) => State::Float(Vec::new()),
+            _ => return Err(WindowError::TypeMismatch(window.input.clone())),
+        };
+        Ok(Self { schema: input.data_type().empty(), state })
+    }
+
+    pub(super) fn output(&self, window: &Window, input: &Column) -> Result<Column, WindowError> {
+        if input.data_type() != self.schema.data_type() {
+            return Err(WindowError::SchemaMismatch(window.input.clone()));
+        }
+        Ok(match window.op {
+            Op::Lag(_) => input.wire_type().empty(),
+            Op::CumulativeSum if matches!(self.state, State::Integer(_)) => Column::Int64(Vec::new()),
+            Op::CumulativeSum => Column::Float64(Vec::new()),
+            Op::RollingMean(_) => Column::Float64(Vec::new()),
+        })
+    }
+
+    pub(super) fn finish(&self, output: Column) -> Result<Column, WindowError> {
+        match (&self.schema, output) {
+            (Column::Categorical(_), Column::Utf8(v)) =>
+                Ok(Column::Categorical(super::Categorical::try_encode(&v).map_err(WindowError::Batch)?)),
+            (_, column) => Ok(column),
+        }
+    }
+
+    pub(super) fn push(&mut self, window: &Window, input: &Column, output: &mut Column,
+                       id: usize, row: usize, global: usize) -> Result<(), WindowError> {
+        let overflow = || WindowError::Overflow { name: window.output.clone(), row: global };
+        match &mut self.state {
+            State::Integer(groups) => {
+                if id == groups.len() { groups.push(Integer { sum: 0, count: 0, tail: VecDeque::new() }); }
+                let g = &mut groups[id];
+                let value = match input {
+                    Column::Int32(v) => v[row].map(|x| x as i64),
+                    Column::Int64(v) => v[row],
+                    _ => return Err(WindowError::Failed),
+                };
+                match (window.op, output) {
+                    (Op::CumulativeSum, Column::Int64(out)) => {
+                        if let Some(x) = value {
+                            g.sum += x as i128;
+                            out.push(Some(i64::try_from(g.sum).map_err(|_| overflow())?));
+                        } else { out.push(None); }
+                    }
+                    (Op::RollingMean(n), Column::Float64(out)) => {
+                        if let Some(old) = delay(&mut g.tail, n, value) {
+                            g.sum -= old as i128;
+                            g.count -= 1;
+                        }
+                        if let Some(x) = value {
+                            g.sum += x as i128;
+                            g.count += 1;
+                        }
+                        out.push(if g.count == 0 { None } else { Some(g.sum as f64 / g.count as f64) });
+                    }
+                    _ => return Err(WindowError::Failed),
+                }
+            }
+            State::Float(groups) => {
+                if id == groups.len() { groups.push(Floating::default()); }
+                let g = &mut groups[id];
+                let value = match input {
+                    Column::Float32(v) => v[row].map(|x| x as f64),
+                    Column::Float64(v) => v[row],
+                    _ => return Err(WindowError::Failed),
+                };
+                let Column::Float64(out) = output else { return Err(WindowError::Failed); };
+                if value.is_some_and(|x| !x.is_finite()) {
+                    return Err(WindowError::NonFinite { name: window.output.clone(), row: global });
+                }
+                let result = match window.op {
+                    Op::CumulativeSum => value.map(|x| {
+                        g.add(x);
+                        g.sum + g.correction
+                    }),
+                    Op::RollingMean(n) => g.rolling(n, value),
+                    _ => return Err(WindowError::Failed),
+                };
+                if result.is_some_and(|x| !x.is_finite()) { return Err(overflow()); }
+                out.push(result);
+            }
+            State::Lag(groups) => {
+                let Op::Lag(n) = window.op else { return Err(WindowError::Failed); };
+                groups.push(input, output, id, row, n)?;
+            }
+        }
+        Ok(())
+    }
+}

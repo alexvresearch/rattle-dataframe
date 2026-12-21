@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+mod history;
+mod lag;
+
+use crate::{BatchError, Categorical, Column, RecordBatch, ReportError};
+use crate::report::KeyIndex;
+use history::History;
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Debug, PartialEq)]
+pub enum WindowError {
+    NoKeys,
+    NoWindows,
+    ZeroWindow,
+    EmptyName,
+    DuplicateName(String),
+    UnknownColumn(String),
+    TypeMismatch(String),
+    SchemaMismatch(String),
+    Overflow { name: String, row: usize },
+    NonFinite { name: String, row: usize },
+    RowCountOverflow,
+    Failed,
+    Batch(BatchError),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op { Lag(usize), CumulativeSum, RollingMean(usize) }
+
+/// A named calculation in the input order of each group.
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub(crate) input: String,
+    pub(crate) output: String,
+    op: Op,
+}
+
+impl Window {
+    fn named(input: &str, op: Op, output: &str) -> Self {
+        Self { input: input.to_string(), op, output: output.to_string() }
+    }
+
+    /// Previous value by position, preserving nulls and type. Zero copies the current value.
+    pub fn lag(input: &str, offset: usize, output: &str) -> Self {
+        Self::named(input, Op::Lag(offset), output)
+    }
+
+    /// Null inputs emit null and leave the running total unchanged.
+    pub fn cumulative_sum(input: &str, output: &str) -> Self {
+        Self::named(input, Op::CumulativeSum, output)
+    }
+
+    /// Mean of the non-null values in the last width positions, including this row.
+    pub fn rolling_mean(input: &str, width: usize, output: &str) -> Self {
+        Self::named(input, Op::RollingMean(width), output)
+    }
+}
+
+#[derive(Debug)]
+struct Bound {
+    index: KeyIndex,
+    histories: Vec<History>,
+}
+
+/// Stateful grouped windows. Results align with each batch in input order.
+#[derive(Debug)]
+pub struct GroupWindow {
+    keys: Vec<String>,
+    windows: Vec<Window>,
+    rows: usize,
+    bound: Option<Bound>,
+    failed: bool,
+}
+
+fn key_error(error: ReportError) -> WindowError {
+    match error {
+        ReportError::TypeMismatch(name) => WindowError::TypeMismatch(name),
+        ReportError::SchemaMismatch(name) => WindowError::SchemaMismatch(name),
+        _ => WindowError::Failed,
+    }
+}
+
+fn require<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Column, WindowError> {
+    batch.column(name).ok_or_else(|| WindowError::UnknownColumn(name.to_string()))
+}
+
+impl GroupWindow {
+    pub fn new(keys: &[&str], windows: &[Window]) -> Result<Self, WindowError> {
+        if keys.is_empty() { return Err(WindowError::NoKeys); }
+        if windows.is_empty() { return Err(WindowError::NoWindows); }
+        let mut names = BTreeSet::new();
+        for key in keys {
+            if key.is_empty() { return Err(WindowError::EmptyName); }
+            if !names.insert(*key) { return Err(WindowError::DuplicateName(key.to_string())); }
+        }
+        for window in windows {
+            if window.input.is_empty() || window.output.is_empty() { return Err(WindowError::EmptyName); }
+            if !names.insert(window.output.as_str()) {
+                return Err(WindowError::DuplicateName(window.output.clone()));
+            }
+            if matches!(window.op, Op::RollingMean(0)) { return Err(WindowError::ZeroWindow); }
+        }
+        Ok(Self {
+            keys: keys.iter().map(|key| key.to_string()).collect(),
+            windows: windows.to_vec(), rows: 0, bound: None, failed: false,
+        })
+    }
+
+    /// Append one new column per window. A failed update invalidates this state.
+    /// Errors identify the output alias and zero-based row across input batches.
+    pub fn update(&mut self, batch: RecordBatch) -> Result<RecordBatch, WindowError> {
+        if self.failed { return Err(WindowError::Failed); }
+        let result = self.apply(batch);
+        if result.is_err() {
+            self.bound = None;
+            self.failed = true;
+        }
+        result
+    }
+
+    fn apply(&mut self, mut batch: RecordBatch) -> Result<RecordBatch, WindowError> {
+        let end = self.rows.checked_add(batch.len()).ok_or(WindowError::RowCountOverflow)?;
+        let mut keys = Vec::new();
+        let mut inputs = Vec::new();
+        for key in &self.keys { keys.push(require(&batch, key)?); }
+        for window in &self.windows {
+            if batch.column(&window.output).is_some() {
+                return Err(WindowError::DuplicateName(window.output.clone()));
+            }
+            inputs.push(require(&batch, &window.input)?);
+        }
+        if self.bound.is_none() {
+            let index = KeyIndex::new(&self.keys, &keys).map_err(key_error)?;
+            let mut histories = Vec::new();
+            for (i, window) in self.windows.iter().enumerate() {
+                histories.push(History::new(window, inputs[i])?);
+            }
+            self.bound = Some(Bound { index, histories });
+        }
+        let state = self.bound.as_mut().ok_or(WindowError::Failed)?;
+        state.index.check(&self.keys, &keys).map_err(key_error)?;
+        let mut outputs = Vec::new();
+        for (i, window) in self.windows.iter().enumerate() {
+            outputs.push(state.histories[i].output(window, inputs[i])?);
+        }
+        for row in 0..batch.len() {
+            let id = state.index.group_id(&keys, row).map_err(key_error)?;
+            for (i, window) in self.windows.iter().enumerate() {
+                state.histories[i].push(window, inputs[i], &mut outputs[i], id, row, self.rows + row)?;
+            }
+        }
+        for (i, output) in outputs.into_iter().enumerate() {
+            let window = &self.windows[i];
+            let output = state.histories[i].finish(output)?;
+            batch = batch.with_column(window.output.clone(), output).map_err(WindowError::Batch)?;
+        }
+        self.rows = end;
+        Ok(batch)
+    }
+}
