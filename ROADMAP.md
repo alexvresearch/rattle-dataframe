@@ -20,6 +20,7 @@ by day, week, month, quarter or year.
 | [Compare rows in groups](API.md#row-offsets-and-group-transforms) | Align lags, leads, differences and per-group results with the input. |
 | [Measure variation](API.md#variance-and-correlation) | Compute variance, standard deviation, covariance and Pearson correlation on a table or by group. |
 
+The [file and calendar benchmarks](benchmarks/scan.md) report peak memory, bytes read and elapsed time.
 The [workflow benchmarks](benchmarks/workflows.md) compare stable top-100
 selection and reading two of eight Parquet columns with pandas and Polars.
 
