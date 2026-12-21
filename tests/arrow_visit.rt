@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, Column, RecordBatch};
+use std::io::{self, Read};
+
+struct Short<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Read for Short<'a> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let n = dst.len().min(3);
+        self.bytes.read(&mut dst[..n])
+    }
+}
+
+fn sample(n: usize) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int32(vec![Some(4); n])),
+        ("msg".to_string(), Column::Utf8(vec![None; n])),
+        ("flag".to_string(), Column::Boolean(vec![Some(false); n])),
+    ]).unwrap()
+}
+
+fn stream() {
+    let batches = vec![sample(3), sample(0), sample(1024)];
+    let bytes = arrow::write_stream_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    let mut input = Short { bytes: &bytes };
+    let mut result = Vec::new();
+    let count = arrow::visit_stream(&mut input, |rows| { result.push(rows); true }).unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(result, batches);
+    assert!(input.bytes.is_empty());
+    println!("ok Arrow visits LZ4 stream batches through short reads");
+}
+
+fn file() {
+    let batches = vec![sample(2), sample(0), sample(1200)];
+    let bytes = arrow::write_file_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    let mut input = io::Cursor::new(bytes.clone());
+    let mut result = Vec::new();
+    let count = arrow::visit_file(&mut input, |rows| { result.push(rows); true }).unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(result, batches);
+    let n = arrow::visit_file(&mut input, |rows| { assert_eq!(rows, batches[0]); false }).unwrap();
+    assert_eq!(n, 1);
+    let first = arrow::write_stream_with_compression(&batches[..1], arrow::Compression::Lz4).unwrap();
+    // File starts with eight magic/padding bytes. Stream ends with eight EOS bytes.
+    assert_eq!(input.position(), first.len() as u64);
+    let mut bad = bytes.clone();
+    bad[0] = 0;
+    assert_eq!(arrow::visit_file(&mut io::Cursor::new(bad), |_| true), Err(arrow::Error::InvalidMagic));
+    println!("ok Arrow file visitor checks the footer and stops at the requested batch");
+}
+
+fn stopping() {
+    let batches = vec![sample(11), sample(3)];
+    let mut bytes = arrow::write_stream(&batches).unwrap();
+    let boundary = arrow::write_stream(&batches[..1]).unwrap().len() - 8;
+    let mut prefix = &bytes[..boundary];
+    assert_eq!(arrow::visit_stream(&mut prefix, |_| true), Ok(1));
+    let mut partial = &bytes[..boundary + 2];
+    assert_eq!(arrow::visit_stream(&mut partial, |_| true), Err(arrow::Error::Truncated));
+    let mut short_body = &bytes[..bytes.len() - 9];
+    assert_eq!(arrow::visit_stream(&mut short_body, |_| true), Err(arrow::Error::Truncated));
+
+    bytes[boundary] = 0;
+    let mut input = &bytes[..];
+    assert_eq!(arrow::visit_stream(&mut input, |_| false), Ok(1));
+    assert_eq!(input, &bytes[boundary..]);
+    let mut delivered = 0;
+    let result = arrow::visit_stream(&mut &bytes[..], |_| { delivered += 1; true });
+    assert_eq!(delivered, 1);
+    assert_eq!(result, Err(arrow::Error::InvalidMetadata));
+
+    let mut file = arrow::write_file(&batches).unwrap();
+    file[boundary + 8] = 0;
+    let mut reader = io::Cursor::new(file);
+    assert_eq!(arrow::visit_file(&mut reader, |_| false), Ok(1));
+    assert_eq!(arrow::visit_file(&mut reader, |_| true), Err(arrow::Error::InvalidMetadata));
+    println!("ok Arrow early stopping avoids unread corrupt batches");
+}
+
+struct Failing;
+
+impl Read for Failing {
+    fn read(&mut self, _dst: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("read failed"))
+    }
+}
+
+fn limits() {
+    assert_eq!(arrow::visit_stream(&mut Failing, |_| true), Err(arrow::Error::Io));
+    let mut stream = arrow::write_stream(&[sample(1)]).unwrap();
+    let mut joined = stream.clone();
+    joined.extend_from_slice(&stream);
+    let mut input = &joined[..];
+    assert_eq!(arrow::visit_stream(&mut input, |_| true), Ok(1));
+    assert_eq!(input, &stream[..]);
+
+    // Replace the aligned i64 body length in the generated RecordBatch message.
+    let header = 16 + u32_at(&stream, 4);
+    let root = header + u32_at(&stream, header);
+    stream[root + 16..root + 24].copy_from_slice(&(1i64 << 34).to_le_bytes());
+    assert_eq!(arrow::visit_stream(&mut &stream[..], |_| true), Err(arrow::Error::LimitExceeded));
+    stream[4..8].copy_from_slice(&(1i32 << 28).to_le_bytes());
+    assert_eq!(arrow::visit_stream(&mut &stream[..], |_| true), Err(arrow::Error::LimitExceeded));
+
+    let mut file = arrow::write_file(&[sample(3)]).unwrap();
+    let trailer = file.len() - 10;
+    let footer = trailer - u32_at(&file, trailer);
+    // The writer places this single 24-byte record block last in the footer.
+    let mut gap = file.clone();
+    gap[trailer - 24] ^= 8;
+    let mut inconsistent = io::Cursor::new(gap);
+    let mut calls = 0;
+    let result = arrow::visit_file(&mut inconsistent, |_| { calls += 1; true });
+    assert_eq!(result, Err(arrow::Error::InvalidMetadata));
+    assert_eq!(calls, 0);
+    file[footer - 8] = 0;
+    let mut bad = io::Cursor::new(&file[..]);
+    assert_eq!(arrow::visit_file(&mut bad, |_| true), Err(arrow::Error::InvalidMetadata));
+    file[trailer..trailer + 4].copy_from_slice(&(1i32 << 28).to_le_bytes());
+    let mut oversized = io::Cursor::new(file);
+    assert_eq!(arrow::visit_file(&mut oversized, |_| true), Err(arrow::Error::LimitExceeded));
+    println!("ok Arrow visitors enforce individual lengths and propagate reader errors");
+}
+
+fn u32_at(bytes: &[u8], i: usize) -> usize {
+    u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize
+}
+
+fn main() {
+    stream();
+    limits();
+    stopping();
+    file();
+}

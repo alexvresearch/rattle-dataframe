@@ -1,17 +1,19 @@
 #![dialect(Rust)]
 
 //! Apache Arrow IPC V5 files and streams for flat record batches.
-//! All byte slices and return values are in memory. Readers detect LZ4 compression
-//! per batch. Compressed batches share a 256 MiB limit on decoded buffer bytes.
+//! Readers detect LZ4 compression per batch. Slice readers share a 256 MiB limit
+//! on decoded compressed buffers. Visitors apply limits per batch.
 
 mod encode;
 mod decode;
 mod flat;
 
 use crate::RecordBatch;
+use std::io::{Read, Seek};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    Io,
     MissingSchema,
     SchemaMismatch,
     InvalidMagic,
@@ -106,4 +108,24 @@ pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
 
 pub fn read_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
     decode::read(bytes, false)
+}
+
+/// Read one batch at a time until EOS, clean EOF or a false callback result.
+/// The count includes the stopping batch. No reads are made past that batch.
+/// Limits per batch are 16 Mi cells, 16 MiB metadata, 256 MiB body and 256 MiB
+/// decoded compressed buffers. Expanded dictionary strings and bytes share
+/// 64 MiB per batch. Active dictionaries share 16 Mi cells and 256 MiB.
+pub fn visit_stream<R: Read, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, visit: F,
+) -> Result<usize, Error> {
+    decode::visit::stream(reader, visit)
+}
+
+/// Visit records from a seekable file in footer order. Validate the footer
+/// (up to 16 MiB) and load dictionaries before reading the requested records.
+/// Each batch has the same bounds and callback semantics as visit_stream.
+pub fn visit_file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, visit: F,
+) -> Result<usize, Error> {
+    decode::visit::file(reader, visit)
 }

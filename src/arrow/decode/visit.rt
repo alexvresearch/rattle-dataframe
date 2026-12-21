@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+use super::{batch, header, metadata_len, schema, Block, Budget, Dictionaries, Error, Field, Message,
+    RecordBatch, BATCH, DICTIONARY, SCHEMA};
+use super::{block_at, footer_root, size, wide, word, Table};
+use std::io::{Read, Seek, SeekFrom};
+use std::lang::rust::native::BTreeMap;
+
+const MAX_METADATA: usize = 16 * 1024 * 1024;
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
+// Read::take grows the vector only as bytes arrive. A truncated message with
+// a large declared body must not cause an allocation of the declared size.
+fn read_bytes<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, len: usize) -> Result<usize, Error> {
+    bytes.clear();
+    reader.take(len as u64).read_to_end(bytes).map_err(|_| Error::Io)
+}
+
+fn next_metadata<R: Read>(reader: &mut R, bytes: &mut Vec<u8>) -> Result<bool, Error> {
+    match read_bytes(reader, bytes, 8)? {
+        0 => return Ok(false),
+        8 => {}
+        _ => return Err(Error::Truncated),
+    }
+    let len = metadata_len(bytes)?;
+    if len == 0 { return Ok(false); }
+    if len > MAX_METADATA { return Err(Error::LimitExceeded); }
+    if read_bytes(reader, bytes, len)? != len { return Err(Error::Truncated); }
+    Ok(true)
+}
+
+fn fields<'a, R: Read>(reader: &mut R, metadata: &'a mut Vec<u8>) -> Result<Vec<Field<'a>>, Error> {
+    if !next_metadata(reader, metadata)? { return Err(Error::MissingSchema); }
+    match header(metadata)? {
+        (SCHEMA, table, 0) => schema(table),
+        _ => Err(Error::MissingSchema),
+    }
+}
+
+struct Scratch {
+    metadata: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self { metadata: Vec::new(), body: Vec::new() }
+    }
+
+    fn next<R: Read>(&mut self, reader: &mut R, offset: usize) -> Result<Option<Message<'_>>, Error> {
+        if !next_metadata(reader, &mut self.metadata)? { return Ok(None); }
+        let (tag, header, len) = header(&self.metadata)?;
+        if len > MAX_BODY { return Err(Error::LimitExceeded); }
+        if read_bytes(reader, &mut self.body, len)? != len {
+            return Err(Error::Truncated);
+        }
+        let block = Block { offset, metadata: self.metadata.len() + 8, body: len };
+        Ok(Some(Message { tag, header, body: &self.body, block }))
+    }
+}
+
+// Only dictionary values survive from one batch to the next. Charge deltas
+// to their dictionary and return its storage allowance on replacement.
+struct State {
+    dictionaries: Dictionaries,
+    remaining: Budget,
+    retained: BTreeMap<i64, (usize, usize)>,
+}
+
+impl State {
+    fn new(fields: &[Field<'_>]) -> Result<Self, Error> {
+        Ok(Self {
+            dictionaries: Dictionaries::new(fields)?,
+            remaining: Budget::new(),
+            retained: BTreeMap::new(),
+        })
+    }
+
+    fn define(&mut self, msg: Message<'_>, file: bool) -> Result<(), Error> {
+        let id = msg.header.long(0)?;
+        let cost = self.retained.entry(id).or_insert((0, 0));
+        if msg.header.byte(2)? == 0 {
+            self.remaining.cells += cost.0;
+            self.remaining.buffer_bytes += cost.1;
+            *cost = (0, 0);
+        }
+        let cells = self.remaining.cells;
+        let bytes = self.remaining.buffer_bytes;
+        // Compressed buffers are charged by the decoder using inflated lengths.
+        if !msg.header.child(1)?.present(3)? {
+            self.remaining.take_buffer(msg.body.len())?;
+        }
+        self.dictionaries.define(msg.header, msg.body, file, &mut self.remaining)?;
+        cost.0 += cells - self.remaining.cells;
+        cost.1 += bytes - self.remaining.buffer_bytes;
+        Ok(())
+    }
+
+    fn decode(&mut self, fields: &[Field<'_>], msg: Message<'_>) -> Result<RecordBatch, Error> {
+        self.dictionaries.reset_expansion();
+        batch(fields, msg, &mut self.dictionaries, &mut Budget::new())
+    }
+}
+
+pub(crate) fn stream<R: Read, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, mut visit: F,
+) -> Result<usize, Error> {
+    let mut metadata = Vec::new();
+    let fields = fields(reader, &mut metadata)?;
+    let mut state = State::new(&fields)?;
+    let mut scratch = Scratch::new();
+    let mut count = 0usize;
+    while let Some(msg) = scratch.next(reader, 0)? {
+        match msg.tag {
+            DICTIONARY => state.define(msg, false)?,
+            BATCH => {
+                let rows = state.decode(&fields, msg)?;
+                count = count.checked_add(1).ok_or(Error::LimitExceeded)?;
+                if !visit(rows) { break; }
+            }
+            _ => return Err(Error::UnsupportedEncoding),
+        }
+    }
+    Ok(count)
+}
+
+fn seek<R: Seek>(reader: &mut R, offset: usize) -> Result<(), Error> {
+    reader.seek(SeekFrom::Start(offset as u64)).map_err(|_| Error::Io)?;
+    Ok(())
+}
+
+// The final ten bytes hold a signed footer length and the trailing magic.
+// Return the position of the EOS marker immediately before the footer.
+fn index<'a, R: Read + Seek>(reader: &mut R, bytes: &'a mut Vec<u8>) -> Result<(usize, Table<'a>), Error> {
+    let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)? as usize;
+    let trailer = len.checked_sub(10).ok_or(Error::Truncated)?;
+    seek(reader, trailer)?;
+    if read_bytes(reader, bytes, 10)? != 10 { return Err(Error::Truncated); }
+    if !bytes.ends_with(b"ARROW1") { return Err(Error::InvalidMagic); }
+    let n = size(word(bytes, 0)? as i64)?;
+    if n > MAX_METADATA { return Err(Error::LimitExceeded); }
+    let eos = trailer.checked_sub(n + 8).ok_or(Error::Truncated)?;
+    if eos < 8 || eos % 8 != 0 { return Err(Error::InvalidMetadata); }
+    seek(reader, eos)?;
+    read_bytes(reader, bytes, 8)?;
+    if metadata_len(bytes)? != 0 { return Err(Error::InvalidMetadata); }
+    if read_bytes(reader, bytes, n)? != n { return Err(Error::Truncated); }
+    Ok((eos, footer_root(bytes)?))
+}
+
+// Merge the two ordered block lists without loading any record bodies.
+// They must cover the entire region between the schema and the EOS marker.
+fn layout<'a>(mut defs: &'a [u8], mut records: &'a [u8], mut offset: usize, end: usize) -> Result<(), Error> {
+    while !defs.is_empty() || !records.is_empty() {
+        let list = if records.is_empty() || (!defs.is_empty() && wide(defs, 0)? < wide(records, 0)?) {
+            &mut defs
+        } else {
+            &mut records
+        };
+        let block = block_at(list)?;
+        if block.offset != offset || block.metadata < 16 || block.metadata % 8 != 0 || block.body % 8 != 0 {
+            return Err(Error::InvalidMetadata);
+        }
+        if block.metadata > MAX_METADATA + 8 || block.body > MAX_BODY {
+            return Err(Error::LimitExceeded);
+        }
+        offset = offset.checked_add(block.metadata + block.body).ok_or(Error::InvalidMetadata)?;
+        *list = &list[24..];
+    }
+    if offset != end { return Err(Error::InvalidMetadata); }
+    Ok(())
+}
+
+impl Scratch {
+    fn indexed<R: Read + Seek>(&mut self, reader: &mut R, item: &[u8], tag: u8)
+        -> Result<Message<'_>, Error> {
+        let block = block_at(item)?;
+        seek(reader, block.offset)?;
+        let mut limited = reader.take((block.metadata + block.body) as u64);
+        let msg = self.next(&mut limited, block.offset)?.ok_or(Error::InvalidMetadata)?;
+        if msg.tag != tag || msg.block != block { return Err(Error::InvalidMetadata); }
+        Ok(msg)
+    }
+}
+
+pub(crate) fn file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, mut visit: F,
+) -> Result<usize, Error> {
+    let mut footer = Vec::new();
+    let (end, root) = index(reader, &mut footer)?;
+    seek(reader, 0)?;
+    let mut metadata = Vec::new();
+    if read_bytes(reader, &mut metadata, 8)? != 8 { return Err(Error::Truncated); }
+    if !metadata.starts_with(b"ARROW1") { return Err(Error::InvalidMagic); }
+    let fields = fields(reader, &mut metadata)?;
+    if schema(root.child(1)?)? != fields { return Err(Error::SchemaMismatch); }
+    let start = reader.stream_position().map_err(|_| Error::Io)? as usize;
+    let defs = if root.present(2)? { root.vector(2, 24)? } else { &[] };
+    let records = root.vector(3, 24)?;
+    layout(defs, records, start, end)?;
+    let mut state = State::new(&fields)?;
+    let mut scratch = Scratch::new();
+    for item in defs.chunks_exact(24) {
+        state.define(scratch.indexed(reader, item, DICTIONARY)?, true)?;
+    }
+    let mut count = 0;
+    for item in records.chunks_exact(24) {
+        let msg = scratch.indexed(reader, item, BATCH)?;
+        let rows = state.decode(&fields, msg)?;
+        count += 1;
+        if !visit(rows) { break; }
+    }
+    Ok(count)
+}

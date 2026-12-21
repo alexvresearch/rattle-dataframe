@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 mod dictionary;
+pub(super) mod visit;
 use dictionary::{Dictionaries, Encoding};
 use super::flat::{size, span, wide, word, Table};
 use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BINARY, BOOL, TEXT};
@@ -269,31 +270,41 @@ struct Message<'a> {
     block: Block,
 }
 
-fn message<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<Message<'a>>, Error> {
-    let offset = *cursor;
-    if word(bytes, offset)? != -1 {
+fn metadata_len(prefix: &[u8]) -> Result<usize, Error> {
+    if word(prefix, 0)? != -1 {
         return Err(Error::InvalidMetadata);
     }
-    let len = size(word(bytes, offset + 4)? as i64)?;
-    *cursor += 8;
-    if len == 0 {
-        return Ok(None);
-    }
+    let len = size(word(prefix, 4)? as i64)?;
     if len % 8 != 0 {
         return Err(Error::InvalidMetadata);
     }
-    let table = Table::root(span(bytes, *cursor, len)?)?;
-    *cursor += len;
+    Ok(len)
+}
+
+fn header(bytes: &[u8]) -> Result<(u8, Table<'_>, usize), Error> {
+    let table = Table::root(bytes)?;
     check_version(&table)?;
     table.require_empty(4)?;
     let body_len = table.count(3)?;
     if body_len % 8 != 0 {
         return Err(Error::InvalidBuffer);
     }
+    Ok((table.byte(1)?, table.child(2)?, body_len))
+}
+
+fn message<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<Message<'a>>, Error> {
+    let offset = *cursor;
+    let len = metadata_len(span(bytes, offset, 8)?)?;
+    *cursor += 8;
+    if len == 0 {
+        return Ok(None);
+    }
+    let (tag, header, body_len) = header(span(bytes, *cursor, len)?)?;
+    *cursor += len;
     let body = span(bytes, *cursor, body_len)?;
     *cursor += body_len;
     let block = Block { offset, metadata: len + 8, body: body_len };
-    Ok(Some(Message { tag: table.byte(1)?, header: table.child(2)?, body, block }))
+    Ok(Some(Message { tag, header, body, block }))
 }
 
 fn footer(bytes: &[u8]) -> Result<(usize, Table<'_>), Error> {
@@ -306,10 +317,14 @@ fn footer(bytes: &[u8]) -> Result<(usize, Table<'_>), Error> {
     if start < 8 || start % 8 != 0 {
         return Err(Error::InvalidMetadata);
     }
-    let root = Table::root(span(bytes, start, len)?)?;
+    Ok((start, footer_root(span(bytes, start, len)?)?))
+}
+
+fn footer_root(bytes: &[u8]) -> Result<Table<'_>, Error> {
+    let root = Table::root(bytes)?;
     check_version(&root)?;
     root.require_empty(4)?;
-    Ok((start, root))
+    Ok(root)
 }
 
 pub(super) fn read(input: &[u8], file: bool) -> Result<Vec<RecordBatch>, Error> {
@@ -373,13 +388,16 @@ pub(super) fn read(input: &[u8], file: bool) -> Result<Vec<RecordBatch>, Error> 
     Ok(result)
 }
 
-fn verify(blocks: &[u8], actual: Block) -> Result<&[u8], Error> {
-    let expected = Block {
+fn block_at(blocks: &[u8]) -> Result<Block, Error> {
+    Ok(Block {
         offset: size(wide(blocks, 0)?)?,
         metadata: size(word(blocks, 8)? as i64)?,
         body: size(wide(blocks, 16)?)?,
-    };
-    if expected != actual {
+    })
+}
+
+fn verify(blocks: &[u8], actual: Block) -> Result<&[u8], Error> {
+    if block_at(blocks)? != actual {
         return Err(Error::InvalidMetadata);
     }
     Ok(&blocks[24..])
