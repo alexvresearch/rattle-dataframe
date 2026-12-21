@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+use crate::{BatchError, DataType, RecordBatch};
+
+#[derive(Clone, Debug)]
+enum Rule {
+    All,
+    Named(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Type(DataType),
+    Temporal,
+    And, Or, Exclude,
+}
+
+/// A set of columns resolved in schema order. Explicit names must exist.
+#[derive(Clone, Debug)]
+pub struct Selector {
+    rules: Vec<Rule>,
+}
+
+impl Selector {
+    fn one(rule: Rule) -> Self { Self { rules: vec![rule] } }
+
+    pub fn all() -> Self { Self::one(Rule::All) }
+    pub fn named(name: &str) -> Self { Self::one(Rule::Named(name.to_string())) }
+    pub fn starts_with(prefix: &str) -> Self { Self::one(Rule::Prefix(prefix.to_string())) }
+    pub fn ends_with(suffix: &str) -> Self { Self::one(Rule::Suffix(suffix.to_string())) }
+    pub fn contains(part: &str) -> Self { Self::one(Rule::Contains(part.to_string())) }
+    pub fn of_type(ty: DataType) -> Self { Self::one(Rule::Type(ty)) }
+    pub fn temporal() -> Self { Self::one(Rule::Temporal) }
+    pub fn integer() -> Self { Self::of_type(DataType::Int32).or(Self::of_type(DataType::Int64)) }
+    pub fn float() -> Self { Self::of_type(DataType::Float32).or(Self::of_type(DataType::Float64)) }
+    pub fn numeric() -> Self { Self::integer().or(Self::float()) }
+    pub fn text() -> Self { Self::of_type(DataType::Utf8).or(Self::of_type(DataType::Categorical)) }
+
+    fn combine(mut self, rhs: Self, op: Rule) -> Self {
+        self.rules.extend(rhs.rules);
+        self.rules.push(op);
+        self
+    }
+
+    pub fn and(self, other: Self) -> Self { self.combine(other, Rule::And) }
+    pub fn or(self, other: Self) -> Self { self.combine(other, Rule::Or) }
+    pub fn exclude(self, other: Self) -> Self { self.combine(other, Rule::Exclude) }
+
+    /// Resolve the schema without copying any data columns.
+    pub fn names<'a>(&self, batch: &'a RecordBatch) -> Result<Vec<&'a str>, BatchError> {
+        for rule in &self.rules {
+            if let Rule::Named(name) = rule {
+                if batch.column(name).is_none() { return Err(BatchError::UnknownColumn(name.clone())); }
+            }
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<bool> = Vec::new();
+        for (name, column) in batch.columns() {
+            for rule in &self.rules {
+                let hit = match rule {
+                    Rule::All => true,
+                    Rule::Named(n) => name == n,
+                    Rule::Prefix(s) => name.starts_with(s.as_str()),
+                    Rule::Suffix(s) => name.ends_with(s.as_str()),
+                    Rule::Contains(s) => name.contains(s.as_str()),
+                    Rule::Type(t) => column.data_type() == *t,
+                    Rule::Temporal => matches!(column.data_type(), DataType::Date32 | DataType::Timestamp(_, _)),
+                    Rule::And | Rule::Or | Rule::Exclude => {
+                        let rhs = stack.pop().unwrap();
+                        let lhs = stack.pop().unwrap();
+                        match rule { Rule::And => lhs && rhs, Rule::Or => lhs || rhs, _ => lhs && !rhs }
+                    }
+                };
+                stack.push(hit);
+            }
+            if stack.pop().unwrap() { out.push(name.as_str()); }
+        }
+        if out.is_empty() { return Err(BatchError::NoColumns); }
+        Ok(out)
+    }
+}
+
+impl RecordBatch {
+    pub fn select_by(&self, selector: &Selector) -> Result<Self, BatchError> {
+        self.project(&selector.names(self)?)
+    }
+}
