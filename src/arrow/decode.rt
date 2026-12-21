@@ -159,10 +159,16 @@ impl<'a, 'b> Buffers<'a, 'b> {
             if validity.len() < bitmap_len {
                 return Err(Error::InvalidBuffer);
             }
-            let missing = (0..n).filter(|i| !bit(validity, *i)).count();
-            if missing != nulls {
+            // The final bitmap byte can contain arbitrary padding bits.
+            let mut present: usize = validity[..n / 8].iter().map(|b| b.count_ones() as usize).sum();
+            if n % 8 != 0 {
+                let mask = (1u8 << (n % 8)) - 1;
+                present += (validity[n / 8] & mask).count_ones() as usize;
+            }
+            if n - present != nulls {
                 return Err(Error::InvalidBuffer);
             }
+            if nulls == 0 { return Ok(Buffer::Raw(&[])); }
         }
         Ok(buffer)
     }
@@ -173,20 +179,22 @@ impl<'a, 'b> Buffers<'a, 'b> {
         let values = self.take()?;
         let data = values.bytes();
         Ok(match ty {
-            DataType::Date32 => Column::Date32(fixed(validity, n, data.len() / 4, |i| word(data, i * 4))?),
+            DataType::Date32 => Column::Date32(fixed(validity, n, data, i32::from_le_bytes)?),
             DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone,
-                fixed(validity, n, data.len() / 8, |i| wide(data, i * 8))?),
-            DataType::Int32 => Column::Int32(fixed(validity, n, data.len() / 4, |i| word(data, i * 4))?),
-            DataType::Int64 => Column::Int64(fixed(validity, n, data.len() / 8, |i| wide(data, i * 8))?),
-            DataType::Float32 => Column::Float32(fixed(validity, n, data.len() / 4, |i| {
-                Ok(f32::from_bits(word(data, i * 4)? as u32))
-            })?),
-            DataType::Float64 => Column::Float64(fixed(validity, n, data.len() / 8, |i| {
-                Ok(f64::from_bits(wide(data, i * 8)? as u64))
-            })?),
-            DataType::Boolean => Column::Boolean(fixed(validity, n, data.len().saturating_mul(8), |i| {
-                Ok(bit(data, i))
-            })?),
+                fixed(validity, n, data, i64::from_le_bytes)?),
+            DataType::Int32 => Column::Int32(fixed(validity, n, data, i32::from_le_bytes)?),
+            DataType::Int64 => Column::Int64(fixed(validity, n, data, i64::from_le_bytes)?),
+            DataType::Float32 => Column::Float32(fixed(validity, n, data, f32::from_le_bytes)?),
+            DataType::Float64 => Column::Float64(fixed(validity, n, data, f64::from_le_bytes)?),
+            DataType::Boolean => {
+                if data.len() < (n + 7) / 8 { return Err(Error::InvalidBuffer); }
+                let mut values = Vec::with_capacity(n);
+                for i in 0..n {
+                    let present = validity.is_empty() || bit(validity, i);
+                    values.push(if present { Some(bit(data, i)) } else { None });
+                }
+                Column::Boolean(values)
+            }
             DataType::Binary => Column::Binary(variable(validity, n, data, self.take()?.bytes(), |b| Ok(b.to_vec()))?),
             DataType::Categorical => return Err(Error::UnsupportedType),
             DataType::Utf8 => Column::Utf8(variable(validity, n, data, self.take()?.bytes(), |b| {
@@ -196,14 +204,22 @@ impl<'a, 'b> Buffers<'a, 'b> {
     }
 }
 
-fn fixed<T, F: Fn(usize) -> Result<T, Error>>(
-    validity: &[u8], n: usize, capacity: usize, read: F,
+// Validate the entire fixed-width buffer once. Arrow may pad it past n rows.
+// An omitted or verified all-present bitmap needs no per-row validity branch.
+fn fixed<T, const N: usize, F: Fn([u8; N]) -> T>(
+    validity: &[u8], n: usize, data: &[u8], decode: F,
 ) -> Result<Vec<Option<T>>, Error> {
-    if capacity < n { return Err(Error::InvalidBuffer); }
+    let (chunks, _) = data.as_chunks::<N>();
+    let rows = chunks.get(..n).ok_or(Error::InvalidBuffer)?;
     let mut values = Vec::with_capacity(n);
-    for i in 0..n {
-        let present = validity.is_empty() || bit(validity, i);
-        values.push(if present { Some(read(i)?) } else { None });
+    if validity.is_empty() {
+        for row in rows {
+            values.push(Some(decode(*row)));
+        }
+    } else {
+        for (i, row) in rows.iter().enumerate() {
+            values.push(if bit(validity, i) { Some(decode(*row)) } else { None });
+        }
     }
     Ok(values)
 }
@@ -212,12 +228,13 @@ fn variable<T, F: Fn(&[u8]) -> Result<T, Error>>(
     validity: &[u8], n: usize, offsets: &[u8], data: &[u8], convert: F,
 ) -> Result<Vec<Option<T>>, Error> {
     if n == 0 && offsets.is_empty() { return Ok(Vec::new()); }
-    if offsets.len() < (n + 1) * 4 { return Err(Error::InvalidBuffer); }
-    let mut start = size(word(offsets, 0)? as i64)?;
+    let (chunks, _) = offsets.as_chunks::<4>();
+    let offsets = chunks.get(..n + 1).ok_or(Error::InvalidBuffer)?;
+    let mut start = size(i32::from_le_bytes(offsets[0]) as i64)?;
     if start > data.len() { return Err(Error::InvalidBuffer); }
     let mut values = Vec::with_capacity(n);
-    for i in 0..n {
-        let end = size(word(offsets, 4 * (i + 1))? as i64)?;
+    for (i, offset) in offsets[1..].iter().enumerate() {
+        let end = size(i32::from_le_bytes(*offset) as i64)?;
         let raw = data.get(start..end).ok_or(Error::InvalidBuffer)?;
         let present = validity.is_empty() || bit(validity, i);
         values.push(if present { Some(convert(raw)?) } else { None });
@@ -258,7 +275,7 @@ fn batch(fields: &[Field<'_>], msg: Message<'_>, dictionaries: &mut Dictionaries
     budget: &mut Budget) -> Result<RecordBatch, Error> {
     let names = fields.iter().map(|f| f.name.len()).sum();
     let (n, nodes, mut buffers) = payload(msg.header, msg.body, fields.len(), names, budget)?;
-    let mut columns = Vec::new();
+    let mut columns = Vec::with_capacity(fields.len());
     for (i, field) in fields.iter().enumerate() {
         let nulls = null_count(nodes, i, n)?;
         if !field.nullable && nulls != 0 {

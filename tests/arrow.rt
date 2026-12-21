@@ -101,7 +101,38 @@ fn malformed() {
     println!("ok Arrow IPC schema, truncation, offsets and UTF-8 errors");
 }
 
+fn fixed_width() {
+    let dense = RecordBatch::new(vec![
+        ("i".to_string(), Column::Int32(vec![Some(i32::MIN), Some(i32::MAX), Some(-1)])),
+        ("j".to_string(), Column::Int64(vec![Some(i64::MAX), Some(i64::MIN), Some(0)])),
+        ("x".to_string(), Column::Float32(vec![Some(-0.0), Some(1.5), Some(f32::INFINITY)])),
+        ("y".to_string(), Column::Float64(vec![Some(0.25), Some(-0.0), Some(f64::INFINITY)])),
+    ]).unwrap();
+    let stream = arrow::write_stream(&[dense.clone()]).unwrap();
+    let result = arrow::read_stream(&stream).unwrap();
+    assert_eq!(result, vec![dense]);
+    assert_eq!(result[0].float32("x").unwrap()[0].unwrap().to_bits(), (-0.0f32).to_bits());
+    assert_eq!(result[0].float64("y").unwrap()[1].unwrap().to_bits(), (-0.0f64).to_bits());
+
+    let nullable = RecordBatch::new(vec![
+        ("i".to_string(), Column::Int64((0..11).map(|i| if i % 3 == 0 { None } else { Some(i) }).collect())),
+    ]).unwrap();
+    let mut stream = arrow::write_stream(&[nullable.clone()]).unwrap();
+    // Two validity bytes padded to eight, eleven i64 values and the EOS marker.
+    let bitmap = stream.len() - 8 - 11 * 8 - 8;
+    stream[bitmap + 1] |= 0xf8;
+    assert_eq!(arrow::read_stream(&stream).unwrap(), vec![nullable]);
+    stream[bitmap + 1] ^= 1;
+    assert_eq!(arrow::read_stream(&stream), Err(arrow::Error::InvalidBuffer));
+    stream[bitmap + 1] ^= 1;
+    // The final descriptor length precedes the body. A partial i64 is invalid.
+    stream[bitmap - 8..bitmap].copy_from_slice(&(11i64 * 8 - 1).to_le_bytes());
+    assert_eq!(arrow::read_stream(&stream), Err(arrow::Error::InvalidBuffer));
+    println!("ok dense Arrow primitives and validity bitmap padding");
+}
+
 fn main() {
+    fixed_width();
     round_trip();
     compression();
     malformed();
