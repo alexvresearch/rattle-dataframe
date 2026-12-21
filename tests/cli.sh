@@ -8,7 +8,7 @@ test "$status" -eq 2
 
 summary=$(../run)
 printf '%s\n' "$summary"
-test "$summary" = "$(printf 'group,count,sum,mean\nb,2,12,6\na,2,4,2')"
+test "$summary" = "$(printf 'city  min  max  mean\nBern   14   16    15\nLima   19   22  20.5\nOslo    8   12    10')"
 
 csv=$(../run summarize.rt < data.csv)
 printf '%s\n' "$csv"

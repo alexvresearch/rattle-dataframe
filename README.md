@@ -1,17 +1,25 @@
-# Rattle DataFrame
+<p align="center">
+  <img src="assets/dataframe.svg" width="104" alt="">
+</p>
+<h1 align="center">Rattle DataFrame</h1>
+<p align="center"><strong>Typed data analysis for Rattle</strong></p>
+<p align="center">
+  <a href="#installation">Installation</a> ·
+  <a href="API.md">API reference</a> ·
+  <a href="examples/">Examples</a> ·
+  <a href="benchmarks/">Benchmarks</a>
+</p>
 
-[API reference](API.md) · [Examples](examples/) · [Benchmarks](benchmarks/) · [Installation](#installation) · [Formal verification](API.md#proofs)
+**rattle-dataframe** is an in-memory DataFrame library for [Rattle](https://github.com/anthropics/rattle).
+It provides operations for cleaning, joining, reshaping and aggregating tabular data.
 
-**rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>`. Define your schema with a struct or tuple, then run transformations eagerly or build a [lazy pipeline](API.md#lazy-execution).
+A `DataFrame<T>` owns a vector of rows. The row type is the schema.
+For a table of weather observations, `|row| row.city` selects a column and
+`|row| row.high - row.low` computes a new one. Both are ordinary Rattle functions.
 
-- [Read and write CSV](API.md#csv) with named columns and explicit type conversion.
-- [Transform rows](API.md#transformations) with filters, projections, stable sorting, deduplication and missing-value handling.
-- [Aggregate by key](API.md#groups) with counts, [integer and floating-point summaries](API.md#numeric-summaries) or a custom function. Compute [rolling and cumulative statistics](API.md#windows) in row order.
-- [Reshape tables](API.md#reshaping) with pivot and unpivot, concatenate rows, or combine tables with [left, semi and anti joins](API.md#joins).
+## Quick start
 
-## DataFrame API
-
-Keep positive values, summarize each group and sort by descending sum.
+Compute the minimum, maximum and mean temperature for each city.
 
 ```rust
 #![dialect(Rust)]
@@ -19,73 +27,68 @@ Keep positive values, summarize each group and sort by descending sum.
 use dataframe::DataFrame;
 
 fn main() {
-    let df = DataFrame::new(vec![
-        ("a", 3i64), ("b", 7), ("a", -1), ("b", 5), ("a", 1),
+    let temperatures = DataFrame::new(vec![
+        ("Oslo", 8.0f64), ("Lima", 19.0), ("Oslo", 12.0),
+        ("Lima", 22.0),   ("Bern", 14.0), ("Bern", 16.0),
     ]);
 
-    let summary = df
-        .filter(|(_, value)| *value > 0)
-        .group_by(|(key, _)| *key)
-        .describe(|(_, value)| *value)
-        .sort_by_key(|(_, stats)| -stats.sum);
+    let daily = temperatures
+        .group_by(|row| row.0)
+        .describe_f64(|row| row.1)
+        .unwrap();
 
-    println!("group,count,sum,mean");
-    for (key, stats) in summary.rows() {
-        println!("{key},{},{},{}", stats.count, stats.sum, stats.mean);
+    println!("city  min  max  mean");
+    for (city, t) in daily.rows() {
+        println!("{city}  {:>3}  {:>3}  {:>4}", t.min, t.max, t.mean);
     }
 }
 ```
 
 ```text
-group,count,sum,mean
-b,2,12,6
-a,2,4,2
+city  min  max  mean
+Bern   14   16    15
+Lima   19   22  20.5
+Oslo    8   12    10
 ```
 
-### Lazy execution
+## DataFrame operations
 
-Use `lazy()` to filter and project rows in one pass. This query stops after two matches and leaves the original table available.
+| | |
+| --- | --- |
+| [Input and output](API.md#csv) | Read and write CSV, look up columns by name and convert text to typed rows. |
+| [Selection](API.md#transformations) | Filter rows, compute columns, sort, remove duplicates and fill missing values. |
+| [Aggregation](API.md#groups) | Group by one or more fields, compute summary statistics or supply a custom reduction. |
+| [Windows](API.md#windows) | Calculate cumulative sums, rolling sums and moving averages. |
+| [Reshaping](API.md#reshaping) | Pivot long data into a wide table and unpivot observed values. |
+| [Combining tables](API.md#joins) | Concatenate tables or match rows with left, semi and anti joins. |
+
+### Lazy queries
+
+A [lazy query](API.md#lazy-execution) applies each operation as it reads a row.
+This query stops after the first two temperatures above 15 °C.
 
 ```rust
-let df = DataFrame::new(vec![("a", 3i64), ("b", -1), ("c", 7), ("d", 5)]);
-let keys = df.lazy()
-    .filter(|row| row.1 > 0)
-    .select(|row| row.0)
+let warm = temperatures.lazy()
+    .filter(|row| row.1 > 15.0)
+    .select(|row| row.1)
     .limit(2)
     .collect();
 
-assert_eq!(keys.rows(), &["a", "c"]);
+assert_eq!(warm.rows(), &[19.0, 22.0]);
 ```
 
-## Performance
+### Formal verification
 
-The [benchmarks against pandas and Polars](benchmarks/) cover filtering, floating-point summaries, grouped sums and CSV parsing on 100,000 and one million rows. Run them locally with Docker. The first run caches the Python dependencies.
-
-```sh
-./run benchmark
-```
+The library includes [AnTT proofs](API.md#proofs) for concatenation, left joins,
+key partitions and checked group sums. For example, a successful left join
+preserves every left row in its original order. A duplicate key in the lookup
+table returns `DuplicateKey`.
 
 ## Installation
 
-### Run with Docker
+### Add to a Rattle project
 
-The [runner](run) downloads a pinned [Rattle toolchain](https://github.com/rattle-tools/rattle-toolchain) for Linux x86-64 with AVX2.
-
-```sh
-git clone https://github.com/alexvresearch/rattle-dataframe.git
-cd rattle-dataframe
-./run
-```
-
-`./run` executes the [example above](examples/quickstart.rt). To group a CSV file by its `group` column and summarize its integer `value` column, run the [CSV example](examples/summarize.rt).
-
-```sh
-./run examples/summarize.rt < examples/data.csv
-```
-
-### Use with Bazel
-
-Clone this repository next to your Rattle project. Add the dependency to your project's `MODULE.bazel`.
+Clone this repository next to your project. In `MODULE.bazel`, declare the local dependency.
 
 ```starlark
 bazel_dep(name = "rattle_dataframe")
@@ -95,17 +98,32 @@ local_path_override(
 )
 ```
 
-Add `"@rattle_dataframe//:dataframe"` alongside `"@rattle//library/std"` in your target's `deps`. Import the library with `use dataframe::DataFrame;`.
+Add `"@rattle_dataframe//:dataframe"` alongside `"@rattle//library/std"` in the
+target's `deps`. Import the table type with `use dataframe::DataFrame;`.
+
+### Try the examples with Docker
+
+The [runner](run) uses the [Rattle toolchain](https://github.com/rattle-tools/rattle-toolchain)
+for Linux x86-64 with AVX2.
+
+```sh
+git clone https://github.com/alexvresearch/rattle-dataframe.git
+cd rattle-dataframe
+./run
+```
+
+The default example runs the [temperature query](examples/quickstart.rt).
+The [CSV example](examples/summarize.rt) reads a table from standard input.
+
+```sh
+./run examples/summarize.rt < examples/data.csv
+```
 
 ## Development
 
-Run the full test and proof suite locally with Docker. The GitHub workflows run only when started manually.
-
 ```sh
-./run check      # all three checks below
-./run test       # DataFrame tests
-sh tests/cli.sh  # examples and error handling
-./run prove      # AnTT contract checks
+./run check       # Run tests, examples and AnTT checks
+./run benchmark   # Compare with pandas and Polars
 ```
 
-The library includes [AnTT proofs](API.md#proofs) for concatenation, left joins, key partitions and checked group sums. Examples and runtime tests compile with `--unproved`.
+See the [benchmark results](benchmarks/) for query definitions, timings and hardware details.
