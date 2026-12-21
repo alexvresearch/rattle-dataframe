@@ -1,8 +1,8 @@
 # DataFrame API
 
-Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately. A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
+Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Groups](#groups) · [Windows](#windows) · [Reshaping](#reshaping) · [Joins](#joins) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Reshaping](#reshaping) · [Joins](#joins) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -36,6 +36,35 @@ assert_eq!(values.drop_missing().rows(), &[2, 0]);
 assert_eq!(values.fill_missing(-1).rows(), &[2, -1, 0]);
 ```
 
+## Lazy execution
+
+Use `df.lazy()` to borrow a table or `df.into_lazy()` to take ownership of its rows. Both return a single-use `LazyFrame`. Building the pipeline reads no rows. A terminal call pulls rows through the operations in the order you wrote them, without allocating intermediate tables.
+
+```rust
+let df = DataFrame::new(vec![(1, -5), (2, 7), (3, 4), (4, 9)]);
+let first_two = df.lazy()
+    .filter(|r| r.1 > 0)
+    .select(|r| (r.0, r.1 * 2))
+    .limit(2)
+    .collect();
+assert_eq!(first_two.rows(), &[(2, 14), (3, 8)]);
+assert_eq!(df.into_lazy().limit(2).filter(|r| r.1 > 0).count(), 1);
+```
+
+| Call | Behavior |
+| --- | --- |
+| `filter(keep)` | Test a reference to each item. Keep matching items. |
+| `select(project)` | Map each item to a new value. |
+| `filter_map(project)` | Emit the value of each `Some` and skip `None`. |
+| `limit(n)` | Stop pulling after `n` items reach this step. |
+| `collect()` | Consume the pipeline and return a `DataFrame` of the output items. |
+| `count()` | Consume the pipeline and return the number of output items. |
+| `fold(initial, step)` | Consume the pipeline and combine items in order into one value. |
+
+The initial item is `&T` for a borrowed table and `T` for an owned one. For example, `df.lazy().limit(5).collect()` gives a `DataFrame<&T>` tied to `df`. Neither source requires `T: Clone`. Start a fresh pipeline to run another query.
+
+The input table lives in memory. CSV parsing, grouping, sorting and joins are eager. Call `collect()` before using these table operations. There is no query optimizer.
+
 ## Groups
 
 `df.group_by(key)` builds a reusable `GroupBy` that borrows the input. Groups appear in key order. Rows within each group keep their original order. Aggregations clone the keys and return a `DataFrame<(K, U)>` with one result per group.
@@ -50,10 +79,29 @@ assert_eq!(first.rows(), &[("a", 9), ("b", 3)]);
 
 - `groups.count()` returns the number of rows in each group as a `usize`.
 - `groups.agg(reduce)` calls your function once per nonempty group with a slice of row references, `&[&T]`.
-- `groups.describe(value)` computes a `Summary` per group for an `i64` selector.
-- `df.describe(value)` computes one `Option<Summary>` for the whole table. Empty input returns `None`.
 
-A `Summary` has `count: usize`, `min: i64`, `max: i64`, `sum: i128` and `mean: f64`. The mean uses the exact integer total before conversion to floating point.
+### Numeric summaries
+
+Each summary contains `count: usize`, `min`, `max`, `sum` and `mean: f64`. The minimum and maximum have the selector's type. Integer sums are exact and the mean converts that total to floating point before division.
+
+| Method on a table or group | Selector | Sum | Summary type |
+| --- | --- | --- | --- |
+| `describe(value)` | `i64` | `i128` | `Summary` |
+| `describe_u64(value)` | `u64` | `u128` | `UnsignedSummary` |
+| `describe_f64(value)` | `f64` | `f64` | `FloatSummary` |
+
+For a table, the integer methods return `Option` with `None` for empty input. For groups they return a table of key and summary pairs.
+
+```rust
+let df = DataFrame::new(vec![("a", 1.25f32), ("b", 2.0), ("a", 3.75)]);
+let stats = df.group_by(|r| r.0).describe_f64(|r| r.1 as f64).unwrap();
+assert_eq!(stats.rows()[0].1.mean, 2.5);
+
+let counts = DataFrame::new(vec![u64::MAX, 1]);
+assert_eq!(counts.describe_u64(|n| *n).unwrap().sum, 1u128 << 64);
+```
+
+Floating-point summaries use Neumaier compensated summation. `df.describe_f64(value)` returns `Result<Option<FloatSummary>, FloatError>`. Empty input gives `Ok(None)`. NaN and infinite inputs give `FloatError::NonFinite`. A non-finite running sum before or after compensation gives `FloatError::Overflow`, even if later inputs would cancel it. For grouped summaries the result is `Ok(DataFrame<(K, FloatSummary)>)` or `Err((key, error))` for the first failing key in sorted order.
 
 Use `df.group_sum(key, value)` when totals must fit in `i64`. It accumulates in input order without storing groups of borrowed rows. It returns `Ok(DataFrame<(K, i64)>)` in key order or `Err(SumOverflow(key))` at the first out-of-range addition. A later cancellation cannot undo that error.
 
@@ -61,7 +109,7 @@ Use `df.group_sum(key, value)` when totals must fit in `i64`. It accumulates in 
 
 ## Windows
 
-Window methods read an `i64` value per row in the current order. Sort by time first if the input is unsorted. Each result aligns with the corresponding input row.
+Window methods read an `i64` or `u64` value per row in the current order. Sort by time first if the input is unsorted. Each result aligns with the corresponding input row.
 
 | Call | Output |
 | --- | --- |
@@ -69,7 +117,9 @@ Window methods read an `i64` value per row in the current order. Sort by time fi
 | `df.rolling_sum(width, value)` | Trailing `i128` sum, or `None` until the window fills. |
 | `df.rolling_mean(width, value)` | Trailing `f64` mean, or `None` until the window fills. |
 
-Both rolling methods return `Err(ZeroWindow)` for width zero. A width larger than the table yields an all-missing column.
+The methods above take signed values. For unsigned inputs use `cumulative_sum_u64`, `rolling_sum_u64` or `rolling_mean_u64`. Unsigned totals use `u128` and means use `f64`.
+
+All rolling methods return `Err(ZeroWindow)` for width zero. A width larger than the table yields an all-missing column.
 
 ```rust
 let df = DataFrame::new(vec![1i64, 5, -3, 8]);
@@ -128,4 +178,4 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 A successful left join preserves every left row in order. The two partition lengths add up to the input length. Claims about matching, group assignment and totals depend on the key comparator and on what the supplied functions promise about their results.
 
-The [runtime tests](tests/) and examples use `--unproved`. CSV, pivoting, windows and descriptive statistics have runtime coverage without formal specifications of their results.
+The [runtime tests](tests/) and examples use `--unproved`. Lazy pipelines, CSV, pivoting, windows and descriptive statistics have runtime coverage without formal specifications of their results.
