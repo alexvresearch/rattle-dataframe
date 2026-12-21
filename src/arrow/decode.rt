@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 mod dictionary;
+pub(super) mod packed;
 pub(super) mod integer;
 pub(super) mod visit;
 use dictionary::{Dictionaries, Encoding};
@@ -122,34 +123,36 @@ struct Buffers<'a, 'b> {
     end: usize,
 }
 
+// Shared by in-memory decoders and readers that consume buffers in wire order.
+fn descriptor(descriptors: &mut &[u8], end: &mut usize) -> Result<(usize, usize), Error> {
+    let start = size(wide(descriptors, 0)?)?;
+    let len = size(wide(descriptors, 8)?)?;
+    *descriptors = &descriptors[16..];
+    if start < *end || start % 8 != 0 { return Err(Error::InvalidBuffer); }
+    *end = start.checked_add(len).ok_or(Error::InvalidMetadata)?;
+    Ok((start, len))
+}
+
+fn unpack<'a>(data: &'a [u8], budget: &mut Budget) -> Result<Buffer<'a>, Error> {
+    if data.len() < 8 { return Err(Error::InvalidBuffer); }
+    let expected = wide(data, 0)?;
+    let payload = &data[8..];
+    if expected == -1 {
+        budget.take_buffer(payload.len())?;
+        return Ok(Buffer::Raw(payload));
+    }
+    if expected < 0 { return Err(Error::InvalidBuffer); }
+    budget.take_buffer(expected as usize)?;
+    let decoded = crate::lz4::decode_frame(payload, expected as usize).ok_or(Error::InvalidBuffer)?;
+    Ok(Buffer::Decoded(decoded))
+}
+
 impl<'a, 'b> Buffers<'a, 'b> {
     fn take(&mut self) -> Result<Buffer<'a>, Error> {
-        let start = size(wide(self.descriptors, 0)?)?;
-        let len = size(wide(self.descriptors, 8)?)?;
-        self.descriptors = &self.descriptors[16..];
-        if start < self.end || start % 8 != 0 {
-            return Err(Error::InvalidBuffer);
-        }
+        let (start, len) = descriptor(&mut self.descriptors, &mut self.end)?;
         let data = span(self.data, start, len)?;
-        self.end = start + len;
-        if !self.compressed || data.is_empty() {
-            return Ok(Buffer::Raw(data));
-        }
-        if len < 8 {
-            return Err(Error::InvalidBuffer);
-        }
-        let expected = wide(data, 0)?;
-        let payload = &data[8..];
-        if expected == -1 {
-            self.budget.take_buffer(payload.len())?;
-            return Ok(Buffer::Raw(payload));
-        }
-        if expected < 0 {
-            return Err(Error::InvalidBuffer);
-        }
-        self.budget.take_buffer(expected as usize)?;
-        let decoded = crate::lz4::decode_frame(payload, expected as usize).ok_or(Error::InvalidBuffer)?;
-        Ok(Buffer::Decoded(decoded))
+        if !self.compressed || data.is_empty() { return Ok(Buffer::Raw(data)); }
+        unpack(data, self.budget)
     }
 
     fn validity(&mut self, n: usize, nulls: usize) -> Result<Buffer<'a>, Error> {
@@ -246,6 +249,13 @@ fn variable<T, F: Fn(&[u8]) -> Result<T, Error>>(
 
 fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &'b mut Budget)
     -> Result<(usize, &'a [u8], Buffers<'a, 'b>), Error> {
+    let (n, nodes, descriptors, compressed) = layout(meta, columns, names, budget)?;
+    let buffers = Buffers { compressed, budget, descriptors, data: body, end: 0 };
+    Ok((n, nodes, buffers))
+}
+
+fn layout<'a>(meta: Table<'a>, columns: usize, names: usize, budget: &mut Budget)
+    -> Result<(usize, &'a [u8], &'a [u8], bool), Error> {
     let compressed = meta.present(3)?;
     if compressed {
         let config = meta.child(3)?;
@@ -260,8 +270,7 @@ fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize
     if nodes.len() != columns * 16 {
         return Err(Error::InvalidMetadata);
     }
-    let buffers = Buffers { compressed, budget, descriptors: meta.vector(2, 16)?, data: body, end: 0 };
-    Ok((n, nodes, buffers))
+    Ok((n, nodes, meta.vector(2, 16)?, compressed))
 }
 
 fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
@@ -272,16 +281,19 @@ fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
     Ok(nulls)
 }
 
+fn field_nulls(field: &Field<'_>, nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
+    let nulls = null_count(nodes, i, n)?;
+    if !field.nullable && nulls != 0 { return Err(Error::InvalidMetadata); }
+    Ok(nulls)
+}
+
 fn batch(fields: &[Field<'_>], msg: Message<'_>, dictionaries: &mut Dictionaries,
     budget: &mut Budget) -> Result<RecordBatch, Error> {
     let names = fields.iter().map(|f| f.name.len()).sum();
     let (n, nodes, mut buffers) = payload(msg.header, msg.body, fields.len(), names, budget)?;
     let mut columns = Vec::with_capacity(fields.len());
     for (i, field) in fields.iter().enumerate() {
-        let nulls = null_count(nodes, i, n)?;
-        if !field.nullable && nulls != 0 {
-            return Err(Error::InvalidMetadata);
-        }
+        let nulls = field_nulls(field, nodes, i, n)?;
         let column = match &field.encoding {
             Some(encoding) => {
                 let validity = buffers.validity(n, nulls)?;

@@ -17,11 +17,11 @@ fn schema_input(fields: &[Field<'_>]) -> Result<Input, Error> {
 }
 
 const MAX_METADATA: usize = 16 * 1024 * 1024;
-const MAX_BODY: usize = 256 * 1024 * 1024;
+pub(super) const MAX_BODY: usize = 256 * 1024 * 1024;
 
 // Read into the initialized storage from the previous batch. Grow in bounded
 // steps so a large declared body with no payload never reserves its full size.
-fn read_bytes<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, len: usize) -> Result<usize, Error> {
+pub(super) fn read_bytes<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, len: usize) -> Result<usize, Error> {
     bytes.truncate(len);
     let mut filled = 0;
     while filled < len {
@@ -41,7 +41,7 @@ fn read_bytes<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, len: usize) -> Resul
     Ok(filled)
 }
 
-fn next_metadata<R: Read>(reader: &mut R, bytes: &mut Vec<u8>) -> Result<bool, Error> {
+pub(super) fn next_metadata<R: Read>(reader: &mut R, bytes: &mut Vec<u8>) -> Result<bool, Error> {
     match read_bytes(reader, bytes, 8)? {
         0 => return Ok(false),
         8 => {}
@@ -155,7 +155,7 @@ pub(crate) fn stream<R: Read, F: FnMut(Input) -> bool>(
     Ok(count)
 }
 
-fn seek<R: Seek>(reader: &mut R, offset: usize) -> Result<(), Error> {
+pub(super) fn seek<R: Seek>(reader: &mut R, offset: usize) -> Result<(), Error> {
     reader.seek(SeekFrom::Start(offset as u64)).map_err(|_| Error::Io)?;
     Ok(())
 }
@@ -214,21 +214,28 @@ impl Scratch {
     }
 }
 
-pub(crate) fn file<R: Read + Seek, F: FnMut(Input) -> bool>(
-    reader: &mut R, include_schema: bool, mut visit: F,
-) -> Result<usize, Error> {
-    let mut footer = Vec::new();
-    let (end, root) = index(reader, &mut footer)?;
+pub(super) fn file_schema<'a, 'b, R: Read + Seek>(
+    reader: &mut R, metadata: &'a mut Vec<u8>, footer: &'b mut Vec<u8>,
+) -> Result<(Vec<Field<'a>>, &'b [u8], &'b [u8]), Error> {
+    let (end, root) = index(reader, footer)?;
     seek(reader, 0)?;
-    let mut metadata = Vec::new();
-    if read_bytes(reader, &mut metadata, 8)? != 8 { return Err(Error::Truncated); }
+    if read_bytes(reader, metadata, 8)? != 8 { return Err(Error::Truncated); }
     if !metadata.starts_with(b"ARROW1") { return Err(Error::InvalidMagic); }
-    let fields = fields(reader, &mut metadata)?;
+    let fields = fields(reader, metadata)?;
     if schema(root.child(1)?)? != fields { return Err(Error::SchemaMismatch); }
     let start = reader.stream_position().map_err(|_| Error::Io)? as usize;
     let defs = if root.present(2)? { root.vector(2, 24)? } else { &[] };
     let records = root.vector(3, 24)?;
     layout(defs, records, start, end)?;
+    Ok((fields, defs, records))
+}
+
+pub(crate) fn file<R: Read + Seek, F: FnMut(Input) -> bool>(
+    reader: &mut R, include_schema: bool, mut visit: F,
+) -> Result<usize, Error> {
+    let mut footer = Vec::new();
+    let mut metadata = Vec::new();
+    let (fields, defs, records) = file_schema(reader, &mut metadata, &mut footer)?;
     let mut state = State::new(&fields)?;
     if include_schema && !visit(schema_input(&fields)?) { return Ok(0); }
     let mut scratch = Scratch::new();
