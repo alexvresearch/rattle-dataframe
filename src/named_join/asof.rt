@@ -186,16 +186,7 @@ impl Index {
             if column.wire_type() != self.types[i] { return Err(mismatch(key).into()); }
             fields.push(column);
         }
-        let mut names = BTreeSet::new();
-        let mut outputs = Vec::new();
-        for &i in &self.payload {
-            let name = &right.columns()[i].0;
-            let out = if left.column(name).is_some() { format!("{}_right", name) } else { name.clone() };
-            if left.column(&out).is_some() || !names.insert(out.clone()) {
-                return Err(JoinError::NameCollision(out).into());
-            }
-            outputs.push(out);
-        }
+        let outputs = output_names(&left, right, &self.payload)?;
         if state.unmatched.is_none() { state.unmatched = Some(KeyIndex::partitions(&self.keys, &fields)?); }
         let unmatched = state.unmatched.as_mut().ok_or(GroupAsOfError::Failed)?;
         if state.cursors.is_empty() && !left.is_empty() {
@@ -219,11 +210,7 @@ impl Index {
             }
         }
         state.rows = end;
-        let mut columns = left.into_columns();
-        for (name, &i) in outputs.into_iter().zip(&self.payload) {
-            columns.push((name, gather::gather(&right.columns()[i].1, &rows)));
-        }
-        Ok(RecordBatch::new(columns)?)
+        materialize(left, right, &self.payload, outputs, &rows)
     }
 }
 
@@ -258,10 +245,102 @@ impl GroupAsOf {
     }
 }
 
+fn output_names(left: &RecordBatch, right: &RecordBatch, payload: &[usize]) -> Result<Vec<String>, GroupAsOfError> {
+    let mut names = BTreeSet::new();
+    let mut outputs = Vec::new();
+    for &i in payload {
+        let name = &right.columns()[i].0;
+        let out = if left.column(name).is_some() { format!("{}_right", name) } else { name.clone() };
+        if left.column(&out).is_some() || !names.insert(out.clone()) {
+            return Err(JoinError::NameCollision(out).into());
+        }
+        outputs.push(out);
+    }
+    Ok(outputs)
+}
+
+fn materialize(left: RecordBatch, right: &RecordBatch, payload: &[usize], outputs: Vec<String>, rows: &[usize])
+    -> Result<RecordBatch, GroupAsOfError>
+{
+    let mut columns = left.into_columns();
+    for (name, &i) in outputs.into_iter().zip(payload) {
+        columns.push((name, gather::gather(&right.columns()[i].1, rows)));
+    }
+    Ok(RecordBatch::new(columns)?)
+}
+
+// A globally ordered backward join needs only the latest right row
+// for each nearby key. On sparse keys or any ordering failure, restart
+// on the per-key index, which also produces precise validation errors.
+fn sweep<K: Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i64>],
+                              rt: &[Option<i64>], tolerance: u64) -> Option<Vec<usize>> {
+    let size = rk.len().clamp(256, 65536);
+    let mut last = vec![MISSING; size];
+    let first = rk.iter().flatten().next().copied()?.into();
+    let base = first.wrapping_sub((size / 2) as i64);
+    let mut rows = Vec::with_capacity(lt.len());
+    let mut prev = i64::MIN;
+    let mut right_prev = i64::MIN;
+    let mut j = 0;
+    for i in 0..lt.len() {
+        let t = lt[i]?;
+        if t < prev { return None; }
+        prev = t;
+        while j < rt.len() {
+            let r = rt[j]?;
+            if r > t { break; }
+            if r < right_prev { return None; }
+            right_prev = r;
+            if let Some(k) = rk[j] {
+                *last.get_mut(k.into().wrapping_sub(base) as usize)? = j;
+            }
+            j += 1;
+        }
+        let mut hit = MISSING;
+        if let Some(k) = lk[i] {
+            if let Some(&idx) = last.get(k.into().wrapping_sub(base) as usize) {
+                if idx != MISSING && (tolerance == u64::MAX || t.abs_diff(rt[idx]?) <= tolerance) { hit = idx; }
+            }
+        }
+        rows.push(hit);
+    }
+    for &tick in &rt[j..] {
+        let r = tick?;
+        if r < right_prev { return None; }
+        right_prev = r;
+    }
+    Some(rows)
+}
+
+fn ordered(left: &RecordBatch, right: &RecordBatch, keys: &[&str], time: &str,
+           strategy: AsOfStrategy, tolerance: Option<u64>) -> Option<(Vec<usize>, Vec<usize>)> {
+    if strategy != AsOfStrategy::Backward || keys.len() != 1 || keys[0] == time { return None; }
+    let a = left.column(time)?;
+    let b = right.column(time)?;
+    if a.data_type() != b.data_type() { return None; }
+    let Clock::Wide(lt) = Clock::new(a, time).ok()? else { return None; };
+    let Clock::Wide(rt) = Clock::new(b, time).ok()? else { return None; };
+    let limit = tolerance.unwrap_or(u64::MAX);
+    let rows = match (left.column(keys[0])?, right.column(keys[0])?) {
+        (Column::Int64(x), Column::Int64(y)) => sweep(x, y, lt, rt, limit)?,
+        (Column::Int32(x), Column::Int32(y)) => sweep(x, y, lt, rt, limit)?,
+        _ => return None,
+    };
+    let mut payload = Vec::new();
+    for (i, (name, _)) in right.columns().iter().enumerate() {
+        if name != time && name != keys[0] { payload.push(i); }
+    }
+    Some((rows, payload))
+}
+
 impl RecordBatch {
     /// Match within equal non-null keys, or globally for no keys. Tolerance is inclusive.
     pub fn asof_join_by(&self, right: &Self, keys: &[&str], time: &str,
                         strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError> {
+        if let Some((rows, payload)) = ordered(self, right, keys, time, strategy, tolerance) {
+            let names = output_names(self, right, &payload)?;
+            return materialize(self.clone(), right, &payload, names, &rows);
+        }
         let index = Index::new(right, keys, time, strategy, tolerance)?;
         index.apply(&mut Stream::default(), self.clone(), right)
     }
@@ -269,6 +348,10 @@ impl RecordBatch {
     /// Move left columns into the result without copying them.
     pub fn into_asof_join_by(self, right: Self, keys: &[&str], time: &str,
                              strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError> {
+        if let Some((rows, payload)) = ordered(&self, &right, keys, time, strategy, tolerance) {
+            let names = output_names(&self, &right, &payload)?;
+            return materialize(self, &right, &payload, names, &rows);
+        }
         let index = Index::new(&right, keys, time, strategy, tolerance)?;
         index.apply(&mut Stream::default(), self, &right)
     }
