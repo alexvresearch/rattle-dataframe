@@ -163,16 +163,29 @@ impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
         let casts = actual.columns().iter().any(|(name, c)| {
             logical.column(name).is_some_and(|target| c.data_type() != target.data_type())
         });
-        let needed = self.scan.inputs(&logical, &self.state);
-        let physical: Vec<&str> = needed.iter().filter(|s| actual.column(s).is_some()).map(|s| s.as_str()).collect();
-        let bounds = self.scan.range().filter(|(name, _, lo, hi)| !casts && lo <= hi && actual.column(name).is_some());
-        if casts || physical.is_empty() {
-            // A projection made entirely of missing fields still needs the file's height.
-            let plan = metadata.plan(None, bounds).map_err(ScanError::Parquet)?;
+        if casts {
+            let plan = metadata.plan(None, None).map_err(ScanError::Parquet)?;
             plan.visit(reader, |b| self.aligned(schema, b)).map_err(ScanError::Parquet)?;
+            return Ok(());
+        }
+
+        let bounds = self.scan.range();
+        if bounds.is_some_and(|(name, _, lo, hi)| lo > hi || actual.column(name).is_none()) {
+            // Validate all chunk metadata even when no row can pass the leading filter.
+            metadata.plan(None, None).map_err(ScanError::Parquet)?;
+            return Ok(());
+        }
+        let needed = self.scan.inputs(&logical, &self.state);
+        let names: Vec<&str> = needed.iter().map(|name| name.as_str()).collect();
+        let target = schema.project(&names).map_err(ScanError::Schema)?;
+        let physical: Vec<&str> = names.into_iter().filter(|s| actual.column(s).is_some()).collect();
+        if physical.is_empty() {
+            // The footer supplies the height when every projected field is missing.
+            let plan = metadata.plan(None, bounds).map_err(ScanError::Parquet)?;
+            for rows in plan.group_sizes() {
+                if !self.accept(target.missing_batch(rows)) { break; }
+            }
         } else {
-            let names: Vec<&str> = needed.iter().map(|name| name.as_str()).collect();
-            let target = schema.project(&names).map_err(ScanError::Schema)?;
             let plan = metadata.plan(Some(&physical), bounds).map_err(ScanError::Parquet)?;
             plan.visit(reader, |b| self.aligned(&target, b)).map_err(ScanError::Parquet)?;
         }
