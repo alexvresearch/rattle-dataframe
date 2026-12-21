@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use super::{bit, payload, Field, Table};
-use crate::arrow::{kind, Budget, Error, BOOL, FLOAT, INT, TEXT};
+use crate::arrow::{Budget, Error};
 use crate::Column;
 use std::lang::rust::native::BTreeMap;
 
@@ -51,7 +51,7 @@ struct Entry {
 
 pub(super) struct Dictionaries {
     entries: BTreeMap<i64, Entry>,
-    text_left: usize,
+    bytes_left: usize,
 }
 
 impl Dictionaries {
@@ -60,21 +60,15 @@ impl Dictionaries {
         for field in fields {
             let Some(encoding) = &field.encoding else { continue };
             if let Some(entry) = entries.get(&encoding.id) {
-                if kind(&entry.values) != field.tag {
+                if entry.values.data_type() != field.ty {
                     return Err(Error::SchemaMismatch);
                 }
                 continue;
             }
-            let values = match field.tag {
-                INT => Column::Int64(Vec::new()),
-                FLOAT => Column::Float64(Vec::new()),
-                BOOL => Column::Boolean(Vec::new()),
-                TEXT => Column::Utf8(Vec::new()),
-                _ => return Err(Error::UnsupportedType),
-            };
+            let values = field.ty.empty();
             entries.insert(encoding.id, Entry { defined: false, values });
         }
-        Ok(Self { entries, text_left: 64 * 1024 * 1024 })
+        Ok(Self { entries, bytes_left: 64 * 1024 * 1024 })
     }
 
     pub(super) fn define(&mut self, header: Table<'_>, body: &[u8], file: bool,
@@ -87,7 +81,7 @@ impl Dictionaries {
         }
         let (n, nodes, mut buffers) = payload(header.child(1)?, body, 1, 0, budget)?;
         let nulls = super::null_count(nodes, 0, n)?;
-        let values = buffers.column(kind(&entry.values), n, nulls)?;
+        let values = buffers.column(entry.values.data_type(), n, nulls)?;
         if !buffers.descriptors.is_empty() {
             return Err(Error::InvalidBuffer);
         }
@@ -95,9 +89,12 @@ impl Dictionaries {
             entry.values = values;
         } else {
             match (&mut entry.values, values) {
+                (Column::Int32(v), Column::Int32(mut more)) => v.append(&mut more),
                 (Column::Int64(v), Column::Int64(mut more)) => v.append(&mut more),
+                (Column::Float32(v), Column::Float32(mut more)) => v.append(&mut more),
                 (Column::Float64(v), Column::Float64(mut more)) => v.append(&mut more),
                 (Column::Boolean(v), Column::Boolean(mut more)) => v.append(&mut more),
+                (Column::Binary(v), Column::Binary(mut more)) => v.append(&mut more),
                 (Column::Utf8(v), Column::Utf8(mut more)) => v.append(&mut more),
                 _ => return Err(Error::SchemaMismatch),
             }
@@ -113,11 +110,20 @@ impl Dictionaries {
         let data = indices.get(..size).ok_or(Error::InvalidBuffer)?;
         let keys = Keys { encoding, data, validity };
         match &entry.values {
+            Column::Int32(v) => Ok(Column::Int32(keys.gather(v, |_| Ok(()))?)),
             Column::Int64(v) => Ok(Column::Int64(keys.gather(v, |_| Ok(()))?)),
+            Column::Float32(v) => Ok(Column::Float32(keys.gather(v, |_| Ok(()))?)),
             Column::Float64(v) => Ok(Column::Float64(keys.gather(v, |_| Ok(()))?)),
             Column::Boolean(v) => Ok(Column::Boolean(keys.gather(v, |_| Ok(()))?)),
+            Column::Binary(v) => {
+                let remaining = &mut self.bytes_left;
+                Ok(Column::Binary(keys.gather(v, |bytes| {
+                    *remaining = remaining.checked_sub(bytes.len()).ok_or(Error::LimitExceeded)?;
+                    Ok(())
+                })?))
+            }
             Column::Utf8(v) => {
-                let remaining = &mut self.text_left;
+                let remaining = &mut self.bytes_left;
                 Ok(Column::Utf8(keys.gather(v, |text| {
                     *remaining = remaining.checked_sub(text.len()).ok_or(Error::LimitExceeded)?;
                     Ok(())

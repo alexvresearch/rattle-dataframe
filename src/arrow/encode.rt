@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use super::{kind, Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT};
+use crate::batch::DataType;
+use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BINARY, TEXT, BOOL};
 use crate::{Column, RecordBatch};
 
 fn align(bytes: &mut Vec<u8>, to: usize) {
@@ -65,20 +66,27 @@ fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: boo
         let field = table(bytes, &[4, 8, 9, 12], 16);
         link(bytes, fields + 4 * i, field)?;
         bytes[field + 8] = 1;
-        bytes[field + 9] = kind(column);
+        let ty = column.data_type();
+        bytes[field + 9] = match ty {
+            DataType::Int32 | DataType::Int64 => INT,
+            DataType::Float32 | DataType::Float64 => FLOAT,
+            DataType::Binary => BINARY,
+            DataType::Utf8 => TEXT,
+            DataType::Boolean => BOOL,
+        };
         vector(bytes, field + 4, name.len())?;
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(0);
-        let detail = match kind(column) {
-            INT => {
+        let detail = match ty {
+            DataType::Int32 | DataType::Int64 => {
                 let t = table(bytes, &[4, 8], 12);
-                bytes[t + 4] = 64;
+                bytes[t + 4] = if ty == DataType::Int32 { 32 } else { 64 };
                 bytes[t + 8] = 1;
                 t
             }
-            FLOAT => {
+            DataType::Float32 | DataType::Float64 => {
                 let t = table(bytes, &[4], 8);
-                bytes[t + 4] = 2;
+                bytes[t + 4] = if ty == DataType::Float32 { 1 } else { 2 };
                 t
             }
             _ => table(bytes, &[], 4),
@@ -136,49 +144,52 @@ impl Body {
         self.finish_buffer(start);
     }
 
+    fn fixed<T, F: Fn(&mut Vec<u8>, &Option<T>)>(
+        &mut self, values: &[Option<T>], valid: bool, append: F,
+    ) {
+        self.bits(values, valid, |x| x.is_some());
+        let start = self.data.len();
+        for x in values {
+            append(&mut self.data, x);
+        }
+        self.finish_buffer(start);
+    }
+
+    fn variable<'a, T, F: Fn(&'a T) -> &'a [u8]>(
+        &mut self, values: &'a [Option<T>], valid: bool, bytes: F,
+    ) -> Result<(), Error> {
+        self.bits(values, valid, |x| x.is_some());
+        let offsets = self.data.len();
+        self.data.extend_from_slice(&[0; 4]);
+        let mut n = 0usize;
+        for value in values {
+            if let Some(v) = value {
+                n = n.checked_add(bytes(v).len()).ok_or(Error::LimitExceeded)?;
+            }
+            self.data.extend_from_slice(&length(n)?);
+        }
+        self.finish_buffer(offsets);
+        let start = self.data.len();
+        for v in values.iter().flatten() {
+            self.data.extend_from_slice(bytes(v));
+        }
+        self.finish_buffer(start);
+        Ok(())
+    }
+
     fn column(&mut self, col: &Column) -> Result<(), Error> {
         let validity = col.null_count() != 0;
         match col {
-            Column::Int64(v) => {
-                self.bits(v, validity, |x| x.is_some());
-                let start = self.data.len();
-                for x in v {
-                    self.data.extend_from_slice(&x.unwrap_or(0).to_le_bytes());
-                }
-                self.finish_buffer(start);
-            }
-            Column::Float64(v) => {
-                self.bits(v, validity, |x| x.is_some());
-                let start = self.data.len();
-                for x in v {
-                    self.data.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes());
-                }
-                self.finish_buffer(start);
-            }
+            Column::Int32(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
+            Column::Int64(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
+            Column::Float32(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes())),
+            Column::Float64(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes())),
             Column::Boolean(v) => {
                 self.bits(v, validity, |x| x.is_some());
                 self.bits(v, true, |x| x.unwrap_or(false));
             }
-            Column::Utf8(v) => {
-                self.bits(v, validity, |x| x.is_some());
-                let offsets = self.data.len();
-                self.data.extend_from_slice(&[0; 4]);
-                let mut n = 0usize;
-                for value in v {
-                    if let Some(text) = value {
-                        n = n.checked_add(text.len()).ok_or(Error::LimitExceeded)?;
-                    }
-                    self.data.extend_from_slice(&length(n)?);
-                }
-                self.finish_buffer(offsets);
-                let start = self.data.len();
-                for value in v {
-                    if let Some(text) = value {
-                        self.data.extend_from_slice(text.as_bytes());
-                    }
-                }
-                self.finish_buffer(start);
-            }
+            Column::Utf8(v) => self.variable(v, validity, |s| s.as_bytes())?,
+            Column::Binary(v) => self.variable(v, validity, |b| b.as_slice())?,
         }
         Ok(())
     }
@@ -287,7 +298,7 @@ pub(super) fn write(batches: &[RecordBatch], file: bool, compression: Compressio
             return Err(Error::SchemaMismatch);
         }
         for ((name, col), (other, value)) in rows.columns().iter().zip(first.columns()) {
-            if name != other || kind(col) != kind(value) {
+            if name != other || col.data_type() != value.data_type() {
                 return Err(Error::SchemaMismatch);
             }
         }

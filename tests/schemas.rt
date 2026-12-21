@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, parquet, BatchError, Column, DataFrame, RecordBatch};
+use parquet::{Compression, DataPageVersion, WriteOptions};
+
+fn sample() -> RecordBatch {
+    let i = DataFrame::new(vec![Some(i32::MIN), None, Some(-9), Some(0), Some(i32::MAX)]);
+    let f = DataFrame::new(vec![Some(-0.0f32), Some(f32::from_bits(0x7fc12345)), None,
+        Some(f32::from_bits(1)), Some(f32::INFINITY)]);
+    let b = DataFrame::new(vec![Some(vec![255u8, 0]), Some(vec![]), Some(vec![0]), None, Some(vec![128])]);
+    RecordBatch::new(vec![
+        ("i".to_string(), Column::from(i)),
+        ("f".to_string(), Column::from(f)),
+        ("b".to_string(), Column::from(b)),
+    ]).unwrap()
+}
+
+fn check(batch: &RecordBatch) {
+    assert_eq!(batch.int32("i").unwrap(), &[Some(i32::MIN), None, Some(-9), Some(0), Some(i32::MAX)]);
+    assert_eq!(batch.binary("b").unwrap(), &[
+        Some(vec![255u8, 0]), Some(vec![]), Some(vec![0]), None, Some(vec![128]),
+    ]);
+    let bits: Vec<Option<u32>> = batch.float32("f").unwrap().iter().map(|x| x.map(|v| v.to_bits())).collect();
+    assert_eq!(bits, vec![Some(0x80000000), Some(0x7fc12345), None, Some(1), Some(0x7f800000)]);
+    for (_, col) in batch.columns() {
+        assert_eq!(col.len(), 5);
+        assert_eq!(col.null_count(), 1);
+    }
+}
+
+fn check_batches(actual: Vec<RecordBatch>) {
+    assert_eq!(actual.len(), 3);
+    check(&actual[0]);
+    assert!(actual[1].is_empty());
+    assert_eq!(actual[2].len(), 17);
+    for (_, col) in actual[2].columns() { assert_eq!(col.null_count(), 17); }
+}
+
+fn mismatch(a: Column, b: Column) {
+    let batch = |column| RecordBatch::new(vec![("x".to_string(), column)]).unwrap();
+    let mixed = vec![batch(a), batch(b)];
+    assert_eq!(arrow::write_stream(&mixed).unwrap_err(), arrow::Error::SchemaMismatch);
+    assert_eq!(arrow::write_file(&mixed).unwrap_err(), arrow::Error::SchemaMismatch);
+    assert_eq!(parquet::write_file(&mixed).unwrap_err(), parquet::Error::SchemaMismatch);
+}
+
+fn dictionaries() {
+    let patterns = [0u32, 0x80000000, 0x7fc01234, 0x7fc04321];
+    let floats = (0..512usize).map(|i| Some(f32::from_bits(patterns[i % 4]))).collect();
+    let rows = RecordBatch::new(vec![
+        ("i".to_string(), Column::Int32(vec![Some(i32::MIN); 512])),
+        ("f".to_string(), Column::Float32(floats)),
+        ("b".to_string(), Column::Binary(vec![Some(vec![255u8, 0]); 512])),
+    ]).unwrap();
+    let batches = vec![rows];
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let options = WriteOptions { compression: Compression::Uncompressed, version, checksum: true };
+        let file = parquet::write_file_with_options(&batches, options).unwrap();
+        assert!(file.len() < 4096);
+        let read = parquet::read_file(&file).unwrap();
+        assert_eq!(read[0].int32("i").unwrap(), batches[0].int32("i").unwrap());
+        assert_eq!(read[0].binary("b").unwrap(), batches[0].binary("b").unwrap());
+        for (i, x) in read[0].float32("f").unwrap().iter().enumerate() {
+            assert_eq!(x.unwrap().to_bits(), patterns[i % 4]);
+        }
+    }
+    println!("ok dictionary entries preserve signed zero and distinct NaN payloads");
+}
+
+fn main() {
+    dictionaries();
+    let rows = sample();
+    check(&rows);
+    assert!(matches!(rows.int64("i"), Err(BatchError::TypeMismatch { .. })));
+    assert!(matches!(rows.float64("f"), Err(BatchError::TypeMismatch { .. })));
+    assert!(matches!(rows.utf8("b"), Err(BatchError::TypeMismatch { .. })));
+    let some = rows.filter(&[Some(true), Some(true), None, Some(false), Some(false)]).unwrap();
+    assert_eq!(some.binary("b").unwrap(), &[Some(vec![255u8, 0]), Some(vec![])]);
+    let nulls = RecordBatch::new(vec![
+        ("i".to_string(), Column::Int32(vec![None; 17])),
+        ("f".to_string(), Column::Float32(vec![None; 17])),
+        ("b".to_string(), Column::Binary(vec![None; 17])),
+    ]).unwrap();
+    let batches = vec![rows.clone(), rows.slice(0, 0), nulls];
+    check_batches(arrow::read_file(&arrow::write_file(&batches).unwrap()).unwrap());
+    check_batches(arrow::read_stream(&arrow::write_stream(&batches).unwrap()).unwrap());
+    let file = arrow::write_file_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    check_batches(arrow::read_file(&file).unwrap());
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for compression in [Compression::Uncompressed, Compression::Snappy, Compression::Gzip, Compression::Lz4Raw] {
+            let options = WriteOptions { compression, version, checksum: true };
+            let file = parquet::write_file_with_options(&batches, options).unwrap();
+            check_batches(parquet::read_file(&file).unwrap());
+        }
+    }
+    println!("ok Int32 extrema, Float32 bit patterns, arbitrary binary, empty and null batches");
+    mismatch(Column::Int32(vec![]), Column::Int64(vec![]));
+    mismatch(Column::Float32(vec![]), Column::Float64(vec![]));
+    mismatch(Column::Binary(vec![]), Column::Utf8(vec![]));
+    println!("ok exact Arrow and Parquet schema matching");
+}

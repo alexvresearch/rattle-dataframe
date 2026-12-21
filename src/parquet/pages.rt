@@ -2,8 +2,9 @@
 
 use crate::Column;
 use super::{Compression, gzip, snappy};
-use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, Error};
-use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature, UnsupportedType};
+use crate::batch::DataType;
+use super::{PLAIN, RLE, MAX_CELLS, Error};
+use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature};
 use super::compact::{Cursor, Value};
 use std::borrow::Cow;
 
@@ -46,14 +47,10 @@ fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
     Ok(values)
 }
 
-fn empty(ty: usize) -> Result<Column, Error> {
-    match ty {
-        BOOLEAN => Ok(Column::Boolean(Vec::new())),
-        INT64 => Ok(Column::Int64(Vec::new())),
-        DOUBLE => Ok(Column::Float64(Vec::new())),
-        BYTE_ARRAY => Ok(Column::Utf8(Vec::new())),
-        _ => Err(UnsupportedType),
-    }
+fn byte_array<'a>(source: &mut Cursor<'a>, budget: &mut usize) -> Result<&'a [u8], Error> {
+    let len = source.length()?;
+    *budget = budget.checked_sub(len).ok_or(Limit)?;
+    source.take(len)
 }
 
 fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) -> Result<(), Error> {
@@ -63,8 +60,14 @@ fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) 
     for level in levels {
         let present = *level == 1;
         match column {
+            Column::Int32(v) => {
+                v.push(if present { Some(i32::from_le_bytes(source.word32()?)) } else { None });
+            }
             Column::Int64(v) => {
                 v.push(if present { Some(i64::from_le_bytes(source.word()?)) } else { None });
+            }
+            Column::Float32(v) => {
+                v.push(if present { Some(f32::from_le_bytes(source.word32()?)) } else { None });
             }
             Column::Float64(v) => {
                 v.push(if present { Some(f64::from_le_bytes(source.word()?)) } else { None });
@@ -76,11 +79,12 @@ fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) 
                     bit = (bit + 1) % 8;
                 } else { v.push(None); }
             }
+            Column::Binary(v) => {
+                v.push(if present { Some(byte_array(&mut source, budget)?.to_vec()) } else { None });
+            }
             Column::Utf8(v) => {
                 if present {
-                    let len = source.length()?;
-                    *budget = budget.checked_sub(len).ok_or(Limit)?;
-                    let bytes = source.take(len)?;
+                    let bytes = byte_array(&mut source, budget)?;
                     let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
                     v.push(Some(String::from(text)));
                 } else { v.push(None); }
@@ -119,9 +123,15 @@ fn indexed(
     let width = source.byte()? as usize;
     let ids = hybrid(source.rest, count, width)?;
     match (out, dictionary) {
+        (Column::Int32(v), Column::Int32(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
         (Column::Int64(v), Column::Int64(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
+        (Column::Float32(v), Column::Float32(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
         (Column::Float64(v), Column::Float64(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
         (Column::Boolean(v), Column::Boolean(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
+        (Column::Binary(v), Column::Binary(d)) => lookup(v, d, &ids, levels, |s| {
+            *budget = budget.checked_sub(s.len()).ok_or(Limit)?;
+            Ok(())
+        }),
         (Column::Utf8(v), Column::Utf8(d)) => lookup(v, d, &ids, levels, |s| {
             *budget = budget.checked_sub(s.len()).ok_or(Limit)?;
             Ok(())
@@ -222,10 +232,10 @@ fn data_levels(
 }
 
 pub(super) fn decode(
-    input: &[u8], ty: usize, optional: bool, count: usize, data_offset: usize,
+    input: &[u8], ty: DataType, optional: bool, count: usize, data_offset: usize,
     compression: Compression, mut uncompressed: usize, budget: &mut usize,
 ) -> Result<Column, Error> {
-    let mut column = empty(ty)?;
+    let mut column = ty.empty();
     let mut pages = Cursor { rest: input };
     let mut dictionary = None;
     let mut first_data = true;
@@ -247,9 +257,9 @@ pub(super) fn decode(
                 let len = dict.small(1)?;
                 if len > MAX_CELLS { return Err(Limit); }
                 if !matches!(dict.small(2)?, PLAIN | 2) { return Err(UnsupportedEncoding); }
-                let mut values = empty(ty)?;
+                let mut values = ty.empty();
                 // The temporary dictionary is dropped after this chunk. Charge
-                // expanded text to the file budget when resolving the indices.
+                // expanded bytes to the file budget when resolving the indices.
                 let mut dictionary_budget = super::MAX_TEXT;
                 plain(&mut values, source.rest, &vec![1; len], &mut dictionary_budget)?;
                 dictionary = Some(values);

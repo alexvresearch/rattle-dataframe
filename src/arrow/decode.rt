@@ -3,8 +3,9 @@
 mod dictionary;
 use dictionary::{Dictionaries, Encoding};
 use super::flat::{size, span, wide, word, Table};
-use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BOOL, TEXT};
+use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BINARY, BOOL, TEXT};
 use crate::{Column, RecordBatch};
+use crate::batch::DataType;
 use std::lang::rust::native::BTreeSet;
 
 const DICTIONARY: u8 = 2;
@@ -12,7 +13,7 @@ const DICTIONARY: u8 = 2;
 #[derive(PartialEq)]
 struct Field<'a> {
     name: &'a str,
-    tag: u8,
+    ty: DataType,
     nullable: bool,
     encoding: Option<Encoding>,
 }
@@ -51,16 +52,23 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
         field.require_empty(6)?;
         let tag = field.byte(2)?;
         let detail = field.child(3)?;
-        let supported = match tag {
-            INT => detail.int(0)? == 64 && detail.byte(1)? == 1,
-            FLOAT => detail.short(0)? == 2,
-            BOOL | TEXT => true,
-            _ => false,
+        let ty = match tag {
+            INT if detail.byte(1)? == 1 => match detail.int(0)? {
+                32 => DataType::Int32,
+                64 => DataType::Int64,
+                _ => return Err(Error::UnsupportedType),
+            },
+            FLOAT => match detail.short(0)? {
+                1 => DataType::Float32,
+                2 => DataType::Float64,
+                _ => return Err(Error::UnsupportedType),
+            },
+            BOOL => DataType::Boolean,
+            BINARY => DataType::Binary,
+            TEXT => DataType::Utf8,
+            _ => return Err(Error::UnsupportedType),
         };
-        if !supported {
-            return Err(Error::UnsupportedType);
-        }
-        fields.push(Field { name, tag, encoding, nullable: field.byte(1)? != 0 });
+        fields.push(Field { name, ty, encoding, nullable: field.byte(1)? != 0 });
     }
     Ok(fields)
 }
@@ -138,74 +146,59 @@ impl<'a, 'b> Buffers<'a, 'b> {
         Ok(buffer)
     }
 
-    fn column(&mut self, tag: u8, n: usize, nulls: usize) -> Result<Column, Error> {
+    fn column(&mut self, ty: DataType, n: usize, nulls: usize) -> Result<Column, Error> {
         let bitmap = self.validity(n, nulls)?;
         let validity = bitmap.bytes();
-        let present = |i| validity.is_empty() || bit(validity, i);
         let values = self.take()?;
         let data = values.bytes();
-        match tag {
-            INT => {
-                if data.len() < n * 8 {
-                    return Err(Error::InvalidBuffer);
-                }
-                let mut values = Vec::new();
-                for i in 0..n {
-                    values.push(if present(i) { Some(wide(data, i * 8)?) } else { None });
-                }
-                Ok(Column::Int64(values))
-            }
-            FLOAT => {
-                if data.len() < n * 8 {
-                    return Err(Error::InvalidBuffer);
-                }
-                let mut values = Vec::new();
-                for i in 0..n {
-                    let value = f64::from_bits(wide(data, i * 8)? as u64);
-                    values.push(if present(i) { Some(value) } else { None });
-                }
-                Ok(Column::Float64(values))
-            }
-            BOOL => {
-                if data.len() < (n + 7) / 8 {
-                    return Err(Error::InvalidBuffer);
-                }
-                let mut values = Vec::new();
-                for i in 0..n {
-                    values.push(if present(i) { Some(bit(data, i)) } else { None });
-                }
-                Ok(Column::Boolean(values))
-            }
-            TEXT => {
-                let strings = self.take()?;
-                let text = strings.bytes();
-                if n == 0 && data.is_empty() {
-                    return Ok(Column::Utf8(Vec::new()));
-                }
-                if data.len() < (n + 1) * 4 {
-                    return Err(Error::InvalidBuffer);
-                }
-                let mut start = size(word(data, 0)? as i64)?;
-                if start > text.len() {
-                    return Err(Error::InvalidBuffer);
-                }
-                let mut values = Vec::new();
-                for i in 0..n {
-                    let end = size(word(data, 4 * (i + 1))? as i64)?;
-                    let raw = text.get(start..end).ok_or(Error::InvalidBuffer)?;
-                    let value = if present(i) {
-                        Some(String::from(std::str::from_utf8(raw).map_err(|_| Error::InvalidUtf8)?))
-                    } else {
-                        None
-                    };
-                    values.push(value);
-                    start = end;
-                }
-                Ok(Column::Utf8(values))
-            }
-            _ => Err(Error::UnsupportedType),
-        }
+        Ok(match ty {
+            DataType::Int32 => Column::Int32(fixed(validity, n, data.len() / 4, |i| word(data, i * 4))?),
+            DataType::Int64 => Column::Int64(fixed(validity, n, data.len() / 8, |i| wide(data, i * 8))?),
+            DataType::Float32 => Column::Float32(fixed(validity, n, data.len() / 4, |i| {
+                Ok(f32::from_bits(word(data, i * 4)? as u32))
+            })?),
+            DataType::Float64 => Column::Float64(fixed(validity, n, data.len() / 8, |i| {
+                Ok(f64::from_bits(wide(data, i * 8)? as u64))
+            })?),
+            DataType::Boolean => Column::Boolean(fixed(validity, n, data.len().saturating_mul(8), |i| {
+                Ok(bit(data, i))
+            })?),
+            DataType::Binary => Column::Binary(variable(validity, n, data, self.take()?.bytes(), |b| Ok(b.to_vec()))?),
+            DataType::Utf8 => Column::Utf8(variable(validity, n, data, self.take()?.bytes(), |b| {
+                Ok(String::from(std::str::from_utf8(b).map_err(|_| Error::InvalidUtf8)?))
+            })?),
+        })
     }
+}
+
+fn fixed<T, F: Fn(usize) -> Result<T, Error>>(
+    validity: &[u8], n: usize, capacity: usize, read: F,
+) -> Result<Vec<Option<T>>, Error> {
+    if capacity < n { return Err(Error::InvalidBuffer); }
+    let mut values = Vec::with_capacity(n);
+    for i in 0..n {
+        let present = validity.is_empty() || bit(validity, i);
+        values.push(if present { Some(read(i)?) } else { None });
+    }
+    Ok(values)
+}
+
+fn variable<T, F: Fn(&[u8]) -> Result<T, Error>>(
+    validity: &[u8], n: usize, offsets: &[u8], data: &[u8], convert: F,
+) -> Result<Vec<Option<T>>, Error> {
+    if n == 0 && offsets.is_empty() { return Ok(Vec::new()); }
+    if offsets.len() < (n + 1) * 4 { return Err(Error::InvalidBuffer); }
+    let mut start = size(word(offsets, 0)? as i64)?;
+    if start > data.len() { return Err(Error::InvalidBuffer); }
+    let mut values = Vec::with_capacity(n);
+    for i in 0..n {
+        let end = size(word(offsets, 4 * (i + 1))? as i64)?;
+        let raw = data.get(start..end).ok_or(Error::InvalidBuffer)?;
+        let present = validity.is_empty() || bit(validity, i);
+        values.push(if present { Some(convert(raw)?) } else { None });
+        start = end;
+    }
+    Ok(values)
 }
 
 fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &'b mut Budget)
@@ -252,7 +245,7 @@ fn batch(fields: &[Field<'_>], msg: Message<'_>, dictionaries: &mut Dictionaries
                 let indices = buffers.take()?;
                 dictionaries.expand(encoding, n, validity.bytes(), indices.bytes())?
             }
-            None => buffers.column(field.tag, n, nulls)?,
+            None => buffers.column(field.ty, n, nulls)?,
         };
         columns.push((String::from(field.name), column));
     }

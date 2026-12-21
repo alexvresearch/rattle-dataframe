@@ -2,8 +2,8 @@
 
 use crate::{Column, RecordBatch};
 use super::{Compression, DataPageVersion, WriteOptions, gzip, snappy};
-use std::lang::rust::native::BTreeMap;
-use super::{Error, BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
+use std::lang::rust::native::{BTreeMap, Ord};
+use super::{Error, BOOLEAN, physical, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
     while n >= 128 {
@@ -64,15 +64,6 @@ impl Message {
     }
 }
 
-fn physical(col: &Column) -> usize {
-    match col {
-        Column::Int64(_) => INT64,
-        Column::Float64(_) => DOUBLE,
-        Column::Boolean(_) => BOOLEAN,
-        Column::Utf8(_) => BYTE_ARRAY,
-    }
-}
-
 fn schema(file: &mut Message, batch: &RecordBatch) {
     let count = batch.columns().len();
     file.list(2, 12, count + 1);
@@ -82,10 +73,10 @@ fn schema(file: &mut Message, batch: &RecordBatch) {
     root.finish(&mut file.bytes);
     for (name, col) in batch.columns() {
         let mut leaf = Message::new();
-        leaf.small(1, physical(col));
+        leaf.small(1, physical(col.data_type()));
         leaf.small(3, 1); // optional
         leaf.binary(4, name.as_bytes());
-        if physical(col) == BYTE_ARRAY {
+        if matches!(col, Column::Utf8(_)) {
             leaf.small(6, 0); // UTF8
             let mut logical = Message::new();
             logical.nested(1, Message::new()); // STRING
@@ -115,11 +106,23 @@ fn levels<T>(values: &[Option<T>]) -> Vec<u8> {
 fn plain_values(col: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     match col {
+        Column::Int32(values) => {
+            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
+        }
         Column::Int64(values) => {
+            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
+        }
+        Column::Float32(values) => {
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
         Column::Float64(values) => {
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
+        }
+        Column::Binary(values) => {
+            for s in values.iter().flatten() {
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_slice());
+            }
         }
         Column::Utf8(values) => {
             for s in values.iter().flatten() {
@@ -163,24 +166,29 @@ fn statistics(col: &Column) -> Message {
     result
 }
 
-// Keep a one-byte index for low-cardinality strings. One bit-packed run
+// Keep a one-byte index for low-cardinality values. One bit-packed run
 // covers all present values, padded to a multiple of eight at the end.
-fn text_dictionary(values: &[Option<String>]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+fn dictionary<'a, T, K: Ord + AsRef<[u8]>, F: Fn(&'a T) -> K>(
+    values: &'a [Option<T>], variable: bool, encode: F,
+) -> Option<(usize, Vec<u8>, Vec<u8>)> {
     let mut keys = BTreeMap::new();
     let mut entries = Vec::new();
     let mut ids = Vec::new();
     let mut plain_bytes = 0usize;
-    for text in values.iter().flatten() {
-        let key = text.as_str();
-        plain_bytes += 4 + text.len();
+    for value in values.iter().flatten() {
+        let key = encode(value);
+        let bytes = key.as_ref();
+        plain_bytes += bytes.len() + if variable { 4 } else { 0 };
         if let Some(id) = keys.get(&key) {
             ids.push(*id);
         } else {
             if keys.len() == 256 { return None; }
             let id = keys.len() as u8;
+            if variable {
+                entries.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            }
+            entries.extend_from_slice(bytes);
             keys.insert(key, id);
-            entries.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            entries.extend_from_slice(text.as_bytes());
             ids.push(id);
         }
     }
@@ -246,7 +254,10 @@ fn write_column(
     let start = out.len();
     let mut uncompressed = 0;
     let dictionary = match col {
-        Column::Utf8(values) => text_dictionary(values),
+        Column::Utf8(values) => dictionary(values, true, |s| s.as_bytes()),
+        Column::Binary(values) => dictionary(values, true, |b| b.as_slice()),
+        Column::Int32(values) => dictionary(values, false, |n| n.to_le_bytes()),
+        Column::Float32(values) => dictionary(values, false, |n| n.to_le_bytes()),
         _ => None,
     };
     let (encoding, raw) = if let Some((len, entries, data)) = dictionary {
@@ -257,14 +268,17 @@ fn write_column(
         let (encoded, _) = compress(entries, options.compression, false);
         uncompressed += write_page(out, size, &encoded, options.checksum, 2, header);
         (8, data) // RLE_DICTIONARY
-    } else if physical(col) == BOOLEAN && options.version == DataPageVersion::V2 {
+    } else if physical(col.data_type()) == BOOLEAN && options.version == DataPageVersion::V2 {
         (RLE, boolean_rle(&plain_values(col)))
     } else {
         (PLAIN, plain_values(col))
     };
     let mut defs = match col {
+        Column::Int32(values) => levels(values),
         Column::Int64(values) => levels(values),
+        Column::Float32(values) => levels(values),
         Column::Float64(values) => levels(values),
+        Column::Binary(values) => levels(values),
         Column::Utf8(values) => levels(values),
         Column::Boolean(values) => levels(values),
     };
@@ -300,7 +314,7 @@ fn write_column(
     }
 
     let mut metadata = Message::new();
-    metadata.small(1, physical(col));
+    metadata.small(1, physical(col.data_type()));
     let encodings = match encoding { RLE => 1, PLAIN => 2, _ => 3 };
     metadata.list(2, 5, encodings);
     if encoding != RLE { varint(&mut metadata.bytes, (PLAIN as u64) << 1); }
@@ -352,13 +366,14 @@ pub fn write_file_with_options(
         let mut uncompressed = 0;
         for (i, (name, col)) in batch.columns().iter().enumerate() {
             let (expected, ty) = &first.columns()[i];
-            if name != expected || physical(col) != physical(ty) { return Err(Error::SchemaMismatch); }
+            if name != expected || col.data_type() != ty.data_type() { return Err(Error::SchemaMismatch); }
             text = text.checked_sub(name.len()).ok_or(Error::Limit)?;
-            if let Column::Utf8(values) = col {
-                for s in values.iter().flatten() {
-                    text = text.checked_sub(s.len()).ok_or(Error::Limit)?;
-                }
-            }
+            let bytes = match col {
+                Column::Utf8(values) => values.iter().flatten().map(|v| v.len()).sum(),
+                Column::Binary(values) => values.iter().flatten().map(|v| v.len()).sum(),
+                _ => 0,
+            };
+            text = text.checked_sub(bytes).ok_or(Error::Limit)?;
             let (chunk, size) = write_column(&mut out, name, col, options);
             uncompressed += size;
             chunk.finish(&mut group.bytes);

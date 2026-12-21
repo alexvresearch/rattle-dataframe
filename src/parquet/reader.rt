@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
 use super::compact::{Cursor, Value};
-use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
+use crate::batch::DataType;
+use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
 use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
 use crate::RecordBatch;
 use super::Compression;
@@ -9,7 +10,7 @@ use std::lang::rust::native::BTreeSet;
 
 struct Field<'a> {
     name: &'a str,
-    ty: usize,
+    ty: DataType,
     optional: bool,
 }
 
@@ -36,26 +37,35 @@ fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
                 _ => return Err(InvalidSchema),
             }
         }
-        match ty {
-            INT64 => {
-                if converted.is_some() && converted != Some(18) { return Err(UnsupportedType); }
+        let ty = match ty {
+            INT32 | INT64 => {
+                let (kind, bits, signed) = if ty == INT32 {
+                    (DataType::Int32, 32, 17)
+                } else {
+                    (DataType::Int64, 64, 18)
+                };
+                if converted.is_some() && converted != Some(signed) { return Err(UnsupportedType); }
                 if let Some(tag) = logical {
                     let attr = tag.get(10).ok_or(UnsupportedType)?;
-                    if attr.field(1)?.number(3)? != 64 || !matches!(attr.get(2), Some(Value::Num(1, 1))) {
+                    if attr.field(1)?.number(3)? != bits || !matches!(attr.get(2), Some(Value::Num(1, 1))) {
                         return Err(UnsupportedType);
                     }
                 }
+                kind
             }
+            BYTE_ARRAY if logical.is_none() && converted.is_none() => DataType::Binary,
             BYTE_ARRAY => {
-                if converted != Some(0) && logical.is_none() { return Err(UnsupportedType); }
                 if converted.is_some() && converted != Some(0) { return Err(UnsupportedType); }
                 if let Some(tag) = logical {
                     if !matches!(tag.get(1), Some(Value::Struct(_))) { return Err(UnsupportedType); }
                 }
+                DataType::Utf8
             }
-            BOOLEAN | DOUBLE if logical.is_none() && converted.is_none() => {}
+            BOOLEAN if logical.is_none() && converted.is_none() => DataType::Boolean,
+            FLOAT if logical.is_none() && converted.is_none() => DataType::Float32,
+            DOUBLE if logical.is_none() && converted.is_none() => DataType::Float64,
             _ => return Err(UnsupportedType),
-        }
+        };
         fields.push(Field { name, ty, optional: node.small(3)? == 1 });
     }
     Ok(fields)
@@ -76,7 +86,7 @@ fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Res
     item.large(2)?;
     let meta = item.field(3)?;
     let path = meta.field(3)?.items(8)?;
-    if meta.small(1)? != field.ty || path.len() != 1 || path[0].bytes()? != field.name.as_bytes() {
+    if meta.small(1)? != physical(field.ty) || path.len() != 1 || path[0].bytes()? != field.name.as_bytes() {
         return Err(InvalidSchema);
     }
     let compression = Compression::from_id(meta.small(4)?)?;
@@ -161,7 +171,7 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
     let mut filter = None;
     if let Some((name, low, high)) = range {
         let index = fields.iter().position(|f| f.name == name).ok_or(InvalidSchema)?;
-        if fields[index].ty != INT64 { return Err(UnsupportedType); }
+        if fields[index].ty != DataType::Int64 { return Err(UnsupportedType); }
         if high < low { return Err(InvalidMetadata); }
         let ordered = if let Some(order) = file.get(7) {
             let orders = order.items(12)?;

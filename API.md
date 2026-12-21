@@ -311,9 +311,20 @@ assert_eq!(rows.rows(), &[(Some(7), Some(1.5)), (Some(9), None)]);
 assert_eq!(kept.describe_f64("x").unwrap().unwrap().count, 1);
 ```
 
-- `Column::Int64`, `Column::Float64`, `Column::Boolean` and `Column::Utf8` store `Vec<Option<T>>` for `i64`, `f64`, `bool` and `String`. Use `len()`, `is_empty()` and `null_count()` on a column.
+Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice of nullable values. Lookup errors distinguish an unknown column from a type mismatch.
+
+| Column | Value type | Accessor | Parquet representation |
+| --- | --- | --- | --- |
+| `Int32` | `i32` | `int32(name)` | INT32 |
+| `Int64` | `i64` | `int64(name)` | INT64 |
+| `Float32` | `f32` | `float32(name)` | FLOAT |
+| `Float64` | `f64` | `float64(name)` | DOUBLE |
+| `Boolean` | `bool` | `boolean(name)` | BOOLEAN |
+| `Binary` | `Vec<u8>` | `binary(name)` | BYTE_ARRAY without a logical type |
+| `Utf8` | `String` | `utf8(name)` | BYTE_ARRAY with a string annotation |
+
+- Use `len()`, `is_empty()` and `null_count()` on a column.
 - A batch exposes `len()` and `is_empty()` for rows. `columns()` borrows the named columns in order, `column(name)` returns an optional reference and `into_columns()` takes ownership.
-- `int64`, `float64`, `boolean` and `utf8` borrow typed slices by name. Lookup errors distinguish an unknown column from a type mismatch.
 - `project(&["x", "id"])` copies columns in the requested order. `slice(start, len)` copies up to `len` rows. `filter(mask)` requires one entry per row and keeps only `Some(true)`.
 - `describe_i64` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
@@ -336,13 +347,13 @@ assert_eq!(arrow::read_stream(&stream).unwrap(), records);
 
 The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
 
-Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the seven flat [column types](#typed-columns). The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
 
 `write_file` and `write_stream` default to uncompressed buffers. For LZ4 frames, pass `arrow::Compression::Lz4` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
-Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings have a separate 64 MiB budget.
+Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings and binary values have a separate 64 MiB budget.
 
 ## Parquet
 
@@ -370,12 +381,12 @@ assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. `write_file_with_options` also selects the data page version and enables CRC32 checksums on data and dictionary pages.
 
-- **Types** include required and optional Int64, Double, Boolean and UTF-8 fields. Nested fields are unsupported.
-- **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated UTF-8 strings use a dictionary when the chunk contains at most 256 distinct strings and the estimated savings cover the header.
+- **Types** include the seven [column types](#typed-columns), required or optional. Nested fields are unsupported.
+- **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
 - **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
 - **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
-Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. The text budget is 256 MiB including repeated field names.
+Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
 
 ## CSV
 
