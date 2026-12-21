@@ -1,6 +1,6 @@
 # Higher repeat time than pandas
 
-[Benchmarks](README.md) · [Latest comparisons and analysis](series.md)
+[Benchmarks](README.md) · [Latest comparisons and analysis](indices.md)
 
 Each row compares the two repeat time medians in one saved run, in milliseconds.
 A higher Rattle median appears even if the sample ranges overlap.
@@ -26,6 +26,21 @@ Run `python3 benchmarks/audit.py --metric repeat` to regenerate.
 | [collisions.json](collisions.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.215 | 2.834 | yes |
 | [collisions.json](collisions.json) | 1,000,000 | `group_sum` | `rattle_generic` | 9.561 | 7.451 | no |
 | [dense.json](dense.json) | 1,000,000 | `group_sum` | `rattle_generic` | 8.807 | 7.195 | no |
+| [indices-1m.json](indices-1m.json) | 1,000,000 | `packed_ipc` | `rattle_expanded` | 9.004 | 5.183 | no |
+| [indices-1m.json](indices-1m.json) | 1,000,000 | `packed_expr` | `rattle_expanded` | 4.144 | 3.167 | no |
+| [indices-1m.json](indices-1m.json) | 1,000,000 | `packed_convert` | `rattle` | 4.588 | 3.318 | no |
+| [indices-1m.json](indices-1m.json) | 1,000,000 | `joins_dense` | `rattle` | 10.752 | 3.136 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `packed_ipc` | `rattle` | 7.345 | 5.222 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `packed_ipc` | `rattle_expanded` | 8.793 | 5.222 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `packed_parquet` | `rattle` | 11.916 | 11.253 | yes |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `packed_expr` | `rattle_expanded` | 5.111 | 3.207 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `packed_convert` | `rattle` | 5.875 | 3.475 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `joins_dense` | `rattle` | 10.321 | 3.216 | no |
+| [indices-before-1m.json](indices-before-1m.json) | 1,000,000 | `matchtime_interleaved_backward` | `rattle` | 25.492 | 21.097 | no |
+| [indices-tuning-1m.json](indices-tuning-1m.json) | 1,000,000 | `packed_convert` | `rattle` | 5.061 | 3.760 | no |
+| [indices-tuning-1m.json](indices-tuning-1m.json) | 1,000,000 | `packed_expr` | `rattle` | 4.200 | 3.326 | no |
+| [indices-tuning-1m.json](indices-tuning-1m.json) | 1,000,000 | `packed_expr` | `rattle_expanded` | 4.259 | 3.326 | no |
+| [indices-tuning-1m.json](indices-tuning-1m.json) | 1,000,000 | `packed_ipc` | `rattle_expanded` | 7.978 | 5.425 | no |
 | [local.json](local.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.443 | 2.903 | yes |
 | [local.json](local.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.193 | 2.903 | yes |
 | [many.json](many.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.297 | 2.720 | no |
