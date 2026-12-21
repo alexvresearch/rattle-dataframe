@@ -110,9 +110,11 @@ Both methods below accumulate values in input order without storing groups of ro
 | Method | Key | Implementation |
 | --- | --- | --- |
 | `df.group_sum(key, value)` | Any `K: Ord` | Update an ordered map in place. This method has an [AnTT specification](#proofs). |
-| `df.group_sum_i64(key, value)` | `i64` | Accumulate in a bounded table, handle collisions with an ordered map and sort the output once. |
+| `df.group_sum_i64(key, value)` | `i64` | Use ordered pages for nearby keys and a growing hash table for distant keys. |
 
-Use `group_sum_i64` for repeated integer IDs. Negative keys and gaps are valid. A large number of distinct keys or frequent collisions can make the generic method more efficient.
+Use `group_sum_i64` for signed integer IDs, including negative keys and widely spaced values. The first key sets the center of the page range. Each page holds 128 possible IDs and is allocated only when touched. Keys outside the range share a hash table whose capacity grows with the number of distinct keys. The result is always sorted, even when both storage methods are used.
+
+Both selectors run once per visited row. A key whose values sum to zero still appears in the result. See the [grouping benchmarks](benchmarks/README.md#integer-grouping) for timings at different key counts.
 
 ```rust
 let readings = DataFrame::new(vec![(17i64, 4i64), (-2, 3), (17, -4)]);

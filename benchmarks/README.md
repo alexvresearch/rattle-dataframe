@@ -1,71 +1,84 @@
 # Rattle, pandas and Polars benchmarks
 
-On one million rows with 1,024 integer keys, Rattle read CSV and computed sorted group totals in **19.53 ms**. Polars took **29.91 ms** and pandas took **49.43 ms**. Rattle's specialized grouping method works best when keys repeat frequently. With nearly 100,000 distinct keys, both other libraries grouped faster.
+On one million rows with 99,995 distinct integer IDs, Rattle computed sorted sums in **3.36 ms**. pandas took **17.05 ms** and Polars took **19.98 ms**. When the same IDs were spaced 1,000,003 apart, Rattle took **7.09 ms**. The key range affects which part of the implementation handles each group.
 
-[Samples](local.json) · [Measured code](https://github.com/alexvresearch/rattle-dataframe/tree/19955a7bb8680fa1e8f953a98f86253c2d5afa85) · [Key distribution](#key-distribution) · [Reproduce locally](#reproduce-locally)
+[Measured revision](https://github.com/alexvresearch/rattle-dataframe/tree/0fe8f88d676eca88288bf70367f1ca5ec5129797) · [Reproduce locally](#reproduce-locally) · [Timing and validation](#timing-and-validation)
 
-## Results
+## Integer grouping
 
-Each entry gives **median milliseconds (minimum–maximum)** across 12 rounds on one logical CPU. Lower is faster. All three libraries ran as Linux x86-64 processes under Rosetta on an Apple M4 Pro. Translation can affect each engine differently.
+All queries below use one million rows. Entries show **median milliseconds (minimum–maximum)** over 12 rounds. Lower is faster. Click a distribution for the raw samples.
 
-| Rows | Query | Rattle | pandas | Polars |
+The input is an in-memory table of two signed 64-bit integers. Each engine groups by the first column, sums the second and returns the key and sum in ascending key order. Rattle calls `group_sum_i64` with overflow checks. The other engines receive values whose totals fit in 64 bits. No engine gets a prebuilt index or the range of possible keys.
+
+The local Docker runs used one logical CPU on an Apple M4 Pro. All three engines ran as Linux x86-64 processes under Rosetta. Translation can affect each engine differently, and the results do not establish native or multicore performance.
+
+| Distinct IDs | Distribution | Rattle | pandas | Polars |
 | ---: | --- | ---: | ---: | ---: |
-| 1,000,000 | CSV read | 18.310 (17.970–19.083) | 40.787 (40.320–41.395) | 25.076 (23.886–27.174) |
-| 1,000,000 | Group sum | 1.874 (1.818–1.922) | 9.542 (9.254–9.932) | 5.285 (5.172–5.647) |
-| 1,000,000 | CSV to group sum | 19.534 (19.285–20.429) | 49.427 (48.546–50.620) | 29.913 (29.333–31.145) |
-| 1,000,000 | Filter and project | 3.398 (3.208–3.835) | 3.004 (2.900–4.250) | 1.996 (1.851–2.471) |
-| 1,000,000 | Floating-point summary | 2.815 (2.680–2.849) | 4.484 (4.315–4.578) | 0.962 (0.756–1.126) |
-| 100,000 | CSV read | 1.817 (1.792–1.832) | 4.499 (4.311–4.810) | 2.797 (2.560–3.072) |
-| 100,000 | Group sum | 0.202 (0.197–0.234) | 1.135 (1.078–1.514) | 0.930 (0.808–1.233) |
-| 100,000 | CSV to group sum | 1.916 (1.807–1.984) | 6.181 (5.571–6.512) | 3.863 (3.395–4.320) |
-| 100,000 | Filter and project | 0.298 (0.284–0.332) | 0.515 (0.461–0.535) | 0.306 (0.279–0.405) |
-| 100,000 | Floating-point summary | 0.277 (0.271–0.294) | 0.505 (0.492–0.519) | 0.119 (0.103–0.129) |
+| 1,024 | [Compact](local.json) | 1.595 (1.580–1.666) | 9.504 (9.095–9.660) | 5.330 (4.930–5.628) |
+| 99,995 | [Compact](many.json) | 3.363 (3.115–3.459) | 17.051 (16.774–17.525) | 19.976 (18.315–24.061) |
+| 99,995 | [Widely spaced](sparse.json) | 7.086 (6.999–7.927) | 26.042 (25.604–30.746) | 20.800 (18.829–24.500) |
+| 632,406 | [Compact](million.json) | 37.279 (36.596–39.199) | 50.060 (48.541–52.851) | 50.490 (45.685–58.155) |
+| 1,024 | [Stride 16,384](quoted.json) | 2.594 (2.506–2.665) | 15.210 (14.877–15.497) | 5.766 (5.535–6.109) |
+| 1,024 | [Stride 16,381](collisions.json) | 2.561 (2.518–2.596) | 7.451 (7.074–7.714) | 5.541 (5.209–5.951) |
 
-The table uses `group_sum_i64` for grouping and `lazy()` for filtering. At one million rows, generic `group_sum` took 9.115 (8.516–9.571) ms and the eager filter took 3.654 (3.494–4.032) ms.
+Compact IDs are sampled uniformly from consecutive integers starting at zero. Gaps can occur. The widely spaced case multiplies each ID by 1,000,003 and keeps the same row order and values. The two stride tests quote every field and use 1,024 possible IDs. Stride 16,381 forced every key into the same initial slot in the [previous implementation](https://github.com/alexvresearch/rattle-dataframe/blob/f408ea4b53c8d4dd22ce98c49d12ddd57cd5976d/src/group/integer.rt).
+
+## CSV to group sum
+
+This query starts with CSV in memory. The timer includes parsing the fields, converting them to two integer columns, materializing the table and computing the same sorted totals.
+
+| Distinct IDs | Distribution | Rattle | pandas | Polars |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | [Compact](local.json) | 20.536 (20.378–20.763) | 58.695 (57.393–59.854) | 29.917 (29.302–31.786) |
+| 99,995 | [Compact](many.json) | 23.910 (23.649–24.929) | 51.869 (50.061–53.442) | 49.030 (47.479–52.021) |
+| 99,995 | [Widely spaced](sparse.json) | 33.396 (32.951–33.838) | 64.300 (61.688–67.662) | 51.921 (48.525–57.070) |
+| 632,406 | [Compact](million.json) | 62.563 (57.634–66.024) | 91.784 (84.980–99.496) | 81.961 (75.110–95.054) |
+| 1,024 | [Stride 16,384](quoted.json) | 25.568 (25.185–26.370) | 81.716 (80.287–86.341) | 41.543 (40.008–43.673) |
+| 1,024 | [Stride 16,381](collisions.json) | 25.797 (25.410–27.471) | 76.838 (75.456–79.609) | 41.454 (40.009–46.898) |
 
 ## Before and after
 
-The [baseline](baseline.json) used the same input bytes and compiler settings at [b5ee22a](https://github.com/alexvresearch/rattle-dataframe/tree/b5ee22a531447846ad0033705b2fc6eac2c6307d). The runs were separate. Each one interleaved Rattle, pandas and Polars.
+The [previous revision](https://github.com/alexvresearch/rattle-dataframe/tree/f408ea4b53c8d4dd22ce98c49d12ddd57cd5976d) ran the same benchmark on the same 99,995-key input. The CSV and compiler settings were identical. These [before](previous.json) and [after](many.json) runs were separate, with all three engines interleaved within each run.
 
-| One million rows | Before | After |
+| Query | Before | After |
 | --- | ---: | ---: |
-| Generic `group_sum` | 16.333 (15.617–16.665) | 9.115 (8.516–9.571) |
-| CSV to group sum | 74.024 (72.685–75.430) | 19.534 (19.285–20.429) |
+| Integer group sum | 29.215 (28.637–30.930) | 3.363 (3.115–3.459) |
+| Generic group sum | 27.777 (27.251–28.707) | 30.261 (29.399–30.722) |
+| CSV to integer group sum | 46.481 (45.829–48.423) | 23.910 (23.649–24.929) |
 
-The earlier CSV query created a table of strings, converted every field to an integer and used generic grouping. The new query uses `csv::parse_with` and `group_sum_i64`. This comparison measures the whole change. There was no separate read-only timer in the baseline.
+Only `group_sum_i64` changed. The generic `group_sum` API still uses an ordered map and supports any ordered key. Differences between its two runs indicate measurement variability.
 
-## Key distribution
+## Other workloads
 
-All three additional runs used one million rows. The first two quote both numeric fields and multiply the keys by a constant. The last uses unquoted fields with 99,995 distinct keys sampled from 100,000 possible IDs.
+The [default run](local.json) uses 1,024 possible keys. Rattle uses lazy evaluation for filter and project. The samples also include the eager version.
 
-| Dataset | Query | Rattle | pandas | Polars |
-| --- | --- | ---: | ---: | ---: |
-| [Stride 16,384](quoted.json) | CSV read | 22.578 (22.047–22.906) | 69.957 (69.264–70.636) | 36.457 (34.352–37.649) |
-| [Stride 16,384](quoted.json) | Group sum | 2.101 (1.974–2.135) | 14.663 (14.316–15.279) | 5.452 (5.042–5.765) |
-| [Stride 16,384](quoted.json) | CSV to group sum | 23.726 (23.462–24.526) | 81.017 (79.992–83.370) | 41.127 (39.765–43.393) |
-| [Stride 16,381](collisions.json) | CSV read | 22.584 (22.039–23.106) | 69.603 (68.544–70.782) | 35.342 (34.604–37.254) |
-| [Stride 16,381](collisions.json) | Group sum | 10.985 (10.613–11.171) | 7.442 (7.250–8.005) | 5.541 (5.391–6.021) |
-| [Stride 16,381](collisions.json) | CSV to group sum | 31.881 (30.973–32.097) | 76.417 (75.945–77.536) | 40.367 (39.920–43.509) |
-| [100,000 IDs](many.json) | CSV read | 19.599 (19.420–19.964) | 35.311 (34.405–38.783) | 29.173 (27.864–31.674) |
-| [100,000 IDs](many.json) | Group sum | 31.136 (30.451–34.315) | 17.951 (17.271–18.944) | 21.965 (19.200–27.104) |
-| [100,000 IDs](many.json) | CSV to group sum | 47.825 (46.986–49.212) | 52.703 (51.457–55.621) | 48.972 (46.583–55.804) |
-
-At stride 16,381 all keys map to the same slot. The ordered map handles every key except the first. Grouping alone takes longer than Polars, although the full CSV query still finishes faster. With 100,000 possible IDs the full query ranges overlap, so the comparison with Polars is inconclusive.
+| Rows | Query | Rattle | pandas | Polars |
+| ---: | --- | ---: | ---: | ---: |
+| 1,000,000 | CSV read | 19.115 (18.736–19.924) | 50.499 (49.600–55.559) | 24.420 (24.039–26.883) |
+| 1,000,000 | Group sum | 1.595 (1.580–1.666) | 9.504 (9.095–9.660) | 5.330 (4.930–5.628) |
+| 1,000,000 | CSV to group sum | 20.536 (20.378–20.763) | 58.695 (57.393–59.854) | 29.917 (29.302–31.786) |
+| 1,000,000 | Filter and project | 3.193 (2.953–3.619) | 2.903 (2.703–3.799) | 1.940 (1.788–2.355) |
+| 1,000,000 | Floating-point summary | 2.793 (2.666–2.867) | 4.745 (4.657–4.922) | 0.909 (0.744–1.106) |
+| 100,000 | CSV read | 1.868 (1.845–1.924) | 5.661 (5.361–5.811) | 2.868 (2.685–3.089) |
+| 100,000 | Group sum | 0.161 (0.157–0.173) | 1.117 (1.046–1.472) | 0.890 (0.805–1.196) |
+| 100,000 | CSV to group sum | 2.019 (1.914–2.101) | 7.161 (6.754–7.728) | 4.015 (3.416–4.491) |
+| 100,000 | Filter and project | 0.273 (0.261–0.307) | 0.518 (0.467–0.599) | 0.316 (0.282–0.533) |
+| 100,000 | Floating-point summary | 0.275 (0.260–0.322) | 0.542 (0.496–0.593) | 0.120 (0.108–0.149) |
 
 ## Environment
 
-The local Docker runs used Colima with eight virtual CPUs, Python 3.12.16, NumPy 2.5.5, pandas 3.1.2 and Polars 2.2.0. The [runner](../run) pins the Rattle compiler. The driver and its child shared one logical CPU with one Polars worker. The default run's one-minute VM load average was 0.89 before measurement and 0.99 afterward.
+The local Docker runs used Colima with eight virtual CPUs, Python 3.12.16, NumPy 2.5.5, pandas 3.1.2 and Polars 2.2.0. The [runner](../run) pins the Rattle compiler. The driver and its child shared one logical CPU with one Polars worker. For the compact 99,995-key case, the one-minute VM load average was 1.48 before measurement and 1.37 afterward.
 
-For the million-row default case, a separate Rattle probe used 0.25 CPU seconds over 0.254 seconds of wall time for 13 CSV-to-sum queries. The in-memory group median was about 10% of the full query median. The isolated CSV read cost more than grouping.
+In a separate probe of that query, the Rattle worker used 0.21 CPU seconds over 0.254 seconds of wall time for 63 calls. The driver performed output checks outside the timed query. The group-only median was about 14% of the CSV-to-sum median.
 
-The four optimized runs used the same compiled binary and passed all 1,020 timed comparisons, with 12,628 calls checked including warmups and probes. The [older native Intel measurements](results.json) used earlier code and are excluded from these tables.
+The six runs used the same compiled binary. All 1,428 timed comparisons passed, with 14,870 calls checked including warmups and CPU probes. The [earlier CSV baseline](baseline.json) and [older native Intel measurements](results.json) used different code and are excluded from these tables.
 
 ## How it works
 
-The [Polars CSV reader](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-io/src/csv/read/parser.rs) tracks field positions and processes projected columns in batches. Its [in-memory grouping code](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-core/src/frame/group_by/hashing.rs) uses hash table entries to look up groups. These are two useful points of comparison for Rattle's row-based API.
+The [Polars CSV reader](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-io/src/csv/read/parser.rs) tracks field positions and processes projected columns in batches. Its [in-memory grouping code](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-core/src/frame/group_by/hashing.rs) uses hash table entries to look up groups.
 
 - [`csv::parse_with`](../src/csv/typed.rt) scans UTF-8 bytes for CSV delimiters, reuses a vector of borrowed fields and converts each record into the requested row type. Quoted fields can contain commas and newlines. Records with doubled quotes use the full decoder. The measurement includes conversion into a table of integer pairs.
-- [`group_sum_i64`](../src/group/integer.rt) keeps a key and its checked total together in a table of up to 16,384 slots. It maps signed keys to unsigned positions, takes the remainder modulo 16,381 and masks the result to fit. The first key keeps its slot. Other keys that land there use an ordered map. Sorting the result produces ascending keys.
+- [`group_sum_i64`](../src/group/integer.rt) keeps up to 4,097 pages around the first key. Each page covers 128 IDs and is allocated on its first use. Reading those pages in order gives sorted totals. Distant IDs use a growing hash table with linear probing. If any distant keys occur, the method sorts the combined output. The number of distinct distant keys determines how much memory the hash table uses.
 - [`group_sum`](../src/lib.rt) accepts any ordered key. It updates existing entries in place and has an [AnTT specification](../specs/Lib.antt). The specialized integer method has differential tests against it. Both stop on the first overflowing addition.
 
 ## Reproduce locally
@@ -77,6 +90,8 @@ Run the commands from the repository root with Docker. The first run downloads t
 ./run benchmark --sizes 1000000 --quoted --key-stride 16384 > quoted.json
 ./run benchmark --sizes 1000000 --quoted --key-stride 16381 > collisions.json
 ./run benchmark --sizes 1000000 --keys 100000 > many.json
+./run benchmark --sizes 1000000 --keys 100000 --key-stride 1000003 > sparse.json
+./run benchmark --sizes 1000000 --keys 1000000 > million.json
 ```
 
 For a short check, use `./run benchmark --sizes 10000 --rounds 2`. The driver sends progress to stderr and JSON to stdout. The JSON includes every sample, software versions, input hashes, output counts and CPU probes.
