@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+use dataframe::{DataFrame, FloatError};
+
+fn close(got: Option<f64>, expected: f64) {
+    let n = got.unwrap();
+    assert!((n - expected).abs() <= 1.0e-13 * expected.abs().max(1.0));
+}
+
+fn centered() {
+    // The sample mean is halfway between two representable numbers.
+    let base = 1.0e16f64;
+    let frame = DataFrame::new(vec![base, base + 2.0, base + 4.0, base + 6.0]);
+    close(frame.variance_f64(0, |x| *x).unwrap(), 5.0);
+    close(frame.variance_f64(1, |x| *x).unwrap(), 20.0 / 3.0);
+    close(frame.std_f64(0, |x| *x).unwrap(), 2.23606797749979);
+    assert!(frame.variance_f64(4, |x| *x).unwrap().is_none());
+}
+
+fn relationships() {
+    let df = DataFrame::new(vec![(1.0f64, 6.0f64), (2.0, 4.0), (3.0, 2.0), (4.0, 0.0)]);
+    close(df.covariance_f64(0, |r| r.0, |r| r.1).unwrap(), -2.5);
+    close(df.covariance_f64(1, |r| r.0, |r| r.1).unwrap(), -10.0 / 3.0);
+    close(df.corr_f64(|r| r.0, |r| r.1).unwrap(), -1.0);
+    close(df.corr_f64(|r| r.0, |r| r.0 * r.0).unwrap(), 25.0 / 645.0f64.sqrt());
+    assert!(df.corr_f64(|r| r.0, |_| 9.0).unwrap().is_none());
+    assert!(df.covariance_f64(usize::MAX, |r| r.0, |r| r.1).unwrap().is_none());
+
+    let extreme = DataFrame::new(vec![-f64::MAX, f64::MAX]);
+    assert_eq!(extreme.variance_f64(0, |x| *x).unwrap_err(), FloatError::Overflow);
+    assert_eq!(extreme.std_f64(0, |x| *x).unwrap(), Some(f64::MAX));
+    assert_eq!(extreme.std_f64(1, |x| *x).unwrap_err(), FloatError::Overflow);
+    assert_eq!(extreme.covariance_f64(1, |x| *x, |x| *x).unwrap_err(), FloatError::Overflow);
+    close(extreme.corr_f64(|x| *x, |x| -*x).unwrap(), -1.0);
+    let mixed = DataFrame::new(vec![(f64::MAX, f64::MIN_POSITIVE), (-f64::MAX, -f64::MIN_POSITIVE)]);
+    close(mixed.covariance_f64(1, |r| r.0, |r| r.1).unwrap(), 8.0);
+    close(mixed.covariance_f64(1, |r| r.1, |r| r.0).unwrap(), 8.0);
+    close(mixed.corr_f64(|r| r.0, |r| r.1).unwrap(), 1.0);
+}
+
+fn groups() {
+    let df = DataFrame::new(vec![(3, 7, 4), (2, 1, 8), (1, 5, 3), (2, 3, 4), (3, 7, 0)]);
+    let groups = df.group_by(|r| r.0);
+    let v = groups.variance_f64(1, |r| r.1 as f64).unwrap();
+    assert_eq!(v.rows(), &[(1, None), (2, Some(2.0)), (3, Some(0.0))]);
+    let s = groups.std_f64(0, |r| r.1 as f64).unwrap();
+    assert_eq!(s.rows(), &[(1, Some(0.0)), (2, Some(1.0)), (3, Some(0.0))]);
+    let c = groups.covariance_f64(1, |r| r.1 as f64, |r| r.2 as f64).unwrap();
+    assert_eq!(c.rows(), &[(1, None), (2, Some(-4.0)), (3, Some(0.0))]);
+    let r = groups.corr_f64(|r| r.1 as f64, |r| r.2 as f64).unwrap();
+    assert_eq!(r.rows(), &[(1, None), (2, Some(-1.0)), (3, None)]);
+    assert_eq!(groups.count().rows(), &[(1, 1), (2, 2), (3, 2)]);
+}
+
+fn scaling() {
+    let tiny = f64::from_bits(1);
+    let subnormal = DataFrame::new(vec![-tiny, tiny]);
+    assert_eq!(subnormal.std_f64(0, |x| *x).unwrap(), Some(tiny));
+    close(subnormal.corr_f64(|x| *x, |x| -*x).unwrap(), -1.0);
+    let repeated = DataFrame::new(vec![f64::MAX; 4]);
+    assert_eq!(repeated.variance_f64(1, |x| *x).unwrap(), Some(0.0));
+
+    // Each column changes units independently as its observed range grows.
+    let frame = DataFrame::new(vec![0.0f64, 1.0, -2.0, 4.0, -8.0, 16.0]);
+    let calls = std::cell::Cell::new(0usize);
+    let covariance = frame.covariance_f64(1, |x| {
+        calls.set(calls.get() + 1);
+        *x * 1.0e200
+    }, |x| -*x * 1.0e-200).unwrap();
+    assert_eq!(calls.get(), frame.len());
+    close(covariance, -(341.0 - 121.0 / 6.0) / 5.0);
+}
+
+fn errors() {
+    let empty = DataFrame::new(Vec::<f64>::new());
+    assert!(empty.variance_f64(0, |x| *x).unwrap().is_none());
+    assert!(empty.corr_f64(|x| *x, |x| *x).unwrap().is_none());
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let df = DataFrame::new(vec![(2, invalid), (1, f64::MAX), (1, -f64::MAX)]);
+        assert_eq!(df.variance_f64(3, |r| r.1).unwrap_err(), FloatError::NonFinite);
+        assert_eq!(df.corr_f64(|_| 0.0, |r| r.1).unwrap_err(), FloatError::NonFinite);
+        let groups = df.group_by(|r| r.0);
+        assert_eq!(groups.std_f64(1, |r| r.1).unwrap_err(), (1, FloatError::Overflow));
+        assert_eq!(groups.corr_f64(|r| r.1, |_| 0.0).unwrap_err(), (2, FloatError::NonFinite));
+    }
+}
+
+fn main() {
+    scaling();
+    groups();
+    errors();
+    relationships();
+    centered();
+    println!("ok centered variance, standard deviation, covariance and correlation");
+}
