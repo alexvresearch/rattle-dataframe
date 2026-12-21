@@ -11,6 +11,9 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | --- | --- |
 | Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
+| Read, validate and write flat JSON objects | [JSON Lines](jsonl.md) |
+| Choose columns by name or type and fill missing values | [Selectors and conditions](selectors.md) |
+| Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
 | Group batches by multiple keys and calculate one report | [Grouped reports](reports.md) |
@@ -27,7 +30,7 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 
 - **[`DataFrame<T>`](../API.md#rows)** owns rows of one type. Use tuples for small queries and structs for records with named fields. A query can change the row type.
 - **[`LazyFrame`](../API.md#lazy-execution)** defers a sequence of row operations until you collect, count or fold the result. Use it to stop early or avoid intermediate tables.
-- **[`RecordBatch`](../API.md#typed-columns)** stores nullable columns by name. Use it for Arrow and Parquet or when you learn the schema at runtime.
+- **[`RecordBatch`](../API.md#typed-columns)** stores nullable columns by name. Use it for typed file readers or when you learn the schema at runtime.
 - **[`Scan`](scans.md)** runs expressions over file batches. Visit matches, collect batches or return one [grouped report](reports.md).
 - **[`CsvTable`](../API.md#string-tables)** holds the header and string fields from a CSV document. Use [`parse_with`](../API.md#typed-rows) to build typed rows directly.
 

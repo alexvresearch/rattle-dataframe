@@ -2,9 +2,10 @@
 
 [User guide](README.md) · [Scan API](../API.md#lazy-file-queries) · [Grouped reports](reports.md)
 
-Use `Scan` to run named expressions on Parquet, Arrow IPC or CSV. A plan
+Use `Scan` to run named expressions on Parquet, Arrow IPC, CSV or JSON Lines. A plan
 owns its operations. You can reuse it on another reader with compatible
-columns. Each execution starts with fresh limits.
+columns. Each execution starts with fresh limits and [window history](windows.md).
+[Selectors](selectors.md) resolve against the schema at each projection.
 
 ## Inspect a Parquet query
 
@@ -85,11 +86,12 @@ assert_eq!(collected, vec![Some("Hill".to_string()), Some("Bay".to_string())]);
 ```
 
 Use `visit_arrow_stream` for an IPC stream, `visit_arrow_file` for a
-seekable IPC file or `visit_parquet` for Parquet. Return `false` to stop.
+seekable IPC file, `visit_parquet` for Parquet or `visit_jsonl` with a
+[JSON Lines schema](jsonl.md). Return `false` to stop.
 A visitor receives only nonempty results. A collect call retains all
 output batches. For a single summary, [group the scan](reports.md) instead.
 
-Arrow and CSV decode whole batches before applying operations. Parquet
+Arrow, CSV and JSON Lines decode whole batches before applying operations. Parquet
 can skip columns and entire row groups, but still decodes selected chunks
 of the final group. An unread tail can contain errors. Use a complete
 [reader pass](reading.md) when validating a file.

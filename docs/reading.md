@@ -11,6 +11,7 @@ that stopped the reader.
 | --- | --- | --- | --- |
 | CSV | `csv::visit_with` | `Read` | Up to a chosen number of typed rows |
 | CSV | `csv::visit_batches` | `Read` | One named batch with a declared [column schema](../API.md#typed-csv-batches) |
+| [JSON Lines](jsonl.md) | `jsonl::visit_batches` | `Read` | One batch of typed, flat records |
 | Arrow IPC stream | `arrow::visit_stream` | `Read` | One record batch |
 | Arrow IPC file | `arrow::visit_file` | `Read + Seek` | One indexed record batch |
 | Parquet | `parquet::visit_file` or `visit_columns` | `Read + Seek` | One row group |

@@ -666,13 +666,16 @@ including the last one. Errors leave completed callbacks in effect.
 | Function | Input | Callback argument |
 | --- | --- | --- |
 | `csv::visit_with(reader, batch_rows, convert, visit)` | `Read` | `DataFrame<T>` |
+| `csv::visit_batches(reader, schema, batch_rows, visit)` | `Read` | `RecordBatch` |
+| `jsonl::visit_batches(reader, schema, batch_rows, visit)` | `Read` | `RecordBatch` |
 | `arrow::visit_stream(reader, visit)` | `Read` | `RecordBatch` |
 | `arrow::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
 | `parquet::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
 | `parquet::visit_columns(reader, names, visit)` | `Read + Seek` | Projected row group |
 | `parquet::visit_columns_i32_range(reader, names, column, low, high, visit)` or `visit_columns_i64_range` | `Read + Seek` | Projected candidate group using inclusive integer bounds |
 
-- **CSV** uses the same converter as `parse_with`. The 8 KiB buffer can read ahead. `MAX_RECORD_BYTES` is 1 MiB per encoded record including the header, excluding its final line terminator. `VisitError<E>` distinguishes `ZeroBatchSize`, `Io`, `InvalidUtf8`, `RecordTooLarge`, `Csv` and `Conversion`. Record numbers start at 1 for the header. Errors discard a partial block.
+- **JSON Lines** accepts up to 1 MiB per line with 8 KiB of read-ahead. See [JSON Lines](#json-lines).
+- **CSV** with `visit_with` uses the same converter as `parse_with`. The 8 KiB buffer can read ahead. `MAX_RECORD_BYTES` is 1 MiB per encoded record including the header, excluding its final line terminator. `VisitError<E>` distinguishes `ZeroBatchSize`, `Io`, `InvalidUtf8`, `RecordTooLarge`, `Csv` and `Conversion`. Record numbers start at 1 for the header. Errors discard a partial block.
 - **Arrow** allows 16 MiB per message metadata section or file footer and 256 MiB per message body. Each batch has a fresh 16,777,216-cell budget, 256 MiB for decoded compressed buffers and 64 MiB for expanded dictionary text and binary values. Retained dictionaries share a separate 16,777,216-cell and 256 MiB budget. Streams accept an end marker or EOF between messages.
 - **Parquet** checks all chunk ranges and metadata before delivery. The footer limit is 64 MiB. A compressed chunk may occupy up to 512 MiB. Cell, uncompressed data and expanded text limits below apply per group. File-wide column and chunk limits still apply.
 

@@ -12,8 +12,8 @@
 </p>
 
 **rattle-dataframe** is an independent DataFrame library for [Rattle](https://github.com/anthropics/rattle).
-Read CSV, Apache Arrow IPC and Parquet, run lazy queries, join tables and
-analyze time series.
+Read CSV, JSON Lines, Apache Arrow IPC and Parquet. Run lazy queries,
+join tables and analyze time series.
 
 A `DataFrame<T>` uses your row type as its schema. Write filters and
 aggregations as Rattle functions, with field names and types checked at
@@ -68,11 +68,21 @@ Lima   19   22  20.5
 Oslo    8   12    10
 ```
 
+## Query a stream
+
+[Track delays by route and direction](docs/jsonl.md#track-delays-by-route).
+The [example](examples/delays.rt) fills missing readings from estimates
+and computes a lag and rolling mean across batches.
+
+```sh
+./run examples/delays.rt < examples/arrivals.jsonl
+```
+
 ## Documentation
 
 Start with the [user guide](docs/README.md) or go straight to
-[CSV](docs/csv.md), [reading in batches](docs/reading.md), [filtering and lazy queries](docs/queries.md),
-[grouped statistics and windows](docs/statistics.md) or [joins and pivots](docs/joins.md).
+[column selectors](docs/selectors.md), [reading in batches](docs/reading.md),
+[grouped windows](docs/windows.md) or [joins and pivots](docs/joins.md).
 
 See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations
 and the [pandas and Polars benchmarks](benchmarks/README.md) for timings and workloads.
