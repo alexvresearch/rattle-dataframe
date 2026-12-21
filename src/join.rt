@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+use crate::DataFrame;
+use std::lang::rust::native::{BTreeMap, Ord};
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+impl<T> DataFrame<T> {
+    /// Emit every matching pair. Inner, left and full joins follow left order,
+    /// then right order within each match. A full join appends unused right rows.
+    /// A right join follows right order, then left order within each match.
+    pub fn join<'a, 'b, R, K: Ord, L: Fn(&'a T) -> K, F: Fn(&'b R) -> K>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F, kind: JoinKind,
+    ) -> DataFrame<(Option<&'a T>, Option<&'b R>)> {
+        if kind == JoinKind::Right {
+            right.join_rows(self, right_key, left_key, JoinKind::Left, |r, l| (l, r))
+        } else {
+            self.join_rows(right, left_key, right_key, kind, |l, r| (l, r))
+        }
+    }
+
+    fn join_rows<'a, 'b, R, K: Ord, L: Fn(&'a T) -> K, F: Fn(&'b R) -> K,
+                 U, Pair: Fn(Option<&'a T>, Option<&'b R>) -> U>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F, kind: JoinKind, pair: Pair,
+    ) -> DataFrame<U> {
+        let mut positions: BTreeMap<K, Vec<usize>> = BTreeMap::new();
+        for (i, row) in right.rows().iter().enumerate() {
+            positions.entry(right_key(row)).or_default().push(i);
+        }
+        let mut matched = if kind == JoinKind::Full {
+            vec![false; right.len()]
+        } else {
+            Vec::new()
+        };
+        let mut rows = Vec::new();
+        for row in self.rows() {
+            if let Some(indices) = positions.get(&left_key(row)) {
+                for &i in indices {
+                    if kind == JoinKind::Full {
+                        matched[i] = true;
+                    }
+                    rows.push(pair(Some(row), Some(&right.rows()[i])));
+                }
+            } else if kind != JoinKind::Inner {
+                rows.push(pair(Some(row), None));
+            }
+        }
+        for (i, seen) in matched.into_iter().enumerate() {
+            if !seen {
+                rows.push(pair(None, Some(&right.rows()[i])));
+            }
+        }
+        DataFrame::new(rows)
+    }
+}

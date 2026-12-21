@@ -222,6 +222,32 @@ Both preserve left order. Keys use `Ord`. For optional keys, `None` matches `Non
 
 [Left join](examples/sales.rt) · [Semi-join and anti-join](examples/balances.rt)
 
+### Many-to-many joins
+
+`left.join(&right, left_key, right_key, kind)` returns a `DataFrame<(Option<&T>, Option<&R>)>`. Each output pair borrows the original rows. Two left rows and three right rows with the same key produce six pairs. Use `left_join` when repeated right keys should be an error.
+
+```rust
+use dataframe::JoinKind;
+
+let readings = DataFrame::new(vec![("A", 4), ("B", 7)]);
+let labels = DataFrame::new(vec![("A", "outdoor"), ("A", "roof"), ("C", "desk")]);
+let joined = readings.join(&labels, |r| r.0, |l| l.0, JoinKind::Full);
+let pairs = joined.select(|(r, l)| (r.map(|row| row.1), l.map(|row| row.1)));
+assert_eq!(pairs.rows(), &[
+    (Some(4), Some("outdoor")), (Some(4), Some("roof")),
+    (Some(7), None), (None, Some("desk")),
+]);
+```
+
+| `JoinKind` | Output order |
+| --- | --- |
+| `Inner` | Matched left rows in input order, each paired with every match in right input order. |
+| `Left` | As above, keeping unmatched left rows in place with a missing right side. |
+| `Right` | Right rows in input order, each paired with every match in left input order or a missing left side. |
+| `Full` | Left join order, then unmatched right rows in right input order. |
+
+Both selectors must return the same ordered key type. Keys can borrow strings from the input rows or combine columns in tuples. An optional key of `None` matches another `None`.
+
 ### As-of joins
 
 `left.asof_join(&right, left_time, right_time, strategy, tolerance)` aligns two tables sorted by nondecreasing `i64` timestamps. It returns one `(&T, Option<&R>)` per left row, in input order. Both inputs stay borrowed. The selectors must use the same time unit.
@@ -367,4 +393,4 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 A successful left join preserves every left row in order. The two partition lengths add up to the input length. Claims about matching, group assignment and totals depend on the key comparator and on what the supplied functions promise about their results.
 
-The [runtime tests](tests/) and examples use `--unproved`. Runtime coverage includes `group_sum_i64`, filtering and lazy pipelines, as-of joins, time series, windows, pivoting, numeric summaries, typed columns and the CSV, Arrow and Parquet codecs. These operations have no formal specification of their results.
+The [runtime tests](tests/) and examples use `--unproved`. Runtime coverage includes `group_sum_i64`, filtering and lazy pipelines, many-to-many and as-of joins, time series, windows, pivoting, numeric summaries, typed columns and the CSV, Arrow and Parquet codecs. These operations have no formal specification of their results.

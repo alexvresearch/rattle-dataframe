@@ -64,7 +64,7 @@ Oslo    8   12    10
 | [Time series](API.md#fixed-width-time-series) | Resample observations into time buckets or align timestamped tables with [as-of joins](API.md#as-of-joins). |
 | [Windows](API.md#windows) | Calculate cumulative sums, rolling sums and moving averages. |
 | [Reshaping](API.md#reshaping) | Pivot long data into a wide table and unpivot observed values. |
-| [Combining tables](API.md#joins) | Concatenate tables or match rows with left, semi and anti joins. |
+| [Combining tables](API.md#joins) | Concatenate tables or use inner, left, right, full, semi and anti joins. |
 
 ### Filtering rows
 

@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use dataframe::{DataFrame, JoinKind};
+use JoinKind::{Full, Inner, Left, Right};
+
+#[derive(Debug, PartialEq)]
+struct Item(Option<i64>, usize);
+
+fn inputs() -> Vec<DataFrame<Item>> {
+    let mut frames = Vec::new();
+    for len in 0..=4 {
+        for mut seed in 0..3usize.pow(len) {
+            let mut rows = Vec::new();
+            for i in 0..len {
+                rows.push(Item([None, Some(-1), Some(3)][seed % 3], i as usize));
+                seed /= 3;
+            }
+            frames.push(DataFrame::new(rows));
+        }
+    }
+    frames
+}
+
+fn reference<'a, 'b>(
+    left: &'a [Item], right: &'b [Item], kind: JoinKind,
+) -> Vec<(Option<&'a Item>, Option<&'b Item>)> {
+    let mut pairs = Vec::new();
+    if kind == Right {
+        for r in right {
+            let count = pairs.len();
+            for l in left {
+                if l.0 == r.0 {
+                    pairs.push((Some(l), Some(r)));
+                }
+            }
+            if count == pairs.len() {
+                pairs.push((None, Some(r)));
+            }
+        }
+        return pairs;
+    }
+    for l in left {
+        let count = pairs.len();
+        for r in right {
+            if l.0 == r.0 {
+                pairs.push((Some(l), Some(r)));
+            }
+        }
+        if count == pairs.len() && kind != Inner {
+            pairs.push((Some(l), None));
+        }
+    }
+    if kind == Full {
+        for r in right {
+            if !left.iter().any(|l| l.0 == r.0) {
+                pairs.push((None, Some(r)));
+            }
+        }
+    }
+    pairs
+}
+
+fn main() {
+    let frames = inputs();
+    assert_eq!(frames.len(), 121);
+    for left in &frames {
+        for right in &frames {
+            for kind in [Inner, Left, Right, Full] {
+                let joined = left.join(right, |l| l.0, |r| r.0, kind);
+                let expected = reference(left.rows(), right.rows(), kind);
+                assert_eq!(joined.rows(), expected.as_slice());
+            }
+        }
+    }
+    println!("ok 58564 joins against nested scans, including duplicates, empty tables and optional keys");
+
+    let left = DataFrame::new(vec![("a", 5), ("a", 5), ("b", 3)]);
+    let right = DataFrame::new(vec![(5, "a", 1), (3, "x", 2), (5, "a", 3)]);
+    let joined = left.join(&right, |l| (l.0, l.1), |r| (r.1, r.0), Full);
+    assert_eq!(joined.len(), 6);
+    let labels = joined.select(|pair| (pair.0.map(|l| l.0), pair.1.map(|r| r.2)));
+    assert_eq!(labels.rows(), &[
+        (Some("a"), Some(1)), (Some("a"), Some(3)), (Some("a"), Some(1)),
+        (Some("a"), Some(3)), (Some("b"), None), (None, Some(2)),
+    ]);
+    println!("ok many-to-many composite keys with different row types");
+
+    let a = DataFrame::new(vec![String::from("x"), String::from("y")]);
+    let b = DataFrame::new(vec![String::from("x"), String::from("x")]);
+    assert_eq!(a.join(&b, |l| l.as_str(), |r| r.as_str(), Left).len(), 3);
+    assert_eq!(a.join(&b, |l| l.as_str(), |r| r.as_str(), Right).len(), 2);
+    println!("ok string keys borrowed from both inputs");
+}
