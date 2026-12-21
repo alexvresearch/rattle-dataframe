@@ -259,7 +259,8 @@ def measure(args, cwd, kind, info):
               f"[{elapsed['minimum']/1e6:.3f}, {elapsed['maximum']/1e6:.3f}] "
               f"RSS {peak['median']} KiB [{peak['minimum']}, {peak['maximum']}] "
               f"bytes {record['bytes_read']}", file=sys.stderr)
-    return dict(**info, engines=result, validated_queries=2 * len(engines) * (args.rounds + scan.WARMUPS))
+    return dict(**info, engines=result, slower_than_pandas=scan.slower_than_pandas(result),
+                validated_queries=2 * len(engines) * (args.rounds + scan.WARMUPS))
 
 
 def main():

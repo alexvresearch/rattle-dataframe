@@ -212,7 +212,7 @@ def sample(binary, cwd, kind, engine, batch, size, expected, months):
                 raise ValueError(f"{tag} unexpected byte count")
         elif nbytes <= 0 or nbytes > size:
             raise ValueError(f"{tag} read {nbytes} bytes from a {size}-byte file")
-        if engine == "rattle_full" or (engine in ("rattle_scan", "rattle_collect") and kind != "parquet"):
+        if engine == "rattle_full" or (engine in ("rattle_scan", "rattle_collect", "rattle_integer") and kind != "parquet"):
             if nbytes != size:
                 raise ValueError(f"{tag} read {nbytes} bytes instead of {size}")
     elif nbytes != (0 if kind == 'report' else -1):
@@ -224,6 +224,13 @@ def summary(values):
     return dict(median=statistics.median(values), minimum=min(values), maximum=max(values))
 
 
+def slower_than_pandas(results):
+    median = results["pandas"]["summary_ns"]["median"]
+    return [name for name, data in results.items()
+            if name.startswith("rattle_") and name != "rattle_first"
+            and data["summary_ns"]["median"] > median]
+
+
 def measure(binary, directory, kind, rows, batch, rounds):
     if kind == "report":
         engines, arg, size = REPORT_ENGINES, rows, 0
@@ -233,6 +240,8 @@ def measure(binary, directory, kind, rows, batch, rounds):
     else:
         months = None
         engines = ENGINES if kind == "csv" else (*ENGINES, "rattle_collect")
+        if kind == "ipc":
+            engines = (*engines, "rattle_integer")
         arg = batch
         path = Path(directory, FILES[kind])
         size = path.stat().st_size
@@ -265,7 +274,7 @@ def measure(binary, directory, kind, rows, batch, rounds):
               f"[{elapsed['minimum']/1e6:.3f}, {elapsed['maximum']/1e6:.3f}] "
               f"RSS {peak['median']} KiB [{peak['minimum']}, {peak['maximum']}] "
               f"bytes {record['bytes_read']}", file=sys.stderr)
-    return dict(**info, engines=results)
+    return dict(**info, engines=results, slower_than_pandas=slower_than_pandas(results))
 
 
 def main():
