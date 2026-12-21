@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+use super::{Agg, Column, Op, ReportError};
+
+#[derive(Debug)]
+enum States {
+    Count(Vec<i64>),
+    Integer(Vec<(i128, usize)>),
+    Float(Vec<(f64, f64, usize)>),
+}
+
+#[derive(Debug)]
+pub(super) struct Measure {
+    schema: Option<Column>,
+    states: States,
+}
+
+fn present(source: &Column, row: usize) -> bool {
+    match source {
+        Column::Int32(v) | Column::Date32(v) => v[row].is_some(),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => v[row].is_some(),
+        Column::Float32(v) => v[row].is_some(),
+        Column::Float64(v) => v[row].is_some(),
+        Column::Utf8(v) => v[row].is_some(),
+        Column::Categorical(v) => v.codes()[row].is_some(),
+        Column::Binary(v) => v[row].is_some(),
+        Column::Boolean(v) => v[row].is_some(),
+    }
+}
+
+impl Measure {
+    pub(super) fn new(agg: &Agg, value: Option<&Column>) -> Result<Self, ReportError> {
+        let states = match (agg.op, value) {
+            (Op::Count, _) | (Op::Size, _) => States::Count(Vec::new()),
+            (_, Some(Column::Int32(_))) | (_, Some(Column::Int64(_))) => States::Integer(Vec::new()),
+            (_, Some(Column::Float32(_))) | (_, Some(Column::Float64(_))) => States::Float(Vec::new()),
+            _ => return Err(ReportError::TypeMismatch(agg.input.clone().unwrap_or_default())),
+        };
+        Ok(Self { schema: value.map(|col| col.data_type().empty()), states })
+    }
+
+    pub(super) fn check(&self, agg: &Agg, value: Option<&Column>) -> Result<(), ReportError> {
+        if self.schema.as_ref().map(|c| c.data_type()) != value.map(|c| c.data_type()) {
+            return Err(ReportError::SchemaMismatch(agg.input.clone().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, agg: &Agg, value: Option<&Column>, id: usize, row: usize, global: usize)
+        -> Result<(), ReportError>
+    {
+        let overflow = || ReportError::Overflow { name: agg.output.clone(), row: global };
+        match &mut self.states {
+            States::Count(v) => {
+                if v.len() == id { v.push(0); }
+                if value.is_none() || value.is_some_and(|col| present(col, row)) {
+                    v[id] = v[id].checked_add(1).ok_or_else(overflow)?;
+                }
+            }
+            States::Integer(v) => {
+                if v.len() == id { v.push((0, 0)); }
+                let x = match value {
+                    Some(Column::Int32(data)) => data[row].map(|n| n as i128),
+                    Some(Column::Int64(data)) => data[row].map(|n| n as i128),
+                    _ => return Err(ReportError::Failed),
+                };
+                let Some(n) = x else { return Ok(()); };
+                let (total, count) = &mut v[id];
+                match agg.op {
+                    Op::Min => if *count == 0 || n < *total { *total = n; },
+                    Op::Max => if *count == 0 || n > *total { *total = n; },
+                    _ => {
+                        // A widened sum can hold up to usize::MAX signed 64-bit inputs.
+                        *total += n;
+                        if agg.op == Op::Sum && (*total < i64::MIN as i128 || *total > i64::MAX as i128) {
+                            return Err(overflow());
+                        }
+                    }
+                }
+                *count += 1;
+            }
+            States::Float(v) => {
+                if v.len() == id { v.push((0.0, 0.0, 0)); }
+                let x = match value {
+                    Some(Column::Float32(data)) => data[row].map(|n| n as f64),
+                    Some(Column::Float64(data)) => data[row],
+                    _ => return Err(ReportError::Failed),
+                };
+                let Some(n) = x else { return Ok(()); };
+                if !n.is_finite() {
+                    return Err(ReportError::NonFinite { name: agg.output.clone(), row: global });
+                }
+                let (sum, correction, count) = &mut v[id];
+                match agg.op {
+                    Op::Min => if *count == 0 || n < *sum { *sum = n; },
+                    Op::Max => if *count == 0 || n > *sum { *sum = n; },
+                    _ => {
+                        // Keep Neumaier compensation alive across batch boundaries.
+                        let next = *sum + n;
+                        *correction += if sum.abs() >= n.abs() {
+                            (*sum - next) + n
+                        } else {
+                            (n - next) + *sum
+                        };
+                        if !(next + *correction).is_finite() { return Err(overflow()); }
+                        *sum = next;
+                    }
+                }
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, op: Op) -> Column {
+        match self.states {
+            States::Count(v) => Column::Int64(v.into_iter().map(Some).collect()),
+            States::Integer(v) => if op == Op::Mean {
+                Column::Float64(v.into_iter().map(|(sum, n)| {
+                    if n == 0 { None } else { Some(sum as f64 / n as f64) }
+                }).collect())
+            } else {
+                Column::Int64(v.into_iter().map(|(sum, n)| {
+                    if n == 0 { None } else { Some(sum as i64) }
+                }).collect())
+            },
+            States::Float(v) => Column::Float64(v.into_iter().map(|(sum, correction, n)| {
+                if n == 0 { None }
+                else if op == Op::Mean { Some((sum + correction) / n as f64) }
+                else { Some(sum + correction) }
+            }).collect()),
+        }
+    }
+}

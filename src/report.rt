@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+mod keys;
+mod measure;
+
+use crate::{BatchError, Column, RecordBatch};
+use keys::KeyIndex;
+use measure::Measure;
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Debug, PartialEq)]
+pub enum ReportError {
+    NoKeys,
+    NoAggregates,
+    EmptyName,
+    DuplicateName(String),
+    UnknownColumn(String),
+    TypeMismatch(String),
+    SchemaMismatch(String),
+    Overflow { name: String, row: usize },
+    NonFinite { name: String, row: usize },
+    RowCountOverflow,
+    NoBatches,
+    Failed,
+    Batch(BatchError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op { Sum, Mean, Count, Size, Min, Max }
+
+/// A named reduction. Count ignores nulls, size counts every row.
+#[derive(Clone, Debug)]
+pub struct Agg {
+    op: Op,
+    input: Option<String>,
+    output: String,
+}
+
+impl Agg {
+    fn named(op: Op, input: &str, output: &str) -> Self {
+        Self { op, input: Some(input.to_string()), output: output.to_string() }
+    }
+
+    pub fn sum(input: &str, output: &str) -> Self { Self::named(Op::Sum, input, output) }
+    pub fn mean(input: &str, output: &str) -> Self { Self::named(Op::Mean, input, output) }
+    pub fn min(input: &str, output: &str) -> Self { Self::named(Op::Min, input, output) }
+    pub fn max(input: &str, output: &str) -> Self { Self::named(Op::Max, input, output) }
+    pub fn count(input: &str, output: &str) -> Self { Self::named(Op::Count, input, output) }
+
+    pub fn size(output: &str) -> Self {
+        Self { op: Op::Size, input: None, output: output.to_string() }
+    }
+}
+
+#[derive(Debug)]
+struct Bound {
+    groups: KeyIndex,
+    measures: Vec<Measure>,
+}
+
+/// One pass over successive batches. Groups retain first appearance order.
+/// Referenced columns bind by name and type on the first update, even if empty.
+#[derive(Debug)]
+pub struct GroupReport {
+    keys: Vec<String>,
+    aggs: Vec<Agg>,
+    rows: usize,
+    bound: Option<Bound>,
+    failed: bool,
+}
+
+fn require<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Column, ReportError> {
+    batch.column(name).ok_or_else(|| ReportError::UnknownColumn(name.to_string()))
+}
+
+impl GroupReport {
+    pub fn new(keys: &[&str], aggs: &[Agg]) -> Result<Self, ReportError> {
+        if keys.is_empty() { return Err(ReportError::NoKeys); }
+        if aggs.is_empty() { return Err(ReportError::NoAggregates); }
+        let mut names = BTreeSet::new();
+        for key in keys {
+            if key.is_empty() { return Err(ReportError::EmptyName); }
+            if !names.insert(*key) { return Err(ReportError::DuplicateName(key.to_string())); }
+        }
+        for agg in aggs {
+            if agg.output.is_empty() || agg.input.as_ref().is_some_and(|s| s.is_empty()) {
+                return Err(ReportError::EmptyName);
+            }
+            if !names.insert(agg.output.as_str()) {
+                return Err(ReportError::DuplicateName(agg.output.clone()));
+            }
+        }
+        Ok(Self {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            aggs: aggs.to_vec(), rows: 0, bound: None, failed: false,
+        })
+    }
+
+    /// Any error invalidates the report. Arithmetic errors locate the output
+    /// alias and zero-based row in the entire input stream.
+    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), ReportError> {
+        if self.failed { return Err(ReportError::Failed); }
+        if let Err(error) = self.append(batch) {
+            self.bound = None;
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, batch: &RecordBatch) -> Result<(), ReportError> {
+        let end = self.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for key in &self.keys { keys.push(require(batch, key)?); }
+        for agg in &self.aggs {
+            values.push(match &agg.input {
+                Some(name) => Some(require(batch, name)?),
+                None => None,
+            });
+        }
+        if self.bound.is_none() {
+            let groups = KeyIndex::new(&self.keys, &keys)?;
+            let mut measures = Vec::new();
+            for (i, agg) in self.aggs.iter().enumerate() {
+                measures.push(Measure::new(agg, values[i])?);
+            }
+            self.bound = Some(Bound { groups, measures });
+        }
+        let state = self.bound.as_mut().ok_or(ReportError::Failed)?;
+        state.groups.check(&self.keys, &keys)?;
+        for (i, agg) in self.aggs.iter().enumerate() {
+            state.measures[i].check(agg, values[i])?;
+        }
+
+        // Check every prefix in input order. A batch subtotal could both
+        // hide a transient overflow and falsely overflow after an offset.
+        for row in 0..batch.len() {
+            let group = state.groups.find(&keys, row)?;
+            for (i, agg) in self.aggs.iter().enumerate() {
+                state.measures[i].push(agg, values[i], group, row, self.rows + row)?;
+            }
+        }
+        self.rows = end;
+        Ok(())
+    }
+
+    /// Emit keys in declaration order, followed by the named aggregates.
+    pub fn finish(self) -> Result<RecordBatch, ReportError> {
+        if self.failed { return Err(ReportError::Failed); }
+        let state = self.bound.ok_or(ReportError::NoBatches)?;
+        let mut columns = Vec::new();
+        for (key, labels) in self.keys.into_iter().zip(state.groups.finish()?) {
+            columns.push((key, labels));
+        }
+        for (agg, measure) in self.aggs.into_iter().zip(state.measures) {
+            columns.push((agg.output, measure.finish(agg.op)));
+        }
+        RecordBatch::new(columns).map_err(ReportError::Batch)
+    }
+}

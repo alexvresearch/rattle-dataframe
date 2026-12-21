@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+
+use super::{Column, ReportError};
+use std::lang::rust::native::{BTreeMap, Ord};
+
+// Each position has a fixed type. Numeric keys keep their exact bits,
+// variable-length keys get stable codes, and null never collides with zero.
+#[derive(Debug)]
+enum Dictionary {
+    Plain,
+    Text(BTreeMap<String, i64>),
+    Category { labels: BTreeMap<String, i64>, remap: Vec<Option<i64>> },
+    Bytes(BTreeMap<Vec<u8>, i64>),
+}
+
+fn intern<K: Ord + Clone>(dict: &mut BTreeMap<K, i64>, v: &K) -> i64 {
+    if let Some(code) = dict.get(v) { return *code; }
+    let code = dict.len() as i64;
+    dict.insert(v.clone(), code);
+    code
+}
+
+impl Dictionary {
+    fn code(&mut self, source: &Column, row: usize) -> Result<Option<i64>, ReportError> {
+        Ok(match (self, source) {
+            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => v[row].map(|x| x as i64),
+            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => v[row],
+            (Self::Plain, Column::Boolean(v)) => v[row].map(|x| x as i64),
+            (Self::Text(map), Column::Utf8(v)) => v[row].as_ref().map(|x| intern(map, x)),
+            (Self::Bytes(map), Column::Binary(v)) => v[row].as_ref().map(|x| intern(map, x)),
+            (Self::Category { labels, remap }, Column::Categorical(v)) => {
+                v.codes()[row].map(|code| {
+                    let i = code as usize;
+                    *remap[i].get_or_insert_with(|| intern(labels, &v.labels()[i]))
+                })
+            }
+            _ => return Err(ReportError::Failed),
+        })
+    }
+}
+
+fn append_label(dst: &mut Column, src: &Column, row: usize) -> Result<(), ReportError> {
+    match (dst, src) {
+        (Column::Int32(out), Column::Int32(v)) | (Column::Date32(out), Column::Date32(v)) => out.push(v[row]),
+        (Column::Int64(out), Column::Int64(v)) |
+        (Column::Timestamp(_, _, out), Column::Timestamp(_, _, v)) => out.push(v[row]),
+        (Column::Boolean(out), Column::Boolean(v)) => out.push(v[row]),
+        (Column::Utf8(out), Column::Categorical(v)) => out.push(v.get(row).map(|s| s.to_string())),
+        (Column::Utf8(out), Column::Utf8(v)) => out.push(v[row].clone()),
+        (Column::Binary(out), Column::Binary(v)) => out.push(v[row].clone()),
+        _ => return Err(ReportError::Failed),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(super) struct KeyIndex {
+    output: Vec<Column>,
+    dictionaries: Vec<Dictionary>,
+    index: BTreeMap<Vec<Option<i64>>, usize>,
+    probe: Vec<Option<i64>>,
+}
+
+impl KeyIndex {
+    pub(super) fn new(names: &[String], keys: &[&Column]) -> Result<Self, ReportError> {
+        let mut output = Vec::new();
+        let mut dictionaries = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            dictionaries.push(match key {
+                Column::Categorical(_) => Dictionary::Category { labels: BTreeMap::new(), remap: Vec::new() },
+                Column::Utf8(_) => Dictionary::Text(BTreeMap::new()),
+                Column::Binary(_) => Dictionary::Bytes(BTreeMap::new()),
+                Column::Float32(_) | Column::Float64(_) => return Err(ReportError::TypeMismatch(names[i].clone())),
+                _ => Dictionary::Plain,
+            });
+            output.push(match key {
+                Column::Categorical(_) => Column::Utf8(Vec::new()),
+                _ => key.data_type().empty(),
+            });
+        }
+        Ok(Self { output, dictionaries, index: BTreeMap::new(), probe: Vec::with_capacity(keys.len()) })
+    }
+
+    pub(super) fn finish(self) -> Result<Vec<Column>, ReportError> {
+        let mut keys = Vec::new();
+        for (dict, column) in self.dictionaries.into_iter().zip(self.output) {
+            keys.push(match (dict, column) {
+                (Dictionary::Category { .. }, Column::Utf8(v)) =>
+                    Column::Categorical(crate::Categorical::try_encode(&v).map_err(ReportError::Batch)?),
+                (_, other) => other,
+            });
+        }
+        Ok(keys)
+    }
+
+    pub(super) fn check(&mut self, names: &[String], keys: &[&Column]) -> Result<(), ReportError> {
+        for (i, key) in keys.iter().enumerate() {
+            if let Dictionary::Category { remap, .. } = &mut self.dictionaries[i] {
+                let Column::Categorical(v) = key else {
+                    return Err(ReportError::SchemaMismatch(names[i].clone()));
+                };
+                // Code numbers are local to each input dictionary.
+                remap.clear();
+                remap.resize(v.labels().len(), None);
+            } else if key.data_type() != self.output[i].data_type() {
+                return Err(ReportError::SchemaMismatch(names[i].clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn find(&mut self, keys: &[&Column], row: usize) -> Result<usize, ReportError> {
+        self.probe.clear();
+        for (i, key) in keys.iter().enumerate() {
+            self.probe.push(self.dictionaries[i].code(key, row)?);
+        }
+        if let Some(id) = self.index.get(&self.probe) { return Ok(*id); }
+        let id = self.index.len();
+        self.index.insert(self.probe.clone(), id);
+        for (i, key) in keys.iter().enumerate() {
+            append_label(&mut self.output[i], key, row)?;
+        }
+        Ok(id)
+    }
+}
