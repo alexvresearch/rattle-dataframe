@@ -372,7 +372,7 @@ Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_f
 
 - **Types** include required and optional Int64, Double, Boolean and UTF-8 fields. Nested fields are unsupported.
 - **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated UTF-8 strings use a dictionary when the chunk contains at most 256 distinct strings and the estimated savings cover the header.
-- **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy` and `Gzip`. V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
+- **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
 - **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
 Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. The text budget is 256 MiB including repeated field names.

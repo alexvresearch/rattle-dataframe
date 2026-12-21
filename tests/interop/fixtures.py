@@ -92,8 +92,10 @@ def cases():
                 for batch in batches:
                     writer.write_batch(batch)
             yield table, len(batches), buf.getvalue()
+            if new is pa.ipc.new_stream and codec == "lz4":
+                yield table, len(batches), b"LZ4!" + buf.getvalue()
         for codec, dictionary, version, checksum in product(
-            ("NONE", "SNAPPY", "GZIP"), (False, True), ("1.0", "2.0"), (False, True)
+            ("NONE", "SNAPPY", "GZIP", "LZ4"), (False, True), ("1.0", "2.0"), (False, True)
         ):
             buf = io.BytesIO()
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
@@ -151,7 +153,8 @@ if __name__ == "__main__":
             if expected is None:
                 assert result == b"rejected"
             else:
-                check(result, expected, groups)
+                codec = "LZ4" if data.startswith(b"LZ4!") else "GZIP"
+                check(result, expected, groups, codec)
     if sys.argv[1] == "check":
         assert not sys.stdin.buffer.read(1)
         print(f"ok {count} cross-format cases with PyArrow {pa.__version__}")
