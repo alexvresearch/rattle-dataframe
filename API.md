@@ -4,7 +4,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Expressions](#named-column-expressions) · [Dates](#dates-and-timestamps) · [Bounded reads](#bounded-reads) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -403,6 +403,8 @@ Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice
 | `Boolean` | `bool` | `boolean(name)` | BOOLEAN |
 | `Binary` | `Vec<u8>` | `binary(name)` | BYTE_ARRAY without a logical type |
 | `Utf8` | `String` | `utf8(name)` | BYTE_ARRAY with a string annotation |
+| `Date32` | `i32` epoch day | `date32(name)` | INT32 with DATE |
+| `Timestamp` | `i64` ticks | `timestamp(name)` also returns unit and zone | INT64 with TIMESTAMP |
 
 - Use `len()`, `is_empty()` and `null_count()` on a column.
 - A batch exposes `len()` and `is_empty()` for rows. `columns()` borrows the named columns in order, `column(name)` returns an optional reference and `into_columns()` takes ownership.
@@ -425,9 +427,99 @@ Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice
 
 See [cleaning a batch](docs/columnar.md#clean-and-combine-batches) for a complete example.
 
+## Named column expressions
+
+Build an `Expr` with `dataframe::col(name)` or a literal from `dataframe::expr`.
+Each method consumes the expression and returns another. Clone an expression
+to branch from it. Evaluation is eager and the same expression can run on
+multiple batches. See the [station report](docs/expressions.md).
+
+| Call | Behavior |
+| --- | --- |
+| `batch.eval(&expr)` | Evaluate to a nullable `Column` with one entry per row. |
+| `batch.with_expr(name, &expr)` | Consume the batch and append or replace a column using its original schema. |
+| `batch.filter_expr(&expr)` | Keep rows whose Boolean result is `Some(true)`. |
+| `lit_i32`, `lit_i64`, `lit_f32`, `lit_f64`, `lit_bool`, `lit_utf8` | Broadcast a scalar to the batch length. |
+| `lit_date32(days)`, `lit_timestamp(unit, zone, ticks)` | Broadcast a date or timestamp with an explicit type. |
+| `add`, `sub`, `mul`, `div` | Combine equal numeric types. Integer division truncates toward zero. |
+| `eq`, `ne` | Compare equal types. Null on either side gives null. |
+| `lt`, `le`, `gt`, `ge` | Compare numbers of the same type, two dates or timestamps of identical unit and zone. |
+| `cast(target)` | Convert to `NumericType::Int32`, `Int64`, `Float32` or `Float64`. |
+| `bucket(period)` | Convert a date or timestamp to the first epoch day of its calendar period as `Int64`. |
+
+Nulls propagate through operators. Floating-point operands must be finite
+even if the other operand is null. Converting to an integer truncates toward
+zero and checks the truncated value. A floating-point target can round.
+Empty batches still check names and types.
+
+Evaluation returns `Result<_, ExprError>`. Errors include `UnknownColumn(name)`,
+`TypeMismatch`, `Batch(BatchError)`, and the zero-based row errors
+`Overflow`, `DivisionByZero`, `NonFinite` and `CastOutOfRange`.
+Both signs of floating-point zero count as zero divisors.
+
+### Named group reductions
+
+`batch.group_sum(key, value)` and `batch.group_mean(key, value)` take two
+distinct column names and return `Result<RecordBatch, BatchError>`. The
+result retains both names, key first. Any non-floating column can be the
+key. Groups follow first appearance, including one group for null keys.
+Null values are skipped. A group with no present values has a null result.
+
+Integer sums produce `Int64` and report `SumOverflow { name, row }` at the
+first prefix outside the signed 64-bit range. Integer means use a wider
+`i128` total. Floating-point sums and all means produce `Float64`.
+Floating inputs use compensated summation and can return `BatchError::Float`.
+
+## Dates and timestamps
+
+`Column::Date32(values)` counts days since 1970-01-01.
+`Column::Timestamp(unit, zone, values)` counts ticks since midnight on that
+day. `batch.timestamp(name)` returns the `TimeUnit`, `TimeZone` and a borrowed
+slice of nullable ticks. The units are `Second`, `Millisecond`, `Microsecond`
+and `Nanosecond`. Both unit and zone participate in schema matching.
+
+The following functions are in `dataframe::temporal`.
+
+| Function | Result |
+| --- | --- |
+| `parse_date(text)` | Parse Gregorian `YYYY-MM-DD`, years 0000 to 9999, to `i32`. |
+| `parse_timestamp(text, unit, zone)` | Parse `YYYY-MM-DDThh:mm:ss` with optional decimal seconds to `i64`. |
+| `date_parts(days)`, `timestamp_parts(ticks, unit)` | Year, month and day. The year is `i32` for dates and `i64` for timestamps. |
+| `date_bucket(days, period)`, `timestamp_bucket(ticks, unit, period)` | First epoch day as `i64` for `CalendarUnit::Day`, `Week` (Monday), `Month`, `Quarter` or `Year`. |
+
+`TimeZone::Utc` requires `Z` or a signed `HH:MM` offset and normalizes to UTC.
+`TimeZone::Naive` forbids a suffix. Use uppercase `T` and `Z`. Leap seconds
+are rejected. Excess fractional digits must be zero. The parsers return
+`Result` with `TemporalError` variants `InvalidDate`, `InvalidTime`, `InvalidOffset`,
+`ZoneMismatch`, `PrecisionLoss` and `Overflow`. See [calendar examples and format support](docs/dates.md).
+
+## Bounded reads
+
+All visitors take `&mut reader` first and a `FnMut` callback last. Returning
+`false` stops delivery. Success returns the number of batches delivered,
+including the last one. Errors leave completed callbacks in effect.
+[Reading in batches](docs/reading.md) shows each input style.
+
+| Function | Input | Callback argument |
+| --- | --- | --- |
+| `csv::visit_with(reader, batch_rows, convert, visit)` | `Read` | `DataFrame<T>` |
+| `arrow::visit_stream(reader, visit)` | `Read` | `RecordBatch` |
+| `arrow::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
+| `parquet::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
+| `parquet::visit_columns(reader, names, visit)` | `Read + Seek` | Projected row group |
+| `parquet::visit_columns_i32_range(reader, names, column, low, high, visit)` or `visit_columns_i64_range` | `Read + Seek` | Projected candidate group using inclusive integer bounds |
+
+- **CSV** uses the same converter as `parse_with`. The 8 KiB buffer can read ahead. `MAX_RECORD_BYTES` is 1 MiB per encoded record including the header, excluding its final line terminator. `VisitError<E>` distinguishes `ZeroBatchSize`, `Io`, `InvalidUtf8`, `RecordTooLarge`, `Csv` and `Conversion`. Record numbers start at 1 for the header. Errors discard a partial block.
+- **Arrow** allows 16 MiB per message metadata section or file footer and 256 MiB per message body. Each batch has a fresh 16,777,216-cell budget, 256 MiB for decoded compressed buffers and 64 MiB for expanded dictionary text and binary values. Retained dictionaries share a separate 16,777,216-cell and 256 MiB budget. Streams accept an end marker or EOF between messages.
+- **Parquet** checks all chunk ranges and metadata before delivery. The footer limit is 64 MiB. A compressed chunk may occupy up to 512 MiB. Cell, uncompressed data and expanded text limits below apply per group. File-wide column and chunk limits still apply.
+
+Arrow and Parquet visitors return their format's `Error`, including `Io`.
+Limits bound specific inputs or decoded data. Process memory also includes
+the runtime, allocations, metadata and any data the caller retains.
+
 ## Arrow IPC
 
-Use [Apache Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html) files for stored data and IPC streams for sequential message framing. Both APIs take complete byte slices in memory. Reads allocate typed columns and return `Result<Vec<RecordBatch>, arrow::Error>`. Writers return `Result<Vec<u8>, arrow::Error>`.
+Use [Apache Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html) files for stored data and IPC streams for sequential message framing. The slice APIs take complete inputs in memory. For a reader, use [bounded reads](#bounded-reads). Slice reads allocate typed columns and return `Result<Vec<RecordBatch>, arrow::Error>`. Writers return `Result<Vec<u8>, arrow::Error>`.
 
 ```rust
 use dataframe::{arrow, Column, RecordBatch};
@@ -443,13 +535,13 @@ assert_eq!(arrow::read_stream(&stream).unwrap(), records);
 
 The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
 
-Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the seven flat [column types](#typed-columns). The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the nine flat [column types](#typed-columns). The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
 
 `write_file` and `write_stream` default to uncompressed buffers. For LZ4 frames, pass `arrow::Compression::Lz4` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
-Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings and binary values have a separate 64 MiB budget.
+The following cumulative limits apply to slice reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings and binary values have a separate 64 MiB budget.
 
 ## Parquet
 
@@ -483,16 +575,16 @@ requested order. Duplicate, missing or empty selections return
 Both return complete candidate groups with just the selected columns.
 The reader validates the whole schema, chunk metadata and size limits.
 It skips decoding and checksum checks for pages it does not need.
-The input is still a complete file in memory.
+For these slice functions the input is a complete file in memory. Use [bounded reads](#bounded-reads) to fetch only the selected chunks.
 
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. With `write_file_with_options`, choose the data page version and set `checksum: true` to add CRC32 checksums to data and dictionary pages.
 
-- **Types** include the seven [column types](#typed-columns), required or optional. Nested fields are unsupported.
-- **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
+- **Types** include the nine [column types](#typed-columns), required or optional. Timestamps support milliseconds, microseconds and nanoseconds. Second precision returns `UnsupportedType`. Nested fields are unsupported.
+- **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Date32, Timestamp, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
 - **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
 - **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
-Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
+Files are limited to 4,096 columns and 16,384 column chunks. Slice reads and writes allow 8,388,608 cells. The slice reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
 
 ## CSV
 
@@ -551,4 +643,4 @@ Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt
 
 Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
 
-The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
+The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, named expressions, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
