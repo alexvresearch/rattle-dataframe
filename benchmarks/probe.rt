@@ -4,15 +4,16 @@ use dataframe::{Column, NamedJoin, RecordBatch, Scan};
 use std::fs::File;
 use std::time::Instant;
 
-fn key(rank: usize, size: usize) -> i64 {
+fn key(rank: usize, size: usize, irregular: bool) -> i64 {
+    if irregular { return ((rank as i64 * 2685821657) & ((1i64 << 40) - 1)) - (1i64 << 39); }
     (2 * rank as i64 - size as i64) * 1000003
 }
 
-fn dimension(size: usize, duplicates: bool) -> RecordBatch {
+fn dimension(size: usize, duplicates: bool, irregular: bool) -> RecordBatch {
     let mut ids = Vec::with_capacity(size + if duplicates { size / 8 } else { 0 });
-    for i in 0..size { ids.push(Some(key(size - 1 - i, size))); }
+    for i in 0..size { ids.push(Some(key(size - 1 - i, size, irregular))); }
     if duplicates {
-        for i in 0..size / 8 { ids.push(Some(key(i * 8 + 3, size))); }
+        for i in 0..size / 8 { ids.push(Some(key(i * 8 + 3, size, irregular))); }
     }
     let y = (0..ids.len()).map(|i| Some((i + 1) as i64)).collect();
     RecordBatch::new(vec![
@@ -22,7 +23,7 @@ fn dimension(size: usize, duplicates: bool) -> RecordBatch {
 }
 
 // A duplicate's second match can span an output batch boundary.
-fn validate(output: &[RecordBatch], rows: usize, size: usize, duplicates: bool, ns: u128) {
+fn validate(output: &[RecordBatch], rows: usize, size: usize, duplicates: bool, irregular: bool, ns: u128) {
     let stride = if size % 104729 == 0 { 1 } else { 104729 };
     let mut i = 0usize;
     let mut second = false;
@@ -46,7 +47,7 @@ fn validate(output: &[RecordBatch], rows: usize, size: usize, duplicates: bool, 
             let expected = if missing { None }
                 else if second { Some((size + rank / 8 + 1) as i64) }
                 else { Some((size - rank) as i64) };
-            assert_eq!(ids[j], Some(key(fact, size)));
+            assert_eq!(ids[j], Some(key(fact, size, irregular)));
             assert_eq!(x[j], Some(i as i64));
             assert_eq!(y[j], expected);
             count += 1;
@@ -67,17 +68,18 @@ fn validate(output: &[RecordBatch], rows: usize, size: usize, duplicates: bool, 
 pub fn query(mode: &str, rows: usize, _batch: usize) {
     let size = match mode {
         "probe_small" => 16usize,
-        "probe_large" => rows,
+        "probe_large" | "probe_irregular" => rows,
         "probe_duplicate" => 4096usize,
         _ => panic!("unknown Parquet join workload"),
     };
     let duplicates = mode == "probe_duplicate";
-    let right = dimension(size, duplicates);
+    let irregular = mode == "probe_irregular";
+    let right = dimension(size, duplicates, irregular);
     // The physical row groups come from the fixture. Time the index build and file open.
     let start = Instant::now();
     let mut file = File::open("facts.parquet").unwrap();
     let output = Scan::new().join_on(right, &["id"], NamedJoin::Left).unwrap()
         .collect_parquet(&mut file).unwrap();
     let ns = start.elapsed().as_nanos();
-    validate(&output, rows, size, duplicates, ns);
+    validate(&output, rows, size, duplicates, irregular, ns);
 }
