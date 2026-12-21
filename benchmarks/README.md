@@ -1,53 +1,49 @@
 # Rattle, pandas and Polars benchmarks
 
-On one million rows, Rattle's lazy filter and projection took **4.358 ms**, down from **5.092 ms** with the eager API. Rattle finished ahead of pandas for that query and the floating-point summary. Both pandas and Polars finished ahead of Rattle on the grouped sums. Polars had the lowest median on all four million-row queries.
+On one million rows, Rattle and pandas both took **3.100 ms** to filter and project, rounded to three decimals. Rattle took less time than pandas to compute five floating-point statistics. Grouping and CSV processing took longer in Rattle than in either Python library. Polars recorded the lowest median for all four queries at this size.
 
-[Raw timings](results.json) · [GitHub Actions run](https://github.com/alexvresearch/rattle-dataframe/actions/runs/50870820233) · [Measured revision](https://github.com/alexvresearch/rattle-dataframe/tree/ebeb4535387a47d4d2113709b191259d002ad823) · [Reproduce](#reproduce)
+[Local samples](local.json) · [Measured revision](https://github.com/alexvresearch/rattle-dataframe/tree/8472ccd922bc540027997c04d78ccd61c2ccc0d7) · [Reproduce locally](#reproduce-locally)
 
-## Results
+## Local results
 
-Each entry shows **median milliseconds (minimum–maximum)** over 12 runs on one logical CPU. Lower is faster. The table includes all 312 timed queries. All 6,919 calls including warmups and separate probes passed the reference checks.
+The table shows **median milliseconds (minimum–maximum)** over 12 runs on one logical CPU of an Apple M4 Pro with x86-64 translation. Lower is faster. All 312 timed queries passed the reference checks, as did all warmups and CPU probes, for 7,248 checked calls in total.
 
 | Rows | Query | Rattle | pandas | Polars |
 | ---: | --- | ---: | ---: | ---: |
-| 1,000,000 | Filter and project | 4.358 (4.293–4.622) | 5.692 (5.386–6.342) | 2.211 (2.088–2.605) |
-| 1,000,000 | Floating-point summary | 1.789 (1.767–2.236) | 4.186 (4.167–4.301) | 1.309 (1.282–1.529) |
-| 1,000,000 | Group sum | 17.856 (17.615–18.215) | 9.686 (8.822–10.331) | 6.739 (6.416–7.730) |
-| 1,000,000 | CSV to group sum | 91.475 (89.640–92.292) | 48.012 (46.324–49.809) | 35.068 (33.375–37.535) |
-| 100,000 | Filter and project | 0.431 (0.422–0.450) | 0.745 (0.691–0.897) | 0.467 (0.430–0.541) |
-| 100,000 | Floating-point summary | 0.177 (0.175–0.191) | 0.362 (0.327–0.422) | 0.174 (0.143–0.233) |
-| 100,000 | Group sum | 1.779 (1.753–1.798) | 1.287 (1.227–1.338) | 1.078 (1.045–1.136) |
-| 100,000 | CSV to group sum | 8.272 (8.092–8.720) | 7.443 (7.332–7.863) | 3.902 (3.852–4.165) |
+| 1,000,000 | Filter and project | 3.100 (2.981–3.178) | 3.100 (2.984–3.421) | 1.922 (1.781–2.147) |
+| 1,000,000 | Floating-point summary | 2.795 (2.693–2.965) | 4.875 (4.600–5.483) | 0.976 (0.801–1.232) |
+| 1,000,000 | Group sum | 17.161 (16.851–17.819) | 8.844 (8.628–10.156) | 5.582 (5.208–5.957) |
+| 1,000,000 | CSV to group sum | 75.331 (74.430–77.745) | 39.834 (39.412–42.490) | 29.838 (29.361–33.514) |
+| 100,000 | Filter and project | 0.287 (0.265–0.339) | 0.519 (0.482–0.624) | 0.325 (0.276–0.641) |
+| 100,000 | Floating-point summary | 0.275 (0.267–0.282) | 0.547 (0.536–0.580) | 0.118 (0.112–0.134) |
+| 100,000 | Group sum | 1.755 (1.653–1.875) | 1.542 (1.146–1.884) | 1.235 (0.866–1.506) |
+| 100,000 | CSV to group sum | 7.671 (7.402–7.899) | 6.245 (5.734–7.491) | 4.519 (4.085–4.961) |
 
-Rattle uses the lazy pipeline for filter and project. The eager version took 5.092 (4.881–5.354) ms on one million rows and 0.465 (0.451–0.512) ms on 100,000 rows.
+Rattle uses the lazy pipeline for filter and project. The eager version took 3.347 (3.177–3.454) ms on one million rows and 0.304 (0.277–0.354) ms on 100,000 rows.
 
-At 100,000 rows the Rattle and Polars ranges overlap for filter and project and for the floating-point summary. Those two comparisons are inconclusive.
+The eager and lazy timing ranges overlap at both sizes. The lazy pipeline avoids a copy of every matching row, but the size of any timing improvement is uncertain.
 
 ## Where the time goes
 
-The million-row Rattle group sum took about 20% of the time of the full CSV query. Starting from CSV added about 74 ms to the median. That difference includes string allocation, integer conversion and cleanup. It does not isolate the parser. In a separate probe, Rattle used 0.27 CPU seconds over 0.273 seconds of wall time for three CSV queries, close to one full core.
-
-The [first run](https://github.com/alexvresearch/rattle-dataframe/actions/runs/50870067401) covered the first three workloads in the query list below. It measured 4.280 ms for the million-row lazy filter, 17.381 ms for group sum and 90.285 ms for CSV to group sum. The table reports only the expanded run.
+Rattle took 17.161 ms to group a million typed rows, about 23% of the 75.331 ms for the full CSV query. Starting with CSV added about 58 ms to the median. That difference includes string allocation, integer conversion and cleanup. It does not isolate the parser. In a separate probe, Rattle used 0.30 CPU seconds over 0.305 seconds of wall time for four CSV queries, close to one full core.
 
 ## Environment
 
-The December 21, 2026 run used a GitHub-hosted Ubuntu 24.04 x86-64 VM with four logical CPUs on an Intel Xeon 6975P-C. The one-minute load average was 2.66 before the run and 2.48 afterward. The [runner](../run) pins the Rattle compiler image. Python 3.12.16 ran NumPy 2.5.5, pandas 3.1.2 and Polars 2.2.0.
+The December 21, 2026 run used local Docker on an Apple M4 Pro. Colima provided an eight-CPU Linux VM with Rosetta enabled. Its one-minute load average was 1.68 before measurement and 1.82 afterward. All three engines ran as Linux x86-64 processes. The [runner](../run) pins the Rattle compiler image. Python 3.12.16 ran NumPy 2.5.5, pandas 3.1.2 and Polars 2.2.0.
 
-These numbers describe warm, single-CPU execution on a narrow synthetic table. They do not measure parallel throughput, cold starts, file I/O, or workloads with strings and missing values.
+Translation can affect each engine differently. These measurements describe warm, single-CPU execution on this machine with a narrow synthetic table. They exclude cold starts, disk I/O and parallel execution. The earlier [native Intel run](https://github.com/alexvresearch/rattle-dataframe/blob/316467e13652c25c1eb452126f054dd10a4979ba/benchmarks/README.md) and [its raw samples](results.json) are separate.
 
-## Reproduce
+## Reproduce locally
 
-Use Linux x86-64 with AVX2, Docker and Python 3.12. From the repository root, run the following commands. The compiler runs in Docker and writes an optimized Linux executable to `.work/bench/query`. Run the driver on the same Linux host.
+From the repository root, run both the compiler and all three libraries through Docker. The first run downloads the pinned Linux images and caches the [Python dependencies](requirements.txt) in a Docker volume. After setup the measurement runs with networking disabled.
 
 ```sh
-./run build-benchmark
-python3.12 -m venv .work/bench/venv
-. .work/bench/venv/bin/activate
-python -m pip install --only-binary=:all: -r benchmarks/requirements.txt
-python benchmarks/compare.py > .work/bench/results.json
+./run benchmark > results.json
 ```
 
-For a quick check use `--sizes 10000 --rounds 2`. The [manual workflow](../.github/workflows/benchmark.yml) runs the default sizes and uploads `results.json`.
+Use `./run benchmark --sizes 10000 --rounds 2` for a short validation run. Progress and medians go to stderr. The JSON on stdout contains all samples, versions, input hashes, row counts and CPU probes. The revision is empty if there are uncommitted changes to the library or benchmark files.
+
+The images target Linux x86-64 with AVX2. On Apple silicon, use a Linux VM with x86-64 translation enabled. The same architecture and CPU affinity apply to all three libraries. You do not need a local Python or Rattle installation.
 
 ## Queries
 

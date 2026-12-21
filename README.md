@@ -59,7 +59,11 @@ assert_eq!(keys.rows(), &["a", "c"]);
 
 ## Performance
 
-The [benchmarks against pandas and Polars](benchmarks/) cover filtering, floating-point summaries, grouped sums and CSV parsing on 100,000 and one million rows. They include the queries, raw timings and instructions for reproducing the comparison.
+The [benchmarks against pandas and Polars](benchmarks/) cover filtering, floating-point summaries, grouped sums and CSV parsing on 100,000 and one million rows. Run them locally with Docker. The first run caches the Python dependencies.
+
+```sh
+./run benchmark
+```
 
 ## Installation
 
