@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+use dataframe::{col, Column, ExprError, RecordBatch, TimeUnit, TimeZone};
+use dataframe::expr::{lit_date32, lit_timestamp};
+use dataframe::temporal::{parse_date, parse_timestamp, CalendarUnit};
+
+fn main() {
+    let us = TimeUnit::Microsecond;
+    let utc = TimeZone::Utc;
+    let month = CalendarUnit::Month;
+    let feb = parse_date("2024-02-01").unwrap();
+    let mar = parse_date("2024-03-01").unwrap();
+    let early = parse_timestamp("2024-03-01T00:05:00+01:00", us, utc).unwrap();
+    let late = parse_timestamp("2024-02-29T23:45:00-01:00", us, utc).unwrap();
+    let b = RecordBatch::new(vec![
+        ("day".to_string(), Column::Date32(vec![Some(mar - 1), Some(mar), None, Some(mar - 1)])),
+        ("time".to_string(), Column::Timestamp(us, utc, vec![Some(early), Some(late), None, Some(early)])),
+        ("x".to_string(), Column::Int32(vec![Some(3), Some(4), Some(5), Some(6)])),
+    ]).unwrap();
+    let monthly = col("time").bucket(month);
+    assert_eq!(b.eval(&monthly).unwrap(), b.eval(&col("day").bucket(month)).unwrap());
+    let totals = b.clone().with_expr("month".to_string(), &monthly).unwrap()
+        .group_sum("month", "x").unwrap();
+    assert_eq!(totals.int64("month").unwrap(), &[Some(feb as i64), Some(mar as i64), None]);
+    assert_eq!(totals.int64("x").unwrap(), &[Some(9), Some(4), Some(5)]);
+    let by_day = b.group_sum("day", "x").unwrap();
+    assert_eq!(by_day.date32("day").unwrap(), &[Some(mar - 1), Some(mar), None]);
+    let by_time = b.group_mean("time", "x").unwrap();
+    let (unit, zone, ticks) = by_time.timestamp("time").unwrap();
+    assert_eq!((unit, zone), (us, utc));
+    assert_eq!(ticks, &[Some(early), Some(late), None]);
+    assert_eq!(by_time.float64("x").unwrap(), &[Some(4.5), Some(4.0), Some(5.0)]);
+
+    let after = col("day").ge(lit_date32(mar));
+    assert_eq!(b.filter_expr(&after).unwrap(), b.slice(1, 1));
+    let before = col("time").lt(lit_timestamp(us, utc, late));
+    assert_eq!(b.eval(&before).unwrap(), Column::Boolean(vec![Some(true), Some(false), None, Some(true)]));
+    for other in [lit_timestamp(us, TimeZone::Naive, early), lit_timestamp(TimeUnit::Second, utc, early)] {
+        assert_eq!(b.eval(&col("time").eq(other)).unwrap_err(), ExprError::TypeMismatch);
+    }
+    assert_eq!(b.eval(&col("x").bucket(month)).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(b.eval(&lit_date32(-1).bucket(month)).unwrap(), Column::Int64(vec![Some(-31); 4]));
+    assert_eq!(b.slice(0, 0).eval(&monthly).unwrap(), Column::Int64(vec![]));
+    println!("ok typed temporal comparisons, exact keys and nullable calendar groups");
+}

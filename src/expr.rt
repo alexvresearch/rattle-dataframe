@@ -4,7 +4,8 @@ mod arithmetic;
 mod cast;
 mod comparison;
 
-use crate::{BatchError, Column, RecordBatch};
+use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
+use crate::temporal::{CalendarUnit, date_bucket, timestamp_bucket};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +36,7 @@ enum Step {
     Calculate(Arithmetic),
     Compare(Comparison),
     Cast(NumericType),
+    Bucket(CalendarUnit),
 }
 
 /// Reusable postfix instructions. Even long chains evaluate without recursion.
@@ -55,6 +57,10 @@ pub fn lit_i32(n: i32) -> Expr { literal(Column::Int32(vec![Some(n)])) }
 pub fn lit_i64(n: i64) -> Expr { literal(Column::Int64(vec![Some(n)])) }
 pub fn lit_f32(n: f32) -> Expr { literal(Column::Float32(vec![Some(n)])) }
 pub fn lit_f64(n: f64) -> Expr { literal(Column::Float64(vec![Some(n)])) }
+pub fn lit_date32(days: i32) -> Expr { literal(Column::Date32(vec![Some(days)])) }
+pub fn lit_timestamp(unit: TimeUnit, zone: TimeZone, ticks: i64) -> Expr {
+    literal(Column::Timestamp(unit, zone, vec![Some(ticks)]))
+}
 pub fn lit_bool(b: bool) -> Expr { literal(Column::Boolean(vec![Some(b)])) }
 pub fn lit_utf8(s: &str) -> Expr { literal(Column::Utf8(vec![Some(s.to_string())])) }
 
@@ -62,6 +68,12 @@ impl Expr {
     fn binary(mut self, rhs: Self, op: Step) -> Self {
         self.steps.extend(rhs.steps);
         self.steps.push(op);
+        self
+    }
+
+    /// First epoch day of the period as Int64, preserving nulls.
+    pub fn bucket(mut self, period: CalendarUnit) -> Self {
+        self.steps.push(Step::Bucket(period));
         self
     }
 
@@ -115,6 +127,16 @@ impl RecordBatch {
                     check(column)?;
                     Cow::Borrowed(column)
                 }
+                Step::Bucket(period) => {
+                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    let keys = match &*input {
+                        Column::Date32(v) => v.iter().map(|d| d.map(|d| date_bucket(d, *period))).collect(),
+                        Column::Timestamp(unit, _, v) => v.iter()
+                            .map(|t| t.map(|t| timestamp_bucket(t, *unit, *period))).collect(),
+                        _ => return Err(ExprError::TypeMismatch),
+                    };
+                    Cow::Owned(Column::Int64(keys))
+                }
                 Step::Cast(target) => {
                     let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
                     cast::apply(input, *target)?
@@ -141,8 +163,8 @@ impl RecordBatch {
         let mut output = stack.pop().ok_or(ExprError::TypeMismatch)?;
         if output.len() != self.len() {
             match output.to_mut() {
-                Column::Int32(v) => broadcast(v, self.len()),
-                Column::Int64(v) => broadcast(v, self.len()),
+                Column::Int32(v) | Column::Date32(v) => broadcast(v, self.len()),
+                Column::Int64(v) | Column::Timestamp(_, _, v) => broadcast(v, self.len()),
                 Column::Float32(v) => broadcast(v, self.len()),
                 Column::Float64(v) => broadcast(v, self.len()),
                 Column::Boolean(v) => broadcast(v, self.len()),
