@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, GroupReport, RecordBatch, Scan, col, parquet};
+use dataframe::expr::lit_i64;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::time::Instant;
+
+// Count bytes delivered to the reader, including buffers and rereads after seeks.
+struct Counted {
+    file: File,
+    bytes: u64,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+const LIMIT: usize = 512;
+
+fn file_query(mode: &str, n: usize) {
+    let low = (n / 2) as i64;
+    let high = (3 * n / 4) as i64;
+    let start = Instant::now();
+    let mut file = Counted { file: File::open("data.parquet").unwrap(), bytes: 0 };
+    let mut scores = Vec::with_capacity(LIMIT);
+    if mode == "file_lazy" {
+        let plan = Scan::new().filter(col("id").ge(lit_i64(low)))
+            .filter(col("id").lt(lit_i64(high))).select(&["score"]).limit(LIMIT);
+        plan.visit_parquet(&mut file, |batch| {
+            assert_eq!(batch.columns().len(), 1);
+            for v in batch.int64("score").unwrap() { scores.push(v.unwrap()); }
+            true
+        }).unwrap();
+    } else {
+        let mut visit = |batch: RecordBatch| {
+            let ids = batch.int64("id").unwrap();
+            let values = batch.int64("score").unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                if let Some(key) = id {
+                    if *key >= low && *key < high {
+                        scores.push(values[i].unwrap());
+                        if scores.len() == LIMIT { return false; }
+                    }
+                }
+            }
+            true
+        };
+        if mode == "file_visit" {
+            parquet::visit_columns_i64_range(&mut file, &["id", "score"], "id", low, high - 1, visit).unwrap();
+        } else {
+            assert_eq!(mode, "file_full");
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            for batch in parquet::read_file(&bytes).unwrap() {
+                if !visit(batch) { break; }
+            }
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    println!("{} {} {} {}", scores.len(), scores.iter().sum::<i64>(), file.bytes, ns);
+    for value in scores { println!("{}", value); }
+}
+
+fn group_query(concat: bool, n: usize, block: usize) {
+    let mut batches = Vec::new();
+    let mut from = 0;
+    while from < n {
+        let to = n.min(from + block);
+        let station = (from..to).map(|i| Some((i % 31) as i64)).collect();
+        let kind = (from..to).map(|i| Some(((i / 31) % 7) as i64)).collect();
+        let score = (from..to).map(|i| {
+            if i % 13 == 0 { None } else { Some((i * 17 % 1009 + 1) as i64) }
+        }).collect();
+        batches.push(RecordBatch::new(vec![
+            ("station".to_string(), Column::Int64(station)),
+            ("kind".to_string(), Column::Int64(kind)),
+            ("score".to_string(), Column::Int64(score)),
+        ]).unwrap());
+        from = to;
+    }
+    let start = Instant::now();
+    let mut report = GroupReport::new(&["station", "kind"], &[
+        Agg::sum("score", "total"), Agg::count("score", "valid"), Agg::mean("score", "average"),
+    ]).unwrap();
+    if concat {
+        let mut parts = batches.into_iter();
+        let mut table = parts.next().unwrap();
+        for part in parts { table = table.concat(part).unwrap(); }
+        report.update(&table).unwrap();
+    } else {
+        for part in batches { report.update(&part).unwrap(); }
+    }
+    let result = report.finish().unwrap();
+    let ns = start.elapsed().as_nanos();
+    let stations = result.int64("station").unwrap();
+    let kinds = result.int64("kind").unwrap();
+    let totals = result.int64("total").unwrap();
+    let counts = result.int64("valid").unwrap();
+    let means = result.float64("average").unwrap();
+    let sum = totals.iter().map(|x| x.unwrap()).sum::<i64>();
+    println!("{} {} 0 {}", result.len(), sum, ns);
+    for i in 0..result.len() {
+        println!("{} {} {} {} {:.17}", stations[i].unwrap(), kinds[i].unwrap(),
+            totals[i].unwrap(), counts[i].unwrap(), means[i].unwrap());
+    }
+}
+
+fn text_query(category: bool, n: usize) {
+    let names = ["  NORTH ", " South", " north bay ", " East ", "NORTH", "West", " South ", "Northeast "];
+    let values = (0..n).map(|i| {
+        if i % 13 == 0 { None } else { Some(names[i % names.len()].to_string()) }
+    }).collect();
+    let labels = RecordBatch::new(vec![("label".to_string(), Column::Utf8(values))]).unwrap();
+    let batch = if category { labels.categorize("label").unwrap() } else { labels };
+    let start = Instant::now();
+    let predicate = col("label").trim().lowercase().starts_with("north");
+    let Column::Boolean(mask) = batch.eval(&predicate).unwrap() else { panic!("expected mask"); };
+    let mut count = 0;
+    let mut sum = 0usize;
+    for (i, hit) in mask.iter().enumerate() {
+        if *hit == Some(true) { count += 1; sum += i; }
+    }
+    println!("{} {} 0 {}", count, sum, start.elapsed().as_nanos());
+}
+
+fn query(mode: &str, n: usize, block: usize) {
+    match mode {
+        "group_report" => group_query(false, n, block),
+        "group_concat" => group_query(true, n, block),
+        "text_utf8" => text_query(false, n),
+        "text_category" => text_query(true, n),
+        _ => file_query(mode, n),
+    }
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let n = args[2].parse::<usize>().unwrap();
+    let block = args[3].parse::<usize>().unwrap();
+    assert!(block > 0);
+    query(&args[1], n, block);
+    if io::stdin().read_line(&mut String::new()).unwrap() != 0 {
+        query(&args[1], n, block);
+    }
+}

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
-    --workflows|--scan)
+    --workflows|--scan|--queries)
         binary=${1#--}
         driver=$binary
         shift
@@ -32,6 +32,9 @@ if git rev-parse --verify HEAD >/dev/null 2>&1 &&
     revision=$(git rev-parse HEAD)
 fi
 set -- "$python_image" python -B /compare.py --binary /query "$@"
+if [ "$binary" = queries ]; then
+    set -- -v "$PWD/benchmarks/scan.py:/scan.py:ro" "$@"
+fi
 if [ "$binary" != query ]; then
     set -- -e PYTHONPATH=/deps:/arrow -v "$arrow_deps:/arrow:ro" "$@"
 else
