@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use super::{BatchError, Column, RecordBatch};
+use crate::FloatError;
+use std::lang::rust::native::{BTreeMap, Ord};
+
+impl RecordBatch {
+    /// Sum non-null values for each key in first-seen order.
+    pub fn group_sum(&self, key: &str, value: &str) -> Result<Self, BatchError> {
+        self.reduce(key, value, false)
+    }
+
+    /// Average non-null values for each key. All-null groups stay null.
+    pub fn group_mean(&self, key: &str, value: &str) -> Result<Self, BatchError> {
+        self.reduce(key, value, true)
+    }
+
+    fn reduce(&self, key: &str, value: &str, mean: bool) -> Result<Self, BatchError> {
+        if key == value {
+            return Err(BatchError::DuplicateName(key.to_string()));
+        }
+        let keys = self.require(key)?;
+        let reduction = Reduction { values: self.require(value)?, name: value, mean };
+        let (labels, results) = match keys {
+            Column::Int32(v) => reduction.by(v, Column::Int32),
+            Column::Int64(v) => reduction.by(v, Column::Int64),
+            Column::Boolean(v) => reduction.by(v, Column::Boolean),
+            Column::Binary(v) => reduction.by(v, Column::Binary),
+            Column::Utf8(v) => reduction.by(v, Column::Utf8),
+            _ => Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" }),
+        }?;
+        Self::new(vec![(key.to_string(), labels), (value.to_string(), results)])
+    }
+}
+
+// Borrow keys for lookups and clone each distinct key only into the result.
+fn accumulate<K: Ord + Clone, S: Copy, F: Fn(&mut S, usize) -> Result<(), BatchError>>(
+    keys: &[Option<K>], empty: S, update: F,
+) -> Result<(Vec<Option<K>>, Vec<S>), BatchError> {
+    let mut groups = BTreeMap::new();
+    let mut labels = Vec::new();
+    let mut states = Vec::new();
+    for (row, key) in keys.iter().enumerate() {
+        let id = *groups.entry(key).or_insert(labels.len());
+        if id == labels.len() {
+            labels.push(key.clone());
+            states.push(empty);
+        }
+        update(&mut states[id], row)?;
+    }
+    Ok((labels, states))
+}
+
+struct Reduction<'a> {
+    values: &'a Column,
+    name: &'a str,
+    mean: bool,
+}
+
+impl<'a> Reduction<'a> {
+    fn by<K: Ord + Clone, C: Fn(Vec<Option<K>>) -> Column>(
+        &self, keys: &[Option<K>], build: C,
+    ) -> Result<(Column, Column), BatchError> {
+        let (labels, values) = match self.values {
+            Column::Int32(v) => self.integer(keys, |i| v[i].map(|x| x as i64)),
+            Column::Int64(v) => self.integer(keys, |i| v[i]),
+            Column::Float32(v) => self.floating(keys, |i| v[i].map(|x| x as f64)),
+            Column::Float64(v) => self.floating(keys, |i| v[i]),
+            _ => Err(BatchError::TypeMismatch { name: self.name.to_string(), expected: "numeric value" }),
+        }?;
+        Ok((build(labels), values))
+    }
+
+    fn integer<K: Ord + Clone, F: Fn(usize) -> Option<i64>>(
+        &self, keys: &[Option<K>], value: F,
+    ) -> Result<(Vec<Option<K>>, Column), BatchError> {
+        let (labels, states) = accumulate(keys, (0i128, 0usize), |state, row| {
+            if let Some(n) = value(row) {
+                state.0 += n as i128;
+                if !self.mean && (state.0 < i64::MIN as i128 || state.0 > i64::MAX as i128) {
+                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
+                }
+                state.1 += 1;
+            }
+            Ok(())
+        })?;
+        let results = if self.mean {
+            Column::Float64(states.into_iter().map(|(sum, n)| {
+                if n == 0 { None } else { Some(sum as f64 / n as f64) }
+            }).collect())
+        } else {
+            Column::Int64(states.into_iter().map(|(sum, n)| {
+                if n == 0 { None } else { Some(sum as i64) }
+            }).collect())
+        };
+        Ok((labels, results))
+    }
+
+    fn floating<K: Ord + Clone, F: Fn(usize) -> Option<f64>>(
+        &self, keys: &[Option<K>], value: F,
+    ) -> Result<(Vec<Option<K>>, Column), BatchError> {
+        let (labels, states) = accumulate(keys, (0.0f64, 0.0f64, 0usize), |state, row| {
+            let Some(n) = value(row) else { return Ok(()); };
+            let (sum, correction, count) = state;
+            let next = *sum + n;
+            // Neumaier compensation preserves small terms across cancellation.
+            *correction += if sum.abs() >= n.abs() {
+                (*sum - next) + n
+            } else {
+                (n - next) + *sum
+            };
+            if !(next + *correction).is_finite() {
+                let error = if n.is_finite() { FloatError::Overflow } else { FloatError::NonFinite };
+                return Err(BatchError::Float(error));
+            }
+            *sum = next;
+            *count += 1;
+            Ok(())
+        })?;
+        let results = states.into_iter().map(|(sum, correction, n)| {
+            let total = sum + correction;
+            if n == 0 { None } else if self.mean { Some(total / n as f64) } else { Some(total) }
+        }).collect();
+        Ok((labels, Column::Float64(results)))
+    }
+}
