@@ -416,8 +416,18 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 ## Proofs
 
-`./run prove` checks the [library contracts](src/lib.rt) with Bazel and AnTT. The [specifications](specs/Lib.antt) and [invariants](proofs/Invariants.antt) cover left joins, key partitions and checked grouped sums. [Concatenation](src/rows.rt) preserves the full sequence of the first input followed by the second.
+Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt) and [loop invariants](proofs/Invariants.antt) with Bazel and AnTT.
 
-A successful left join preserves every left row in order. The two partition lengths add up to the input length. Claims about matching, group assignment and totals depend on the key comparator and on what the supplied functions promise about their results.
+| Operation | Checked property |
+| --- | --- |
+| [Row access](src/rows.rt) | `is_empty` agrees with the row count. `head`, `tail` and `slice` return the exact requested subsequence, clamped to the input. `concat` appends the second sequence in order. |
+| [Projections](src/lib.rt) | `select` returns one value per row in order. `filter_map` keeps the present results in order. `try_select` returns all values or the first error. |
+| [Filtering](src/lib.rt) | `filter` returns one clone for each matching row, in input order. Its length cannot exceed the input length. |
+| [Joins and partitions](src/lib.rt) | A successful `left_join` preserves every left row in order. Duplicate lookup keys produce an error. The two outputs of `partition_by_key` together account for the input rows. |
+| [Grouped totals](src/lib.rt) | The generic `group_sum` follows the ordered map of checked sums, including integer overflow. |
+| [Windows](src/window.rt) | Signed and unsigned cumulative sums give the exact prefix totals. Rolling sums and means reject zero width, preserve length on success and return `None` exactly where a full window is unavailable. |
+| Binary reads | [Arrow byte ranges](src/arrow/flat.rt) and [Parquet cursor reads](src/parquet/compact.rt) terminate without panic. They return the exact bytes on success. Out-of-bounds reads fail, leaving the cursor unchanged. |
 
-The [runtime tests](tests/) and examples use `--unproved`. Runtime coverage includes `group_sum_i64`, filtering and lazy pipelines, many-to-many and as-of joins, time series, windows, pivoting, numeric summaries, typed columns and the CSV, Arrow and Parquet codecs. These operations have no formal specification of their results.
+Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
+
+The proofs cover individual operations. The complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.

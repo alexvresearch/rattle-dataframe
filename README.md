@@ -93,10 +93,11 @@ assert_eq!(warm.rows(), &[19.0, 22.0]);
 
 ### Formal verification
 
-The library includes [AnTT proofs](API.md#proofs) for concatenation, `left_join`,
-key partitions and the generic `group_sum` method. A successful `left_join`
-preserves every left row in its original order. A duplicate key in the lookup
-table returns `DuplicateKey`. Use [`join`](API.md#many-to-many-joins) to keep every matching pair.
+The [AnTT proofs](API.md#proofs) cover row slicing, filtering, projections,
+concatenation, left joins, key partitions, grouped sums and cumulative totals.
+For example, `filter` preserves the order of matching rows, and
+`try_select` returns the first projection error. The rolling window proofs
+establish where results are present and how zero-width windows fail.
 
 ## Performance
 
