@@ -26,6 +26,17 @@ report=$(../run reconcile.rt < invoices.txt)
 printf '%s\n' "$report"
 test "$report" = "$(printf 'open 7 1500\npaid 42 2200\norphan 99')"
 
+# Two February readings land in different blocks, one after offset normalization.
+monthly=$(awk 'BEGIN {
+    print "time,litres,hours"
+    print "2024-03-01T00:58:00+01:00,25,2"
+    for (i=0; i<1023; i++) print "2024-03-01T00:03:00Z,9,1"
+    print "2024-02-29T23:59:00Z,10,1"
+    print "2024-03-01T00:03:00Z,60,3"
+}' | ../run monthly.rt)
+test "$monthly" = "$(printf 'month,litres\n2024-02,35\n2024-03,60')"
+echo 'ok monthly UTC report across CSV blocks'
+
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
 check_failure() {
@@ -38,6 +49,7 @@ check_failure() {
 check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CENTS or paid ID' reconcile.rt
 check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range' reconcile.rt
 check_failure 'group,value\na,4\nb,x\n' 'expected an integer' summarize.rt
+check_failure 'time,litres,hours\n2024-01-01T00:00:00Z,1,0\n' 'hours must be positive' monthly.rt
 check_failure 'unknown' 'expected an Arrow IPC or Parquet file' convert.rt
 check_failure 'PAR1' 'Parquet input' convert.rt
 check_failure 'ARROW1' 'Arrow input' convert.rt

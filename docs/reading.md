@@ -39,6 +39,28 @@ subsequent read on the same handle need not start at the next record.
 Use [typed CSV parsing](csv.md) when you already have the entire string
 and need every row in a single table.
 
+## Produce a monthly report from standard input
+
+The [monthly report](../examples/monthly.rt) reads CSV in blocks of 1,024
+records. Supply a header followed by three columns in the order shown.
+Timestamps must include a UTC offset or `Z`. Volumes and hours must be
+integers, with positive hours.
+
+```sh
+printf 'time,litres,hours\n2024-03-01T00:58:00+01:00,25,2\n2024-03-01T00:03:00Z,60,3\n' | ./run examples/monthly.rt
+```
+
+```text
+month,litres
+2024-02,25
+2024-03,60
+```
+
+The report keeps readings of at least 10 litres per hour and totals their
+volumes by UTC month. It reduces each block with [named expressions](expressions.md),
+then keeps one running total per month. Only the completed report is printed.
+The first timestamp falls in February after applying the offset.
+
 ## Reduce an Arrow stream
 
 ```rust
