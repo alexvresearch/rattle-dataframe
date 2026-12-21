@@ -151,6 +151,21 @@ def check(data, expected, groups, codec="GZIP"):
             assert "RLE_DICTIONARY" in reader.metadata.row_group(0).column(3).encodings
         if len(expected) == 1033:
             assert all(reader.metadata.row_group(0).column(i).has_dictionary_page for i in range(3))
+        start = 0
+        for group in range(groups):
+            meta = reader.metadata.row_group(group)
+            for index, field in enumerate(expected.schema):
+                if field.type not in (pa.int32(), pa.int64()):
+                    continue
+                values = expected.column(index).slice(start, meta.num_rows)
+                present = [value for value in values.to_pylist() if value is not None]
+                stats = meta.column(index).statistics
+                assert stats.null_count == values.null_count
+                if present:
+                    assert (stats.min, stats.max) == (min(present), max(present))
+                else:
+                    assert not stats.has_min_max
+            start += meta.num_rows
         actual = reader.read()
     else:
         batches = list(pa.ipc.open_stream(data))

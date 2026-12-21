@@ -357,7 +357,7 @@ Limits apply to reads and writes. A schema may contain up to 65,536 columns and 
 
 ## Parquet
 
-[Apache Parquet](https://parquet.apache.org/docs/file-format/) files use one row group per `RecordBatch`. Supply at least one batch. The names, column order and types must agree. The writer emits flat, nullable columns and records minimum and maximum values for nonempty Int64 columns.
+[Apache Parquet](https://parquet.apache.org/docs/file-format/) files use one row group per `RecordBatch`. Supply at least one batch. The names, column order and types must agree. The writer emits flat, nullable columns and records minimum and maximum values for Int32 and Int64 columns with at least one non-null value.
 
 ```rust
 use dataframe::{parquet, Column, RecordBatch};
@@ -377,7 +377,7 @@ assert!(parquet::read_i64_range(&bytes, "id", 30, 50).unwrap().is_empty());
 assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 ```
 
-`read_i64_range(bytes, name, low, high)` uses row group statistics to skip groups that cannot match the inclusive bounds. **It returns complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
+`read_i32_range(bytes, name, low, high)` and `read_i64_range(bytes, name, low, high)` use row group statistics to skip groups that cannot match the inclusive bounds. Choose the function matching the column width. **Both return complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
 
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. `write_file_with_options` also selects the data page version and enables CRC32 checksums on data and dictionary pages.
 

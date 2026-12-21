@@ -109,15 +109,18 @@ fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Res
     Ok(Chunk { start, end, dictionary_bytes, compression, uncompressed })
 }
 
-fn bound(value: &Value<'_>) -> Result<i64, Error> {
+fn bound(value: &Value<'_>, ty: DataType) -> Result<i64, Error> {
     let raw = value.bytes()?;
-    if raw.len() != 8 { return Err(InvalidMetadata); }
     let mut source = Cursor { rest: raw };
-    Ok(i64::from_le_bytes(source.word()?))
+    match ty {
+        DataType::Int32 if raw.len() == 4 => Ok(i32::from_le_bytes(source.word32()?) as i64),
+        DataType::Int64 if raw.len() == 8 => Ok(i64::from_le_bytes(source.word()?)),
+        _ => Err(InvalidMetadata),
+    }
 }
 
 fn overlaps(
-    meta: &Value<'_>, ordered: bool, count: usize, low: i64, high: i64,
+    meta: &Value<'_>, ty: DataType, ordered: bool, count: usize, low: i64, high: i64,
 ) -> Result<bool, Error> {
     let Some(stats) = meta.get(12) else { return Ok(true); };
     if let Some(nulls) = stats.get(3) {
@@ -127,8 +130,8 @@ fn overlaps(
     }
     if ordered {
         if let (Some(min), Some(max)) = (stats.get(6), stats.get(5)) {
-            let lo = bound(min)?;
-            let hi = bound(max)?;
+            let lo = bound(min, ty)?;
+            let hi = bound(max, ty)?;
             if hi < lo { return Err(InvalidMetadata); }
             return Ok(lo <= high && hi >= low);
         }
@@ -141,15 +144,22 @@ pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
     read(bytes, None)
 }
 
+/// Keep complete groups whose Int32 statistics overlap the inclusive range.
+pub fn read_i32_range(
+    bytes: &[u8], column: &str, low: i32, high: i32,
+) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, Some((column, DataType::Int32, low as i64, high as i64)))
+}
+
 /// Skip groups whose Int64 statistics rule out the inclusive range. Returned
 /// groups are complete and can contain nonmatching rows. Missing bounds keep a group.
 pub fn read_i64_range(
     bytes: &[u8], column: &str, low: i64, high: i64,
 ) -> Result<Vec<RecordBatch>, Error> {
-    read(bytes, Some((column, low, high)))
+    read(bytes, Some((column, DataType::Int64, low, high)))
 }
 
-fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch>, Error> {
+fn read(bytes: &[u8], range: Option<(&str, DataType, i64, i64)>) -> Result<Vec<RecordBatch>, Error> {
     if bytes.len() < 12 { return Err(Error::Truncated); }
     if !bytes.starts_with(b"PAR1") || !bytes.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
     let end = bytes.len() - 8;
@@ -169,9 +179,9 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
     let rows = file.large(3)?;
     if rows > MAX_CELLS / fields.len() { return Err(Limit); }
     let mut filter = None;
-    if let Some((name, low, high)) = range {
+    if let Some((name, ty, low, high)) = range {
         let index = fields.iter().position(|f| f.name == name).ok_or(InvalidSchema)?;
-        if fields[index].ty != DataType::Int64 { return Err(UnsupportedType); }
+        if fields[index].ty != ty { return Err(UnsupportedType); }
         if high < low { return Err(InvalidMetadata); }
         let ordered = if let Some(order) = file.get(7) {
             let orders = order.items(12)?;
@@ -203,7 +213,7 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
         }
         if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
         if let Some((index, ordered, low, high)) = filter {
-            if count == 0 || !overlaps(cols[index].field(3)?, ordered, count, low, high)? {
+            if count == 0 || !overlaps(cols[index].field(3)?, fields[index].ty, ordered, count, low, high)? {
                 continue;
             }
         }
