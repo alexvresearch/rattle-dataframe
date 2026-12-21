@@ -40,6 +40,38 @@ def tables():
     yield pa.table([pa.nulls(31, type=f.type) for f in narrow], schema=narrow)
 
 
+    for unit in ("ms", "us", "ns"):
+        dates = pa.schema([("day", pa.date32()), ("local", pa.timestamp(unit)),
+                           ("time", pa.timestamp(unit, tz="UTC"))])
+        values = [[-1, None, 0, 11016, 19782, -25508],
+                  [-1, 0, None, 1, 86400001, -86400001],
+                  [None, -1, 0, 1, -86400001, 86400001]]
+        yield pa.table([pa.nulls(0, type=f.type) for f in dates], schema=dates)
+        yield pa.table([pa.nulls(9, type=f.type) for f in dates], schema=dates)
+        yield pa.table([v * 7 for v in values], schema=dates)
+        required = pa.schema([pa.field(f.name, f.type, nullable=False) for f in dates])
+        yield pa.table([[n for n in v if n is not None] for v in values], schema=required)
+
+
+def temporal_cases():
+    for unit, zone in product(("s", "ms", "us", "ns"), (None, "UTC")):
+        table = pa.table({"day": pa.array([-1, None, 0, 11016, 0], type=pa.date32()),
+                          "time": pa.array([1, 1, -1, 0, None], type=pa.timestamp(unit, zone))})
+        # IPC can carry seconds. Parquet cannot express seconds natively.
+        for encoded in (table, pa.table([c.dictionary_encode() for c in table.columns],
+                                        names=table.column_names)):
+            buf = io.BytesIO()
+            with pa.ipc.new_file(buf, encoded.schema) as writer:
+                writer.write_table(encoded, max_chunksize=3)
+            yield table, 2, buf.getvalue()
+        buf = io.BytesIO()
+        pq.write_table(table, buf, row_group_size=3, store_schema=unit == "s")
+        if unit == "s":
+            yield None, 0, b"TYPE" + buf.getvalue()
+        else:
+            yield table, 2, buf.getvalue()
+
+
 def dictionary_cases():
     for index in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
@@ -103,6 +135,7 @@ def invalid_dictionaries():
 
 def cases():
     yield from dictionary_cases()
+    yield from temporal_cases()
     for stream in invalid_dictionaries():
         yield None, 0, b"REJECT" + stream
     for data in unsupported_types():
@@ -140,6 +173,8 @@ def cases():
             yield table, len(batches), data
             # Decode a reordered subset, leaving at least one physical column unread.
             tag = b"P32!" if "raw" in table.column_names else b"P64!"
+            if "day" in table.column_names:
+                tag = b"PTM!"
             yield table.select([table.num_columns - 1, 0]), len(batches), tag + data
 
 

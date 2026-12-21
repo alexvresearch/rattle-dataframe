@@ -1,7 +1,14 @@
 #![dialect(Rust)]
 
-use dataframe::{arrow, parquet};
+use dataframe::{arrow, parquet, RecordBatch};
 use std::io::{self, Read, Write};
+
+// Re-encode both outputs to compare schema, batch boundaries and float bits,
+// including NaN payloads that compare unequal as native floating-point values.
+fn same(batches: &[RecordBatch], streamed: Vec<RecordBatch>, count: usize) {
+    assert_eq!(count, batches.len());
+    assert_eq!(arrow::write_file(batches).unwrap(), arrow::write_file(&streamed).unwrap());
+}
 
 // Each length-prefixed case crosses formats so the two sides use different codecs.
 fn main() {
@@ -23,15 +30,35 @@ fn main() {
                 assert_eq!(arrow::read_file(input).unwrap_err(), arrow::Error::UnsupportedType);
             }
             b"rejected".to_vec()
-        } else if bytes.starts_with(b"P32!") || bytes.starts_with(b"P64!") {
-            let names = if bytes.starts_with(b"P32!") { ["raw", "count"] } else { ["地名", "id"] };
+        } else if bytes.starts_with(b"P32!") || bytes.starts_with(b"P64!") || bytes.starts_with(b"PTM!") {
+            let names = if bytes.starts_with(b"P32!") { ["raw", "count"] }
+                else if bytes.starts_with(b"PTM!") { ["time", "day"] }
+                else { ["地名", "id"] };
             let batches = parquet::read_columns(&bytes[4..], &names).unwrap();
+            let mut streamed = Vec::new();
+            let n = parquet::visit_columns(&mut io::Cursor::new(&bytes[4..]), &names, |b| {
+                streamed.push(b);
+                true
+            }).unwrap();
+            same(&batches, streamed, n);
             arrow::write_file(&batches).unwrap()
         } else if bytes.starts_with(b"PAR1") {
             let batches = parquet::read_file(bytes).unwrap();
+            let mut streamed = Vec::new();
+            let n = parquet::visit_file(&mut io::Cursor::new(bytes), |b| {
+                streamed.push(b);
+                true
+            }).unwrap();
+            same(&batches, streamed, n);
             arrow::write_file_with_compression(&batches, arrow::Compression::Lz4).unwrap()
         } else if bytes.starts_with(b"ARROW1") {
             let batches = arrow::read_file(bytes).unwrap();
+            let mut streamed = Vec::new();
+            let n = arrow::visit_file(&mut io::Cursor::new(bytes), |b| {
+                streamed.push(b);
+                true
+            }).unwrap();
+            same(&batches, streamed, n);
             arrow::write_stream_with_compression(&batches, arrow::Compression::Lz4).unwrap()
         } else {
             let (input, compression) = if bytes.starts_with(b"LZ4!") {
@@ -40,6 +67,12 @@ fn main() {
                 (bytes, parquet::Compression::Gzip)
             };
             let batches = arrow::read_stream(input).unwrap();
+            let mut streamed = Vec::new();
+            let n = arrow::visit_stream(&mut io::Cursor::new(input), |b| {
+                streamed.push(b);
+                true
+            }).unwrap();
+            same(&batches, streamed, n);
             parquet::write_file_with_options(&batches, parquet::WriteOptions {
                 version: parquet::DataPageVersion::V2,
                 compression,
