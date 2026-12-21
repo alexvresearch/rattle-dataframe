@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+use crate::DataFrame;
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Debug)]
+pub struct CsvTable {
+    pub columns: Vec<String>,
+    pub rows: DataFrame<Vec<String>>,
+}
+
+/// Record and field numbers start at 1. The header is record 1.
+#[derive(Debug, PartialEq)]
+pub enum CsvError {
+    MissingHeader,
+    DuplicateColumn(String),
+    InvalidQuote { record: usize, field: usize },
+    Width { record: usize, expected: usize, actual: usize },
+}
+
+fn validate_header(columns: &[String]) -> Result<(), CsvError> {
+    if columns.is_empty() || (columns.len() == 1 && columns[0].is_empty()) {
+        return Err(CsvError::MissingHeader);
+    }
+    let mut names = BTreeSet::new();
+    for name in columns {
+        if !names.insert(name.as_str()) {
+            return Err(CsvError::DuplicateColumn(name.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn check_width(record: usize, expected: usize, actual: usize) -> Result<(), CsvError> {
+    if actual != expected {
+        return Err(CsvError::Width { record, expected, actual });
+    }
+    Ok(())
+}
+
+enum State { Start, Plain, Quoted, Closed }
+
+/// Read comma-separated UTF-8 text. Preserve whitespace and quoted line breaks.
+pub fn parse(input: &str) -> Result<CsvTable, CsvError> {
+    let mut chars = input.chars().peekable();
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    let mut record = 1;
+    while chars.peek().is_some() {
+        let mut row = Vec::new();
+        let mut field = String::new();
+        let mut state = State::Start;
+        loop {
+            match (state, chars.next()) {
+                (State::Start, Some('"')) => state = State::Quoted,
+                (State::Quoted, Some('"')) => state = State::Closed,
+                (State::Closed, Some('"')) => {
+                    field.push('"');
+                    state = State::Quoted;
+                }
+                (State::Quoted, Some(c)) => {
+                    field.push(c);
+                    state = State::Quoted;
+                }
+                (State::Quoted, None) | (State::Plain, Some('"')) => {
+                    return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
+                }
+                (_, Some(',')) => {
+                    row.push(field);
+                    field = String::new();
+                    state = State::Start;
+                }
+                (_, end @ (None | Some('\n') | Some('\r'))) => {
+                    if end == Some('\r') && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(field);
+                    break;
+                }
+                (State::Closed, _) => {
+                    return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
+                }
+                (_, Some(c)) => {
+                    field.push(c);
+                    state = State::Plain;
+                }
+            }
+        }
+        if record == 1 {
+            validate_header(&row)?;
+            columns = row;
+        } else {
+            check_width(record, columns.len(), row.len())?;
+            rows.push(row);
+        }
+        record += 1;
+    }
+    if columns.is_empty() {
+        return Err(CsvError::MissingHeader);
+    }
+    Ok(CsvTable { columns, rows: DataFrame::new(rows) })
+}
+
+impl CsvTable {
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column == name)
+    }
+
+    /// Encode a header and all records with LF endings, checking edited tables too.
+    pub fn to_csv(&self) -> Result<String, CsvError> {
+        validate_header(&self.columns)?;
+        let mut output = String::new();
+        write_record(&mut output, &self.columns);
+        for (i, row) in self.rows.rows().iter().enumerate() {
+            check_width(i + 2, self.columns.len(), row.len())?;
+            write_record(&mut output, row);
+        }
+        Ok(output)
+    }
+}
+
+fn write_record(out: &mut String, fields: &[String]) {
+    for (i, field) in fields.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        if field.chars().any(|c| matches!(c, ',' | '"' | '\r' | '\n')) {
+            out.push('"');
+            for c in field.chars() {
+                if c == '"' {
+                    out.push('"');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(field);
+        }
+    }
+    out.push('\n');
+}
