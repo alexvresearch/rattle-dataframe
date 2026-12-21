@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, DataType, Input, NamedJoin, RecordBatch, Scan, Schema,
+    TimeUnit, TimeZone, jsonl};
+use dataframe::csv::CsvType;
+use dataframe::jsonl::JsonType;
+
+fn main() {
+    let (unit, zone) = (TimeUnit::Millisecond, TimeZone::Utc);
+    let schema = Schema::new(&[
+        ("id", DataType::Int64), ("time", DataType::Timestamp(unit, zone)),
+        ("temp", DataType::Int64), ("status", DataType::Utf8),
+    ]).unwrap();
+
+    // The second source has no status field. Its times carry an explicit offset.
+    let mut archive = &b"id,time,temp,status\n1,2026-01-02T10:00:00Z,14,ok\n2,2026-01-02T10:02:00Z,8,ok\n"[..];
+    let mut feed = &b"{\"time\":\"2026-01-02T11:03:00+01:00\",\"id\":1,\"temp\":18}\n\
+        {\"time\":\"2026-01-02T11:07:00+01:00\",\"id\":2,\"temp\":10}\n"[..];
+    let csv_fields = [("id", CsvType::Int64), ("time", CsvType::Timestamp(unit, zone)),
+        ("temp", CsvType::Int64), ("status", CsvType::Utf8)];
+    let json_fields = [("time", JsonType::Timestamp(unit, zone)), ("id", JsonType::Int64),
+        ("temp", JsonType::Int64)];
+    let files = [Input::csv(&mut archive, &csv_fields, 2), Input::jsonl(&mut feed, &json_fields, 1)];
+    let stations = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(1), Some(2)])),
+        ("city".into(), Column::Utf8(vec![Some("Lima".into()), Some("Oslo".into())])),
+    ]).unwrap();
+
+    let query = Scan::new().time_window(&["id"], "time", 300_000, &[Agg::mean("temp", "mean_5m")])
+        .select(&["id", "temp", "mean_5m"]);
+    let mut out = std::io::stdout();
+    query.visit_files(&schema, files, |batch| {
+        let readings = batch.join_on(&stations, &["id"], NamedJoin::Left).unwrap();
+        jsonl::write_batch(&mut out, &readings).unwrap();
+        true
+    }).unwrap();
+}

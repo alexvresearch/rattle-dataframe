@@ -15,6 +15,13 @@ test "$delays" = '{"route":"A","direction":"east","delay_s":60,"source":"actual"
 {"route":"A","direction":"east","delay_s":120,"source":"actual","previous_s":180,"mean_s":120.0}'
 echo "ok grouped arrival delays across three JSON Lines batches"
 
+stations=$(../run stations.rt)
+test "$stations" = '{"id":1,"temp":14,"mean_5m":14.0,"city":"Lima"}
+{"id":2,"temp":8,"mean_5m":8.0,"city":"Oslo"}
+{"id":1,"temp":18,"mean_5m":16.0,"city":"Lima"}
+{"id":2,"temp":10,"mean_5m":10.0,"city":"Oslo"}'
+echo "ok five-minute windows and named station joins across CSV and JSON Lines"
+
 summary=$(../run)
 printf '%s\n' "$summary"
 test "$summary" = "$(printf 'city  min  max  mean\nBern   14   16    15\nLima   19   22  20.5\nOslo    8   12    10')"
