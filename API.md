@@ -372,7 +372,7 @@ Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or
 
 ### Named joins
 
-[Join nullable columns](docs/named-joins.md) on at least one key. Join methods return `Result<RecordBatch, JoinError>`. `join_on` and `join_with` borrow both tables.
+[Join nullable columns](docs/named-joins.md) on at least one key. Materialized joins return `Result<RecordBatch, JoinError>`. `join_on` and `join_with` borrow both tables.
 
 | Call | Meaning |
 | --- | --- |
@@ -393,6 +393,38 @@ Pair joins expand duplicates in left order, then right order within
 each left row. Right and full joins append unmatched right rows. Absent
 payloads are null. Semi and anti joins retain left rows once according
 to membership. `OutputLimit(n)` returns no partial table.
+
+`left.join_view_on(&right, names, kind)` and `left.join_view_with(&right,
+pairs, options)` return `Result<JoinView, JoinError>`. An aligned result
+can borrow both input buffers. A result that needs gathering owns
+its columns. Inspect `is_borrowed()`, `columns()`, `column(name)`,
+`int64(name)`, `len()` or `is_empty()`. `into_batch()` produces an
+independent batch, copying any borrowed columns.
+
+### Grouped as-of joins
+
+[Match by key and time](docs/asof.md) with
+`left.asof_join_by(&right, keys, time, strategy, tolerance)` or
+`left.into_asof_join_by(right, keys, time, strategy, tolerance)`.
+Both return `Result<RecordBatch, GroupAsOfError>`. The consuming
+version moves left columns. Supply `&[&str]` keys, a clock name,
+`AsOfStrategy` and an inclusive `Option<u64>` distance in clock units.
+
+- Both clocks must be the same `Int32`, `Int64`, `Date32` or `Timestamp`
+  type, sorted in nondecreasing order within each key. Empty keys
+  mean one global timeline. Floating-point partition keys are unsupported.
+  Text and categorical keys compare by label. Null keys never match.
+- `Backward` selects the last eligible row. `Forward` selects the first.
+  `Nearest` chooses the closer one and breaks equal distances backward.
+  Unmatched rows get null payloads. Right keys and time are omitted.
+  Conflicting payloads receive `_right`.
+- `GroupAsOf::new(right, keys, time, strategy, tolerance)` builds a
+  reusable right index. `update(left)` consumes one left batch and
+  returns one batch. Clones share the right index and have independent
+  cursors. `NullLeft`, `NullRight`, `UnsortedLeft` and `UnsortedRight`
+  carry zero-based side-relative row numbers across batches. A failed
+  cursor returns `Failed` on subsequent updates. Schema errors include
+  `Join`, `InvalidTime` and `UnsupportedKey`.
 
 ## Typed columns
 
@@ -670,6 +702,34 @@ are rejected. Excess fractional digits must be zero. The parsers return
 `Result` with `TemporalError` variants `InvalidDate`, `InvalidTime`, `InvalidOffset`,
 `ZoneMismatch`, `PrecisionLoss` and `Overflow`. See [calendar examples and format support](docs/dates.md).
 
+## Joining a file query
+
+[File joins](docs/file-joins.md) accept a resident right `RecordBatch`.
+All methods consume the plan. Each execution shares immutable lookup
+data and starts with fresh cursors and output budgets.
+
+| Call | Result |
+| --- | --- |
+| `scan.join_on(right, names, kind)` | `Result<Scan, JoinError>` for equal key names |
+| `scan.join_with(right, pairs, options)` | `Result<Scan, JoinError>` for explicit left and right names |
+| `scan.join_index(index)` | `Scan` using an existing `JoinIndex` |
+| `scan.asof_join_by(right, keys, time, strategy, tolerance)` | `Result<Scan, GroupAsOfError>` with [per-key ordering](#grouped-as-of-joins) |
+
+`JoinIndex::new(right, pairs, options)` accepts `Inner`, `Left`,
+`Semi` and `Anti`. Other kinds return `JoinError::UnsupportedKind`.
+`keys()` lists left keys. `output_names(&left)` validates the layout.
+`max_output_rows()` returns the configured ceiling. `probe(left, remaining)`
+consumes one batch, using the smaller of the ceiling and the supplied
+remaining row count. Subtract each successful result length before
+probing again. `probe_limit(left, remaining, Some(n))` requests at most
+the first `n` rows, including partial duplicate runs.
+
+A scan enforces the ceiling across all batches of that join. Only an
+immediately following `limit` can stop expansion inside a batch. Errors
+in the left schema or data appear during execution as `ScanError::Join`
+or `ScanError::AsOf`. Project before a join to narrow a Parquet read.
+An earlier join preserves all left names for collision checks.
+
 ## Lazy file queries
 
 Build a reusable [query](docs/scans.md) with `Scan::new()`. Each method
@@ -691,7 +751,7 @@ and returns the number of nonempty batches delivered, including the one
 that returned `false`. Collect returns a `Vec<RecordBatch>`. Empty inputs
 with a schema and zero limits still validate referenced columns.
 `ScanError` wraps `Expr`, `Batch`, `Parquet`, `Arrow`, `Csv`, `JsonLines`,
-`Window`, `TimeWindow`, `Schema` and `Report` errors. Multi-file queries can also return `File` and `Open`. `window(keys, windows)` adds [grouped
+`Window`, `TimeWindow`, `Join`, `AsOf`, `Schema` and `Report` errors. Multi-file queries can also return `File` and `Open`. `window(keys, windows)` adds [grouped
 windows](#grouped-windows) at the current point. Each execution has
 independent history. A filter after a window still sees the effects of
 earlier rows on that window.
@@ -796,6 +856,37 @@ Supported IPC messages use V5 metadata, little-endian buffers, the continuation 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
 The following cumulative limits apply to slice reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings and binary values have a separate 64 MiB budget.
+
+### Compact nullable columns
+
+[Compact batches](docs/compact.md) store `Int32`, `Int64`, `Float32`,
+`Float64`, `Date32`, `Timestamp` and `Boolean`. They keep numeric values
+in little-endian order and use least significant bit first for validity
+and Boolean data. Null payloads and unused high bits are ignored.
+
+| Call | Result or constraint |
+| --- | --- |
+| `CompactColumn::from_buffers(ty, len, validity, values)` | Validate owned vectors. Empty validity means all present. Otherwise bitmap lengths must equal `ceil(len / 8)`. |
+| `CompactColumn::pack(&column)`, `to_column()` | Convert to or from expanded storage. `unpack_into(&mut column)` reuses a same-type destination. |
+| `get(row)`, `int64(row)`, `float64(row)` | Return `Result<Option<Value>, CompactError>` or the typed equivalent. Out-of-range indices and wrong types are errors. |
+| `data_type()`, `null_count()`, `validity()`, `values()` | Inspect metadata and byte slices. `into_buffers()` returns the two owned vectors in validity, values order. |
+| `sum_i64()`, `filter(&mask)` | Checked integer sum with `SumOverflow(row)` or `None` for no values. A Boolean mask retains only true rows. |
+| `CompactBatch::new(columns)` | Accept named packed columns with the same length and nonempty, unique names. At least one column is required. |
+| `CompactBatch::pack(&batch)`, `to_batch()` | Convert all columns. Access them with `column(name)`, `columns()` or `into_columns()`. |
+| `eval(&expr)`, `filter_expr(&expr)`, `with_expr(name, &expr)` | Checked fixed-width expressions returning a column or batch. `with_expr` consumes the input batch. Text literals can cause temporary expansion. |
+
+Both types provide `len()`, `is_empty()` and `buffer_bytes()`. The byte
+count excludes unused capacity and metadata. Constructors and numeric
+accessors return `CompactError` on failure. Expressions use `ExprError`.
+
+`arrow::read_compact_file` and `arrow::read_compact_stream` take the
+same readers as the corresponding visitors. They return all batches.
+Both accept plain or LZ4 IPC without dictionaries. Append `_reusing`
+to either function and pass a previous `Vec<CompactBatch>` as the
+second argument to recycle storage while validating new input.
+`parquet::read_compact(&mut reader)` and
+`parquet::read_compact_columns(&mut reader, names)` return one batch
+per row group. Project only supported types in mixed files.
 
 ### Compact Arrow integer streams
 
@@ -904,6 +995,10 @@ leaves earlier lines written. An I/O failure can also leave a partial line.
 
 ## CSV
 
+All CSV entry points skip one leading UTF-8 byte order mark, even when
+it spans reads. A mark inside a quoted header or a later field is data.
+`to_csv()` quotes a first header beginning with U+FEFF to preserve it.
+
 ### Typed CSV batches
 
 `csv::visit_batches(&mut reader, &schema, batch_rows, visit)` returns
@@ -975,4 +1070,4 @@ Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt
 
 Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
 
-The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, selectors, named expressions, grouped windows, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
+The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, selectors, named expressions, grouped windows, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, compact storage, file joins, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
