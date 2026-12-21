@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+use dataframe::{Categorical, Column, DataType, ExprError, RecordBatch, Schema, SchemaError, TimeUnit, TimeZone};
+
+fn target() -> Schema {
+    Schema::new(&[
+        ("id", DataType::Int64),
+        ("note", DataType::Utf8),
+        ("day", DataType::Date32),
+        ("stamp", DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Utc)),
+        ("group", DataType::Categorical),
+        ("photo", DataType::Binary),
+        ("score", DataType::Float32),
+        ("rate", DataType::Float64),
+        ("ok", DataType::Boolean),
+        ("rank", DataType::Int32),
+    ]).unwrap()
+}
+
+fn align() {
+    let schema = target();
+    let only = RecordBatch::new(vec![
+        ("note".to_string(), Column::Utf8(vec![Some("東京".to_string()), None])),
+        ("id".to_string(), Column::Int64(vec![Some(7), Some(4)])),
+    ]).unwrap();
+    assert_eq!(schema.validate(&only), Ok(()));
+    let aligned = schema.align(only).unwrap();
+    assert_eq!(aligned.int64("id").unwrap(), &[Some(7), Some(4)]);
+    assert_eq!(aligned.utf8("note").unwrap(), &[Some("東京".to_string()), None]);
+    assert_eq!(aligned.columns().len(), schema.fields().len());
+    for (i, (name, kind)) in schema.fields().iter().enumerate() {
+        assert_eq!(&aligned.columns()[i].0, name);
+        let column = &aligned.columns()[i].1;
+        assert_eq!(column.data_type(), *kind);
+        assert_eq!(column.len(), 2);
+        if i > 1 { assert_eq!(column.null_count(), 2); }
+    }
+    assert!(aligned.categorical("group").unwrap().labels().is_empty());
+    assert_eq!(schema.empty_batch(), aligned.slice(0, 0));
+    assert_eq!(schema.align(aligned.slice(0, 0)).unwrap(), schema.empty_batch());
+}
+
+fn numeric() {
+    let raw = RecordBatch::new(vec![
+        ("x".to_string(), Column::Float64(vec![Some(-2.75), None, Some(7.0)])),
+        ("y".to_string(), Column::Int32(vec![None, Some(7), Some(-3)])),
+    ]).unwrap();
+    let strict = Schema::new(&[("x", DataType::Int64), ("y", DataType::Float32)]).unwrap();
+    assert_eq!(strict.validate(&raw), Err(SchemaError::TypeMismatch {
+        name: "x".to_string(), expected: DataType::Int64, actual: DataType::Float64,
+    }));
+    let one = strict.allow_numeric_cast("x").unwrap();
+    assert_eq!(one.align(raw.clone()).unwrap_err(), SchemaError::TypeMismatch {
+        name: "y".to_string(), expected: DataType::Float32, actual: DataType::Int32,
+    });
+    let both = one.allow_numeric_cast("y").unwrap();
+    let result = both.align(raw).unwrap();
+    assert_eq!(result.int64("x").unwrap(), &[Some(-2), None, Some(7)]);
+    assert_eq!(result.float32("y").unwrap(), &[None, Some(7.0), Some(-3.0)]);
+
+    for (bad, error) in [
+        (9223372036854775808.0, ExprError::CastOutOfRange(1)),
+        (f64::INFINITY, ExprError::NonFinite(1)),
+        (f64::NAN, ExprError::NonFinite(1)),
+    ] {
+        let input = RecordBatch::new(vec![
+            ("x".to_string(), Column::Float64(vec![None, Some(bad)])),
+        ]).unwrap();
+        assert_eq!(both.validate(&input), Ok(()));
+        assert_eq!(both.align(input).unwrap_err(), SchemaError::Cast { name: "x".to_string(), error });
+    }
+    let wrong = RecordBatch::new(vec![("x".to_string(), Column::Date32(vec![]))]).unwrap();
+    assert_eq!(both.validate(&wrong), Err(SchemaError::TypeMismatch {
+        name: "x".to_string(), expected: DataType::Int64, actual: DataType::Date32,
+    }));
+    assert_eq!(target().allow_numeric_cast("stamp").unwrap_err(), SchemaError::NotNumeric("stamp".to_string()));
+    assert_eq!(target().allow_numeric_cast("absent").unwrap_err(), SchemaError::UnknownColumn("absent".to_string()));
+}
+
+fn union_and_projection() {
+    let first = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(8)])),
+        ("tag".to_string(), Column::Utf8(vec![Some("x".to_string())])),
+    ]).unwrap();
+    let second = RecordBatch::new(vec![
+        ("ok".to_string(), Column::Boolean(vec![Some(true)])),
+        ("id".to_string(), Column::Int64(vec![Some(9)])),
+    ]).unwrap();
+    let all = Schema::union(&[&first, &second]).unwrap();
+    assert_eq!(all.fields(), &[
+        ("id".to_string(), DataType::Int64),
+        ("tag".to_string(), DataType::Utf8),
+        ("ok".to_string(), DataType::Boolean),
+    ]);
+    let a = Schema::union(&[&first]).unwrap();
+    let b = Schema::union(&[&second]).unwrap();
+    assert_eq!(Schema::union_schemas(&[&a, &b]).unwrap(), all);
+    let joined = all.align(first.clone()).unwrap().concat(all.align(second.clone()).unwrap()).unwrap();
+    assert_eq!(joined.boolean("ok").unwrap(), &[None, Some(true)]);
+    assert_eq!(joined.utf8("tag").unwrap(), &[Some("x".to_string()), None]);
+    assert_eq!(a.validate(&second), Err(SchemaError::UnknownColumn("ok".to_string())));
+    let narrow = RecordBatch::new(vec![("id".to_string(), Column::Int32(vec![Some(4)]))]).unwrap();
+    assert_eq!(Schema::union(&[&first, &narrow]).unwrap_err(), SchemaError::TypeMismatch {
+        name: "id".to_string(), expected: DataType::Int64, actual: DataType::Int32,
+    });
+    let part = all.allow_numeric_cast("id").unwrap().project(&["ok", "id"]).unwrap();
+    let result = part.align(narrow).unwrap();
+    assert_eq!(result.columns()[0].0, "ok".to_string());
+    assert_eq!(result.int64("id").unwrap(), &[Some(4)]);
+    assert_eq!(part.project(&["id", "id"]).unwrap_err(), SchemaError::DuplicateName("id".to_string()));
+    assert_eq!(part.project(&["unknown"]).unwrap_err(), SchemaError::UnknownColumn("unknown".to_string()));
+}
+
+fn definitions() {
+    assert_eq!(Schema::new(&[]).unwrap_err(), SchemaError::NoFields);
+    assert_eq!(Schema::union(&[]).unwrap_err(), SchemaError::NoFields);
+    assert_eq!(Schema::union_schemas(&[]).unwrap_err(), SchemaError::NoFields);
+    assert_eq!(Schema::new(&[("x", DataType::Int64), ("", DataType::Utf8)]).unwrap_err(), SchemaError::EmptyName(1));
+    assert_eq!(Schema::new(&[("x", DataType::Int64), ("x", DataType::Utf8)]).unwrap_err(),
+        SchemaError::DuplicateName("x".to_string()));
+}
+
+fn logical_types() {
+    let schema = target().project(&["stamp", "group"]).unwrap();
+    let labels = vec!["東京".to_string(), "Oslo".to_string()];
+    let codes = vec![Some(1), None, Some(0)];
+    let category = Categorical::from_codes(labels.clone(), codes.clone()).unwrap();
+    let stamp = Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, vec![Some(42), None, Some(-4)]);
+    let input = RecordBatch::new(vec![
+        ("group".to_string(), Column::Categorical(category)),
+        ("stamp".to_string(), stamp.clone()),
+    ]).unwrap();
+    let output = schema.align(input).unwrap();
+    assert_eq!(output.column("stamp"), Some(&stamp));
+    assert_eq!(output.categorical("group").unwrap().labels(), labels.as_slice());
+    assert_eq!(output.categorical("group").unwrap().codes(), codes.as_slice());
+    let expected = DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Utc);
+    for (unit, zone) in [(TimeUnit::Microsecond, TimeZone::Naive), (TimeUnit::Millisecond, TimeZone::Utc)] {
+        let input = RecordBatch::new(vec![("stamp".to_string(), Column::Timestamp(unit, zone, vec![]))]).unwrap();
+        assert_eq!(schema.align(input).unwrap_err(), SchemaError::TypeMismatch {
+            name: "stamp".to_string(), expected, actual: DataType::Timestamp(unit, zone),
+        });
+    }
+    let text = RecordBatch::new(vec![("group".to_string(), Column::Utf8(vec![None]))]).unwrap();
+    assert_eq!(schema.align(text).unwrap_err(), SchemaError::TypeMismatch {
+        name: "group".to_string(), expected: DataType::Categorical, actual: DataType::Utf8,
+    });
+}
+
+fn main() {
+    logical_types();
+    union_and_projection();
+    definitions();
+    numeric();
+    align();
+    println!("ok schema unions, typed nulls, projections, checked casts and logical types");
+}
