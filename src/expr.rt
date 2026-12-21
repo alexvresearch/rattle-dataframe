@@ -102,8 +102,7 @@ fn check(column: &Column) -> Result<(), ExprError> {
 }
 
 impl RecordBatch {
-    /// Evaluate in operand order, borrowing named columns and scalar literals.
-    pub fn eval(&self, expr: &Expr) -> Result<Column, ExprError> {
+    fn execute<'a>(&'a self, expr: &'a Expr) -> Result<Cow<'a, Column>, ExprError> {
         let mut stack: Vec<Cow<'_, Column>> = Vec::new();
         for step in &expr.steps {
             let result = match step {
@@ -128,14 +127,20 @@ impl RecordBatch {
                 Step::Calculate(op) => {
                     let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
                     let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    if left.data_type() != right.data_type() || !matches!(
+                        &*left, Column::Int32(_) | Column::Int64(_) | Column::Float32(_) | Column::Float64(_)
+                    ) {
+                        return Err(ExprError::TypeMismatch);
+                    }
+                    // Own only the result buffer. An intermediate already has one.
                     Cow::Owned(arithmetic::apply(left.into_owned(), &right, *op, self.len())?)
                 }
             };
             stack.push(result);
         }
-        let mut output = stack.pop().ok_or(ExprError::TypeMismatch)?.into_owned();
+        let mut output = stack.pop().ok_or(ExprError::TypeMismatch)?;
         if output.len() != self.len() {
-            match &mut output {
+            match output.to_mut() {
                 Column::Int32(v) => broadcast(v, self.len()),
                 Column::Int64(v) => broadcast(v, self.len()),
                 Column::Float32(v) => broadcast(v, self.len()),
@@ -148,10 +153,15 @@ impl RecordBatch {
         Ok(output)
     }
 
+    /// Evaluate in operand order. Referenced floating-point inputs must be finite.
+    pub fn eval(&self, expr: &Expr) -> Result<Column, ExprError> {
+        Ok(self.execute(expr)?.into_owned())
+    }
+
     /// Keep only rows where the Boolean expression evaluates to Some(true).
     pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError> {
-        match self.eval(expr)? {
-            Column::Boolean(mask) => self.filter(&mask).map_err(ExprError::Batch),
+        match &*self.execute(expr)? {
+            Column::Boolean(mask) => self.filter(mask).map_err(ExprError::Batch),
             _ => Err(ExprError::TypeMismatch),
         }
     }
