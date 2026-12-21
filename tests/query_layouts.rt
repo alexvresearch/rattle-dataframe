@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, Scan, Selector, Window, col, parquet};
+use dataframe::expr::lit_i64;
+use std::io::Cursor;
+
+// Each layout has the same rows. Only the ordered layout admits strong
+// pruning. Derive the answer from scalar input in physical row order.
+fn check(stride: i64, block: usize) {
+    let mut keys = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let mut ids = Vec::new();
+    let mut expected = Vec::new();
+    let mut history: Vec<Vec<Option<i64>>> = vec![Vec::new(); 8];
+    for i in 0..257i64 {
+        let id = (i * stride) % 257;
+        let key = (id % 8) as usize;
+        let x = if id % 3 == 0 { None } else { Some(id - 120) };
+        let y = if id % 5 == 0 { None } else { Some(7 - id) };
+        keys.push(if key == 0 { None } else { Some(key as i32) });
+        ids.push(Some(id));
+        primary.push(x);
+        fallback.push(y);
+        if (37..214).contains(&id) {
+            let values = &mut history[key];
+            let lag = values.last().copied().flatten();
+            let value = if id > 100 { x.or(y) } else { y };
+            values.push(value);
+            let cumulative = value.map(|_| values.iter().flatten().sum::<i64>());
+            let tail: Vec<i64> = values.iter().rev().take(4).flatten().copied().collect();
+            let mean = if tail.is_empty() { None } else {
+                Some(tail.iter().sum::<i64>() as f64 / tail.len() as f64)
+            };
+            expected.push((lag, cumulative, mean));
+        }
+    }
+    let batch = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(ids)),
+        ("sensor".into(), Column::Int32(keys)),
+        ("discard".into(), Column::Utf8(vec![None; 257])),
+        ("primary".into(), Column::Int64(primary)),
+        ("backup".into(), Column::Int64(fallback)),
+    ]).unwrap();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < batch.len() {
+        parts.push(batch.slice(start, block));
+        start += block;
+    }
+    let mut file = Cursor::new(parquet::write_file(&parts).unwrap());
+    let query = Scan::new().filter(col("id").ge(lit_i64(37))).filter(col("id").lt(lit_i64(214)))
+        .with_expr("v", col("id").gt(lit_i64(100))
+            .if_else(col("primary").fill_null(col("backup")), col("backup")))
+        .window(&["sensor"], &[
+            Window::lag("v", 1, "out_prev"), Window::cumulative_sum("v", "out_sum"),
+            Window::rolling_mean("v", 4, "out_mean"),
+        ]).select_by(Selector::starts_with("out_"));
+    let plan = query.explain_parquet(&mut file).unwrap();
+    assert_eq!(plan.read_columns, vec!["id", "sensor", "primary", "backup"]);
+    if block == 17 && stride == 1 { assert!(plan.candidate_groups.len() < parts.len()); }
+    if block == 17 && stride == 101 { assert_eq!(plan.candidate_groups.len(), parts.len()); }
+    let mut seen = 0;
+    query.visit_parquet(&mut file, |b| {
+        for row in 0..b.len() {
+            assert_eq!((b.int64("out_prev").unwrap()[row], b.int64("out_sum").unwrap()[row],
+                b.float64("out_mean").unwrap()[row]), expected[seen]);
+            seen += 1;
+        }
+        true
+    }).unwrap();
+    assert_eq!(seen, expected.len());
+}
+
+fn main() {
+    for stride in [1, 7, 101, 256] {
+        for block in [1, 7, 17, 128, 257] { check(stride, block); }
+    }
+    println!("ok scalar agreement across 20 Parquet layouts, including unprunable groups");
+}
