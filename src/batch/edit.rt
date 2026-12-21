@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use super::{BatchError, Column, RecordBatch, Selection};
+
+impl RecordBatch {
+    fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|(n, _)| n == name)
+    }
+
+    /// Replace an existing column in place, or append a new one.
+    pub fn with_column(mut self, name: String, column: Column) -> Result<Self, BatchError> {
+        if name.is_empty() {
+            return Err(BatchError::EmptyName(self.columns.len()));
+        }
+        if column.len() != self.len() {
+            return Err(BatchError::LengthMismatch {
+                name, expected: self.len(), actual: column.len(),
+            });
+        }
+        if let Some(i) = self.column_index(&name) {
+            self.columns[i].1 = column;
+        } else {
+            self.columns.push((name, column));
+        }
+        Ok(self)
+    }
+
+    /// Rename a column without changing its position or values.
+    pub fn rename(mut self, old: &str, new: String) -> Result<Self, BatchError> {
+        let Some(i) = self.column_index(old) else {
+            return Err(BatchError::UnknownColumn(old.to_string()));
+        };
+        if new.is_empty() {
+            return Err(BatchError::EmptyName(i));
+        }
+        if new != old && self.column_index(&new).is_some() {
+            return Err(BatchError::DuplicateName(new));
+        }
+        self.columns[i].0 = new;
+        Ok(self)
+    }
+
+    /// Copy rows in the requested order, including repeated indices.
+    pub fn take(&self, indices: &[usize]) -> Result<Self, BatchError> {
+        let len = self.len();
+        for &index in indices {
+            if index >= len {
+                return Err(BatchError::IndexOutOfBounds { index, len });
+            }
+        }
+        Ok(self.select_rows(Selection::Indices(indices)))
+    }
+
+    /// Append rows from a batch with the same names, order and exact column types.
+    pub fn concat(mut self, other: Self) -> Result<Self, BatchError> {
+        if self.columns.len() != other.columns.len() {
+            return Err(BatchError::SchemaMismatch);
+        }
+        for ((name, left), (next, right)) in self.columns.iter_mut().zip(other.columns) {
+            if *name != next {
+                return Err(BatchError::SchemaMismatch);
+            }
+            left.append(right)?;
+        }
+        Ok(self)
+    }
+}
+
+impl Column {
+    pub(crate) fn append(&mut self, other: Self) -> Result<(), BatchError> {
+        match (self, other) {
+            (Column::Int32(v), Column::Int32(mut more)) => v.append(&mut more),
+            (Column::Int64(v), Column::Int64(mut more)) => v.append(&mut more),
+            (Column::Float32(v), Column::Float32(mut more)) => v.append(&mut more),
+            (Column::Float64(v), Column::Float64(mut more)) => v.append(&mut more),
+            (Column::Boolean(v), Column::Boolean(mut more)) => v.append(&mut more),
+            (Column::Binary(v), Column::Binary(mut more)) => v.append(&mut more),
+            (Column::Utf8(v), Column::Utf8(mut more)) => v.append(&mut more),
+            _ => return Err(BatchError::SchemaMismatch),
+        }
+        Ok(())
+    }
+}

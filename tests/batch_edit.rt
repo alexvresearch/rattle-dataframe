@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, parquet, BatchError, Column, RecordBatch};
+
+fn sample() -> RecordBatch {
+    readings().project(&["id", "name"]).unwrap()
+}
+
+fn edit_columns() {
+    let flags = Column::Boolean(vec![None, Some(false), Some(true)]);
+    let ids = Column::Int64(vec![Some(8), Some(9), None]);
+    let edited = sample()
+        .with_column("flag".to_string(), flags.clone()).unwrap()
+        .with_column("id".to_string(), ids.clone()).unwrap();
+    assert_eq!(edited.columns(), &[
+        ("id".to_string(), ids),
+        sample().columns()[1].clone(),
+        ("flag".to_string(), flags),
+    ]);
+}
+
+fn invalid_columns() {
+    let short = Column::Int32(vec![Some(1)]);
+    for name in ["id", "other"] {
+        assert_eq!(sample().with_column(name.to_string(), short.clone()).unwrap_err(),
+            BatchError::LengthMismatch { name: name.to_string(), expected: 3, actual: 1 });
+    }
+    let flags = Column::Boolean(vec![None; 3]);
+    assert_eq!(sample().with_column("".to_string(), flags).unwrap_err(), BatchError::EmptyName(2));
+    let single = sample().project(&["id"]).unwrap();
+    assert_eq!(single.with_column("id".to_string(), short).unwrap_err(),
+        BatchError::LengthMismatch { name: "id".to_string(), expected: 3, actual: 1 });
+}
+
+fn rename_columns() {
+    let renamed = sample().rename("name", "site".to_string()).unwrap();
+    assert_eq!(renamed.columns()[0], sample().columns()[0]);
+    assert_eq!(renamed.columns()[1].0, "site");
+    assert_eq!(renamed.utf8("site"), sample().utf8("name"));
+    assert_eq!(sample().rename("id", "id".to_string()), Ok(sample()));
+    assert_eq!(sample().rename("name", "".to_string()), Err(BatchError::EmptyName(1)));
+    assert_eq!(sample().rename("missing", "site".to_string()),
+        Err(BatchError::UnknownColumn("missing".to_string())));
+    assert_eq!(sample().rename("id", "name".to_string()),
+        Err(BatchError::DuplicateName("name".to_string())));
+}
+
+fn readings() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int32(vec![Some(7), None, Some(-5)])),
+        ("time".to_string(), Column::Int64(vec![Some(i64::MAX), None, Some(0)])),
+        ("x".to_string(), Column::Float32(vec![Some(1.5), None, Some(-1.0)])),
+        ("y".to_string(), Column::Float64(vec![Some(3.5), None, Some(0.0)])),
+        ("ok".to_string(), Column::Boolean(vec![Some(false), None, Some(true)])),
+        ("raw".to_string(), Column::Binary(vec![Some(vec![0, 255]), None, Some(vec![])])),
+        ("name".to_string(), Column::Utf8(vec![Some("山".to_string()), None, Some("".to_string())])),
+    ]).unwrap()
+}
+
+fn gather() {
+    let batch = readings();
+    let result = batch.take(&[2, 0, 1, 0]).unwrap();
+    assert_eq!(result.len(), 4);
+    for (i, source) in [2, 0, 1, 0].iter().enumerate() {
+        assert_eq!(result.slice(i, 1), batch.slice(*source, 1));
+    }
+    let empty = batch.take(&[]).unwrap();
+    assert_eq!(empty, batch.slice(0, 0));
+    assert_eq!(empty.take(&[0]), Err(BatchError::IndexOutOfBounds { index: 0, len: 0 }));
+    assert_eq!(batch.take(&[1, 3, usize::MAX]),
+        Err(BatchError::IndexOutOfBounds { index: 3, len: 3 }));
+}
+
+fn combine_batches() {
+    let batch = readings();
+    for split in 0..=batch.len() {
+        let first = batch.slice(0, split);
+        let rest = batch.slice(split, usize::MAX);
+        assert_eq!(first.concat(rest), Ok(batch.clone()));
+    }
+    let empty = batch.slice(0, 0);
+    assert_eq!(empty.clone().concat(empty.clone()), Ok(empty.clone()));
+    let wrong_schema = vec![
+        empty.project(&["id"]).unwrap(),
+        empty.clone().rename("name", "other".to_string()).unwrap(),
+        empty.clone().with_column("id".to_string(), Column::Int64(vec![])).unwrap(),
+        empty.clone().with_column("y".to_string(), Column::Float32(vec![])).unwrap(),
+        empty.clone().with_column("name".to_string(), Column::Binary(vec![])).unwrap(),
+    ];
+    for other in wrong_schema {
+        assert_eq!(empty.clone().concat(other.clone()), Err(BatchError::SchemaMismatch));
+        assert_eq!(other.concat(batch.clone()), Err(BatchError::SchemaMismatch));
+    }
+    let pair = sample().with_column("name".to_string(), Column::Int32(vec![None; 3])).unwrap();
+    let swapped = pair.project(&["name", "id"]).unwrap();
+    assert_eq!(pair.concat(swapped), Err(BatchError::SchemaMismatch));
+}
+
+fn combine_file_batches() {
+    let batch = readings();
+    let parts = [batch.slice(0, 1), batch.slice(1, 2)];
+    let ipc = arrow::write_file(&parts).unwrap();
+    let parquet = parquet::write_file(&parts).unwrap();
+    for decoded in [arrow::read_file(&ipc).unwrap(), parquet::read_file(&parquet).unwrap()] {
+        assert_eq!(decoded.len(), 2);
+        let mut parts = decoded.into_iter();
+        let first = parts.next().unwrap();
+        assert_eq!(first.concat(parts.next().unwrap()).unwrap(), batch);
+    }
+}
+
+fn main() {
+    edit_columns();
+    invalid_columns();
+    rename_columns();
+    gather();
+    combine_batches();
+    combine_file_batches();
+    println!("ok batch edits, ordered gathers and exact schema concatenation for Arrow and Parquet");
+}
