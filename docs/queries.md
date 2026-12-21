@@ -70,6 +70,25 @@ The sort is stable. Sol recorded 60 before Mia, so Sol stays ahead in
 the tie. Both methods consume their input. Use `best.into_rows()` to
 take the final vector without cloning it.
 
+## Select the fastest laps
+
+When you only need a few results, `bottom_k_by` keeps the best candidates
+as it scans the table. It borrows the winning rows. A tie for the final
+position goes to the earlier lap.
+
+```rust
+let laps = DataFrame::new(vec![("Mia", 64), ("Sol", 60), ("Mia", 60), ("Kai", 58)]);
+let fastest = laps.bottom_k_by(2, |lap| lap.1);
+assert_eq!(fastest.select(|lap| lap.0).rows(), &["Kai", "Sol"]);
+assert_eq!(laps.rank_by(|lap| lap.1).rows(), &[4, 2, 2, 1]);
+assert_eq!(laps.dense_rank_by(|lap| lap.1).rows(), &[3, 2, 2, 1]);
+assert_eq!(laps.value_counts(|lap| lap.0).rows(), &[("Mia", 2), ("Sol", 1), ("Kai", 1)]);
+```
+
+Use `top_k_by` for a score where a larger value wins. Both methods
+return individual rows. To award one place per runner, keep each
+runner's best lap before selecting the winners.
+
 ## Find the first qualifiers
 
 Use `filter_select` to get every qualifying name in input order. It

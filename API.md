@@ -4,7 +4,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -46,6 +46,33 @@ let values = df.select(|row| row.1);
 assert_eq!(values.drop_missing().rows(), &[2, 0]);
 assert_eq!(values.fill_missing(-1).rows(), &[2, -1, 0]);
 ```
+
+## Ranking and frequency
+
+Each method takes an ordered key computed from a borrowed row. Equal keys
+retain their input order in top and bottom selections. The examples below
+show how ties affect the two ranking methods.
+
+| Call | Result |
+| --- | --- |
+| `df.top_k_by(k, key)`, `df.bottom_k_by(k, key)` | Borrow up to `k` rows, largest or smallest first. The heap retains at most `min(k, len)` keys and positions. A zero limit skips evaluation. |
+| `df.value_counts(key)` | Return `(key, usize)` rows by descending frequency. Ties follow first appearance. |
+| `df.n_unique(key)` | Count distinct keys. An empty input gives zero. |
+| `df.duplicated_by(key)` | Return a Boolean per input row. The first occurrence of a key is false, later ones true. |
+| `df.rank_by(key)` | One-based ascending rank, with gaps after ties. |
+| `df.dense_rank_by(key)` | One-based ascending rank, counting each distinct key once. |
+
+```rust
+let scores = DataFrame::new(vec![("A", 3), ("B", 1), ("C", 1), ("D", 4)]);
+let best = scores.top_k_by(3, |r| r.1);
+assert_eq!(best.select(|r| r.0).rows(), &["D", "A", "B"]);
+assert_eq!(scores.rank_by(|r| r.1).rows(), &[3, 1, 1, 4]);
+assert_eq!(scores.dense_rank_by(|r| r.1).rows(), &[2, 1, 1, 3]);
+assert_eq!(scores.value_counts(|r| r.1).rows(), &[(1, 2), (3, 1), (4, 1)]);
+```
+
+All ranks and duplicate flags align with the original input. A key of
+`None` counts as a distinct key when the selector returns an `Option`.
 
 ## Lazy execution
 
@@ -123,6 +150,36 @@ assert_eq!(df.describe_f64(|x| *x).unwrap().unwrap().sum, 1.0);
 assert_eq!(df.describe_f64_pairwise(|x| *x).unwrap().unwrap().sum, 0.0);
 ```
 
+### Variance and correlation
+
+These methods work on both `DataFrame` and `GroupBy`. Selectors return
+`f64`. For the first three methods, the divisor is `n - ddof`. Pass 0 for
+a population or 1 for a sample.
+
+| Call | Computation |
+| --- | --- |
+| `variance_f64(ddof, value)` | Sum of squared deviations divided by the divisor. |
+| `std_f64(ddof, value)` | Standard deviation, rescaled after taking the square root. |
+| `covariance_f64(ddof, x, y)` | Sum of paired deviations' products divided by the divisor. |
+| `corr_f64(x, y)` | Pearson correlation of paired observations. |
+
+```rust
+let points = DataFrame::new(vec![(1.0f64, 5.0f64), (2.0, 3.0), (3.0, 1.0)]);
+assert_eq!(points.variance_f64(1, |p| p.0).unwrap(), Some(1.0));
+assert_eq!(points.covariance_f64(1, |p| p.0, |p| p.1).unwrap(), Some(-2.0));
+assert_eq!(points.corr_f64(|p| p.0, |p| p.1).unwrap(), Some(-1.0));
+```
+
+A table returns `Result<Option<f64>, FloatError>`. A group reduction
+returns `Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>` in key order.
+An insufficient count (`n <= ddof`) gives `None`. Correlation gives `None`
+for an empty input or a constant axis. A group with an undefined result
+keeps its row. Nonfinite input is an error even for a small group.
+
+The implementation centers and rescales the observations during a single
+pass. Floating-point rounding can affect results near perfect correlation
+or with extreme cancellation. Nonfinite results give `FloatError::Overflow`.
+
 ### Medians and quantiles
 
 `median_f64(value)` returns the middle observation or the midpoint of the two middle observations. `quantiles_f64(probabilities, value)` sorts a copy of the selected values once and preserves the order and duplicates of the requests. For probability `q` and sample size `n`, it interpolates linearly at zero-based rank `(n - 1) * q`.
@@ -160,6 +217,28 @@ assert_eq!(totals.rows(), &[(-2, 3), (17, 0)]);
 [Grouped query](examples/quickstart.rt) · [Aggregation tests](tests/group.rt)
 
 ## Windows
+
+### Row offsets and group transforms
+
+Rows follow input order. Sort by time first when comparing successive events.
+An offset of 1 looks back one row, −1 looks ahead and 0 selects the current
+row. Missing neighbors give `None`.
+
+| Call | Result at each input position |
+| --- | --- |
+| `df.shift(periods)`, `df.shift_by(periods, key)` | A borrowed row at the offset, optionally restricted to the same key. |
+| `df.diff_i64(periods, value)`, `df.diff_i64_by(periods, key, value)` | The current `i64` value minus the shifted value. Subtraction widens to `i128` first. |
+| `df.transform_by(key, reduce)` | Apply `reduce` to a slice of borrowed rows once per key in sorted key order. Clone its result into the original row positions. |
+
+```rust
+let readings = DataFrame::new(vec![("A", 8i64), ("B", 2), ("A", 5)]);
+let change = readings.diff_i64_by(1, |r| r.0, |r| r.1);
+assert_eq!(change.rows(), &[None, None, Some(-3)]);
+let counts = readings.transform_by(|r| r.0, |group| group.len());
+assert_eq!(counts.rows(), &[2, 1, 2]);
+```
+
+### Cumulative and rolling calculations
 
 Window methods read an `i64` or `u64` value per row in the current order. Sort by time first if the input is unsorted. Each result aligns with the corresponding input row.
 
@@ -331,6 +410,21 @@ Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice
 - `describe_i32`, `describe_i64`, `describe_f32` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float32 values widen to `f64` before aggregation. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
 
+### Editing batches and handling nulls
+
+| Call | Behavior |
+| --- | --- |
+| `batch.with_column(name, column)` | Consume the batch. Append a new name or replace a column at its current position. The type may change. The length must match. |
+| `batch.rename(old, new)` | Consume the batch and rename a field in place. Renaming a field to itself succeeds. Names must remain nonempty and unique. |
+| `batch.concat(other)` | Consume two batches and append rows. Names, order and types must agree even for empty batches. Mismatches return `BatchError::SchemaMismatch`. |
+| `batch.take(indices)` | Copy rows in the given order. Repeated positions are valid. An invalid position gives `IndexOutOfBounds { index, len }`. |
+| `batch.null_counts()` | Return borrowed names and missing counts in schema order. |
+| `batch.drop_nulls(names)` | Keep all columns but remove rows missing any named value. An empty list checks every column. Duplicate and unknown names are errors. |
+| `column.is_null()`, `column.is_not_null()` | Return a filter mask, with one present Boolean per value. NaN is present. |
+| `column.forward_fill()`, `column.backward_fill()` | Copy a column, filling gaps from the previous or next present value. Gaps without such a neighbor remain null. |
+
+See [cleaning a batch](docs/columnar.md#clean-and-combine-batches) for a complete example.
+
 ## Arrow IPC
 
 Use [Apache Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html) files for stored data and IPC streams for sequential message framing. Both APIs take complete byte slices in memory. Reads allocate typed columns and return `Result<Vec<RecordBatch>, arrow::Error>`. Writers return `Result<Vec<u8>, arrow::Error>`.
@@ -380,6 +474,16 @@ assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 ```
 
 `read_i32_range(bytes, name, low, high)` and `read_i64_range(bytes, name, low, high)` use row group statistics to skip groups that cannot match the inclusive bounds. Choose the function matching the column width. **Both return complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. Both functions trust the producer's statistics.
+
+`read_columns(bytes, names)` decodes a nonempty subset of columns in the
+requested order. Duplicate, missing or empty selections return
+`parquet::Error::InvalidSchema`. Combine projection and pruning with
+`read_columns_i32_range(bytes, names, column, low, high)` or
+`read_columns_i64_range`. The range column may be absent from the output.
+Both return complete candidate groups with just the selected columns.
+The reader validates the whole schema, chunk metadata and size limits.
+It skips decoding and checksum checks for pages it does not need.
+The input is still a complete file in memory.
 
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. With `write_file_with_options`, choose the data page version and set `checksum: true` to add CRC32 checksums to data and dictionary pages.
 
@@ -447,4 +551,4 @@ Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt
 
 Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
 
-The proofs cover individual operations. The complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
+The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.

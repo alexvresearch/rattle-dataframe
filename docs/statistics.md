@@ -87,6 +87,43 @@ The first window lacks a second sample, so its mean is `None`. The last
 window includes readings 21 seconds apart. Use `rolling_sum` for the total
 over those same rows. A width of zero returns `Err(ZeroWindow)`.
 
+## Compare observations within each detector
+
+Interleaved records need a separate previous value per detector. The
+first observation of each detector has no predecessor. The next one
+can be compared with it even when another detector reported in between.
+
+```rust
+let samples = DataFrame::new(vec![("A", 10i64), ("B", 12), ("A", 14), ("B", 9)]);
+let changes = samples.diff_i64_by(1, |r| r.0, |r| r.1);
+assert_eq!(changes.rows(), &[None, None, Some(4), Some(-3)]);
+
+let peaks = samples.transform_by(|r| r.0, |group| {
+    group.iter().map(|r| r.1).max().unwrap()
+});
+assert_eq!(peaks.rows(), &[14, 12, 14, 12]);
+```
+
+Use `group_by` to return one result per detector. Use `transform_by` to
+keep one result per observation and align it with the original rows.
+
+## Measure variation within groups
+
+A detector with a single reading has a population variance of zero,
+but a sample variance needs at least two readings.
+
+```rust
+let readings = DataFrame::new(vec![("A", 10.0f64), ("B", 4.0), ("A", 14.0)]);
+let groups = readings.group_by(|r| r.0);
+let population = groups.variance_f64(0, |r| r.1).unwrap();
+let sample = groups.variance_f64(1, |r| r.1).unwrap();
+assert_eq!(population.rows(), &[("A", Some(4.0)), ("B", Some(0.0))]);
+assert_eq!(sample.rows(), &[("A", Some(8.0)), ("B", None)]);
+```
+
+[Standard deviation, covariance and correlation](../API.md#variance-and-correlation)
+also retain groups whose results are undefined.
+
 ## Compare ten-second intervals
 
 Use `resample` to group readings by elapsed time. Give the width and timestamps
