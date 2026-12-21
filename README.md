@@ -1,8 +1,8 @@
 <p align="center">
   <img src="assets/dataframe.svg" width="104" alt="">
 </p>
-<h1 align="center">Rattle DataFrame</h1>
-<p align="center"><strong>Typed data analysis for Rattle</strong></p>
+<h1 align="center">DataFrames for Rattle</h1>
+<p align="center"><strong>Typed rows, nullable columns and time series</strong></p>
 <p align="center">
   <a href="#installation">Installation</a> ·
   <a href="API.md">API reference</a> ·
@@ -10,12 +10,14 @@
   <a href="benchmarks/">Benchmarks</a>
 </p>
 
-**rattle-dataframe** is an in-memory DataFrame library for [Rattle](https://github.com/anthropics/rattle).
-Use it to query native records, read typed rows from CSV and combine tables with different schemas.
+**rattle-dataframe** is an independent data analysis library for [Rattle](https://github.com/anthropics/rattle).
+Read CSV, Arrow IPC and Parquet, filter records, join tables and summarize time series.
 
 A `DataFrame<T>` owns a vector of rows. The row type is the schema.
 Select columns with ordinary Rattle functions and use the compiler to check
-field names and types. Several operations include [machine-checked proofs](API.md#proofs).
+field names and types. A [`RecordBatch`](API.md#typed-columns) stores named, nullable
+columns for file exchange and column operations. Several table operations include
+[machine-checked proofs](API.md#proofs).
 
 ## Quick start
 
@@ -55,12 +57,24 @@ Oslo    8   12    10
 
 | API | Operations |
 | --- | --- |
-| [Input and output](API.md#csv) | Read [typed records](API.md#typed-rows) or string tables and write CSV. |
+| [CSV](API.md#csv) | Read [typed records](API.md#typed-rows) or string tables and write CSV. |
+| [Columnar data](API.md#typed-columns) | Select and mask nullable columns. Read and write [Arrow IPC](API.md#arrow-ipc) and [Parquet](API.md#parquet). |
 | [Selection](API.md#transformations) | Filter rows, compute columns, sort, remove duplicates and fill missing values. |
 | [Aggregation](API.md#groups) | Group by key, compute [checked sums](API.md#checked-group-sums) and summary statistics or supply a custom reduction. |
+| [Time series](API.md#fixed-width-time-series) | Resample observations into time buckets or align timestamped tables with [as-of joins](API.md#as-of-joins). |
 | [Windows](API.md#windows) | Calculate cumulative sums, rolling sums and moving averages. |
 | [Reshaping](API.md#reshaping) | Pivot long data into a wide table and unpivot observed values. |
 | [Combining tables](API.md#joins) | Concatenate tables or match rows with left, semi and anti joins. |
+
+### Filtering rows
+
+To project every match in one pass, use [`filter_select`](API.md#transformations).
+It batches the predicate checks and computes the result only for matching rows.
+
+```rust
+let cities = temperatures.filter_select(|r| r.1 >= 16.0, |r| r.0);
+assert_eq!(cities.rows(), &["Lima", "Lima", "Bern"]);
+```
 
 ### Lazy queries
 
@@ -140,10 +154,19 @@ The [CSV example](examples/summarize.rt) reads a table from standard input.
 ./run examples/summarize.rt < examples/data.csv
 ```
 
+The [file converter](examples/convert.rt) reads an Arrow IPC file and writes Snappy-compressed
+Parquet, or performs the reverse conversion. See the [supported types](API.md#parquet).
+
+```sh
+./run examples/convert.rt < readings.arrow > readings.parquet
+./run examples/convert.rt < readings.parquet > copy.arrow
+```
+
 ## Development
 
 ```sh
 ./run check       # Run tests, examples and AnTT checks
+sh tests/interop/run.sh  # Cross-read files with PyArrow
 ./run benchmark   # Compare with pandas and Polars
 ```
 
