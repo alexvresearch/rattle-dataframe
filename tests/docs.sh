@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .work
+work=$(mktemp -d .work/docs.XXXXXX)
+trap 'rm -f "$work/quickstart.rt" "$work/query.rt" "$work/examples.rt"; rmdir "$work"' EXIT
+
+# The two complete programs can be copied directly from the guides.
+program() {
+    awk '/^```rust$/ { body = 1; next } /^```$/ && body { exit } body' "$1"
+}
+program README.md > "$work/quickstart.rt"
+diff -u examples/quickstart.rt "$work/quickstart.rt"
+program docs/getting-started.md > "$work/query.rt"
+./run "$work/query.rt"
+
+# Give each shorter example its own scope, as in the getting started guide.
+awk '
+    BEGIN { print "#![dialect(Rust)]\nuse dataframe::DataFrame;\nfn main() {" }
+    /^```rust$/ { body = 1; print "{"; next }
+    /^```$/ && body { body = 0; print "}"; count++; next }
+    body { print }
+    END {
+        if (body || !count) exit 1
+        print "println!(\"ok " count " guide and API examples\");\n}"
+    }
+' API.md docs/csv.md docs/queries.md docs/statistics.md docs/joins.md docs/columnar.md docs/verification.md > "$work/examples.rt"
+./run "$work/examples.rt"

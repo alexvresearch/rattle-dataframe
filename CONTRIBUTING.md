@@ -12,7 +12,7 @@ Start Docker with Linux x86-64 and AVX2 support. The first run downloads the pin
 ./run check
 ```
 
-The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples and the AnTT build. To check only the proofs, run `./run prove`.
+The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples, documentation examples and the AnTT build. To check only the proofs, run `./run prove`.
 
 ## Make a change
 
@@ -20,6 +20,8 @@ The first command runs the [temperature example](examples/quickstart.rt). The se
 2. Add a regression case in `tests/`. Each top-level `.rt` test is an executable program. Run it with `./run tests/your_test.rt`.
 3. Update the implementation and [API reference](API.md) together. Include ordering, empty input, null handling and errors where relevant.
 4. Run `./run check`. In the pull request, explain the behavior change, include a small example and list the checks you ran.
+
+For documentation changes, run `sh tests/docs.sh`. It checks the README program against [the quick start](examples/quickstart.rt) and runs the Rattle examples in the [user guide](docs/README.md) and API reference. Each short example runs inside its own block with `DataFrame` imported.
 
 For Arrow or Parquet changes, run `sh tests/interop/run.sh`. It exchanges files with PyArrow and compares schemas and values. Add fixtures in [tests/interop](tests/interop/) when extending the supported formats.
 
