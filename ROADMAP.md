@@ -28,6 +28,8 @@ observations to a station directory.
 | [Compare rows in groups](API.md#row-offsets-and-group-transforms) | Align lags, leads, differences and per-group results with the input. |
 | [Measure variation](API.md#variance-and-correlation) | Compute variance, standard deviation, covariance and Pearson correlation on a table or by group. |
 
+The [join and time series benchmarks](benchmarks/series.md) vary key
+distribution, file layout and sampling intervals.
 The [pipeline benchmarks](benchmarks/pipelines.md) compare column expressions,
 grouped windows and JSON Lines, then vary group count, order and text length.
 The [query benchmarks](benchmarks/queries.md) compare a selective Parquet

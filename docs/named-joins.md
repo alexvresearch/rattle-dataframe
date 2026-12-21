@@ -83,4 +83,4 @@ decreasing order. In that case they skip the index.
 The index covers the right table. Dense integer domains can use direct
 slots. Sparse domains use a hash table. The result owns its columns, so
 the row ceiling alone cannot bound the bytes in repeated strings.
-[Compare key distributions](../benchmarks/README.md).
+[Compare key distributions](../benchmarks/series.md#named-joins).
