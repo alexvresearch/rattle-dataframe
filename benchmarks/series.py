@@ -22,7 +22,7 @@ SCRIPT = Path(__file__).resolve()
 ENGINES = ("rattle", "pandas", "polars")
 MODULES = (joins, aligned, timed, probe, matchtime, packed)
 ADAPTERS = {name: module for module in MODULES for name in module.MODES}
-PREFIX = {"rattle": "", "rattle_table": "", "rattle_owned": "owned_",
+PREFIX = {"rattle": "", "rattle_table": "", "rattle_owned": "owned_", "rattle_view": "view_",
           "rattle_expanded": "expanded_", "rattle_visit": "visit_"}
 
 
@@ -65,6 +65,8 @@ def measure(args, cwd, mode, info):
     engines = ENGINES
     if ADAPTERS[mode] is joins:
         engines = (*engines, "rattle_owned")
+    if mode == "joins_dense":
+        engines = (*engines, "rattle_view")
     if ADAPTERS[mode] is timed:
         engines = (*engines, "rattle_table")
     if mode in packed.FILE_MODES:
