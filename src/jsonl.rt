@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+
+mod decode;
+
+use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
+use std::io::{ErrorKind, Read};
+use std::lang::rust::native::BTreeMap;
+
+/// Maximum encoded bytes in one JSON object line, excluding LF or CRLF.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JsonType {
+    Int32, Int64, Float32, Float64, Boolean, Utf8, Date32, Timestamp(TimeUnit, TimeZone),
+}
+
+/// Line numbers and byte columns start at 1.
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    ZeroBatchSize,
+    Io,
+    Schema(BatchError),
+    InvalidUtf8 { line: usize },
+    LineTooLarge { line: usize },
+    Syntax { line: usize, column: usize },
+    UnknownField { line: usize, field: String },
+    DuplicateField { line: usize, field: String },
+    Conversion { line: usize, field: String },
+    UnsupportedType { field: String },
+}
+
+fn new_columns(schema: &[(&str, JsonType)]) -> Vec<(String, Column)> {
+    schema.iter().map(|&(name, kind)| {
+        let column = match kind {
+            JsonType::Int32 => Column::Int32(Vec::new()),
+            JsonType::Int64 => Column::Int64(Vec::new()),
+            JsonType::Float32 => Column::Float32(Vec::new()),
+            JsonType::Float64 => Column::Float64(Vec::new()),
+            JsonType::Boolean => Column::Boolean(Vec::new()),
+            JsonType::Utf8 => Column::Utf8(Vec::new()),
+            JsonType::Date32 => Column::Date32(Vec::new()),
+            JsonType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
+        };
+        (String::from(name), column)
+    }).collect()
+}
+
+pub(crate) fn empty_batch(schema: &[(&str, JsonType)]) -> Result<RecordBatch, Error> {
+    RecordBatch::new(new_columns(schema)).map_err(Error::Schema)
+}
+
+/// Parse one flat object per line. Missing fields and null become null.
+/// A false visit counts the stopping batch and prevents any further reads.
+/// The reader can already have buffered up to 8 KiB beyond the last line.
+pub fn visit_batches<R: Read, F: FnMut(RecordBatch) -> bool>(
+    reader: &mut R, schema: &[(&str, JsonType)], batch_rows: usize, mut visit: F,
+) -> Result<usize, Error> {
+    if batch_rows == 0 { return Err(Error::ZeroBatchSize); }
+    let mut columns = empty_batch(schema)?.into_columns();
+    let mut names = BTreeMap::new();
+    for (i, &(name, _)) in schema.iter().enumerate() {
+        names.insert(name, i);
+    }
+    let mut delivered = 0;
+    let mut count = 0;
+    lines(reader, |line, bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8 { line })?;
+        if columns.is_empty() { columns = new_columns(schema); }
+        decode::object(text, line, &names, &mut columns, count)?;
+        count += 1;
+        if count < batch_rows { return Ok(true); }
+        count = 0;
+        delivered += 1;
+        Ok(visit(RecordBatch::new(std::mem::take(&mut columns)).map_err(Error::Schema)?))
+    })?;
+    if count != 0 {
+        delivered += 1;
+        visit(RecordBatch::new(columns).map_err(Error::Schema)?);
+    }
+    Ok(delivered)
+}
+
+// Borrow lines contained in a read. Only a split line needs a carry buffer.
+fn lines<R: Read, F: FnMut(usize, &[u8]) -> Result<bool, Error>>(
+    reader: &mut R, mut push: F,
+) -> Result<(), Error> {
+    let mut buf = [0u8; 8192];
+    let mut carry = Vec::new();
+    let mut line = 1usize;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) if n <= buf.len() => n,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
+            _ => return Err(Error::Io),
+        };
+        let mut start = 0;
+        for (i, &b) in buf[..n].iter().enumerate() {
+            if b != b'\n' { continue; }
+            let part = &buf[start..i];
+            let bytes = if carry.is_empty() {
+                part
+            } else {
+                if carry.len() + part.len() > MAX_LINE_BYTES + 1 {
+                    return Err(Error::LineTooLarge { line });
+                }
+                carry.extend_from_slice(part);
+                carry.as_slice()
+            };
+            let body = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+            if body.len() > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
+            if !push(line, body)? { return Ok(()); }
+            carry.clear();
+            start = i + 1;
+            line += 1;
+        }
+        let tail = &buf[start..n];
+        let len = carry.len() + tail.len();
+        if len > MAX_LINE_BYTES && !(len == MAX_LINE_BYTES + 1 && tail.last() == Some(&b'\r')) {
+            return Err(Error::LineTooLarge { line });
+        }
+        carry.extend_from_slice(tail);
+    }
+    if carry.len() > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
+    if !carry.is_empty() { push(line, &carry)?; }
+    Ok(())
+}

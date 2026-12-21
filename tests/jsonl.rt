@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, TimeUnit, TimeZone};
+use dataframe::jsonl::{self, Error, JsonType};
+
+fn read(input: &[u8], schema: &[(&str, JsonType)]) -> Result<Vec<RecordBatch>, Error> {
+    let mut bytes = input;
+    let mut batches = Vec::new();
+    let count = jsonl::visit_batches(&mut bytes, schema, 2, |batch| {
+        batches.push(batch);
+        true
+    })?;
+    assert_eq!(count, batches.len());
+    Ok(batches)
+}
+
+fn values() {
+    let unit = TimeUnit::Millisecond;
+    let zone = TimeZone::Utc;
+    let schema = [
+        ("id", JsonType::Int64), ("small", JsonType::Int32), ("v", JsonType::Float64),
+        ("f", JsonType::Float32), ("s", JsonType::Utf8), ("on", JsonType::Boolean),
+        ("date", JsonType::Date32), ("time", JsonType::Timestamp(unit, zone)),
+    ];
+    let text = " { \"on\":true, \"\\u0069d\" : -9223372036854775808, \"small\":-2,\"v\":3.125e+2,\"f\":-0.25,\"s\":\"東京 \\uD834\\uDD1E\\n\\r\\t\\b\\f\\/\\\\\\\"\\u0000\",\"date\":\"1969-12-31\",\"time\":\"1970-01-01T00:59:59.999+01:00\" }\r\n{\"id\":null,\"on\":false,\"s\":\"\"}\n{}";
+    let batches = read(text.as_bytes(), &schema).unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].columns(), &[
+        (String::from("id"), Column::Int64(vec![Some(i64::MIN), None])),
+        (String::from("small"), Column::Int32(vec![Some(-2), None])),
+        (String::from("v"), Column::Float64(vec![Some(312.5), None])),
+        (String::from("f"), Column::Float32(vec![Some(-0.25), None])),
+        (String::from("s"), Column::Utf8(vec![Some(String::from("東京 𝄞\n\r\t\x08\x0c/\\\"\0")), Some(String::new())])),
+        (String::from("on"), Column::Boolean(vec![Some(true), Some(false)])),
+        (String::from("date"), Column::Date32(vec![Some(-1), None])),
+        (String::from("time"), Column::Timestamp(unit, zone, vec![Some(-1), None])),
+    ]);
+    assert_eq!(batches[1].len(), 1);
+    for (_, column) in batches[1].columns() {
+        assert_eq!(column.null_count(), 1);
+    }
+    println!("ok JSON Lines nullable columns, surrogate pairs, escapes and temporal values");
+}
+
+fn failures() {
+    let schema = [("x", JsonType::Int64)];
+    assert_eq!(read(b"{}\n{\"x\":2,\"\\u0078\":3}", &schema),
+        Err(Error::DuplicateField { line: 2, field: String::from("x") }));
+    assert_eq!(read(b"{\"other\":true}", &schema),
+        Err(Error::UnknownField { line: 1, field: String::from("other") }));
+    assert_eq!(read(b"{}\n\xff\n", &schema), Err(Error::InvalidUtf8 { line: 2 }));
+    for text in ["1.0", "1e0", "true", "\"1\"", "9223372036854775808"] {
+        let input = format!("{{}}\n{{\"x\":{text}}}");
+        assert_eq!(read(input.as_bytes(), &schema),
+            Err(Error::Conversion { line: 2, field: String::from("x") }));
+    }
+    for text in [
+        "", "01", "-01", "+1", "0.", "-", "1.e1", "1E", "1e+", ".5", "1e0x",
+        "NaN", "Infinity", "tRue", "null false", "[]", "{}", "0,", "\"\\q\"",
+        "\"\\uD800\"", "\"\\uDC00\"", "\"\\uD800\\u1234\"", "\"\\u000x\"", "\"\t\"",
+    ] {
+        let input = format!("{{\"x\":{text}}}");
+        assert!(read(input.as_bytes(), &[("x", JsonType::Float64)]).is_err());
+    }
+    for text in ["\\q", "\\uD800", "\\uDC00", "\\uD800\\u1234", "\\u000x", "\t", "\0", "\x1f"] {
+        let input = format!("{{\"x\":\"{text}\"}}");
+        assert!(matches!(read(input.as_bytes(), &[("x", JsonType::Utf8)]), Err(Error::Syntax { .. })));
+    }
+    assert_eq!(read(b"{}\n{\"x\":3,}", &schema), Err(Error::Syntax { line: 2, column: 8 }));
+    assert_eq!(read(b"{\"x\":1e9999}", &[("x", JsonType::Float64)]),
+        Err(Error::Conversion { line: 1, field: String::from("x") }));
+    for input in ["\n", " { ", "[]", "null", "{} {}", "{,}", "{\"x\":1,}", "{x:1}"] {
+        assert!(read(input.as_bytes(), &schema).is_err());
+    }
+    println!("ok JSON Lines rejects malformed values, duplicate keys and unknown names");
+}
+
+fn main() {
+    values();
+    failures();
+}

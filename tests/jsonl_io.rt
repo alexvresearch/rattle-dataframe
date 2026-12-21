@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column};
+use dataframe::jsonl::{self, Error, JsonType, MAX_LINE_BYTES};
+use std::io::{self, Read};
+
+struct Source<'a> {
+    bytes: &'a [u8],
+    chunk: usize,
+    fail: bool,
+}
+
+impl Read for Source<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.chunk == 0 {
+            self.chunk = 1;
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if self.bytes.is_empty() && self.fail {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        let n = self.chunk.min(output.len());
+        self.bytes.read(&mut output[..n])
+    }
+}
+
+fn bounds() {
+    let schema = [("x", JsonType::Int64)];
+    let mut input = b"{}\n".to_vec();
+    input.extend(vec![b' '; MAX_LINE_BYTES - 2]);
+    input.extend_from_slice(b"{}\r\n");
+    let mut reader = Source { bytes: &input, chunk: 4, fail: false };
+    let result = jsonl::visit_batches(&mut reader, &schema, usize::MAX, |batch| {
+        assert_eq!(batch.len(), 2);
+        true
+    });
+    assert_eq!(result, Ok(1));
+    input.pop();
+    input.pop();
+    input.push(b' ');
+    for ending in ["", "\n", "\r\n"] {
+        let mut bytes = input.clone();
+        bytes.extend_from_slice(ending.as_bytes());
+        let result = jsonl::visit_batches(&mut bytes.as_slice(), &schema, 2, |_| true);
+        assert_eq!(result, Err(Error::LineTooLarge { line: 2 }));
+    }
+    println!("ok JSON Lines read limit excludes CRLF even when split after CR");
+}
+
+fn reading() {
+    let schema = [("x", JsonType::Utf8)];
+    let text = "{\"x\":\"β\\n\\uD83D\\uDE00\"}\r\n{\"x\":\"東京\"}\n{}";
+    for chunk in 0..=text.len() {
+        let mut input = Source { bytes: text.as_bytes(), chunk, fail: false };
+        let count = jsonl::visit_batches(&mut input, &schema, 3, |batch| {
+            assert_eq!(batch.column("x"), Some(&Column::Utf8(vec![
+                Some(String::from("β\n😀")), Some(String::from("東京")), None,
+            ])));
+            true
+        });
+        assert_eq!(count, Ok(1));
+    }
+    let mut input = Source { bytes: b"{}\n{}\n{}", chunk: 1, fail: true };
+    let mut visits = 0;
+    let error = jsonl::visit_batches(&mut input, &schema, 2, |_| { visits += 1; true });
+    assert_eq!(error, Err(Error::Io));
+    assert_eq!(visits, 1);
+    println!("ok JSON Lines interrupted reads, split UTF-8, surrogate pairs and IO failure");
+}
+
+fn stop() {
+    let schema = [("x", JsonType::Int64)];
+    let bytes = b"{}\n{}\n{}\n{}\n";
+    let mut source = Source { bytes, chunk: 1, fail: true };
+    let mut visits = 0;
+    let count = jsonl::visit_batches(&mut source, &schema, 2, |_| {
+        visits += 1;
+        visits < 2
+    });
+    assert_eq!(count, Ok(2));
+    assert_eq!(visits, 2);
+    let mut input = &b"{}\n\xff\n"[..];
+    assert_eq!(jsonl::visit_batches(&mut input, &schema, 1, |_| false), Ok(1));
+    let mut input = &b"{}\n"[..];
+    assert_eq!(jsonl::visit_batches(&mut input, &schema, 0, |_| true), Err(Error::ZeroBatchSize));
+    assert_eq!(jsonl::visit_batches(&mut input, &[], 1, |_| true), Err(Error::Schema(BatchError::NoColumns)));
+    assert_eq!(input, &b"{}\n"[..]);
+    let empty = &b""[..];
+    assert_eq!(jsonl::visit_batches(&mut &empty[..], &schema, 1, |_| false), Ok(0));
+    println!("ok JSON Lines stops at the requested batch before malformed data or another read");
+}
+
+fn main() {
+    reading();
+    stop();
+    bounds();
+}
