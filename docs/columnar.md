@@ -172,7 +172,9 @@ direction. Input files need at least one batch or row group, which may be empty.
 ```
 
 Check the [Arrow IPC](../API.md#arrow-ipc) and [Parquet](../API.md#parquet)
-format limits before converting data from another tool. Both readers take
-a complete file in memory. Nested columns and Zstandard compression are unsupported.
+format limits before converting data from another tool. This converter holds the complete
+input in memory. For incremental access use [batch readers](reading.md).
+See [dates and timestamps](dates.md) for unit and zone restrictions.
+Nested columns and Zstandard compression are unsupported.
 
 [Continue to Formal verification](verification.md)

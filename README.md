@@ -17,7 +17,9 @@ analyze time series.
 
 A `DataFrame<T>` uses your row type as its schema. Write filters and
 aggregations as Rattle functions, with field names and types checked at
-compile time. Use [`RecordBatch`](docs/columnar.md) for named, nullable columns.
+compile time. Use [named expressions](docs/expressions.md) on nullable
+`RecordBatch` columns to calculate rates, filter rows and group by
+[calendar periods](docs/dates.md).
 
 ## Installation
 
@@ -67,7 +69,7 @@ Oslo    8   12    10
 ## Documentation
 
 Start with the [user guide](docs/README.md) or go straight to
-[CSV](docs/csv.md), [filtering and lazy queries](docs/queries.md),
+[CSV](docs/csv.md), [reading in batches](docs/reading.md), [filtering and lazy queries](docs/queries.md),
 [grouped statistics and windows](docs/statistics.md) or [joins and pivots](docs/joins.md).
 
 See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations

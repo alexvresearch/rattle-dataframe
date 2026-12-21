@@ -11,6 +11,9 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | --- | --- |
 | Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
+| Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
+| Calculate a rate, filter on it and average it by station | [Named column expressions](expressions.md) |
+| Parse ISO dates and timestamps, then aggregate by month | [Dates and timestamps](dates.md) |
 | Filter, rank, select the top rows or limit a lazy query | [Querying rows](queries.md) |
 | Compute group transforms, variance, correlation and rolling statistics | [Grouping and time series](statistics.md) |
 | Match keys, align timestamps or reshape a table | [Joining and reshaping tables](joins.md) |

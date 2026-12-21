@@ -102,4 +102,7 @@ and writes the count, sum and mean for each group.
 ./run examples/summarize.rt < examples/data.csv
 ```
 
+For larger files, [read typed CSV blocks](reading.md#stop-after-the-first-csv-block)
+from a file handle or standard input. Return `false` to stop early.
+
 [Continue to Querying rows](queries.md)
