@@ -6,6 +6,15 @@ status=0
 ../run example prove >/dev/null 2>&1 || status=$?
 test "$status" -eq 2
 
+delays=$(../run delays.rt < arrivals.jsonl)
+test "$delays" = '{"route":"A","direction":"east","delay_s":60,"source":"actual","previous_s":null,"mean_s":60.0}
+{"route":"B","direction":"west","delay_s":25,"source":"actual","previous_s":null,"mean_s":25.0}
+{"route":"A","direction":"east","delay_s":180,"source":"estimate","previous_s":60,"mean_s":120.0}
+{"route":"A","direction":"west","delay_s":0,"source":"actual","previous_s":null,"mean_s":0.0}
+{"route":"B","direction":"west","delay_s":55,"source":"estimate","previous_s":25,"mean_s":40.0}
+{"route":"A","direction":"east","delay_s":120,"source":"actual","previous_s":180,"mean_s":120.0}'
+echo "ok grouped arrival delays across three JSON Lines batches"
+
 summary=$(../run)
 printf '%s\n' "$summary"
 test "$summary" = "$(printf 'city  min  max  mean\nBern   14   16    15\nLima   19   22  20.5\nOslo    8   12    10')"
