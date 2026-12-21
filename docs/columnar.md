@@ -54,6 +54,40 @@ assert_eq!((temps.count, temps.mean), (2, 11.0));
 
 The zero counts toward the average. If a column has no readings, its summary returns `Ok(None)`.
 
+## Clean and combine batches
+
+A gap in a counter reading can mean the device failed to report. A gap in
+the station name can mean the row continues the previous station. Apply
+a different rule to each field. Here the second batch begins with a blank
+station, so concatenate the batches before filling the name.
+
+```rust
+use dataframe::{Column, RecordBatch};
+
+let first = RecordBatch::new(vec![
+    ("site".to_string(), Column::Utf8(vec![Some("Pier".to_string())])),
+    ("trips".to_string(), Column::Int32(vec![Some(4)])),
+]).unwrap();
+let second = RecordBatch::new(vec![
+    ("site".to_string(), Column::Utf8(vec![None, Some("Hill".to_string())])),
+    ("trips".to_string(), Column::Int32(vec![Some(0), None])),
+]).unwrap();
+let batch = first.concat(second).unwrap();
+assert_eq!(batch.null_counts(), vec![("site", 1), ("trips", 1)]);
+let sites = batch.column("site").unwrap().forward_fill();
+let clean = batch.with_column("site".to_string(), sites).unwrap()
+    .rename("site", "station".to_string()).unwrap()
+    .drop_nulls(&["trips"]).unwrap();
+let latest = clean.take(&[1, 0]).unwrap();
+assert_eq!(latest.int32("trips").unwrap(), &[Some(0), Some(4)]);
+assert_eq!(latest.utf8("station").unwrap()[0].as_deref(), Some("Pier"));
+```
+
+This assumes consecutive records belong to the last named site. If the
+source interleaves unrelated devices, fill each device separately.
+Use [null masks](../API.md#editing-batches-and-handling-nulls) when you
+need to inspect the rows that would be dropped.
+
 ## Convert an Arrow IPC stream to Parquet
 
 Send a week of hourly station labels through an LZ4-compressed Arrow IPC stream. Read the batches and write a Parquet file with Snappy compression and page checksums.
@@ -102,6 +136,29 @@ assert_eq!(morning.int32("trips").unwrap(), &[Some(8), None]);
 ```
 
 The range includes both endpoints. The first group still contains 6 a.m., so apply the mask to get the exact rows. Use `read_i64_range` for a 64-bit time column.
+
+## Decode only the requested columns
+
+Suppose a report needs the station labels for each candidate row group.
+Use the hour statistics to eliminate groups, then decode only the labels.
+
+```rust
+use dataframe::{parquet, Column, RecordBatch};
+
+let group = |h, name: &str| RecordBatch::new(vec![
+    ("hour".to_string(), Column::Int32(vec![Some(h)])),
+    ("station".to_string(), Column::Utf8(vec![Some(name.to_string())])),
+]).unwrap();
+let bytes = parquet::write_file(&[group(7, "Pier"), group(20, "Hill")]).unwrap();
+let early = parquet::read_columns_i32_range(&bytes, &["station"], "hour", 6, 9).unwrap();
+assert_eq!(early.len(), 1);
+assert_eq!(early[0].columns().len(), 1);
+assert_eq!(early[0].utf8("station").unwrap()[0].as_deref(), Some("Pier"));
+```
+
+A candidate group can include hours outside the range. Include `hour`
+in the requested columns and filter rows if you need exact matches.
+Use `parquet::read_columns` to select columns across every group.
 
 ## Convert a file on disk
 
