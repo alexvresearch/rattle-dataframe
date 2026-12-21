@@ -20,8 +20,8 @@ aggregations as Rattle functions, with field names and types checked at
 compile time. Use [named expressions](docs/expressions.md) on nullable
 `RecordBatch` columns to clean [text and categories](docs/text.md) or group
 by [calendar period](docs/dates.md). A [lazy file query](docs/scans.md)
-can skip Parquet row groups and build a [report](docs/reports.md)
-across [files with different schemas](docs/files.md).
+can skip Parquet row groups, [join a lookup table](docs/file-joins.md)
+and build a [report](docs/reports.md) across [files with different schemas](docs/files.md).
 
 ## Installation
 
@@ -86,7 +86,8 @@ a city directory. Run it with `./run examples/stations.rt`.
 
 Start with the [user guide](docs/README.md) or go straight to
 [column selectors](docs/selectors.md), [reading in batches](docs/reading.md),
-[grouped windows](docs/windows.md) or [joins and pivots](docs/joins.md).
+[compact nullable columns](docs/compact.md), [grouped as-of joins](docs/asof.md)
+or [grouped windows](docs/windows.md).
 
 See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations
 and the [pandas and Polars benchmarks](benchmarks/README.md) for timings and workloads.

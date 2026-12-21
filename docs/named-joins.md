@@ -80,7 +80,15 @@ other queries and copies the result columns instead. Both paths check
 whether matching keys are already in the same strictly increasing or
 decreasing order. In that case they skip the index.
 
-The index covers the right table. Dense integer domains can use direct
-slots. Sparse domains use a hash table. The result owns its columns, so
+If the result only needs to be read, `join_view_on` and `join_view_with`
+can borrow both tables for aligned keys. `is_borrowed()` distinguishes this
+case from a gathered result. `into_batch()` copies borrowed columns and
+moves owned ones.
+
+The index covers the right table. Dense and regularly spaced integer
+keys can use direct slots. Irregular sparse keys use a hash table. The result owns its columns, so
 the row ceiling alone cannot bound the bytes in repeated strings.
+For a dimension table shared by many left batches, use a
+[file join](file-joins.md). To align times within each key, use a
+[grouped as-of join](asof.md).
 [Compare key distributions](../benchmarks/series.md#named-joins).

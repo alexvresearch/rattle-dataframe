@@ -14,6 +14,9 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | Read, validate and write flat JSON objects | [JSON Lines](jsonl.md) |
 | Choose columns by name or type and fill missing values | [Selectors and conditions](selectors.md) |
 | Match nullable tables on one or more keys | [Named joins](named-joins.md) |
+| Enrich batches with one lookup table | [Joins in file queries](file-joins.md) |
+| Find the previous, next or nearest observation per key | [Grouped as-of joins](asof.md) |
+| Keep fixed-width Arrow and Parquet columns packed during calculations | [Compact nullable columns](compact.md) |
 | Combine reordered and missing fields across files | [Multi-file scans](files.md) |
 | Calculate trailing means and resample irregular observations | [Time-based windows](time-windows.md) |
 | Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
@@ -34,6 +37,7 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 - **[`DataFrame<T>`](../API.md#rows)** owns rows of one type. Use tuples for small queries and structs for records with named fields. A query can change the row type.
 - **[`LazyFrame`](../API.md#lazy-execution)** defers a sequence of row operations until you collect, count or fold the result. Use it to stop early or avoid intermediate tables.
 - **[`RecordBatch`](../API.md#typed-columns)** stores nullable columns by name. Use it for typed file readers or when you learn the schema at runtime.
+- **[`CompactBatch`](compact.md)** holds fixed-width columns with bitmaps. Use it for repeated access and arithmetic on nullable Arrow or Parquet data.
 - **[`Scan`](scans.md)** runs expressions over file batches. Visit matches, collect batches or return one [grouped report](reports.md).
 - **[`CsvTable`](../API.md#string-tables)** holds the header and string fields from a CSV document. Use [`parse_with`](../API.md#typed-rows) to build typed rows directly.
 

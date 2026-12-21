@@ -69,4 +69,4 @@ numeric conversion take the full decoding path so conversion failures
 remain visible. CSV, JSON Lines and Arrow decode a batch before alignment.
 
 The [station example](../examples/stations.rt) carries a five-minute
-window from CSV into JSON Lines and joins each output batch to a directory.
+window from CSV into JSON Lines and probes [one directory index](file-joins.md) across both inputs.
