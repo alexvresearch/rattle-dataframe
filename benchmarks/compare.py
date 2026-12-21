@@ -39,7 +39,7 @@ def fixture(size, key_count, stride, quoted):
     return buf.getvalue()
 
 
-def reference(raw, size):
+def reference(raw, size, threshold):
     """Use Python integers and the standard CSV reader as an independent oracle."""
     records = csv.reader(io.StringIO(raw.decode("ascii")))
     if next(records) != ["key", "value"]:
@@ -54,7 +54,7 @@ def reference(raw, size):
         count += 1
         smallest = min(smallest, value)
         largest = max(largest, value)
-        if value > 0:
+        if value > threshold:
             projected.append(3 * value + key)
         totals[key] = totals.get(key, 0) + value
     if count != size:
@@ -74,13 +74,13 @@ def polars_read(raw):
     return pl.read_csv(raw, schema={"key": pl.Int64, "value": pl.Int64})
 
 
-def pandas_project(frame):
-    rows = frame.loc[frame["value"] > 0]
+def pandas_project(frame, threshold):
+    rows = frame.loc[frame["value"] > threshold]
     return rows["value"] * 3 + rows["key"]
 
 
-def polars_project(frame):
-    return (frame.lazy().filter(pl.col("value") > 0)
+def polars_project(frame, threshold):
+    return (frame.lazy().filter(pl.col("value") > threshold)
             .select(pl.col("value") * 3 + pl.col("key")).collect())
 
 
@@ -126,14 +126,20 @@ def rattle(proc, command, expected):
     return ns, np.frombuffer(data, dtype=expected.dtype.newbyteorder("<")).reshape(expected.shape)
 
 
-def queries(proc, raw, size):
+def queries(proc, raw, size, threshold):
     pdf, pldf = pandas_read(raw), polars_read(raw)
-    projected, totals, summary, parsed = reference(raw, size)
+    projected, totals, summary, parsed = reference(raw, size, threshold)
     yield "filter_project", projected, {
+        "rattle_fused": lambda: rattle(proc, "fused", projected),
         "rattle_eager": lambda: rattle(proc, "eager", projected),
         "rattle_lazy": lambda: rattle(proc, "lazy", projected),
-        "pandas": lambda: timed(pandas_project, pdf),
-        "polars": lambda: timed(polars_project, pldf),
+        "pandas": lambda: timed(pandas_project, pdf, threshold),
+        "polars": lambda: timed(polars_project, pldf, threshold),
+    }
+    yield "csv_filter_project", projected, {
+        "rattle_fused": lambda: rattle(proc, "csv_fused", projected),
+        "pandas": lambda: timed(lambda: pandas_project(pandas_read(raw), threshold)),
+        "polars": lambda: timed(lambda: polars_project(polars_read(raw), threshold)),
     }
     yield "group_sum", totals, {
         "rattle": lambda: rattle(proc, "group", totals),
@@ -155,6 +161,7 @@ def queries(proc, raw, size):
     pl_values = pldf.select(pl.col("value") / 16.0)
     yield "float_summary", summary, {
         "rattle": lambda: rattle(proc, "summary", summary),
+        "rattle_pairwise": lambda: rattle(proc, "pairwise", summary),
         "pandas": lambda: timed(pandas_summary, pd_values),
         "polars": lambda: timed(polars_summary, pl_values),
     }
@@ -187,9 +194,9 @@ def cpu_probe(proc, name, call, expected):
     return dict(calls=count, wall_s=wall, cpu_s=(cpu_ticks() - before) / os.sysconf("SC_CLK_TCK"))
 
 
-def measure(proc, size, raw, rounds):
+def measure(proc, size, raw, rounds, threshold):
     results = {}
-    for task, expected, jobs in queries(proc, raw, size):
+    for task, expected, jobs in queries(proc, raw, size, threshold):
         samples = {name: [] for name in jobs}
         names = list(jobs)
         for i in range(-2, rounds):
@@ -216,7 +223,8 @@ def benchmark(binary, size, args):
         with subprocess.Popen([binary], cwd=directory, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as proc:
             try:
-                result = measure(proc, size, raw, args.rounds)
+                proc.stdin.write(f"{args.threshold}\n".encode("ascii"))
+                result = measure(proc, size, raw, args.rounds, args.threshold)
                 proc.stdin.close()
                 if proc.wait(timeout=10):
                     raise RuntimeError(f"Rattle exited with status {proc.returncode}")
@@ -233,10 +241,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--keys", type=int, default=KEYS)
     parser.add_argument("--key-stride", type=int, default=1)
+    parser.add_argument("--threshold", type=int, default=0,
+                        help="keep rows with value strictly greater than this integer")
     parser.add_argument("--quoted", action="store_true", help="quote every numeric CSV field")
     args = parser.parse_args()
     if min(args.keys, args.key_stride) < 1 or args.keys * args.key_stride > 2**63 - 3001:
         parser.error("keys and stride must be positive and keep projected values in int64")
+    if not -(2**63) <= args.threshold < 2**63:
+        parser.error("threshold must fit in int64")
     if args.rounds < 1 or min(args.sizes) < 1:
         parser.error("rounds and row counts must be positive")
     if pl.thread_pool_size() != 1:
@@ -253,7 +265,7 @@ def main():
         polars=pl.__version__, polars_threads=pl.thread_pool_size(),
         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
         seed=SEED, keys=args.keys, key_stride=args.key_stride, quoted=args.quoted,
-        rounds=args.rounds, warmups=2,
+        rounds=args.rounds, warmups=2, threshold=args.threshold,
     )
     report["datasets"] = [benchmark(binary, size, args) for size in args.sizes]
     report["load_after"] = os.getloadavg()
