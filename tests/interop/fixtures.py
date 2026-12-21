@@ -53,6 +53,8 @@ def check(data, expected, groups):
     elif data.startswith(b"PAR1"):
         reader = pq.ParquetFile(io.BytesIO(data))
         assert reader.num_row_groups == groups
+        if len(expected) == 10001:
+            assert "RLE_DICTIONARY" in reader.metadata.row_group(0).column(3).encodings
         actual = reader.read()
     else:
         batches = list(pa.ipc.open_stream(data))

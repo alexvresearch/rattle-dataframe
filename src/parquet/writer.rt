@@ -2,6 +2,7 @@
 
 use crate::{Column, RecordBatch};
 use super::{Compression, snappy};
+use std::lang::rust::native::BTreeMap;
 use super::{Error, BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -167,42 +168,99 @@ fn statistics(col: &Column) -> Message {
     result
 }
 
-fn write_column(
-    out: &mut Vec<u8>, name: &str, col: &Column, compression: Compression,
-) -> (Message, usize) {
+// Keep a one-byte index for low-cardinality strings. One bit-packed run
+// covers all present values, padded to a multiple of eight at the end.
+fn text_dictionary(values: &[Option<String>]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    let mut keys = BTreeMap::new();
+    let mut entries = Vec::new();
+    let mut ids = Vec::new();
+    let mut plain_bytes = 0usize;
+    for text in values.iter().flatten() {
+        let key = text.as_str();
+        plain_bytes += 4 + text.len();
+        if let Some(id) = keys.get(&key) {
+            ids.push(*id);
+        } else {
+            if keys.len() == 256 { return None; }
+            let id = keys.len() as u8;
+            keys.insert(key, id);
+            entries.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            entries.extend_from_slice(text.as_bytes());
+            ids.push(id);
+        }
+    }
+    // Allow for the dictionary header, offsets and packed run length.
+    if entries.len() + ids.len() + 64 >= plain_bytes { return None; }
+    let mut data = Vec::new();
+    levels(&mut data, values);
+    data.push(8);
+    let groups = (ids.len() + 7) / 8;
+    varint(&mut data, ((groups as u64) << 1) | 1);
+    ids.resize(groups * 8, 0);
+    data.extend_from_slice(&ids);
+    Some((keys.len(), entries, data))
+}
+
+fn write_page(
+    out: &mut Vec<u8>, raw: Vec<u8>, compression: Compression, kind: usize, detail: Message,
+) -> usize {
     let start = out.len();
-    let raw = page(col);
     let raw_len = raw.len();
     let body = match compression {
         Compression::Uncompressed => raw,
         Compression::Snappy => snappy::encode(&raw),
     };
-    let mut data = Message::new();
-    data.small(1, col.len());
-    data.small(2, PLAIN);
-    data.small(3, RLE);
-    data.small(4, RLE);
     let mut header = Message::new();
-    header.small(1, 0); // DATA_PAGE
+    header.small(1, kind);
     header.small(2, raw_len);
     header.small(3, body.len());
-    header.nested(5, data);
+    header.nested(if kind == 2 { 7 } else { 5 }, detail);
     header.finish(out);
     let uncompressed = out.len() - start + raw_len;
     out.extend_from_slice(&body);
+    uncompressed
+}
+
+fn write_column(
+    out: &mut Vec<u8>, name: &str, col: &Column, compression: Compression,
+) -> (Message, usize) {
+    let start = out.len();
+    let mut uncompressed = 0;
+    let dictionary = match col {
+        Column::Utf8(values) => text_dictionary(values),
+        _ => None,
+    };
+    let (encoding, raw) = if let Some((len, entries, data)) = dictionary {
+        let mut header = Message::new();
+        header.small(1, len);
+        header.small(2, PLAIN);
+        uncompressed += write_page(out, entries, compression, 2, header);
+        (8, data) // RLE_DICTIONARY
+    } else {
+        (PLAIN, page(col))
+    };
+    let data_start = out.len();
+    let mut data = Message::new();
+    data.small(1, col.len());
+    data.small(2, encoding);
+    data.small(3, RLE);
+    data.small(4, RLE);
+    uncompressed += write_page(out, raw, compression, 0, data);
 
     let mut metadata = Message::new();
     metadata.small(1, physical(col));
-    metadata.list(2, 5, 2);
+    metadata.list(2, 5, if encoding == PLAIN { 2 } else { 3 });
     varint(&mut metadata.bytes, (PLAIN as u64) << 1);
     varint(&mut metadata.bytes, (RLE as u64) << 1);
+    if encoding != PLAIN { varint(&mut metadata.bytes, (encoding as u64) << 1); }
     metadata.list(3, 8, 1);
     metadata.string(name.as_bytes());
     metadata.small(4, compression.id());
     metadata.large(5, col.len());
     metadata.large(6, uncompressed);
     metadata.large(7, out.len() - start);
-    metadata.large(9, start);
+    metadata.large(9, data_start);
+    if data_start != start { metadata.large(11, start); }
     metadata.nested(12, statistics(col));
     let mut chunk = Message::new();
     chunk.large(2, 0);

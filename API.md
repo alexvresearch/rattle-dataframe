@@ -318,7 +318,7 @@ assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 
 `read_i64_range(bytes, name, low, high)` uses row group statistics to skip groups that cannot match the inclusive bounds. **It returns complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
 
-The reader accepts flat Int64, Double, Boolean and UTF-8 columns, required or optional. It handles Data Page V1 with PLAIN values or dictionary indices and RLE definition levels. The writer uses PLAIN values. `write_file` defaults to uncompressed pages. Use `write_file_with_compression(&batches, parquet::Compression::Snappy)` to compress pages. Reads detect the codec per column chunk. Nested fields, page checksums, Data Page V2 and other logical types are unsupported. Format errors use `parquet::Error`.
+The reader accepts flat Int64, Double, Boolean and UTF-8 columns, required or optional. It handles Data Page V1 with PLAIN values or dictionary indices and RLE definition levels. The writer uses PLAIN values and switches to a dictionary for repeated UTF-8 strings when the column chunk has at most 256 distinct strings and the estimated space saving covers the header. `write_file` defaults to uncompressed pages. Use `write_file_with_compression(&batches, parquet::Compression::Snappy)` to compress pages. Reads detect the codec per column chunk. Nested fields, page checksums, Data Page V2 and other logical types are unsupported. Format errors use `parquet::Error`.
 
 Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. The text budget is 256 MiB including repeated field names.
 
