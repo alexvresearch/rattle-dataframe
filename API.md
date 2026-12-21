@@ -2,7 +2,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -247,6 +247,35 @@ assert_eq!(values.rows(), &[None, Some(19), None, Some(25)]);
 `Some(limit)` accepts distances up to and including `limit` as a `u64`. Use `Some(0)` for exact matches or `None` for unlimited distance. A missing candidate or one outside the limit gives `None`.
 
 Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or `AsOfError::UnsortedRight(i)` identifies a zero-based index where time decreases. The join takes linear time in the combined row counts and constant space apart from the output.
+
+## Typed columns
+
+A `RecordBatch` owns one nullable vector per column. Names must be unique and nonempty. Supply at least one column and give every column the same number of rows. Zero rows are valid.
+
+```rust
+use dataframe::{Column, RecordBatch};
+
+let frame = DataFrame::new(vec![(7i64, true), (8, false), (9, true)]);
+let batch = RecordBatch::new(vec![
+    ("id".to_string(), Column::from(frame.select(|row| Some(row.0)))),
+    ("keep".to_string(), Column::from(frame.select(|row| Some(row.1)))),
+    ("x".to_string(), Column::Float64(vec![Some(1.5), Some(0.0), None])),
+]).unwrap();
+
+let kept = batch.filter(batch.boolean("keep").unwrap()).unwrap();
+let ids = kept.int64("id").unwrap();
+let x = kept.float64("x").unwrap();
+let rows = kept.to_frame(|i| (ids[i], x[i]));
+assert_eq!(rows.rows(), &[(Some(7), Some(1.5)), (Some(9), None)]);
+assert_eq!(kept.describe_f64("x").unwrap().unwrap().count, 1);
+```
+
+- `Column::Int64`, `Column::Float64`, `Column::Boolean` and `Column::Utf8` store `Vec<Option<T>>` for `i64`, `f64`, `bool` and `String`. Use `len()`, `is_empty()` and `null_count()` on a column.
+- A batch exposes `len()` and `is_empty()` for rows. `columns()` borrows the named columns in order, `column(name)` returns an optional reference and `into_columns()` takes ownership.
+- `int64`, `float64`, `boolean` and `utf8` borrow typed slices by name. Lookup errors distinguish an unknown column from a type mismatch.
+- `project(&["x", "id"])` copies columns in the requested order. `slice(start, len)` copies up to `len` rows. `filter(mask)` requires one entry per row and keeps only `Some(true)`.
+- `describe_i64` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float errors propagate through `BatchError::Float`.
+- `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
 
 ## CSV
 

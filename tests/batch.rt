@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, FloatError, RecordBatch};
+
+fn sample() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(7), None, Some(-1)])),
+        ("x".to_string(), Column::Float64(vec![Some(2.0), Some(0.5), None])),
+        ("flag".to_string(), Column::Boolean(vec![Some(false), None, Some(true)])),
+        ("name".to_string(), Column::Utf8(vec![Some("東京".to_string()), None, Some("".to_string())])),
+    ]).unwrap()
+}
+
+fn schema() {
+    let empty = Column::Boolean(vec![]);
+    assert_eq!(RecordBatch::new(vec![("".to_string(), empty.clone())]).unwrap_err(),
+        BatchError::EmptyName(0));
+    assert_eq!(RecordBatch::new(vec![
+        ("x".to_string(), empty.clone()), ("x".to_string(), empty.clone()),
+    ]).unwrap_err(), BatchError::DuplicateName("x".to_string()));
+    assert_eq!(RecordBatch::new(vec![
+        ("x".to_string(), empty.clone()), ("y".to_string(), Column::Int64(vec![None])),
+    ]).unwrap_err(), BatchError::LengthMismatch {
+        name: "y".to_string(), expected: 0, actual: 1,
+    });
+    let empty_batch = RecordBatch::new(vec![("ok".to_string(), empty)]).unwrap();
+    assert!(empty_batch.is_empty());
+    assert_eq!(empty_batch.filter(&[]).unwrap(), empty_batch);
+    assert_eq!(empty_batch.slice(0, usize::MAX), empty_batch);
+    let nulls = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![None])),
+        ("x".to_string(), Column::Float64(vec![None])),
+        ("flag".to_string(), Column::Boolean(vec![None])),
+        ("name".to_string(), Column::Utf8(vec![None])),
+    ]).unwrap();
+    let no_rows = nulls.filter(nulls.boolean("flag").unwrap()).unwrap();
+    assert_eq!(no_rows.columns().len(), 4);
+    for (_, col) in no_rows.columns() {
+        assert!(col.is_empty());
+        assert_eq!(col.null_count(), 0);
+    }
+    assert_eq!(no_rows.describe_i64("id"), Ok(None));
+    assert_eq!(no_rows.describe_f64("x"), Ok(None));
+    println!("ok schema validation, all-null columns and empty batches");
+}
+
+fn shaping() {
+    let source = sample();
+    let sub = source.project(&["name", "id"]).unwrap();
+    assert_eq!(sub.columns()[0].0, "name");
+    assert_eq!(sub.columns()[1].0, "id");
+    assert_eq!(sub.column("id"), source.column("id"));
+    assert_eq!(source.project(&["x", "x"]).unwrap_err(), BatchError::DuplicateName("x".to_string()));
+    assert_eq!(source.project(&[]).unwrap_err(), BatchError::NoColumns);
+    assert_eq!(source.project(&["bad"]).unwrap_err(), BatchError::UnknownColumn("bad".to_string()));
+    let last = source.filter(&[Some(false), None, Some(true)]).unwrap();
+    assert_eq!(last, source.slice(2, usize::MAX));
+    assert_eq!(last.column("name"), Some(&Column::Utf8(vec![Some("".to_string())])));
+    assert_eq!(source.filter(&[Some(true), Some(true), Some(false)]).unwrap(), source.slice(0, 2));
+    assert_eq!(source.filter(&[None; 3]).unwrap(), source.slice(usize::MAX, usize::MAX));
+    assert_eq!(source.filter(&[None]).unwrap_err(), BatchError::MaskLength { expected: 3, actual: 1 });
+    println!("ok reordered columns, nullable masks and slices");
+}
+
+fn roundtrip() {
+    let batch = sample();
+    let ids = batch.int64("id").unwrap();
+    let flags = batch.boolean("flag").unwrap();
+    let names = batch.utf8("name").unwrap();
+    let scores = batch.float64("x").unwrap();
+    let frame = batch.to_frame(|i| (ids[i], scores[i], flags[i], names[i].as_deref()));
+    assert_eq!(frame.rows(), &[
+        (Some(7), Some(2.0), Some(false), Some("東京")),
+        (None, Some(0.5), None, None),
+        (Some(-1), None, Some(true), Some("")),
+    ]);
+    let recovered = RecordBatch::new(vec![
+        ("id".to_string(), Column::from(frame.select(|r| r.0))),
+        ("x".to_string(), Column::from(frame.select(|r| r.1))),
+        ("flag".to_string(), Column::from(frame.select(|r| r.2))),
+        ("name".to_string(), Column::from(frame.select(|r| r.3.map(|name| name.to_string())))),
+    ]).unwrap();
+    assert_eq!(recovered, batch);
+    println!("ok typed columns and borrowed frame round trip");
+}
+
+fn summaries() {
+    let batch = sample();
+    let stats = batch.describe_i64("id").unwrap().unwrap();
+    assert_eq!((stats.count, stats.sum, stats.min, stats.max, stats.mean), (2, 6, -1, 7, 3.0));
+    let floats = batch.describe_f64("x").unwrap().unwrap();
+    assert_eq!((floats.count, floats.sum, floats.mean), (2, 2.5, 1.25));
+    assert_eq!(batch.describe_i64("bad").unwrap_err(), BatchError::UnknownColumn("bad".to_string()));
+    assert_eq!(batch.describe_f64("id").unwrap_err(), BatchError::TypeMismatch {
+        name: "id".to_string(), expected: "Float64",
+    });
+    let edge = RecordBatch::new(vec![
+        ("nulls".to_string(), Column::Int64(vec![None, None])),
+        ("empty".to_string(), Column::Float64(vec![None, None])),
+        ("huge".to_string(), Column::Int64(vec![Some(i64::MAX), Some(i64::MAX)])),
+        ("bad".to_string(), Column::Float64(vec![None, Some(f64::INFINITY)])),
+        ("overflow".to_string(), Column::Float64(vec![Some(f64::MAX), Some(f64::MAX)])),
+    ]).unwrap();
+    assert_eq!(edge.describe_i64("nulls").unwrap(), None);
+    assert_eq!(edge.describe_f64("empty").unwrap(), None);
+    assert_eq!(edge.describe_i64("huge").unwrap().unwrap().sum, 2 * (i64::MAX as i128));
+    assert_eq!(edge.describe_f64("bad"), Err(BatchError::Float(FloatError::NonFinite)));
+    assert_eq!(edge.describe_f64("overflow"), Err(BatchError::Float(FloatError::Overflow)));
+    println!("ok null-aware summaries and checked float errors");
+}
+
+fn main() {
+    schema();
+    shaping();
+    roundtrip();
+    summaries();
+    let batch = sample();
+    assert_eq!(batch.len(), 3);
+    for (_, column) in batch.columns() {
+        assert_eq!(column.len(), 3);
+        assert_eq!(column.null_count(), 1);
+    }
+    assert_eq!(batch.column("flag"), Some(&Column::Boolean(vec![Some(false), None, Some(true)])));
+    assert_eq!(batch.column("missing"), None);
+    assert_eq!(RecordBatch::new(batch.clone().into_columns()).unwrap(), batch);
+    assert_eq!(RecordBatch::new(vec![]).unwrap_err(), BatchError::NoColumns);
+    println!("ok typed nullable columns");
+}

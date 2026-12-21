@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+
+use crate::{DataFrame, FloatError, FloatSummary, Summary};
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Column {
+    Int64(Vec<Option<i64>>),
+    Float64(Vec<Option<f64>>),
+    Boolean(Vec<Option<bool>>),
+    Utf8(Vec<Option<String>>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BatchError {
+    NoColumns,
+    EmptyName(usize),
+    DuplicateName(String),
+    UnknownColumn(String),
+    TypeMismatch { name: String, expected: &'static str },
+    Float(FloatError),
+    MaskLength { expected: usize, actual: usize },
+    LengthMismatch { name: String, expected: usize, actual: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordBatch {
+    columns: Vec<(String, Column)>,
+}
+
+fn count_nulls<T>(values: &[Option<T>]) -> usize {
+    values.iter().filter(|v| v.is_none()).count()
+}
+
+impl Column {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Int64(v) => v.len(),
+            Self::Float64(v) => v.len(),
+            Self::Boolean(v) => v.len(),
+            Self::Utf8(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn null_count(&self) -> usize {
+        match self {
+            Self::Int64(v) => count_nulls(v),
+            Self::Float64(v) => count_nulls(v),
+            Self::Boolean(v) => count_nulls(v),
+            Self::Utf8(v) => count_nulls(v),
+        }
+    }
+}
+
+impl RecordBatch {
+    pub fn new(columns: Vec<(String, Column)>) -> Result<Self, BatchError> {
+        let Some((_, first)) = columns.first() else {
+            return Err(BatchError::NoColumns);
+        };
+        let len = first.len();
+        let mut names = BTreeSet::new();
+        for (index, (name, column)) in columns.iter().enumerate() {
+            if name.is_empty() {
+                return Err(BatchError::EmptyName(index));
+            }
+            if !names.insert(name.as_str()) {
+                return Err(BatchError::DuplicateName(name.clone()));
+            }
+            if column.len() != len {
+                return Err(BatchError::LengthMismatch {
+                    name: name.clone(), expected: len, actual: column.len(),
+                });
+            }
+        }
+        Ok(Self { columns })
+    }
+
+    pub fn len(&self) -> usize {
+        self.columns.first().map(|(_, column)| column.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn columns(&self) -> &[(String, Column)] { &self.columns }
+
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    }
+
+    pub fn into_columns(self) -> Vec<(String, Column)> { self.columns }
+}
+
+enum Selection<'a> {
+    Slice(usize, usize),
+    Mask(&'a [Option<bool>]),
+}
+
+impl<'a> Selection<'a> {
+    fn apply<T: Clone>(&self, values: &[T]) -> Vec<T> {
+        match self {
+            Self::Slice(start, end) => values[*start..*end].to_vec(),
+            Self::Mask(mask) => values.iter().zip(mask.iter())
+                .filter_map(|(v, keep)| if *keep == Some(true) { Some(v.clone()) } else { None })
+                .collect(),
+        }
+    }
+}
+
+impl RecordBatch {
+    /// Copy only the named columns, in the requested order.
+    pub fn project(&self, names: &[&str]) -> Result<Self, BatchError> {
+        let mut columns = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &name in names {
+            if !seen.insert(name) {
+                return Err(BatchError::DuplicateName(name.to_string()));
+            }
+            let column = self.require(name)?;
+            columns.push((name.to_string(), column.clone()));
+        }
+        if columns.is_empty() {
+            return Err(BatchError::NoColumns);
+        }
+        Ok(Self { columns })
+    }
+
+    fn select_rows(&self, selection: Selection<'_>) -> Self {
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (name, column) in &self.columns {
+            let selected = match column {
+                Column::Int64(v) => Column::Int64(selection.apply(v)),
+                Column::Float64(v) => Column::Float64(selection.apply(v)),
+                Column::Boolean(v) => Column::Boolean(selection.apply(v)),
+                Column::Utf8(v) => Column::Utf8(selection.apply(v)),
+            };
+            columns.push((name.clone(), selected));
+        }
+        Self { columns }
+    }
+
+    /// Return at most len rows, starting at a zero-based offset.
+    pub fn slice(&self, start: usize, len: usize) -> Self {
+        let start = start.min(self.len());
+        let end = start.saturating_add(len).min(self.len());
+        self.select_rows(Selection::Slice(start, end))
+    }
+
+    /// Keep rows whose mask entry is Some(true). False and null both exclude a row.
+    pub fn filter(&self, mask: &[Option<bool>]) -> Result<Self, BatchError> {
+        if mask.len() != self.len() {
+            return Err(BatchError::MaskLength { expected: self.len(), actual: mask.len() });
+        }
+        Ok(self.select_rows(Selection::Mask(mask)))
+    }
+}
+
+impl RecordBatch {
+    fn require(&self, name: &str) -> Result<&Column, BatchError> {
+        self.column(name).ok_or_else(|| BatchError::UnknownColumn(name.to_string()))
+    }
+
+    pub fn int64(&self, name: &str) -> Result<&[Option<i64>], BatchError> {
+        match self.require(name)? {
+            Column::Int64(v) => Ok(v),
+            _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Int64" }),
+        }
+    }
+
+    pub fn float64(&self, name: &str) -> Result<&[Option<f64>], BatchError> {
+        match self.require(name)? {
+            Column::Float64(v) => Ok(v),
+            _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Float64" }),
+        }
+    }
+
+    pub fn boolean(&self, name: &str) -> Result<&[Option<bool>], BatchError> {
+        match self.require(name)? {
+            Column::Boolean(v) => Ok(v),
+            _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Boolean" }),
+        }
+    }
+
+    pub fn utf8(&self, name: &str) -> Result<&[Option<String>], BatchError> {
+        match self.require(name)? {
+            Column::Utf8(v) => Ok(v),
+            _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Utf8" }),
+        }
+    }
+
+    /// Build typed rows from borrowed columns. The callback receives a valid row index.
+    pub fn to_frame<T, F: Fn(usize) -> T>(&self, row: F) -> DataFrame<T> {
+        DataFrame::new((0..self.len()).map(row).collect())
+    }
+
+    pub fn describe_i64(&self, name: &str) -> Result<Option<Summary>, BatchError> {
+        let values = DataFrame::new(self.int64(name)?.iter().filter_map(|v| *v).collect());
+        Ok(values.describe(|x| *x))
+    }
+
+    pub fn describe_f64(&self, name: &str) -> Result<Option<FloatSummary>, BatchError> {
+        let values = DataFrame::new(self.float64(name)?.iter().filter_map(|v| *v).collect());
+        values.describe_f64(|x| *x).map_err(BatchError::Float)
+    }
+}
+
+impl From<DataFrame<Option<i64>>> for Column {
+    fn from(rows: DataFrame<Option<i64>>) -> Self {
+        Self::Int64(rows.into_rows())
+    }
+}
+
+impl From<DataFrame<Option<f64>>> for Column {
+    fn from(rows: DataFrame<Option<f64>>) -> Self {
+        Self::Float64(rows.into_rows())
+    }
+}
+
+impl From<DataFrame<Option<bool>>> for Column {
+    fn from(rows: DataFrame<Option<bool>>) -> Self {
+        Self::Boolean(rows.into_rows())
+    }
+}
+
+impl From<DataFrame<Option<String>>> for Column {
+    fn from(rows: DataFrame<Option<String>>) -> Self {
+        Self::Utf8(rows.into_rows())
+    }
+}
