@@ -1,0 +1,202 @@
+#![dialect(Rust)]
+
+use dataframe::{AsOfStrategy, Column, JoinError, GroupAsOf, GroupAsOfError, RecordBatch, TimeUnit, TimeZone};
+use AsOfStrategy::{Backward, Forward, Nearest};
+
+fn rows(keys: &[i32], ticks: &[i64]) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("k".to_string(), Column::Int32(keys.iter().copied().map(Some).collect())),
+        ("t".to_string(), Column::Int64(ticks.iter().copied().map(Some).collect())),
+        ("id".to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn ties() {
+    let left = rows(&[1, 2, 1, 2, 1, 1, 3], &[0, 10, 3, 11, 3, 4, -5]);
+    let right = rows(&[2, 1, 1, 2, 1], &[11, 3, 3, 12, 5]);
+    for (mode, expected) in [
+        (Backward, vec![None, None, Some(2), Some(0), Some(2), Some(2), None]),
+        (Forward, vec![Some(1), Some(0), Some(1), Some(0), Some(1), Some(4), None]),
+        (Nearest, vec![Some(1), Some(0), Some(2), Some(0), Some(2), Some(2), None]),
+    ] {
+        let joined = left.asof_join_by(&right, &["k"], "t", mode, None).unwrap();
+        assert_eq!(joined.columns().len(), 4);
+        assert_eq!(joined.int64("id_right").unwrap(), expected.as_slice());
+        assert_eq!(joined.project(&["k", "t", "id"]).unwrap(), left);
+        let owned = left.clone().into_asof_join_by(right.clone(), &["k"], "t", mode, None).unwrap();
+        assert_eq!(owned, joined);
+        let plan = GroupAsOf::new(right.clone(), &["k"], "t", mode, None).unwrap();
+        for cut in 0..=left.len() {
+            let mut stream = plan.clone();
+            let a = stream.update(left.slice(0, cut)).unwrap();
+            let b = stream.update(left.slice(cut, left.len())).unwrap();
+            assert_eq!(a.concat(b).unwrap(), joined);
+        }
+    }
+    println!("ok interleaved partitions, ties, directional cursors and independent plan clones");
+}
+
+// Exhaustive scan for each left row. Use wide signed arithmetic so the
+// reference is independent of the cursor and unsigned difference logic.
+fn oracle(lk: &[i32], lt: &[i64], rk: &[i32], rt: &[i64], mode: AsOfStrategy,
+          tolerance: Option<u64>) -> Vec<Option<i64>> {
+    let mut expected = Vec::new();
+    for i in 0..lt.len() {
+        let mut best = None;
+        let mut distance = i128::MAX;
+        for j in 0..rt.len() {
+            if lk[i] != rk[j] { continue; }
+            let diff = rt[j] as i128 - lt[i] as i128;
+            if mode == Backward && diff > 0 || mode == Forward && diff < 0 { continue; }
+            if diff.abs() > tolerance.unwrap_or(u64::MAX) as i128 { continue; }
+            if diff.abs() < distance || diff.abs() == distance && mode != Forward && diff <= 0 {
+                best = Some(j as i64);
+                distance = diff.abs();
+            }
+        }
+        expected.push(best);
+    }
+    expected
+}
+
+fn differential() {
+    let mut rk = Vec::new();
+    let mut rt = Vec::new();
+    let mut lk = Vec::new();
+    let mut lt = Vec::new();
+    for i in 0..260i64 {
+        rk.push(((i * 5) % 9) as i32 * 4001);
+        rt.push((i / 27) * 7 - (i % 9));
+        lk.push(((i * 3) % 11) as i32 * 4001);
+        lt.push((i / 11) * 3 - (i % 11) - 4);
+    }
+    for (key, l, r) in [(1, i64::MIN, i64::MAX), (2, i64::MAX, i64::MIN),
+                        (3, i64::MIN, i64::MIN), (4, i64::MAX, i64::MAX)] {
+        lk.push(key);
+        rk.push(key);
+        lt.push(l);
+        rt.push(r);
+    }
+    let left = rows(&lk, &lt);
+    let right = rows(&rk, &rt);
+    for mode in [Backward, Forward, Nearest] {
+        for limit in [None, Some(0), Some(1), Some(4), Some(u64::MAX - 1), Some(u64::MAX)] {
+            let expected = oracle(&lk, &lt, &rk, &rt, mode, limit);
+            let mut plan = GroupAsOf::new(right.clone(), &["k"], "t", mode, limit).unwrap();
+            let mut output = Vec::new();
+            for i in 0..12 {
+                let next = plan.update(left.slice(i * 22, 22)).unwrap();
+                output.extend_from_slice(next.int64("id_right").unwrap());
+            }
+            assert_eq!(output, expected);
+        }
+    }
+    println!("ok grouped cursor agrees with full scans on sparse keys, ties, tolerances and i64 extremes");
+}
+
+fn composite() {
+    let a = Some("A".to_string());
+    let b = Some("β".to_string());
+    let bytes = Some(vec![0xffu8, 0]);
+    let right = RecordBatch::new(vec![
+        ("symbol".to_string(), Column::Utf8(vec![a.clone(), b.clone(), a.clone(), None, a.clone(), a.clone()])),
+        ("kind".to_string(), Column::Boolean(vec![Some(false), Some(false), Some(true), Some(false), None, Some(true)])),
+        ("bytes".to_string(), Column::Binary(vec![bytes.clone(), bytes.clone(), bytes.clone(), bytes.clone(), bytes.clone(), None])),
+        ("t".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc,
+            vec![Some(2), Some(1), Some(1), Some(0), Some(0), Some(0)])),
+        ("value".to_string(), Column::Utf8(vec![a.clone(), b.clone(), Some("other".to_string()), a.clone(), a.clone(), a.clone()])),
+    ]).unwrap().categorize("value").unwrap();
+    let left = RecordBatch::new(vec![
+        ("symbol".to_string(), Column::Utf8(vec![b.clone(), a.clone(), a.clone(), None, a.clone(), a.clone(), Some("missing".to_string())])),
+        ("kind".to_string(), Column::Boolean(vec![Some(false), Some(false), Some(true), Some(false), None, Some(true), Some(true)])),
+        ("bytes".to_string(), Column::Binary(vec![bytes.clone(), bytes.clone(), bytes.clone(), bytes.clone(), bytes.clone(), None, bytes])),
+        ("t".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc,
+            vec![Some(5), Some(6), Some(1), Some(2), Some(2), Some(2), Some(9)])),
+    ]).unwrap();
+    for rhs in [right.clone(), right.categorize("symbol").unwrap()] {
+        for encode in [false, true] {
+            let mut w = GroupAsOf::new(rhs.clone(), &["symbol", "kind", "bytes"], "t", Backward, None).unwrap();
+            let mut values = Vec::new();
+            for i in 0..left.len() {
+                let part = left.slice(i, 1);
+                let batch = if encode { part.categorize("symbol").unwrap() } else { part };
+                let result = w.update(batch).unwrap();
+                values.extend(result.categorical("value").unwrap().decode());
+            }
+            assert_eq!(values, vec![b.clone(), a.clone(), Some("other".to_string()), None, None, None, None]);
+        }
+    }
+    println!("ok categorical label remapping, binary composite keys and SQL nulls");
+}
+
+fn validation() {
+    let right = rows(&[1, 2, 1], &[3, 7, 9]);
+    let empty = right.slice(0, 0);
+    let make = |batch| GroupAsOf::new(batch, &["k"], "t", Backward, None);
+    let mut s = make(right.clone()).unwrap();
+    s.update(rows(&[1, 2, 1], &[0, 7, 2])).unwrap();
+    assert_eq!(s.update(rows(&[2, 1], &[9, 1])).unwrap_err(), GroupAsOfError::UnsortedLeft(4));
+    assert_eq!(s.update(empty.clone()).unwrap_err(), GroupAsOfError::Failed);
+    let mut missing = make(empty.clone()).unwrap();
+    assert_eq!(missing.update(right.clone()).unwrap().int64("id_right").unwrap(), &[None, None, None]);
+    assert_eq!(missing.update(rows(&[2], &[2])).unwrap_err(), GroupAsOfError::UnsortedLeft(3));
+    assert_eq!(make(rows(&[1, 2, 1], &[5, 8, 4])).unwrap_err(), GroupAsOfError::UnsortedRight(2));
+    let null = rows(&[1], &[1]).with_column("t".to_string(), Column::Int64(vec![None])).unwrap();
+    assert_eq!(make(null.clone()).unwrap_err(), GroupAsOfError::NullRight(0));
+    let mut bad = make(right.clone()).unwrap();
+    bad.update(right.clone()).unwrap();
+    assert_eq!(bad.update(null).unwrap_err(), GroupAsOfError::NullLeft(3));
+
+    let no_key = empty.project(&["t"]).unwrap();
+    assert_eq!(make(no_key.clone()).unwrap_err(), GroupAsOfError::Join(JoinError::MissingRight("k".to_string())));
+    assert_eq!(make(right.clone()).unwrap().update(no_key).unwrap_err(),
+        GroupAsOfError::Join(JoinError::MissingLeft("k".to_string())));
+    assert_eq!(GroupAsOf::new(right.clone(), &["k", "t"], "t", Forward, None).unwrap_err(),
+        GroupAsOfError::Join(JoinError::DuplicateRightKey("t".to_string())));
+    let collision = empty.clone().with_column("id_right".to_string(), Column::Int64(vec![])).unwrap();
+    assert_eq!(make(right.clone()).unwrap().update(collision).unwrap_err(),
+        GroupAsOfError::Join(JoinError::NameCollision("id_right".to_string())));
+    let rhs = empty.clone().with_column("t".to_string(), Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![])).unwrap();
+    for (unit, zone) in [(TimeUnit::Millisecond, TimeZone::Utc), (TimeUnit::Second, TimeZone::Naive)] {
+        let lhs = empty.clone().with_column("t".to_string(), Column::Timestamp(unit, zone, vec![])).unwrap();
+        assert!(matches!(make(rhs.clone()).unwrap().update(lhs),
+            Err(GroupAsOfError::Join(JoinError::TypeMismatch { .. }))));
+    }
+    let floating = empty.clone().with_column("k".to_string(), Column::Float32(vec![])).unwrap();
+    assert_eq!(make(floating).unwrap_err(), GroupAsOfError::UnsupportedKey("k".to_string()));
+    let invalid = empty.with_column("t".to_string(), Column::Boolean(vec![])).unwrap();
+    assert_eq!(make(invalid).unwrap_err(), GroupAsOfError::InvalidTime("t".to_string()));
+    println!("ok global error positions, unmatched partitions, null time, schema and naming errors");
+}
+
+fn global() {
+    let left = rows(&[1, 2, 3], &[1, 2, 3]);
+    let right = rows(&[4, 5, 6], &[0, 2, 4]);
+    let result = left.asof_join_by(&right, &[], "t", Nearest, Some(1)).unwrap();
+    assert_eq!(result.int32("k_right").unwrap(), &[Some(4), Some(5), Some(5)]);
+    assert_eq!(result.int64("id_right").unwrap(), &[Some(0), Some(1), Some(1)]);
+    let no_right = right.slice(0, 0);
+    let empty = left.asof_join_by(&no_right, &[], "t", Forward, None).unwrap();
+    assert_eq!(empty.int32("k_right").unwrap(), &[None, None, None]);
+    let mut plan = GroupAsOf::new(right.clone(), &[], "t", Backward, Some(0)).unwrap();
+    plan.update(left.slice(0, 1)).unwrap();
+    let mut cloned = plan.clone();
+    plan.update(left.slice(2, 1)).unwrap();
+    assert_eq!(cloned.update(left.slice(1, 1)).unwrap().int64("id_right").unwrap(), &[Some(1)]);
+
+    let r = rows(&[10, 10, 10, 10], &[1, 2, 3, 4])
+        .with_column("p".to_string(), Column::Date32(vec![Some(-1), Some(-2), Some(-2), Some(-1)])).unwrap();
+    let l = rows(&[10, 10, 10], &[3, 4, 5])
+        .with_column("p".to_string(), Column::Date32(vec![Some(-1), Some(-2), Some(0)])).unwrap();
+    let joined = l.asof_join_by(&r, &["k", "p"], "t", Backward, None).unwrap();
+    assert_eq!(joined.int64("id_right").unwrap(), &[Some(0), Some(2), None]);
+    println!("ok global joins, empty right, mid-stream clones and two-key lookups");
+}
+
+fn main() {
+    global();
+    validation();
+    composite();
+    differential();
+    ties();
+}

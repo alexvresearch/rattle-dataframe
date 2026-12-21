@@ -6,7 +6,7 @@ use std::lang::rust::native::{BTreeMap, Ord};
 
 // Each position has a fixed type. Numeric keys keep their exact bits,
 // variable-length keys get stable codes, and null never collides with zero.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Dictionary {
     Plain,
     Text(BTreeMap<String, i64>),
@@ -22,6 +22,22 @@ fn intern<K: Ord + Clone>(dict: &mut BTreeMap<K, i64>, v: &K) -> i64 {
 }
 
 impl Dictionary {
+    // A missing dictionary entry differs from a null in an indexed row.
+    fn lookup(&self, source: &Column, row: usize) -> Option<Option<i64>> {
+        Some(match (self, source) {
+            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => v[row].map(|x| x as i64),
+            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => v[row],
+            (Self::Plain, Column::Boolean(v)) => v[row].map(|x| x as i64),
+            (Self::Text(map), Column::Utf8(v)) | (Self::Category { labels: map, .. }, Column::Utf8(v)) =>
+                match &v[row] { Some(s) => Some(*map.get(s)?), None => None },
+            (Self::Text(map), Column::Categorical(v)) | (Self::Category { labels: map, .. }, Column::Categorical(v)) =>
+                match v.codes()[row] { Some(k) => Some(*map.get(&v.labels()[k as usize])?), None => None },
+            (Self::Bytes(map), Column::Binary(v)) =>
+                match &v[row] { Some(b) => Some(*map.get(b)?), None => None },
+            _ => return None,
+        })
+    }
+
     fn code(&mut self, source: &Column, row: usize) -> Result<Option<i64>, ReportError> {
         Ok(match (self, source) {
             (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => v[row].map(|x| x as i64),
@@ -59,7 +75,7 @@ fn append_label(dst: &mut Column, src: &Column, row: usize) -> Result<(), Report
 const SIDE: usize = 128;
 const CELLS: usize = SIDE * SIDE;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Nearby {
     base: (i64, i64),
     slots: Vec<usize>,
@@ -73,16 +89,22 @@ impl Nearby {
             self.base = (x.wrapping_sub((width / 2) as i64), y.wrapping_sub((SIDE / 2) as i64));
             self.slots.resize(CELLS, usize::MAX);
         }
+        let offset = self.offset(a, b, pair)?;
+        Some(&mut self.slots[offset])
+    }
+
+    fn offset(&self, a: Option<i64>, b: Option<i64>, pair: bool) -> Option<usize> {
+        let (x, y) = (a?, b?);
+        let width = if pair { SIDE } else { CELLS };
         // Wrapping subtraction is one-to-one across the entire i64 domain.
         let i = x.wrapping_sub(self.base.0) as u64;
         let j = y.wrapping_sub(self.base.1) as u64;
         if i >= width as u64 || j >= SIDE as u64 { return None; }
-        let offset = if pair { i as usize * SIDE + j as usize } else { i as usize };
-        Some(&mut self.slots[offset])
+        Some(if pair { i as usize * SIDE + j as usize } else { i as usize })
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct KeyIndex {
     output: Vec<Column>,
     dictionaries: Vec<Dictionary>,
@@ -142,6 +164,25 @@ impl KeyIndex {
             }
         }
         Ok(())
+    }
+
+    // Probe an immutable index shared by independent as-of streams.
+    pub(crate) fn lookup(&self, keys: &[&Column], row: usize, probe: &mut Vec<Option<i64>>) -> Option<usize> {
+        if keys.len() == 1 || keys.len() == 2 {
+            let a = self.dictionaries[0].lookup(keys[0], row)?;
+            let b = if keys.len() == 2 { self.dictionaries[1].lookup(keys[1], row)? } else { Some(0) };
+            if let Some(i) = self.nearby.offset(a, b, keys.len() == 2) {
+                if let Some(&id) = self.nearby.slots.get(i) {
+                    return if id == usize::MAX { None } else { Some(id) };
+                }
+            }
+            return self.sparse.get(&(a, b)).copied();
+        }
+        probe.clear();
+        for (i, key) in keys.iter().enumerate() {
+            probe.push(self.dictionaries[i].lookup(key, row)?);
+        }
+        self.index.get(probe).copied()
     }
 
     // Windows need partition IDs only. Reports also materialize labels.
