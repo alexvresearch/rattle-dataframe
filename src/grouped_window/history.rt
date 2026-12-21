@@ -19,27 +19,25 @@ struct Floating {
 }
 
 impl Floating {
-    fn rolling(&mut self, n: usize, value: Option<f64>) -> Option<f64> {
+    fn rolling(&mut self, n: usize, value: Option<f64>) -> Result<Option<f64>, ()> {
         let old = delay(&mut self.tail, n, value);
         if old.is_some() { self.count -= 1; }
         if self.count == 0 {
             // No previous values remain. Drop any rounding residual too.
             self.sum.clear();
-            if let Some(x) = value { self.sum.add(x); }
+            if value.is_some_and(|x| !self.sum.try_add(x)) { return Err(()); }
         } else {
             let remove = -old.unwrap_or(0.0);
             let insert = value.unwrap_or(0.0);
             // Cancel first if an eviction alone would overflow a finite frame.
-            if (self.sum.total() + remove).is_finite() {
-                self.sum.add(remove);
-                self.sum.add(insert);
-            } else {
-                self.sum.add(insert);
-                self.sum.add(remove);
+            if self.sum.try_add(remove) {
+                if !self.sum.try_add(insert) { return Err(()); }
+            } else if !self.sum.try_add(insert) || !self.sum.try_add(remove) {
+                return Err(());
             }
         }
         if value.is_some() { self.count += 1; }
-        if self.count == 0 { None } else { Some(self.sum.total() / self.count as f64) }
+        Ok(if self.count == 0 { None } else { Some(self.sum.total() / self.count as f64) })
     }
 }
 
@@ -133,11 +131,11 @@ impl History {
                     return Err(WindowError::NonFinite { name: window.output.clone(), row: global });
                 }
                 let result = match window.op {
-                    Op::CumulativeSum => value.map(|x| {
-                        g.sum.add(x);
-                        g.sum.total()
-                    }),
-                    Op::RollingMean(n) => g.rolling(n, value),
+                    Op::CumulativeSum => if let Some(x) = value {
+                        if !g.sum.try_add(x) { return Err(overflow()); }
+                        Some(g.sum.total())
+                    } else { None },
+                    Op::RollingMean(n) => g.rolling(n, value).map_err(|_| overflow())?,
                     _ => return Err(WindowError::Failed),
                 };
                 if result.is_some_and(|x| !x.is_finite()) { return Err(overflow()); }
