@@ -28,6 +28,48 @@ fn integer(a: i128, b: i128, op: Arithmetic, row: usize) -> Result<i128, ExprErr
     })
 }
 
+fn float64(a: f64, b: f64, op: Arithmetic, row: usize) -> Result<f64, ExprError> {
+    let v = match op {
+        Arithmetic::Add => a + b,
+        Arithmetic::Sub => a - b,
+        Arithmetic::Mul => a * b,
+        Arithmetic::Div => {
+            if b == 0.0 { return Err(ExprError::DivisionByZero(row)); }
+            a / b
+        }
+    };
+    if !v.is_finite() { return Err(ExprError::Overflow(row)); }
+    Ok(v)
+}
+
+fn promoted<X: Copy, Y: Copy, F: Fn(X, Y) -> (f64, f64)>(
+    left: &[Option<X>], right: &[Option<Y>], op: Arithmetic, cast: F,
+) -> Result<Column, ExprError> {
+    let mut out = Vec::with_capacity(left.len());
+    for (i, (&x, &y)) in left.iter().zip(right.iter()).enumerate() {
+        out.push(match (x, y) {
+            (Some(a), Some(b)) => {
+                let (a, b) = cast(a, b);
+                Some(float64(a, b, op, i)?)
+            }
+            _ => None,
+        });
+    }
+    Ok(Column::Float64(out))
+}
+
+// Integer to f64 casts never fail, so both can run in the arithmetic pass.
+// Leave casts with validation to the ordered evaluator.
+pub(super) fn promote(left: &Column, right: &Column, op: Arithmetic) -> Option<Result<Column, ExprError>> {
+    Some(match (left, right) {
+        (Column::Int32(x), Column::Int32(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
+        (Column::Int32(x), Column::Int64(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
+        (Column::Int64(x), Column::Int32(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
+        (Column::Int64(x), Column::Int64(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
+        _ => return None,
+    })
+}
+
 pub(super) fn apply(mut left: Column, right: &Column, op: Arithmetic, n: usize) -> Result<Column, ExprError> {
     match (&mut left, right) {
         (Column::Int32(x), Column::Int32(y)) => combine(x, y, n, |a, b, i| {
@@ -53,19 +95,7 @@ pub(super) fn apply(mut left: Column, right: &Column, op: Arithmetic, n: usize) 
             if !v.is_finite() { return Err(ExprError::Overflow(i)); }
             Ok(v)
         })?,
-        (Column::Float64(x), Column::Float64(y)) => combine(x, y, n, |a, b, i| {
-            let v = match op {
-                Arithmetic::Add => a + b,
-                Arithmetic::Sub => a - b,
-                Arithmetic::Mul => a * b,
-                Arithmetic::Div => {
-                    if b == 0.0 { return Err(ExprError::DivisionByZero(i)); }
-                    a / b
-                }
-            };
-            if !v.is_finite() { return Err(ExprError::Overflow(i)); }
-            Ok(v)
-        })?,
+        (Column::Float64(x), Column::Float64(y)) => combine(x, y, n, |a, b, i| float64(a, b, op, i))?,
         _ => return Err(ExprError::TypeMismatch),
     }
     Ok(left)
