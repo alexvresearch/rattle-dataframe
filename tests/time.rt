@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+use dataframe::{DataFrame, FloatError, TimeBucket, TimeError};
+
+fn boundaries() {
+    let series = DataFrame::new(vec![
+        (10i64, 40.0f64), (-1, 7.0), (0, 4.0), (-10, 15.0), (-11, 20.0),
+        (-10, 18.0), (-1, 3.0), (9, 0.0), (90, -5.0),
+    ]);
+    let result = series.resample(10, |r| r.0, |r| r.1).unwrap();
+    assert_eq!(result.select(|b| b.start).rows(), &[-20i64, -10, 0, 10, 90]);
+    assert_eq!(result.rows()[1], TimeBucket {
+        start: -10, count: 4, open: 15.0, high: 18.0, low: 3.0, close: 3.0, sum: 43.0, mean: 10.75,
+    });
+    assert_eq!(result.rows()[2], TimeBucket {
+        start: 0, count: 2, open: 4.0, high: 4.0, low: 0.0, close: 0.0, sum: 4.0, mean: 2.0,
+    });
+    assert_eq!(result.rows()[4], TimeBucket {
+        start: 90, count: 1, open: -5.0, high: -5.0, low: -5.0, close: -5.0, sum: -5.0, mean: -5.0,
+    });
+    assert_eq!(series.rows()[0], (10, 40.0));
+    println!("ok chronological OHLC, stable ties, negative time, boundaries and gaps");
+}
+
+fn groups() {
+    let df = DataFrame::new(vec![
+        ("b", 0i64, 1.0e16f64), ("a", 11, -2.0), ("b", 2, -1.0e16),
+        ("a", 1, 5.0), ("b", 1, 1.0), ("a", 11, 2.0),
+    ]);
+    let by = df.group_by(|r| r.0);
+    let result = by.resample(10, |r| r.1, |r| r.2).unwrap();
+    assert_eq!(result.select(|r| (r.0, r.1.start)).rows(), &[("a", 0), ("a", 10), ("b", 0)]);
+    assert_eq!(result.rows()[1].1, TimeBucket {
+        start: 10, count: 2, open: -2.0, high: 2.0, low: -2.0, close: 2.0, sum: 0.0, mean: 0.0,
+    });
+    assert_eq!(result.rows()[2].1, TimeBucket {
+        start: 0, count: 3, open: 1.0e16, high: 1.0e16, low: -1.0e16, close: -1.0e16,
+        sum: 1.0, mean: 1.0 / 3.0,
+    });
+    assert_eq!(by.count().rows(), &[("a", 3), ("b", 3)]);
+    println!("ok reusable groups in key order and compensated sums");
+}
+
+fn extremes() {
+    let edge = DataFrame::new(vec![i64::MAX, i64::MIN, -1, 0]);
+    let bars = edge.resample(2, |t| *t, |_| 1.0).unwrap();
+    assert_eq!(bars.select(|b| b.start).rows(), &[i64::MIN, -2, 0, i64::MAX - 1]);
+    let unit = edge.resample(1, |t| *t, |_| 1.0).unwrap();
+    assert_eq!(unit.select(|b| b.start).rows(), &[i64::MIN, -1, 0, i64::MAX]);
+    assert_eq!(edge.resample(3, |t| *t, |_| 1.0).unwrap_err(),
+        TimeError::StartOverflow((), i64::MIN));
+    let wide = DataFrame::new(vec![i64::MAX, -1, 0, i64::MAX - 1]);
+    let huge = wide.resample(i64::MAX, |t| *t, |_| 2.0).unwrap();
+    assert_eq!(huge.select(|b| (b.start, b.count)).rows(),
+        &[(-i64::MAX, 1), (0, 2), (i64::MAX, 1)]);
+    println!("ok extreme timestamps and representable start labels");
+}
+
+fn errors() {
+    let empty = DataFrame::new(Vec::<i64>::new());
+    assert!(empty.resample(1, |t| *t, |_| 1.0).unwrap().is_empty());
+    assert!(empty.group_by(|_| 0).resample(1, |t| *t, |_| 1.0).unwrap().is_empty());
+    for width in [0i64, -1, i64::MIN] {
+        assert_eq!(empty.resample(width, |t| *t, |_| 1.0).unwrap_err(),
+            TimeError::InvalidWidth(width));
+        assert_eq!(empty.group_by(|_| 0).resample(width, |t| *t, |_| 1.0).unwrap_err(),
+            TimeError::InvalidWidth(width));
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let df = DataFrame::new(vec![(2, -1i64, bad), (1, 0, f64::MAX),
+            (1, 1, f64::MAX), (1, 2, -f64::MAX)]);
+        assert_eq!(df.resample(10, |r| r.1, |r| r.2).unwrap_err(),
+            TimeError::Numeric((), -10, FloatError::NonFinite));
+        assert_eq!(df.group_by(|r| r.0).resample(10, |r| r.1, |r| r.2).unwrap_err(),
+            TimeError::Numeric(1, 0, FloatError::Overflow));
+    }
+    let df = DataFrame::new(vec![f64::MAX, 8.0e291, 8.0e291, -f64::MAX]);
+    assert_eq!(df.resample(10, |_| 0, |v| *v).unwrap_err(),
+        TimeError::Numeric((), 0, FloatError::Overflow));
+    println!("ok empty tables, invalid widths, nonfinite values and intermediate overflow");
+}
+
+fn main() {
+    boundaries();
+    groups();
+    extremes();
+    errors();
+}

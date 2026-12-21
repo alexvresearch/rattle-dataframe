@@ -2,7 +2,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Reshaping](#reshaping) · [Joins](#joins) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -161,6 +161,39 @@ let df = DataFrame::new(vec![1i64, 5, -3, 8]);
 let means = df.rolling_mean(2, |n| *n).unwrap();
 assert_eq!(means.rows(), &[None, Some(3.0), Some(1.0), Some(2.5)]);
 ```
+
+### Fixed-width time series
+
+`resample(width, timestamp, value)` returns one `TimeBucket` per occupied interval. Use any integer time unit, provided the positive `i64` width and timestamps use the same unit. The value selector returns `f64`.
+
+```rust
+let readings = DataFrame::new(vec![
+    ("A", 14i64, 4.0f64),
+    ("B", -1, 8.0),
+    ("A", 10, 2.0),
+    ("A", 20, 5.0),
+]);
+let buckets = readings.resample(10, |r| r.1, |r| r.2).unwrap();
+assert_eq!(buckets.select(|b| b.start).rows(), &[-10i64, 10, 20]);
+
+let sites = readings.group_by(|r| r.0);
+let grouped = sites.resample(10, |r| r.1, |r| r.2).unwrap();
+let (site, bucket) = &grouped.rows()[0];
+assert_eq!(*site, "A");
+assert_eq!((bucket.open, bucket.close, bucket.mean), (2.0, 4.0, 3.0));
+```
+
+Intervals start at multiples of `width`, include the left endpoint and exclude the right. With width 10, timestamp -1 goes in [-10, 0). Gaps produce no rows. Grouped results contain `(key, TimeBucket)` pairs in key order, then increasing start time.
+
+`TimeBucket` holds `start`, `count`, `open`, `high`, `low`, `close`, `sum` and `mean`. Open and close use the earliest and latest readings. Equal timestamps retain input order. Sum and mean use the same compensated arithmetic as `describe_f64`.
+
+| Error | Cause |
+| --- | --- |
+| `TimeError::InvalidWidth(width)` | Width is zero or negative, even on an empty table. |
+| `TimeError::StartOverflow(key, timestamp)` | Rounding down would put the bucket start below `i64::MIN`. |
+| `TimeError::Numeric(key, start, reason)` | The bucket contains a nonfinite reading or its running total overflows. The reason is a `FloatError`. |
+
+The key is `()` for an ungrouped frame. A failure returns no partial table. The methods borrow the input and buffer only projected timestamp/value pairs for one group at a time.
 
 ## Reshaping
 
