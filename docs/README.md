@@ -11,10 +11,10 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | --- | --- |
 | Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
-| Filter rows, handle missing values, sort and limit a lazy query | [Querying rows](queries.md) |
-| Compute grouped totals, quantiles, rolling means and time buckets | [Grouping and time series](statistics.md) |
+| Filter, rank, select the top rows or limit a lazy query | [Querying rows](queries.md) |
+| Compute group transforms, variance, correlation and rolling statistics | [Grouping and time series](statistics.md) |
 | Match keys, align timestamps or reshape a table | [Joining and reshaping tables](joins.md) |
-| Work with nullable columns, convert files and skip Parquet row groups | [Arrow and Parquet](columnar.md) |
+| Clean and combine batches, convert files and read selected Parquet columns | [Arrow and Parquet](columnar.md) |
 | Read a contract and run the AnTT checker | [Formal verification](verification.md) |
 
 ## Choosing a table type

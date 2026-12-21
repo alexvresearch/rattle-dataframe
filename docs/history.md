@@ -20,8 +20,14 @@
 | Filter contracts | [Stable filtering](https://github.com/alexvresearch/rattle-dataframe/commit/228d48047ee50af7b8495cbb29b393dff1bcbaa3) preserves the order of matching rows. See the [checked properties](../API.md#proofs). |
 | Compression | [Arrow IPC](https://github.com/alexvresearch/rattle-dataframe/commit/557f8cf0427c0ff6bf7cbd7f3d122471fab4eee4) supports LZ4 frames and [Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/deff924e1b985be796fb7bf95cd923f111d25139) supports raw LZ4 blocks. |
 | Column types | [Int32, Float32 and Binary](https://github.com/alexvresearch/rattle-dataframe/commit/24c644df2280a527ccc8d8bf063f6ede00584ed0) preserve numeric widths and arbitrary bytes. The library also gained [32-bit summaries](https://github.com/alexvresearch/rattle-dataframe/commit/fe26595bcdb48ed751fef1d221bed8e8b92f92ea) and [Int32 row group pruning](https://github.com/alexvresearch/rattle-dataframe/commit/b1024dfb981b85bfb272227c1242403a43e1079c). |
+| Selection and file reads | [Stable top and bottom rows](https://github.com/alexvresearch/rattle-dataframe/commit/bf50750173de42d08216c3f00ce6bbc067843cd2) avoid sorting the whole table. [Parquet projection](https://github.com/alexvresearch/rattle-dataframe/commit/e21ec7f9610cf731d3edd366a4ef9d6802ca40fc) decodes only the requested columns. |
+| Row alignment | [Ranks, frequencies and duplicate flags](https://github.com/alexvresearch/rattle-dataframe/commit/52a6686e8a7dcae3c5174a5d896b937a98b80d14) summarize keys. [Offsets and transforms](https://github.com/alexvresearch/rattle-dataframe/commit/cd6f4a3bc17168b1c2c15a62058c4c1c0b8ace0f) retain the original row positions within interleaved groups. |
+| Batch operations | [Editing and concatenation](https://github.com/alexvresearch/rattle-dataframe/commit/925c64279996de37ceb1b0ca9c281a0f76274cf1) combine record batches. [Null masks and fills](https://github.com/alexvresearch/rattle-dataframe/commit/5a91a0c08e20705ddfce59c377d691918b39dbb9) handle missing observations. |
+| Statistical analysis | [Table and group statistics](https://github.com/alexvresearch/rattle-dataframe/commit/b532569e2b8bc1ef899572faee1fc6142a542cac) add variance, standard deviation, covariance and Pearson correlation. |
+| Query benchmarks | [Top-k and Parquet workloads](https://github.com/alexvresearch/rattle-dataframe/commit/0099e9d41b9423b55a6e2d735e9980df5eb61906) compare identical results across Rattle, pandas and Polars. |
 
 ### Compatibility notes
 
+- Exhaustive matches on `BatchError` need `SchemaMismatch` and `IndexOutOfBounds` for the batch editing methods.
 - Exhaustive matches on `Column` now need arms for `Int32`, `Float32` and `Binary`. Matches on `parquet::Compression` need `Lz4Raw`.
 - The default writers still produce uncompressed Arrow buffers and uncompressed Parquet V1 pages without checksums. See [file options](columnar.md).
