@@ -2,7 +2,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -276,6 +276,28 @@ assert_eq!(kept.describe_f64("x").unwrap().unwrap().count, 1);
 - `project(&["x", "id"])` copies columns in the requested order. `slice(start, len)` copies up to `len` rows. `filter(mask)` requires one entry per row and keeps only `Some(true)`.
 - `describe_i64` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
+
+## Arrow IPC
+
+Use [Apache Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html) files for stored data and IPC streams for sequential message framing. Both APIs take complete byte slices in memory. Reads allocate typed columns and return `Result<Vec<RecordBatch>, arrow::Error>`. Writers return `Result<Vec<u8>, arrow::Error>`.
+
+```rust
+use dataframe::{arrow, Column, RecordBatch};
+
+let batch = RecordBatch::new(vec![
+    ("temperature".to_string(), Column::Float64(vec![Some(12.5), None])),
+]).unwrap();
+let bytes = arrow::write_file(&[batch]).unwrap();
+let records = arrow::read_file(&bytes).unwrap();
+let stream = arrow::write_stream(&records).unwrap();
+assert_eq!(arrow::read_stream(&stream).unwrap(), records);
+```
+
+The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
+
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. Nested, compressed and dictionary arrays and custom schema metadata are unsupported. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata.
+
+Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit.
 
 ## CSV
 

@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+// Checked, little-endian access to the subset of FlatBuffers used by Arrow IPC.
+use super::{Error, MAX_COLUMNS};
+
+pub(super) fn span(bytes: &[u8], start: usize, size: usize) -> Result<&[u8], Error> {
+    let end = start.checked_add(size).ok_or(Error::InvalidMetadata)?;
+    bytes.get(start..end).ok_or(Error::Truncated)
+}
+
+fn half(bytes: &[u8], pos: usize) -> Result<usize, Error> {
+    let s = span(bytes, pos, 2)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
+}
+
+pub(super) fn word(bytes: &[u8], pos: usize) -> Result<i32, Error> {
+    let s = span(bytes, pos, 4)?;
+    Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+pub(super) fn wide(bytes: &[u8], pos: usize) -> Result<i64, Error> {
+    let s = span(bytes, pos, 8)?;
+    Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+pub(super) fn size(n: i64) -> Result<usize, Error> {
+    if n < 0 {
+        return Err(Error::InvalidMetadata);
+    }
+    Ok(n as usize)
+}
+
+fn target(bytes: &[u8], slot: usize) -> Result<usize, Error> {
+    let distance = word(bytes, slot)?;
+    if distance < 4 || distance % 4 != 0 {
+        return Err(Error::InvalidMetadata);
+    }
+    slot.checked_add(distance as usize).ok_or(Error::InvalidMetadata)
+}
+
+pub(super) struct Table<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    fields: &'a [u8],
+    object: &'a [u8],
+}
+
+impl<'a> Table<'a> {
+    pub(super) fn root(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::at(bytes, target(bytes, 0)?)
+    }
+
+    fn at(bytes: &'a [u8], pos: usize) -> Result<Self, Error> {
+        // A shared vtable can occur on either side of the object.
+        let delta = word(bytes, pos)? as i64;
+        let vtable = size(pos as i64 - delta)?;
+        let len = half(bytes, vtable)?;
+        let object_len = half(bytes, vtable + 2)?;
+        if vtable < 4 || vtable % 2 != 0 || len < 4 || len % 2 != 0 || object_len < 4 {
+            return Err(Error::InvalidMetadata);
+        }
+        let fields = span(bytes, vtable, len)?;
+        let object = span(bytes, pos, object_len)?;
+        if vtable < pos + object_len && pos < vtable + len {
+            return Err(Error::InvalidMetadata);
+        }
+        Ok(Self { bytes, pos, fields, object })
+    }
+
+    fn slot(&self, index: usize, width: usize) -> Result<Option<usize>, Error> {
+        let entry = 4 + 2 * index;
+        if entry >= self.fields.len() {
+            return Ok(None);
+        }
+        let offset = half(self.fields, entry)?;
+        if offset == 0 {
+            return Ok(None);
+        }
+        if offset < 4 || offset + width > self.object.len() || (self.pos + offset) % width != 0 {
+            return Err(Error::InvalidMetadata);
+        }
+        Ok(Some(self.pos + offset))
+    }
+
+    pub(super) fn byte(&self, index: usize) -> Result<u8, Error> {
+        match self.slot(index, 1)? {
+            Some(slot) => Ok(self.bytes[slot]),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn short(&self, index: usize) -> Result<usize, Error> {
+        match self.slot(index, 2)? {
+            Some(slot) => half(self.bytes, slot),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn int(&self, index: usize) -> Result<i32, Error> {
+        match self.slot(index, 4)? {
+            Some(slot) => word(self.bytes, slot),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn count(&self, index: usize) -> Result<usize, Error> {
+        match self.slot(index, 8)? {
+            Some(slot) => size(wide(self.bytes, slot)?),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn present(&self, index: usize) -> Result<bool, Error> {
+        Ok(self.slot(index, 4)?.is_some())
+    }
+
+    fn pointer(&self, index: usize) -> Result<usize, Error> {
+        let slot = self.slot(index, 4)?.ok_or(Error::InvalidMetadata)?;
+        let value = target(self.bytes, slot)?;
+        if value < self.pos + self.object.len() {
+            return Err(Error::InvalidMetadata);
+        }
+        Ok(value)
+    }
+
+    pub(super) fn child(&self, index: usize) -> Result<Self, Error> {
+        Self::at(self.bytes, self.pointer(index)?)
+    }
+
+    fn vector_at(&self, index: usize, stride: usize) -> Result<(usize, usize), Error> {
+        let ptr = self.pointer(index)?;
+        let count = size(word(self.bytes, ptr)? as i64)?;
+        let length = count.checked_mul(stride).ok_or(Error::InvalidMetadata)?;
+        span(self.bytes, ptr + 4, length)?;
+        Ok((ptr + 4, length))
+    }
+
+    pub(super) fn vector(&self, index: usize, stride: usize) -> Result<&'a [u8], Error> {
+        let (start, length) = self.vector_at(index, stride)?;
+        span(self.bytes, start, length)
+    }
+
+    pub(super) fn require_empty(&self, index: usize) -> Result<(), Error> {
+        if self.present(index)? && !self.vector(index, 1)?.is_empty() {
+            return Err(Error::UnsupportedMetadata);
+        }
+        Ok(())
+    }
+
+    pub(super) fn name(&self) -> Result<&'a str, Error> {
+        let (start, length) = self.vector_at(0, 1)?;
+        if self.bytes.get(start + length) != Some(&0) {
+            return Err(Error::InvalidMetadata);
+        }
+        std::str::from_utf8(span(self.bytes, start, length)?).map_err(|_| Error::InvalidUtf8)
+    }
+
+    pub(super) fn fields(&self) -> Result<Vec<Self>, Error> {
+        let (start, length) = self.vector_at(1, 4)?;
+        if length == 0 {
+            return Err(Error::MissingSchema);
+        }
+        if length / 4 > MAX_COLUMNS {
+            return Err(Error::LimitExceeded);
+        }
+        let mut result = Vec::new();
+        for i in 0..length / 4 {
+            let pos = target(self.bytes, start + i * 4)?;
+            if pos < start + length {
+                return Err(Error::InvalidMetadata);
+            }
+            result.push(Self::at(self.bytes, pos)?);
+        }
+        Ok(result)
+    }
+}

@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, Column, RecordBatch};
+
+fn sample() -> RecordBatch {
+    RecordBatch::new(vec![
+        (String::from("key"), Column::Int64(vec![Some(-3), None, Some(0), Some(i64::MAX)])),
+        (String::from("scale"), Column::Float64(vec![Some(1.25), Some(-2.5), None, Some(0.0)])),
+        (String::from("flag"), Column::Boolean(vec![None, Some(false), Some(true), Some(true)])),
+        (String::from("résumé"), Column::Utf8(vec![Some(String::from("東京")), Some(String::new()), None, Some(String::from("é"))])),
+    ]).unwrap()
+}
+
+fn bitmap_boundaries(n: usize) -> RecordBatch {
+    RecordBatch::new(vec![
+        (String::from("key"), Column::Int64(vec![None; n])),
+        (String::from("scale"), Column::Float64(vec![None; n])),
+        (String::from("flag"), Column::Boolean((0..n).map(|i| match i % 3 {
+            0 => Some(false), 1 => Some(true), _ => None,
+        }).collect())),
+        (String::from("résumé"), Column::Utf8(vec![None; n])),
+    ]).unwrap()
+}
+
+fn round_trip() {
+    let batches = vec![sample(), bitmap_boundaries(0), bitmap_boundaries(17), sample()];
+    let file = arrow::write_file(&batches).unwrap();
+    let stream = arrow::write_stream(&batches).unwrap();
+    assert_eq!(arrow::read_file(&file).unwrap(), batches);
+    assert_eq!(arrow::read_stream(&stream).unwrap(), batches);
+    assert_eq!(arrow::read_stream(&stream[..stream.len() - 8]).unwrap(), batches);
+    println!("ok Arrow IPC files and streams across null bitmap boundaries");
+}
+
+fn malformed() {
+    let rows = RecordBatch::new(vec![
+        (String::from("msg"), Column::Utf8(vec![Some(String::from("a"))])),
+    ]).unwrap();
+    assert_eq!(arrow::write_file(&[]).unwrap_err(), arrow::Error::MissingSchema);
+    assert_eq!(arrow::write_stream(&[sample(), rows.clone()]).unwrap_err(), arrow::Error::SchemaMismatch);
+    let too_wide = RecordBatch::new(vec![
+        ("x".repeat(1024 * 1024 + 1), Column::Boolean(vec![])),
+    ]).unwrap();
+    assert_eq!(arrow::write_file(&[too_wide]).unwrap_err(), arrow::Error::LimitExceeded);
+    let file = arrow::write_file(&[rows.clone()]).unwrap();
+    for end in 0..file.len() {
+        assert!(arrow::read_file(&file[..end]).is_err());
+    }
+    let mut stream = arrow::write_stream(&[rows]).unwrap();
+    let end = stream.len();
+    assert!(arrow::read_stream(&stream[..end - 9]).is_err());
+    // A one-byte UTF-8 buffer padded to eight bytes precedes the eight-byte EOS.
+    stream[end - 16] = 255;
+    assert_eq!(arrow::read_stream(&stream).unwrap_err(), arrow::Error::InvalidUtf8);
+    stream[end - 16] = b'a';
+    stream[end - 20] = 99;
+    assert_eq!(arrow::read_stream(&stream).unwrap_err(), arrow::Error::InvalidBuffer);
+    stream[end - 20] = 1;
+    stream[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
+    assert!(arrow::read_stream(&stream).is_err());
+    println!("ok Arrow IPC schema, truncation, offsets and UTF-8 errors");
+}
+
+fn main() {
+    round_trip();
+    malformed();
+}

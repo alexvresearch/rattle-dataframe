@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+//! Apache Arrow IPC V5 files and streams for flat, uncompressed record batches.
+//! All byte slices and return values are in memory.
+
+mod encode;
+mod decode;
+mod flat;
+
+use crate::{Column, RecordBatch};
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    MissingSchema,
+    SchemaMismatch,
+    InvalidMagic,
+    Truncated,
+    InvalidMetadata,
+    InvalidBuffer,
+    InvalidUtf8,
+    LimitExceeded,
+    UnsupportedVersion,
+    UnsupportedType,
+    UnsupportedEncoding,
+    UnsupportedMetadata,
+}
+
+const INT: u8 = 2;
+const FLOAT: u8 = 3;
+const TEXT: u8 = 5;
+const BOOL: u8 = 6;
+const VERSION: u8 = 4;
+const SCHEMA: u8 = 1;
+const BATCH: u8 = 3;
+
+fn kind(column: &Column) -> u8 {
+    match column {
+        Column::Int64(_) => INT,
+        Column::Float64(_) => FLOAT,
+        Column::Boolean(_) => BOOL,
+        Column::Utf8(_) => TEXT,
+    }
+}
+
+const MAX_COLUMNS: usize = 65536;
+const MAX_SCHEMA_NAMES: usize = 1024 * 1024;
+
+// Bound the expansion of bitmaps, repeated schemas and zero-row batches.
+struct Budget {
+    cells: usize,
+    names: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self { cells: 16 * 1024 * 1024, names: 64 * 1024 * 1024 }
+    }
+
+    fn take(&mut self, rows: usize, columns: usize, names: usize) -> Result<(), Error> {
+        let cells = rows.max(1).checked_mul(columns).ok_or(Error::LimitExceeded)?;
+        self.cells = self.cells.checked_sub(cells).ok_or(Error::LimitExceeded)?;
+        self.names = self.names.checked_sub(names).ok_or(Error::LimitExceeded)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Block {
+    offset: usize,
+    metadata: usize,
+    body: usize,
+}
+
+/// The first batch supplies the schema. All fields are emitted nullable.
+pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
+    encode::write(batches, true)
+}
+
+pub fn write_stream(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
+    encode::write(batches, false)
+}
+
+pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
+    decode::read(bytes, true)
+}
+
+pub fn read_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
+    decode::read(bytes, false)
+}

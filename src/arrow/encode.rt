@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+use super::{kind, Block, Budget, Error, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT};
+use crate::{Column, RecordBatch};
+
+fn align(bytes: &mut Vec<u8>, to: usize) {
+    while bytes.len() % to != 0 {
+        bytes.push(0);
+    }
+}
+
+fn length(value: usize) -> Result<[u8; 4], Error> {
+    if value > i32::MAX as usize {
+        return Err(Error::LimitExceeded);
+    }
+    Ok((value as i32).to_le_bytes())
+}
+
+// Build metadata forward. Every reference is patched after its target exists.
+fn link(bytes: &mut [u8], slot: usize, target: usize) -> Result<(), Error> {
+    let distance = target.checked_sub(slot).ok_or(Error::InvalidMetadata)?;
+    bytes[slot..slot + 4].copy_from_slice(&length(distance)?);
+    Ok(())
+}
+
+fn table(bytes: &mut Vec<u8>, fields: &[u16], size: u16) -> usize {
+    align(bytes, 2);
+    let vtable = bytes.len();
+    bytes.extend_from_slice(&((fields.len() as u16 + 2) * 2).to_le_bytes());
+    bytes.extend_from_slice(&size.to_le_bytes());
+    for offset in fields {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    align(bytes, 8);
+    let start = bytes.len();
+    bytes.extend_from_slice(&((start - vtable) as i32).to_le_bytes());
+    bytes.resize(start + size as usize, 0);
+    start
+}
+
+fn vector(bytes: &mut Vec<u8>, slot: usize, count: usize) -> Result<usize, Error> {
+    align(bytes, 4);
+    if bytes.len() % 8 == 0 {
+        bytes.extend_from_slice(&[0; 4]);
+    }
+    let start = bytes.len();
+    link(bytes, slot, start)?;
+    bytes.extend_from_slice(&length(count)?);
+    Ok(bytes.len())
+}
+
+fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch) -> Result<(), Error> {
+    let schema = table(bytes, &[0, 4], 8);
+    link(bytes, slot, schema)?;
+    let fields = vector(bytes, schema + 4, first.columns().len())?;
+    bytes.resize(fields + first.columns().len() * 4, 0);
+    for (i, (name, column)) in first.columns().iter().enumerate() {
+        let field = table(bytes, &[4, 8, 9, 12], 16);
+        link(bytes, fields + 4 * i, field)?;
+        bytes[field + 8] = 1;
+        bytes[field + 9] = kind(column);
+        vector(bytes, field + 4, name.len())?;
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        let detail = match kind(column) {
+            INT => {
+                let t = table(bytes, &[4, 8], 12);
+                bytes[t + 4] = 64;
+                bytes[t + 8] = 1;
+                t
+            }
+            FLOAT => {
+                let t = table(bytes, &[4], 8);
+                bytes[t + 4] = 2;
+                t
+            }
+            _ => table(bytes, &[], 4),
+        };
+        link(bytes, field + 12, detail)?;
+    }
+    Ok(())
+}
+
+struct Body {
+    data: Vec<u8>,
+    buffers: Vec<(usize, usize)>,
+}
+
+impl Body {
+    fn finish_buffer(&mut self, start: usize) {
+        self.buffers.push((start, self.data.len() - start));
+        align(&mut self.data, 8);
+    }
+
+    fn bits<T, F: Fn(&Option<T>) -> bool>(&mut self, values: &[Option<T>], enabled: bool, set: F) {
+        let start = self.data.len();
+        if enabled {
+            for (i, value) in values.iter().enumerate() {
+                if i % 8 == 0 {
+                    self.data.push(0);
+                }
+                if set(value) {
+                    self.data[start + i / 8] |= 1u8 << (i % 8);
+                }
+            }
+        }
+        self.finish_buffer(start);
+    }
+
+    fn column(&mut self, col: &Column) -> Result<(), Error> {
+        let validity = col.null_count() != 0;
+        match col {
+            Column::Int64(v) => {
+                self.bits(v, validity, |x| x.is_some());
+                let start = self.data.len();
+                for x in v {
+                    self.data.extend_from_slice(&x.unwrap_or(0).to_le_bytes());
+                }
+                self.finish_buffer(start);
+            }
+            Column::Float64(v) => {
+                self.bits(v, validity, |x| x.is_some());
+                let start = self.data.len();
+                for x in v {
+                    self.data.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes());
+                }
+                self.finish_buffer(start);
+            }
+            Column::Boolean(v) => {
+                self.bits(v, validity, |x| x.is_some());
+                self.bits(v, true, |x| x.unwrap_or(false));
+            }
+            Column::Utf8(v) => {
+                self.bits(v, validity, |x| x.is_some());
+                let offsets = self.data.len();
+                self.data.extend_from_slice(&[0; 4]);
+                let mut n = 0usize;
+                for value in v {
+                    if let Some(text) = value {
+                        n = n.checked_add(text.len()).ok_or(Error::LimitExceeded)?;
+                    }
+                    self.data.extend_from_slice(&length(n)?);
+                }
+                self.finish_buffer(offsets);
+                let start = self.data.len();
+                for value in v {
+                    if let Some(text) = value {
+                        self.data.extend_from_slice(text.as_bytes());
+                    }
+                }
+                self.finish_buffer(start);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn message(tag: u8, body_size: usize) -> Result<(Vec<u8>, usize), Error> {
+    let mut bytes = vec![0u8; 4];
+    let root = table(&mut bytes, &[4, 6, 8, 16], 24);
+    link(&mut bytes, 0, root)?;
+    bytes[root + 4] = VERSION;
+    bytes[root + 6] = tag;
+    bytes[root + 16..root + 24].copy_from_slice(&(body_size as i64).to_le_bytes());
+    Ok((bytes, root + 8))
+}
+
+fn emit(out: &mut Vec<u8>, mut metadata: Vec<u8>) -> Result<(), Error> {
+    align(&mut metadata, 8);
+    out.extend_from_slice(&[255; 4]);
+    out.extend_from_slice(&length(metadata.len())?);
+    out.extend_from_slice(&metadata);
+    Ok(())
+}
+
+fn batch(out: &mut Vec<u8>, rows: &RecordBatch) -> Result<Block, Error> {
+    let mut body = Body { data: Vec::new(), buffers: Vec::new() };
+    for (_, column) in rows.columns() {
+        body.column(column)?;
+    }
+    let (mut bytes, slot) = message(BATCH, body.data.len())?;
+    let header = table(&mut bytes, &[8, 16, 20], 24);
+    link(&mut bytes, slot, header)?;
+    let count = (rows.len() as i64).to_le_bytes();
+    bytes[header + 8..header + 16].copy_from_slice(&count);
+    vector(&mut bytes, header + 16, rows.columns().len())?;
+    for (_, column) in rows.columns() {
+        bytes.extend_from_slice(&count);
+        bytes.extend_from_slice(&(column.null_count() as i64).to_le_bytes());
+    }
+    vector(&mut bytes, header + 20, body.buffers.len())?;
+    for (start, size) in body.buffers {
+        bytes.extend_from_slice(&(start as i64).to_le_bytes());
+        bytes.extend_from_slice(&(size as i64).to_le_bytes());
+    }
+    let offset = out.len();
+    emit(out, bytes)?;
+    let metadata = out.len() - offset;
+    out.extend_from_slice(&body.data);
+    Ok(Block { offset, metadata, body: body.data.len() })
+}
+
+fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block]) -> Result<(), Error> {
+    let mut bytes = vec![0u8; 4];
+    let root = table(&mut bytes, &[4, 8, 0, 12], 16);
+    link(&mut bytes, 0, root)?;
+    bytes[root + 4] = VERSION;
+    schema(&mut bytes, root + 8, first)?;
+    vector(&mut bytes, root + 12, blocks.len())?;
+    for block in blocks {
+        bytes.extend_from_slice(&(block.offset as i64).to_le_bytes());
+        bytes.extend_from_slice(&length(block.metadata)?);
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&(block.body as i64).to_le_bytes());
+    }
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&length(bytes.len())?);
+    out.extend_from_slice(b"ARROW1");
+    Ok(())
+}
+
+pub(super) fn write(batches: &[RecordBatch], file: bool) -> Result<Vec<u8>, Error> {
+    let first = batches.first().ok_or(Error::MissingSchema)?;
+    let columns = first.columns().len();
+    if columns > MAX_COLUMNS {
+        return Err(Error::LimitExceeded);
+    }
+    let names: usize = first.columns().iter().map(|(name, _)| name.len()).sum();
+    if names > MAX_SCHEMA_NAMES {
+        return Err(Error::LimitExceeded);
+    }
+    let mut budget = Budget::new();
+    for rows in batches {
+        budget.take(rows.len(), columns, names)?;
+    }
+    let mut out = Vec::new();
+    if file {
+        out.extend_from_slice(b"ARROW1\0\0");
+    }
+    let (mut bytes, slot) = message(SCHEMA, 0)?;
+    schema(&mut bytes, slot, first)?;
+    emit(&mut out, bytes)?;
+    let mut blocks = Vec::new();
+    for rows in batches {
+        if rows.columns().len() != first.columns().len() {
+            return Err(Error::SchemaMismatch);
+        }
+        for ((name, col), (other, value)) in rows.columns().iter().zip(first.columns()) {
+            if name != other || kind(col) != kind(value) {
+                return Err(Error::SchemaMismatch);
+            }
+        }
+        blocks.push(batch(&mut out, rows)?);
+    }
+    out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+    if file {
+        footer(&mut out, first, &blocks)?;
+    }
+    Ok(out)
+}
