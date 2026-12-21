@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Closed, Column, Input, RecordBatch, Scan, ScanError, Schema, TimeUnit,
+    TimeZone, TimeWindowError, parquet};
+use std::io::Cursor;
+
+fn part(times: &[i64], values: &[i64]) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("unused".into(), Column::Boolean(vec![None; times.len()])),
+        ("sensor".into(), Column::Int64(vec![Some(2); times.len()])),
+        ("ts".into(), Column::Timestamp(TimeUnit::Millisecond, TimeZone::Utc,
+            times.iter().copied().map(Some).collect())),
+        ("v".into(), Column::Int64(values.iter().copied().map(Some).collect())),
+    ]).unwrap()
+}
+
+fn main() {
+    let a = part(&[-2, 0], &[1, 2]);
+    let b = part(&[0, 2, 8], &[3, 4, 5]);
+    let schema = Schema::union(&[&a, &b]).unwrap();
+    let files = || [Input::batch(a.clone()), Input::batch(b.clone())];
+    let q = Scan::new().time_window(&["sensor"], "ts", 2, &[Agg::sum("v", "sum")])
+        .time_window_closed(&[], "ts", 2, &[Agg::sum("sum", "prev")], Closed::Left)
+        .select(&["sum", "prev"]);
+    let out = q.collect_files(&schema, files()).unwrap();
+    assert_eq!(out[0].int64("sum").unwrap(), &[Some(1), Some(2)]);
+    assert_eq!(out[1].int64("sum").unwrap(), &[Some(5), Some(4), Some(5)]);
+    assert_eq!(out[1].int64("prev").unwrap(), &[Some(1), Some(7), None]);
+    let mut file = Cursor::new(parquet::write_file(&[a.clone(), b.clone()]).unwrap());
+    assert_eq!(q.explain_parquet(&mut file).unwrap().read_columns, vec!["sensor", "ts", "v"]);
+    assert_eq!(q.collect_parquet(&mut file).unwrap(), out);
+    println!("ok stacked time windows across files, ties, reset and projection");
+
+    let report = || Scan::new().resample_offset(&["sensor"], "ts", 4, -1, &[Agg::sum("v", "total")]).unwrap();
+    let bins = report().collect_files(&schema, files()).unwrap();
+    assert_eq!(bins.timestamp("ts").unwrap().2, &[Some(-5), Some(-1), Some(7)]);
+    assert_eq!(bins.int64("total").unwrap(), &[Some(1), Some(9), Some(5)]);
+    assert_eq!(report().collect_parquet(&mut file).unwrap(), bins);
+    assert_eq!(report().explain_parquet(&mut file).unwrap().read_columns, vec!["sensor", "ts", "v"]);
+    let empty = report().collect_files(&schema, Vec::new()).unwrap();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.timestamp("ts").is_ok());
+    let bins = Scan::new().limit(3).resample(&[], "ts", 4, &[Agg::size("n")]).unwrap()
+        .collect_files(&schema, files()).unwrap();
+    assert_eq!(bins.int64("n").unwrap(), &[Some(1), Some(2)]);
+    let err = q.collect_files(&schema, [Input::batch(b.clone()), Input::batch(a.clone())]).unwrap_err();
+    match err {
+        ScanError::File { index: 1, error } =>
+            assert_eq!(*error, ScanError::TimeWindow(TimeWindowError::Unsorted(3))),
+        _ => panic!("missing file index"),
+    }
+    println!("ok resampling offsets, empty schema, limits and late order validation");
+}

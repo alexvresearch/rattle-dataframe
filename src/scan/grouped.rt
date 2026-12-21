@@ -1,14 +1,36 @@
 #![dialect(Rust)]
 
 use super::{Scan, ScanError, ScanPlan};
-use crate::{Agg, GroupReport, RecordBatch, ReportError, csv, jsonl};
+use crate::{Agg, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
 use std::io::{Read, Seek};
 
 /// A terminal aggregation over a scan. Collection consumes the report state.
 #[derive(Debug)]
 pub struct GroupedScan {
     scan: Scan,
-    report: GroupReport,
+    report: Reduction,
+}
+
+#[derive(Debug)]
+enum Reduction {
+    Groups(GroupReport),
+    Time(Resample),
+}
+
+impl Reduction {
+    fn update(&mut self, batch: &RecordBatch) -> Result<(), ScanError> {
+        match self {
+            Self::Groups(report) => report.update(batch).map_err(ScanError::Report),
+            Self::Time(report) => report.update(batch).map_err(ScanError::TimeWindow),
+        }
+    }
+
+    fn finish(self) -> Result<RecordBatch, ScanError> {
+        match self {
+            Self::Groups(report) => report.finish().map_err(ScanError::Report),
+            Self::Time(report) => report.finish().map_err(ScanError::TimeWindow),
+        }
+    }
 }
 
 impl Scan {
@@ -16,7 +38,22 @@ impl Scan {
         let report = GroupReport::new(keys, aggs)?;
         let mut scan = self.select(&report.inputs());
         scan.emit_schema = true;
-        Ok(GroupedScan { scan, report })
+        Ok(GroupedScan { scan, report: Reduction::Groups(report) })
+    }
+
+    pub fn resample(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg])
+        -> Result<GroupedScan, TimeWindowError>
+    {
+        self.resample_offset(keys, time, width, 0, aggs)
+    }
+
+    pub fn resample_offset(self, keys: &[&str], time: &str, width: i64, offset: i64, aggs: &[Agg])
+        -> Result<GroupedScan, TimeWindowError>
+    {
+        let report = Resample::new(keys, time, width, aggs)?.offset(offset);
+        let mut scan = self.select(&report.inputs());
+        scan.emit_schema = true;
+        Ok(GroupedScan { scan, report: Reduction::Time(report) })
     }
 }
 
@@ -24,7 +61,10 @@ impl GroupedScan {
     /// Explain the physical input to the aggregation.
     pub fn explain_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
         let plan = self.scan.explain_parquet(reader)?;
-        self.report.validate_schema(&plan.output_schema).map_err(ScanError::Report)?;
+        match &self.report {
+            Reduction::Groups(r) => r.validate_schema(&plan.output_schema).map_err(ScanError::Report)?,
+            Reduction::Time(r) => r.validate_schema(&plan.output_schema).map_err(ScanError::TimeWindow)?,
+        }
         Ok(plan)
     }
 
@@ -36,8 +76,8 @@ impl GroupedScan {
             Ok(()) => true,
             Err(error) => { failure = Some(error); false }
         })?;
-        if let Some(error) = failure { return Err(ScanError::Report(error)); }
-        self.report.finish().map_err(ScanError::Report)
+        if let Some(error) = failure { return Err(error); }
+        self.report.finish()
     }
 
     pub fn collect_files<'a, I>(self, schema: &crate::Schema, files: I) -> Result<RecordBatch, ScanError>

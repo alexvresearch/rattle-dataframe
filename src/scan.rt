@@ -6,6 +6,7 @@ mod files;
 pub use files::Input;
 pub use grouped::GroupedScan;
 
+use crate::{Agg, Closed, TimeWindow};
 use crate::{BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
 use crate::batch::DataType;
 use std::fmt;
@@ -20,6 +21,7 @@ pub enum ScanError {
     Expr(ExprError),
     Report(crate::ReportError),
     Window(crate::WindowError),
+    TimeWindow(crate::TimeWindowError),
     Batch(BatchError),
     Parquet(parquet::Error),
     Arrow(crate::arrow::Error),
@@ -57,6 +59,7 @@ enum Operation {
     Select(Vec<String>),
     SelectBy(Selector),
     Window(Vec<String>, Vec<Window>),
+    TimeWindow(Vec<String>, String, i64, Vec<Agg>, Closed),
     WithExpr(String, Expr),
     Limit(usize),
 }
@@ -74,6 +77,7 @@ struct State {
     remaining: Vec<usize>,
     selections: Vec<Vec<String>>,
     windows: Vec<GroupWindow>,
+    time_windows: Vec<TimeWindow>,
 }
 
 impl Scan {
@@ -101,6 +105,17 @@ impl Scan {
         self
     }
 
+    /// Trailing (t - width, t] in the timestamp column's unit.
+    pub fn time_window(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Self {
+        self.time_window_closed(keys, time, width, aggs, Closed::Right)
+    }
+
+    pub fn time_window_closed(mut self, keys: &[&str], time: &str, width: i64, aggs: &[Agg], closed: Closed) -> Self {
+        let names = keys.iter().map(|key| key.to_string()).collect();
+        self.operations.push(Operation::TimeWindow(names, time.to_string(), width, aggs.to_vec(), closed));
+        self
+    }
+
     pub fn with_expr(mut self, name: &str, expr: Expr) -> Self {
         self.operations.push(Operation::WithExpr(name.to_string(), expr));
         self
@@ -117,13 +132,14 @@ impl Scan {
             Operation::Limit(n) => Some(*n),
             _ => None,
         }).collect();
-        State { remaining, selections: Vec::new(), windows: Vec::new() }
+        State { remaining, selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
     }
 
     fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
         let mut limits = state.remaining.iter_mut();
         let mut selected = 0;
         let mut window = 0;
+        let mut timed = 0;
         for op in &self.operations {
             match op {
                 Operation::Filter(expr) => {
@@ -149,6 +165,15 @@ impl Scan {
                     }
                     batch = state.windows[window].update(batch).map_err(ScanError::Window)?;
                     window += 1;
+                }
+                Operation::TimeWindow(keys, time, width, aggs, closed) => {
+                    if timed == state.time_windows.len() {
+                        let names: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                        let plan = TimeWindow::new(&names, time, *width, aggs).map_err(ScanError::TimeWindow)?;
+                        state.time_windows.push(plan.closed(*closed));
+                    }
+                    batch = state.time_windows[timed].update(batch).map_err(ScanError::TimeWindow)?;
+                    timed += 1;
                 }
                 Operation::WithExpr(name, expr) => {
                     batch = batch.with_expr(name.clone(), expr).map_err(ScanError::Expr)?;
@@ -198,6 +223,13 @@ impl Scan {
                         if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
                     }
                     for spec in specs { added.insert(spec.output.as_str()); }
+                }
+                Operation::TimeWindow(keys, time, _, aggs, _) => {
+                    if !added.contains(time.as_str()) { needed.insert(time.as_str()); }
+                    for name in keys.iter().chain(aggs.iter().filter_map(|a| a.input.as_ref())) {
+                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
+                    }
+                    for agg in aggs { added.insert(agg.output.as_str()); }
                 }
                 Operation::Filter(expr) | Operation::WithExpr(_, expr) => {
                     for name in expr.input_names() {
