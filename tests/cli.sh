@@ -6,6 +6,14 @@ status=0
 ../run example prove >/dev/null 2>&1 || status=$?
 test "$status" -eq 2
 
+summary=$(../run)
+printf '%s\n' "$summary"
+test "$summary" = "$(printf 'group,count,sum,mean\nb,2,12,6\na,2,4,2')"
+
+csv=$(../run summarize.rt < data.csv)
+printf '%s\n' "$csv"
+test "$csv" = "$(printf 'group,count,sum,mean\n"a,b",2,12,6\nc,2,5,2.5')"
+
 balances=$(../run balances.rt)
 printf '%s\n' "$balances"
 test "$balances" = "$(printf 'Ada owes 750 cents\nBen owes 100 cents')"
@@ -22,10 +30,11 @@ errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
 check_failure() {
     status=0
-    output=$(printf '%b' "$1" | ../run reconcile.rt 2>"$errors") || status=$?
+    output=$(printf '%b' "$1" | ../run "$3" 2>"$errors") || status=$?
     test "$status" -eq 1
     test -z "$output"
     grep -F "$2" "$errors"
 }
-check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CENTS or paid ID'
-check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range'
+check_failure 'invoice 3 8\r\n\npaid 3 extra\n' 'line 3: expected invoice ID CENTS or paid ID' reconcile.rt
+check_failure 'invoice 1 5\ninvoice 2 9223372036854775807\ninvoice 2 1' 'invoice 2: total outside i64 range' reconcile.rt
+check_failure 'group,value\na,4\nb,x\n' 'expected an integer' summarize.rt
