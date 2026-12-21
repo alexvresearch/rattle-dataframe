@@ -11,11 +11,11 @@
 </p>
 
 **rattle-dataframe** is an in-memory DataFrame library for [Rattle](https://github.com/anthropics/rattle).
-It provides operations for cleaning, joining, reshaping and aggregating tabular data.
+Use it to query native records, read typed rows from CSV and combine tables with different schemas.
 
 A `DataFrame<T>` owns a vector of rows. The row type is the schema.
-For a table of weather observations, `|row| row.city` selects a column and
-`|row| row.high - row.low` computes a new one. Both are ordinary Rattle functions.
+Select columns with ordinary Rattle functions and use the compiler to check
+field names and types. Several operations include [machine-checked proofs](API.md#proofs).
 
 ## Quick start
 
@@ -53,11 +53,11 @@ Oslo    8   12    10
 
 ## DataFrame operations
 
-| | |
+| API | Operations |
 | --- | --- |
-| [Input and output](API.md#csv) | Read and write CSV, look up columns by name and convert text to typed rows. |
+| [Input and output](API.md#csv) | Read [typed records](API.md#typed-rows) or string tables and write CSV. |
 | [Selection](API.md#transformations) | Filter rows, compute columns, sort, remove duplicates and fill missing values. |
-| [Aggregation](API.md#groups) | Group by one or more fields, compute summary statistics or supply a custom reduction. |
+| [Aggregation](API.md#groups) | Group by key, compute [checked sums](API.md#checked-group-sums) and summary statistics or supply a custom reduction. |
 | [Windows](API.md#windows) | Calculate cumulative sums, rolling sums and moving averages. |
 | [Reshaping](API.md#reshaping) | Pivot long data into a wide table and unpivot observed values. |
 | [Combining tables](API.md#joins) | Concatenate tables or match rows with left, semi and anti joins. |
@@ -80,7 +80,7 @@ assert_eq!(warm.rows(), &[19.0, 22.0]);
 ### Formal verification
 
 The library includes [AnTT proofs](API.md#proofs) for concatenation, left joins,
-key partitions and checked group sums. For example, a successful left join
+key partitions and the generic `group_sum` method. For example, a successful left join
 preserves every left row in its original order. A duplicate key in the lookup
 table returns `DuplicateKey`.
 
