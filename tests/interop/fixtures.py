@@ -29,7 +29,57 @@ def tables():
                    schema=required)
 
 
+def dictionary_cases():
+    for index in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+                  pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
+        for new in (pa.ipc.new_stream, pa.ipc.new_file):
+            batches = []
+            # The second batch extends the dictionary. Streams also allow replacement.
+            labels = [["Kyoto", None, "Bern"], ["Kyoto", None, "Bern", "Oslo"]]
+            if new is pa.ipc.new_stream:
+                labels.append(["東京", "Lima"])
+            for values in labels:
+                keys = pa.array([len(values) - 1, None, 1, 0], type=index)
+                cities = pa.DictionaryArray.from_arrays(keys, pa.array(values))
+                numbers = pa.DictionaryArray.from_arrays(
+                    pa.array([0, 1, None, 1], type=pa.int16()), pa.array([0.125, -0.0]))
+                batches.append(pa.record_batch([cities, numbers], names=["city", "value"]))
+            buf = io.BytesIO()
+            options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)
+            with new(buf, batches[0].schema, options=options) as writer:
+                for batch in batches:
+                    writer.write_batch(batch)
+            schema = pa.schema([("city", pa.string()), ("value", pa.float64())])
+            expected = pa.Table.from_batches(batches).cast(schema)
+            yield expected, len(batches), buf.getvalue()
+
+
+def invalid_dictionaries():
+    # Locate the dictionary and index buffer through IPC message boundaries.
+    column = pa.DictionaryArray.from_arrays(pa.array([1, 0], type=pa.int8()),
+                                            pa.array(["A", "B"]))
+    batch = pa.record_batch([column], names=["label"])
+    buf = io.BytesIO()
+    with pa.ipc.new_stream(buf, batch.schema) as writer:
+        writer.write_batch(batch)
+    data = buf.getvalue()
+    buf = pa.BufferReader(data)
+    pa.ipc.read_message(buf)
+    start = buf.tell()
+    pa.ipc.read_message(buf)
+    end = buf.tell()
+    yield data[:start] + data[end:]  # missing dictionary
+    record = pa.ipc.read_message(buf)
+    indices = buf.tell() - len(record.body)
+    assert data[indices:indices + 2] == b"\x01\x00"
+    for invalid in (2, 255):  # one past the end, negative
+        yield data[:indices] + bytes([invalid]) + data[indices + 1:]
+
+
 def cases():
+    yield from dictionary_cases()
+    for stream in invalid_dictionaries():
+        yield None, 0, b"REJECT" + stream
     for table in tables():
         batches = table.to_batches(max_chunksize=4000)
         if not batches:
@@ -97,7 +147,10 @@ if __name__ == "__main__":
             size, = struct.unpack("<I", sys.stdin.buffer.read(4))
             result = sys.stdin.buffer.read(size)
             assert len(result) == size
-            check(result, expected, groups)
+            if expected is None:
+                assert result == b"rejected"
+            else:
+                check(result, expected, groups)
     if sys.argv[1] == "check":
         assert not sys.stdin.buffer.read(1)
         print(f"ok {count} cross-format cases with PyArrow {pa.__version__}")

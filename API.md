@@ -336,9 +336,11 @@ assert_eq!(arrow::read_stream(&stream).unwrap(), records);
 
 The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
 
-Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. Nested, compressed and dictionary arrays and custom schema metadata are unsupported. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata.
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. Nested arrays, compression and custom schema metadata are unsupported. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata.
 
-Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit.
+Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
+
+Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit. Dictionary values count toward the cell limit, and expanded dictionary strings have a separate 64 MiB budget.
 
 ## Parquet
 
