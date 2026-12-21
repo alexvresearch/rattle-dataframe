@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use dataframe::{AsOfStrategy, Input, NamedJoin, Scan, Schema, arrow, col, parquet};
+use std::io::{self, Cursor, Read, Write};
+
+fn next(reader: &mut impl Read) -> Cursor<Vec<u8>> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).unwrap();
+    let mut data = vec![0u8; u32::from_le_bytes(len) as usize];
+    reader.read_exact(&mut data).unwrap();
+    Cursor::new(data)
+}
+
+fn main() {
+    let mut input = io::stdin();
+    let stream = arrow::read_compact_stream(&mut next(&mut input)).unwrap();
+    assert_eq!(stream, arrow::read_compact_file(&mut next(&mut input)).unwrap());
+    let batches = parquet::read_compact(&mut next(&mut input)).unwrap();
+    assert_eq!(stream, batches);
+    let corrections = arrow::read_compact_stream(&mut next(&mut input)).unwrap()[0].to_batch();
+    let sites = arrow::read_stream(&next(&mut input).into_inner()).unwrap().remove(0);
+    let query = Scan::new()
+        .asof_join_by(corrections, &["site"], "t", AsOfStrategy::Backward, Some(120)).unwrap()
+        .join_on(sites, &["site"], NamedJoin::Left).unwrap();
+    let files: Vec<_> = batches.into_iter().map(|b| {
+        let result = b.with_expr("doubled".into(), &col("value").add(col("value"))).unwrap();
+        result.to_batch()
+    }).collect();
+    let schema = Schema::union(&[&files[0]]).unwrap();
+    let result = query.collect_files(&schema, files.into_iter().map(Input::batch)).unwrap();
+    io::stdout().write_all(&arrow::write_stream(&result).unwrap()).unwrap();
+}
