@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use dataframe::{AsOfStrategy, Column, RecordBatch};
+use std::time::Instant;
+
+const SITES: usize = 64;
+const TOLERANCE: u64 = 4;
+
+// Return the site and observation number in either physical order.
+// The first rows % SITES sites each own one extra observation.
+fn location(grouped: bool, rows: usize, i: usize) -> (usize, usize) {
+    if !grouped { return (i % SITES, i / SITES); }
+    let size = rows / SITES;
+    let extra = rows % SITES;
+    let split = (size + 1) * extra;
+    if i < split { (i / (size + 1), i % (size + 1)) }
+    else { (extra + (i - split) / size, (i - split) % size) }
+}
+
+fn inputs(grouped: bool, rows: usize) -> (RecordBatch, RecordBatch) {
+    let mut sites = Vec::with_capacity(rows);
+    let mut left_ts = Vec::with_capacity(rows);
+    let mut right_ts = Vec::with_capacity(rows);
+    let mut x = Vec::with_capacity(rows);
+    let mut y = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let (site, k) = location(grouped, rows, i);
+        let tick = (k * 11) as i64 - 7;
+        let offset = (k * 5 % 7 + site * 9 / SITES) as i64 - 7;
+        sites.push(Some(site as i64));
+        left_ts.push(Some(tick + offset));
+        right_ts.push(Some(tick));
+        x.push(Some(i as i64));
+        y.push(Some((k * SITES + site + 1) as i64));
+    }
+    let left = RecordBatch::new(vec![
+        ("site".to_string(), Column::Int64(sites.clone())),
+        ("ts".to_string(), Column::Int64(left_ts)),
+        ("x".to_string(), Column::Int64(x)),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("site".to_string(), Column::Int64(sites)),
+        ("ts".to_string(), Column::Int64(right_ts)),
+        ("y".to_string(), Column::Int64(y)),
+    ]).unwrap();
+    (left, right)
+}
+
+fn validate(grouped: bool, nearest: bool, rows: usize, out: &RecordBatch, ns: u128) {
+    assert_eq!(out.len(), rows);
+    assert_eq!(out.columns().len(), 4);
+    let sites = out.int64("site").unwrap();
+    let ticks = out.int64("ts").unwrap();
+    let x = out.int64("x").unwrap();
+    let y = out.int64("y").unwrap();
+    let mut weighted = 0i64;
+    let mut left = 0i64;
+    let mut hits = 0usize;
+    for i in 0..rows {
+        let (site, k) = location(grouped, rows, i);
+        let offset = (k * 5 % 7 + site * 9 / SITES) as i64 - 7;
+        assert_eq!(sites[i], Some(site as i64));
+        assert_eq!(ticks[i], Some((k * 11) as i64 - 7 + offset));
+        assert_eq!(x[i], Some(i as i64));
+        // With offsets -7..7 and spacing 11, only the endpoints can
+        // reach a neighboring tick inside the four-tick tolerance.
+        let j = k * SITES + site;
+        let expected = if offset == -7 && k > 0 {
+            Some(j - SITES + 1)
+        } else if offset == 7 && nearest && j + SITES < rows {
+            Some(j + SITES + 1)
+        } else if offset.abs() <= 4 && (nearest || offset >= 0) {
+            Some(j + 1)
+        } else { None };
+        assert_eq!(y[i], expected.map(|v| v as i64));
+        let weight = (i + 1) as i64;
+        left += weight * (x[i].unwrap() + 1);
+        if let Some(value) = y[i] { weighted += weight * value; hits += 1; }
+    }
+    println!("{} {} 0 {}", rows, weighted, ns);
+    println!("0 {} 1 {}", left, hits);
+}
+
+pub fn query(mode: &str, rows: usize, _batch: usize) {
+    let grouped = mode.starts_with("matchtime_grouped_");
+    let nearest = mode.ends_with("_nearest");
+    let strategy = if nearest { AsOfStrategy::Nearest } else { AsOfStrategy::Backward };
+    let (left, right) = inputs(grouped, rows);
+    let start = Instant::now();
+    let result = left.into_asof_join_by(right, &["site"], "ts", strategy, Some(TOLERANCE)).unwrap();
+    let ns = start.elapsed().as_nanos();
+    validate(grouped, nearest, rows, &result, ns);
+}

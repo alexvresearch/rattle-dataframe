@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, NamedJoin, RecordBatch, Scan};
+use std::fs::File;
+use std::time::Instant;
+
+fn key(rank: usize, size: usize) -> i64 {
+    (2 * rank as i64 - size as i64) * 1000003
+}
+
+fn dimension(size: usize, duplicates: bool) -> RecordBatch {
+    let mut ids = Vec::with_capacity(size + if duplicates { size / 8 } else { 0 });
+    for i in 0..size { ids.push(Some(key(size - 1 - i, size))); }
+    if duplicates {
+        for i in 0..size / 8 { ids.push(Some(key(i * 8 + 3, size))); }
+    }
+    let y = (0..ids.len()).map(|i| Some((i + 1) as i64)).collect();
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(ids)),
+        ("y".to_string(), Column::Int64(y)),
+    ]).unwrap()
+}
+
+// A duplicate's second match can span an output batch boundary.
+fn validate(output: &[RecordBatch], rows: usize, size: usize, duplicates: bool, ns: u128) {
+    let stride = if size % 104729 == 0 { 1 } else { 104729 };
+    let mut i = 0usize;
+    let mut second = false;
+    let mut count = 0usize;
+    let mut left = 0i64;
+    let mut right = 0i64;
+    let mut matches = 0usize;
+    for batch in output {
+        assert_eq!(batch.columns().len(), 3);
+        assert_eq!(batch.columns()[0].0.as_str(), "id");
+        assert_eq!(batch.columns()[1].0.as_str(), "x");
+        assert_eq!(batch.columns()[2].0.as_str(), "y");
+        let ids = batch.int64("id").unwrap();
+        let x = batch.int64("x").unwrap();
+        let y = batch.int64("y").unwrap();
+        for j in 0..batch.len() {
+            assert!(i < rows);
+            let rank = (i * stride + (i / size) * 101 + 7) % size;
+            let missing = i % 8 == 0;
+            let fact = if missing { rank + size } else { rank };
+            let expected = if missing { None }
+                else if second { Some((size + rank / 8 + 1) as i64) }
+                else { Some((size - rank) as i64) };
+            assert_eq!(ids[j], Some(key(fact, size)));
+            assert_eq!(x[j], Some(i as i64));
+            assert_eq!(y[j], expected);
+            count += 1;
+            left += (x[j].unwrap() + 1) * count as i64;
+            if let Some(value) = y[j] {
+                right += value * count as i64;
+                matches += 1;
+            }
+            second = !second && duplicates && !missing && rank % 8 == 3;
+            if !second { i += 1; }
+        }
+    }
+    assert_eq!(i, rows);
+    println!("{} {} -1 {}", count, right, ns);
+    println!("0 {} 1 {}", left, matches);
+}
+
+pub fn query(mode: &str, rows: usize, _batch: usize) {
+    let size = match mode {
+        "probe_small" => 16usize,
+        "probe_large" => rows,
+        "probe_duplicate" => 4096usize,
+        _ => panic!("unknown Parquet join workload"),
+    };
+    let duplicates = mode == "probe_duplicate";
+    let right = dimension(size, duplicates);
+    // The physical row groups come from the fixture. Time the index build and file open.
+    let start = Instant::now();
+    let mut file = File::open("facts.parquet").unwrap();
+    let output = Scan::new().join_on(right, &["id"], NamedJoin::Left).unwrap()
+        .collect_parquet(&mut file).unwrap();
+    let ns = start.elapsed().as_nanos();
+    validate(&output, rows, size, duplicates, ns);
+}

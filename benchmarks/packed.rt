@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, col, parquet, Column, CompactBatch, CompactColumn, RecordBatch};
+use std::fs::File;
+use std::time::Instant;
+
+const IPC: &str = "packed.arrow";
+const PARQUET: &str = "packed.parquet";
+
+#[derive(Default)]
+struct Check {
+    count: usize,
+    total: i64,
+    missing: usize,
+    weighted: i64,
+}
+
+impl Check {
+    fn value(&mut self, actual: Option<i64>, index: usize, add_id: bool) {
+        let expected = if index % 13 == 0 { None } else {
+            let score = (index * 37 % 2003) as i64 - 1001;
+            Some(if add_id { score + index as i64 + 1 } else { score })
+        };
+        assert_eq!(actual, expected);
+        if let Some(x) = actual { self.total += x; } else { self.missing += 1; }
+        self.weighted += actual.unwrap_or(-1009) * (self.count % 997 + 1) as i64;
+        self.count += 1;
+    }
+
+    fn expanded(&mut self, batch: &RecordBatch) {
+        assert_eq!(batch.columns().len(), 2);
+        assert_eq!(batch.columns()[0].0.as_str(), "id");
+        assert_eq!(batch.columns()[1].0.as_str(), "score");
+        let ids = batch.int64("id").unwrap();
+        let scores = batch.int64("score").unwrap();
+        for j in 0..batch.len() {
+            assert_eq!(ids[j], Some(self.count as i64 + 1));
+            self.value(scores[j], self.count, false);
+        }
+    }
+
+    fn compact(&mut self, batch: &CompactBatch) {
+        assert_eq!(batch.columns().len(), 2);
+        assert_eq!(batch.columns()[0].0.as_str(), "id");
+        assert_eq!(batch.columns()[1].0.as_str(), "score");
+        let ids = batch.column("id").unwrap();
+        let scores = batch.column("score").unwrap();
+        for j in 0..batch.len() {
+            assert_eq!(ids.int64(j).unwrap(), Some(self.count as i64 + 1));
+            self.value(scores.int64(j).unwrap(), self.count, false);
+        }
+    }
+
+    fn finish(&self, rows: usize, total: Option<i64>, bytes: i64, ns: u128) {
+        assert_eq!(self.count, rows);
+        if let Some(sum) = total { assert_eq!(self.total, sum); }
+        println!("{} {} {} {}", self.count, self.total, bytes, ns);
+        println!("0 {} 1 {}", self.missing, self.weighted);
+    }
+}
+
+fn sum(values: &[Option<i64>]) -> i64 {
+    let mut total = 0;
+    for x in values { if let Some(v) = x { total += *v; } }
+    total
+}
+
+fn read_compact(ipc: bool) -> Vec<CompactBatch> {
+    if ipc { arrow::read_compact_file(&mut File::open(IPC).unwrap()).unwrap() }
+    else { parquet::read_compact(&mut File::open(PARQUET).unwrap()).unwrap() }
+}
+
+fn read_expanded<F: FnMut(RecordBatch) -> bool>(ipc: bool, visit: F) {
+    if ipc { arrow::visit_file(&mut File::open(IPC).unwrap(), visit).unwrap(); }
+    else { parquet::visit_file(&mut File::open(PARQUET).unwrap(), visit).unwrap(); }
+}
+
+fn file(mode: &str, rows: usize) {
+    let ipc = mode.ends_with("_ipc");
+    let mut check = Check::default();
+    let mut total = 0i64;
+    let ns;
+    if mode.starts_with("visit_") {
+        let mut validation = 0u128;
+        let start = Instant::now();
+        read_expanded(ipc, |batch| {
+            total += sum(batch.int64("score").unwrap());
+            // Validate before releasing each batch and exclude these checks from elapsed time.
+            let verify = Instant::now();
+            check.expanded(&batch);
+            validation += verify.elapsed().as_nanos();
+            true
+        });
+        ns = start.elapsed().as_nanos() - validation;
+    } else if mode.starts_with("expanded_") {
+        let start = Instant::now();
+        let mut batches = Vec::new();
+        read_expanded(ipc, |batch| { batches.push(batch); true });
+        for batch in &batches { total += sum(batch.int64("score").unwrap()); }
+        ns = start.elapsed().as_nanos();
+        for batch in &batches { check.expanded(batch); }
+    } else {
+        let start = Instant::now();
+        let batches = read_compact(ipc);
+        for batch in &batches {
+            total += batch.column("score").unwrap().sum_i64().unwrap().unwrap_or(0);
+        }
+        ns = start.elapsed().as_nanos();
+        for batch in &batches { check.compact(batch); }
+    }
+    check.finish(rows, Some(total), -1, ns);
+}
+
+// Precompute the same 32-bit hash as the peers. Repeated positions are intentional.
+fn gather<F: Fn(usize) -> Option<i64>>(rows: usize, get: F) {
+    let indices: Vec<usize> = (0..rows).map(|i| {
+        let x = (i * 2654435761) & 0xffffffff;
+        (((x ^ (x >> 16)) * 1103515245) & 0xffffffff) % rows
+    }).collect();
+    let start = Instant::now();
+    let mut gathered = Vec::with_capacity(rows);
+    for &i in &indices { gathered.push(get(i)); }
+    let total = sum(&gathered);
+    let ns = start.elapsed().as_nanos();
+    let mut check = Check::default();
+    for j in 0..rows { check.value(gathered[j], indices[j], false); }
+    check.finish(rows, Some(total), 0, ns);
+}
+
+fn expanded(mode: &str, rows: usize) {
+    let mut batches = Vec::new();
+    read_expanded(true, |b| { batches.push(b); true });
+    assert_eq!(batches.len(), 1);
+    let input = &batches[0];
+    if mode.ends_with("_access") {
+        let values = input.int64("score").unwrap();
+        return gather(rows, |i| values[i]);
+    }
+    let convert = mode == "packed_convert";
+    let expr = col("score").add(col("id"));
+    let score = input.column("score").unwrap();
+    let start = Instant::now();
+    let out = if convert {
+        CompactColumn::pack(score).unwrap().to_column()
+    } else {
+        input.eval(&expr).unwrap()
+    };
+    let ns = start.elapsed().as_nanos();
+    let Column::Int64(values) = out else { panic!("expected Int64"); };
+    let mut check = Check::default();
+    for (i, &value) in values.iter().enumerate() { check.value(value, i, !convert); }
+    check.finish(rows, None, 0, ns);
+}
+
+fn compact(mode: &str, rows: usize) {
+    let batches = read_compact(true);
+    assert_eq!(batches.len(), 1);
+    let input = &batches[0];
+    if mode == "packed_access" {
+        let score = input.column("score").unwrap();
+        return gather(rows, |i| score.int64(i).unwrap());
+    }
+    let expr = col("score").add(col("id"));
+    let start = Instant::now();
+    let out = input.eval(&expr).unwrap();
+    let ns = start.elapsed().as_nanos();
+    let mut check = Check::default();
+    for i in 0..out.len() { check.value(out.int64(i).unwrap(), i, true); }
+    check.finish(rows, None, 0, ns);
+}
+
+pub fn query(mode: &str, rows: usize, _batch: usize) {
+    match mode {
+        "packed_ipc" | "packed_parquet"
+        | "expanded_packed_ipc" | "expanded_packed_parquet"
+        | "visit_packed_ipc" | "visit_packed_parquet" => file(mode, rows),
+        "packed_access" | "packed_expr" => compact(mode, rows),
+        "expanded_packed_access" | "expanded_packed_expr" | "packed_convert" => expanded(mode, rows),
+        _ => panic!("unknown compact column case"),
+    }
+}

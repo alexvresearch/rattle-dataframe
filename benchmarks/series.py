@@ -14,10 +14,16 @@ import scan  # Pin CPU and thread pools before loading data libraries.
 import aligned
 import joins
 import timed
+import probe
+import matchtime
+import packed
 
 SCRIPT = Path(__file__).resolve()
 ENGINES = ("rattle", "pandas", "polars")
-ADAPTERS = {name: module for module in (joins, aligned, timed) for name in module.MODES}
+MODULES = (joins, aligned, timed, probe, matchtime, packed)
+ADAPTERS = {name: module for module in MODULES for name in module.MODES}
+PREFIX = {"rattle": "", "rattle_table": "", "rattle_owned": "owned_",
+          "rattle_expanded": "expanded_", "rattle_visit": "visit_"}
 
 
 def run_peer(mode, engine, rows, batch):
@@ -31,14 +37,15 @@ def run_peer(mode, engine, rows, batch):
         if turn and sys.stdin.readline() != "again\n":
             raise RuntimeError("missing repeat signal")
         count, check, details, ns = ADAPTERS[mode].peer(engine, mode, rows, batch)
-        print(count, check, -1 if ADAPTERS[mode] is aligned else 0, ns)
+        file_query = ADAPTERS[mode] in (aligned, probe) or mode in packed.FILE_MODES
+        print(count, check, -1 if file_query else 0, ns)
         print(*(item for pair in enumerate(details) for item in pair), flush=True)
 
 
 def sample(args, cwd, mode, engine, expected, nbytes):
     count, check, details = expected
-    if engine in ("rattle", "rattle_owned", "rattle_table"):
-        command = "owned_" + mode if engine == "rattle_owned" else mode
+    if engine in PREFIX:
+        command = PREFIX[engine] + mode
         block = args.rows if engine == "rattle_table" else args.batch
         cmd = [args.binary, command, str(args.rows), str(block)]
     else:
@@ -60,6 +67,10 @@ def measure(args, cwd, mode, info):
         engines = (*engines, "rattle_owned")
     if ADAPTERS[mode] is timed:
         engines = (*engines, "rattle_table")
+    if mode in packed.FILE_MODES:
+        engines = (*engines, "rattle_expanded", "rattle_visit")
+    elif mode in ("packed_access", "packed_expr"):
+        engines = (*engines, "rattle_expanded")
     for engine in engines:
         nbytes = None if info.get("bytes_read") == -1 else 0
         result[engine] = dict(count=expected[0], checksum=expected[1], checks=expected[2],
@@ -122,7 +133,7 @@ def main():
         timing="Fresh process per pair, first_ns then samples_ns. Excludes startup, imports, "
                "input generation, checksums, validation and output transfer.",
         rss="First-call Linux VmHWM in KiB including imports, input construction and validation.",
-        adapters_sha256={m.__name__: scan.digest(Path(m.__file__)) for m in (aligned, joins, timed)},
+        adapters_sha256={m.__name__: scan.digest(Path(m.__file__)) for m in MODULES},
         validation="Check count, checksum and ordered details against an independent oracle on both calls.",
     )
     for package in ("numpy", "pandas", "polars", "pyarrow"):
