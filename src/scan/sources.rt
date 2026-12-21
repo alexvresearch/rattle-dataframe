@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use super::{Scan, ScanError, Executor};
-use crate::{RecordBatch, arrow, csv};
+use crate::{RecordBatch, arrow, csv, jsonl};
 use std::io::{Read, Seek};
 
 impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
@@ -36,6 +36,27 @@ impl Scan {
         let mut exec = self.executor(visit);
         arrow::scan_file(reader, true, |event| exec.ipc(event)).map_err(ScanError::Arrow)?;
         exec.finish()
+    }
+
+    pub fn visit_jsonl<R: Read, F: FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize, visit: F,
+    ) -> Result<usize, ScanError> {
+        if batch_rows == 0 { return Err(ScanError::JsonLines(jsonl::Error::ZeroBatchSize)); }
+        let mut exec = self.executor(visit);
+        exec.validate(&jsonl::empty_batch(schema).map_err(ScanError::JsonLines)?)?;
+        if !exec.done() {
+            jsonl::visit_batches(reader, schema, batch_rows, |batch| exec.accept(batch))
+                .map_err(ScanError::JsonLines)?;
+        }
+        exec.finish()
+    }
+
+    pub fn collect_jsonl<R: Read>(
+        &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize,
+    ) -> Result<Vec<RecordBatch>, ScanError> {
+        let mut rows = Vec::new();
+        self.visit_jsonl(reader, schema, batch_rows, |b| { rows.push(b); true })?;
+        Ok(rows)
     }
 
     pub fn visit_csv<R: Read, F: FnMut(RecordBatch) -> bool>(

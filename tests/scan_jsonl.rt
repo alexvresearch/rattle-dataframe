@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, Scan, ScanError, Selector, col, jsonl};
+use dataframe::expr::lit_i64;
+use dataframe::jsonl::JsonType;
+
+fn main() {
+    let schema = [("name", JsonType::Utf8), ("x", JsonType::Int64),
+                  ("backup", JsonType::Int64), ("keep", JsonType::Boolean)];
+    let bytes = br#"{"name":"A","x":1,"keep":true}
+{"name":"B","backup":4,"keep":true}
+{"name":"A","x":5}
+{"name":"A","x":7,"keep":true}"#;
+    let scan = Scan::new().with_expr("value", col("keep").if_else(
+        col("x").fill_null(col("backup")), lit_i64(0)))
+        .select_by(Selector::named("name").or(Selector::starts_with("v")));
+    let expected = scan.collect_jsonl(&mut &bytes[..], &schema, 4).unwrap();
+    assert_eq!(expected[0].int64("value").unwrap(), &[Some(1), Some(4), Some(0), Some(7)]);
+    assert_eq!(expected[0].columns().len(), 2);
+    for rows in 1..=5 {
+        let out = scan.clone().group_by(&["name"], &[Agg::sum("value", "total")]).unwrap()
+            .collect_jsonl(&mut &bytes[..], &schema, rows).unwrap();
+        assert_eq!(out.int64("total").unwrap(), &[Some(8), Some(4)]);
+    }
+    let mut bad_tail = &b"{}\ninvalid"[..];
+    assert_eq!(scan.clone().limit(1).visit_jsonl(&mut bad_tail, &schema, 1,
+        |b| { assert_eq!(b.column("value"), Some(&Column::Int64(vec![Some(0)]))); true }), Ok(1));
+    assert_eq!(scan.visit_jsonl(&mut &bytes[..], &schema, 1, |_| false), Ok(1));
+    let zero = Scan::new().limit(0);
+    let mut unread = &bytes[..];
+    assert!(zero.collect_jsonl(&mut unread, &schema, 1).unwrap().is_empty());
+    assert_eq!(unread.len(), bytes.len());
+    assert_eq!(zero.collect_jsonl(&mut unread, &schema, 0),
+        Err(ScanError::JsonLines(jsonl::Error::ZeroBatchSize)));
+    assert!(zero.filter(col("unknown")).collect_jsonl(&mut unread, &schema, 1).is_err());
+    let empty = scan.group_by(&["name"], &[Agg::mean("value", "m")]).unwrap()
+        .collect_jsonl(&mut &b""[..], &schema, 2).unwrap();
+    assert!(empty.float64("m").unwrap().is_empty());
+    println!("ok JSON Lines conditions, selectors, grouped reports and stopping at limits");
+}
