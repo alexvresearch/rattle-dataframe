@@ -4,12 +4,15 @@
 
 ## Available on main
 
-The [transit example](docs/jsonl.md#track-delays-by-route) reads JSON Lines,
-fills gaps from a second column and tracks route delays across batches.
-The same query operations work with CSV, Arrow IPC and Parquet.
+The [station example](examples/stations.rt) combines CSV and JSON Lines,
+calculates a five-minute mean across the file boundary and joins the
+observations to a station directory.
 
 | Workflow | Available now |
 | --- | --- |
+| [Join nullable tables](docs/named-joins.md) | Match one or more keys, expand duplicates or test membership. Reuse aligned columns when consuming both inputs. |
+| [Read multiple files](docs/files.md) | Align fields by name, add typed nulls and carry filters, row limits and reports across sources. |
+| [Analyze irregular observations](docs/time-windows.md) | Track trailing intervals per group and resample to an epoch grid with an optional offset. |
 | [Select columns and values](docs/selectors.md) | Combine name and type selectors, test for missing values, fill from a second column or choose values with a Boolean condition. |
 | [Track grouped windows](docs/windows.md) | Calculate lag, cumulative sums and rolling means within several keys across input batches. |
 | [Read and write JSON Lines](docs/jsonl.md) | Stream flat objects with a declared schema, preserve nulls and locate invalid values by line and field. |
@@ -35,9 +38,9 @@ selection and reading two of eight Parquet columns with pandas and Polars.
 
 ## Next
 
-1. **Named joins.** Join nullable batches on one or more named columns. Start with inner, left, full, semi and anti joins. Define duplicate expansion, null equality, ordering and name conflicts. Measure skewed and high-cardinality inputs.
-2. **Schema alignment and multi-file scans.** Combine files with reordered and missing fields by name. Require explicit conversions for incompatible types. Carry limits, windows and reports across file boundaries. Test empty files, dictionary changes and late schema errors.
-3. **Time-based windows.** Add rolling and resampled calculations over timestamps within groups. Specify endpoint inclusion and order requirements. Test duplicate timestamps, empty intervals, offset normalization and irregular sampling across batches.
+1. **Joins in file queries.** Build a reusable index for a dimension table, probe it across source batches and enforce a single result limit. Test duplicate keys across files and report peak memory as the build side grows.
+2. **Grouped as-of joins.** Match the previous, next or nearest timestamp within each key. Specify tolerance, ties and null behavior, then compare sorted and interleaved groups.
+3. **Compact nullable columns.** Extend the [Arrow integer reader](API.md#compact-arrow-integer-streams) to more types and share packed buffers with Parquet and expressions. Measure complete table reads, random access, conversions and memory alongside streaming scans.
 
 These milestones describe the intended implementation order. Release dates depend on compatibility tests and measurements.
 
@@ -50,17 +53,17 @@ columns. A method with a similar name can have different ordering, type and erro
 
 | Workflow | pandas | Polars | Rattle today | Remaining work |
 | --- | --- | --- | --- | --- |
-| Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md) and [named expressions](docs/expressions.md) | Schema unions and explicit keyed alignment |
+| Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md) and [named expressions](docs/expressions.md) | Explicit keyed alignment and index labels |
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
-| Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [numeric casts](API.md#named-column-expressions) | Schema unions and text conversions |
+| Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Text conversions and automatic type promotion |
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks |
-| Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md) and [grouped windows](docs/windows.md) | Time-based windows and group ranks in scans |
+| Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md) and [grouped windows](docs/windows.md) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
-| Join and reshape | Merge, pivot, melt and explode | Joins, pivots, unpivot and explode | [Lookup, many-to-many and as-of joins](API.md#joins), pivot and unpivot | Named batch joins, grouped as-of joins and aggregation during pivot |
-| Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and dynamic grouping | [Calendar grouping](docs/dates.md) and [fixed intervals](API.md#fixed-width-time-series) | Named zones, daylight-saving transitions and interval windows |
+| Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [typed joins](API.md#joins), pivot and unpivot | Grouped as-of joins and aggregation during pivot |
+| Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Calendar grouping](docs/dates.md), [time windows and resampling](docs/time-windows.md) | Named zones, daylight-saving transitions and calendar-aware windows |
 | Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [numeric and temporal types](API.md#typed-columns) | Regular expressions, decimal, list and struct columns |
 | File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Zstandard, nested JSON and database adapters |
-| Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [file scans](docs/scans.md) with Parquet projection and integer pruning | Compound predicates, page-level skipping and bounded-memory joins |
+| Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [multi-file scans](docs/files.md) with Parquet projection and integer pruning | Compound predicates, page-level skipping and bounded-memory joins |
 
 ## Longer term
 

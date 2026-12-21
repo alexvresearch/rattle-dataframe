@@ -36,8 +36,14 @@
 | JSON Lines | The [reader](https://github.com/alexvresearch/rattle-dataframe/commit/2c1bd013a1e8be3031dbd381fae39127c82bb6d9), [writer](https://github.com/alexvresearch/rattle-dataframe/commit/3ea64a11ed89336c71b2fb8b2afaf28a61b7283d) and [file queries](https://github.com/alexvresearch/rattle-dataframe/commit/a39e71f6f1844171b807f402da2da69208f76bf3) work with flat objects. |
 | Grouped windows | [Window state](https://github.com/alexvresearch/rattle-dataframe/commit/b9913cede8f19e9c41c73f8087b982888ee373cf) carries lag, cumulative sums and rolling means across file batches. [Floating-point residuals](https://github.com/alexvresearch/rattle-dataframe/commit/ee2c368020dec251018a5a7888f78ec30d7addf6) preserve small readings after larger ones leave a frame. |
 | Query performance | [String expressions](https://github.com/alexvresearch/rattle-dataframe/commit/4cadcb1607a671043aaf9a3a056656aa81f394e2) combine consecutive edits and predicates. [Composite key lookup](https://github.com/alexvresearch/rattle-dataframe/commit/35d8b0aea6d21407548ef26cb75cdb6c5faec1a0) uses a hash index. |
+| Named joins | [Six join kinds](https://github.com/alexvresearch/rattle-dataframe/commit/f6442bb24983a3bccc4e36a8c3bdc2af95a9dfde) support nullable composite keys. [Consuming joins](https://github.com/alexvresearch/rattle-dataframe/commit/db1b7e131a6b0fda19667ac28da9167c41984cd7) can move columns in output order. |
+| Multiple files | [Schema alignment](https://github.com/alexvresearch/rattle-dataframe/commit/c8b70144e842af40c8110c6faa9e6fdab0ba6c83) fills missing fields. [Ordered scans](https://github.com/alexvresearch/rattle-dataframe/commit/77166921b995ccffe00085aec252ef33da743c85) carry a single query across inputs. |
+| Time windows | [Grouped trailing windows and resampling](https://github.com/alexvresearch/rattle-dataframe/commit/76d170676a87d5aa5ffaab913415d3550cb76467) support irregular timestamps. [File queries](https://github.com/alexvresearch/rattle-dataframe/commit/cbc7a7f739f8f36d85a46a309590bddc07b9fe53) carry the same state across batches. |
+| Columnar reads | [Parquet decoding](https://github.com/alexvresearch/rattle-dataframe/commit/911bae684201b5f22443ca927e6800f3432812da) skips per-row definition levels on dense pages. [Compact Arrow streams](https://github.com/alexvresearch/rattle-dataframe/commit/27b1719c422f1ac6fe5fc09786144c94b8bdd540) retain signed integer buffers and validity maps. |
 
 ### Compatibility notes
+
+- Exhaustive matches on `ScanError` need `File`, `Open`, `Schema` and `TimeWindow`. Multi-file source indices start at zero.
 
 - Exhaustive matches on `ScanError` need `Window` and `JsonLines`. Both carry the underlying error.
 - Exhaustive matches on `Column` and `BatchError` need `Categorical` and `TooManyCategories` respectively. Files preserve the labels of categorical columns as `Utf8`. Category codes stay local to each dictionary.
