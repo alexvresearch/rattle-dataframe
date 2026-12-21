@@ -10,9 +10,13 @@ that stopped the reader.
 | Input | Function | Required reader | Delivery unit |
 | --- | --- | --- | --- |
 | CSV | `csv::visit_with` | `Read` | Up to a chosen number of typed rows |
+| CSV | `csv::visit_batches` | `Read` | One named batch with a declared [column schema](../API.md#typed-csv-batches) |
 | Arrow IPC stream | `arrow::visit_stream` | `Read` | One record batch |
 | Arrow IPC file | `arrow::visit_file` | `Read + Seek` | One indexed record batch |
 | Parquet | `parquet::visit_file` or `visit_columns` | `Read + Seek` | One row group |
+
+For named filters, projections and row limits, use a [lazy file query](scans.md).
+A [grouped report](reports.md) can accumulate several reductions in one pass.
 
 Use a file handle for a file on disk. The examples use small in-memory
 inputs so the same code runs without fixture files.

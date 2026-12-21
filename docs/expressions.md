@@ -4,7 +4,9 @@
 
 Use `col` to build a calculation against a [record batch](columnar.md). Names
 are resolved when the expression runs, so the same expression can be used
-on batches with different column orders.
+on batches with different column orders. Use the same expressions to
+[clean text](text.md), [query files](scans.md) or compute columns before
+[grouping a stream](reports.md).
 
 ## Average the rates above a threshold
 

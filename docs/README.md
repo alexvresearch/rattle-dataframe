@@ -12,6 +12,9 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 | Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
+| Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
+| Group batches by multiple keys and calculate one report | [Grouped reports](reports.md) |
+| Filter strings and encode repeated labels | [Text and categorical columns](text.md) |
 | Calculate a rate, filter on it and average it by station | [Named column expressions](expressions.md) |
 | Parse ISO dates and timestamps, then aggregate by month | [Dates and timestamps](dates.md) |
 | Filter, rank, select the top rows or limit a lazy query | [Querying rows](queries.md) |
@@ -25,6 +28,7 @@ your own. Each guide includes examples you can [run locally](getting-started.md#
 - **[`DataFrame<T>`](../API.md#rows)** owns rows of one type. Use tuples for small queries and structs for records with named fields. A query can change the row type.
 - **[`LazyFrame`](../API.md#lazy-execution)** defers a sequence of row operations until you collect, count or fold the result. Use it to stop early or avoid intermediate tables.
 - **[`RecordBatch`](../API.md#typed-columns)** stores nullable columns by name. Use it for Arrow and Parquet or when you learn the schema at runtime.
+- **[`Scan`](scans.md)** runs expressions over file batches. Visit matches, collect batches or return one [grouped report](reports.md).
 - **[`CsvTable`](../API.md#string-tables)** holds the header and string fields from a CSV document. Use [`parse_with`](../API.md#typed-rows) to build typed rows directly.
 
 ## Reference

@@ -18,8 +18,10 @@ analyze time series.
 A `DataFrame<T>` uses your row type as its schema. Write filters and
 aggregations as Rattle functions, with field names and types checked at
 compile time. Use [named expressions](docs/expressions.md) on nullable
-`RecordBatch` columns to calculate rates, filter rows and group by
-[calendar periods](docs/dates.md).
+`RecordBatch` columns to clean [text and categories](docs/text.md) or group
+by [calendar period](docs/dates.md). A [lazy file query](docs/scans.md)
+can skip Parquet row groups and build a [report](docs/reports.md)
+across batches.
 
 ## Installation
 

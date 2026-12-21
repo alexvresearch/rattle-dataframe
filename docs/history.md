@@ -29,12 +29,15 @@
 | Bounded reads | Visitors deliver [CSV blocks](https://github.com/alexvresearch/rattle-dataframe/commit/82a2f07e5933fa2f7dec357fc4bcece36654b338), [Arrow batches](https://github.com/alexvresearch/rattle-dataframe/commit/a167ef1daf7154b7ce3a46f0ed16f98673516578) and [Parquet row groups](https://github.com/alexvresearch/rattle-dataframe/commit/fdf8452b91f28b1490029d84c1c87f5ce98fb50c). Callers can stop after any batch. |
 | Dates and timestamps | [ISO parsing](https://github.com/alexvresearch/rattle-dataframe/commit/44873ab2804fb7c7954c6d037179ba80fe4d7b87), [temporal columns and file annotations](https://github.com/alexvresearch/rattle-dataframe/commit/5266af22eb321c6e2edc4a28b63562dd204a0959) and [calendar expressions](https://github.com/alexvresearch/rattle-dataframe/commit/9a981c849b2cb2270c38637c387b476765d7b4a5) support monthly reports. |
 | Scan performance | [CSV buffer reuse](https://github.com/alexvresearch/rattle-dataframe/commit/4f3af3900729b51e91cdef8e217befb63bbc6c2f) and [preallocated filter results](https://github.com/alexvresearch/rattle-dataframe/commit/35b3eeca9417900ed715ebaac635678f0d182116) reduce allocation in batch queries. |
+| Text and categories | [Unicode string operations](https://github.com/alexvresearch/rattle-dataframe/commit/61505c16cf519fc39b27c6a21f97d363e86f5a2d) work on text and [dictionary labels](https://github.com/alexvresearch/rattle-dataframe/commit/a749d54d650f619ba526bac71a0df05cfb6e8f2b). |
+| Lazy file queries | [Parquet plans](https://github.com/alexvresearch/rattle-dataframe/commit/6be8c72d204a29f2c6fa7796edc4de51d2fbc0c3) select columns and prune row groups. [CSV and Arrow scans](https://github.com/alexvresearch/rattle-dataframe/commit/b0f27f7ba82c589954544e962dcd1fe671b09db2) share the same query operations. |
+| Grouped reports | [Multiple reductions](https://github.com/alexvresearch/rattle-dataframe/commit/b3cb47d8f87b5f626fd9dd04df87b7989d02c103) share one pass across batches. [Grouped scans](https://github.com/alexvresearch/rattle-dataframe/commit/fc9da354406410c18790f48966ee5e101cdb96fa) produce one report from a file. |
 
 ### Compatibility notes
 
+- Exhaustive matches on `Column` and `BatchError` need `Categorical` and `TooManyCategories` respectively. Files preserve the labels of categorical columns as `Utf8`. Category codes stay local to each dictionary.
 - Exhaustive matches on `Column` now need `Date32` and `Timestamp`. Timestamp units and zones must agree when combining batches. Parquet rejects second precision.
 - `BatchError` adds `SumOverflow` for named integer sums. `arrow::Error` and `parquet::Error` add `Io` for reader failures.
-
 - Exhaustive matches on `BatchError` need `SchemaMismatch` and `IndexOutOfBounds` for the batch editing methods.
 - Exhaustive matches on `Column` now need arms for `Int32`, `Float32` and `Binary`. Matches on `parquet::Compression` need `Lz4Raw`.
 - The default writers still produce uncompressed Arrow buffers and uncompressed Parquet V1 pages without checksums. See [file options](columnar.md).
