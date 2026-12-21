@@ -41,11 +41,13 @@ def cases():
                 for batch in batches:
                     writer.write_batch(batch)
             yield table, len(batches), buf.getvalue()
-        for codec, dictionary in product(("NONE", "SNAPPY", "GZIP"), (False, True)):
+        for codec, dictionary, version, checksum in product(
+            ("NONE", "SNAPPY", "GZIP"), (False, True), ("1.0", "2.0"), (False, True)
+        ):
             buf = io.BytesIO()
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
                            compression=codec, use_dictionary=dictionary,
-                           data_page_version="1.0")
+                           data_page_version=version, write_page_checksum=checksum)
             yield table, len(batches), buf.getvalue()
 
 
@@ -55,7 +57,7 @@ def check(data, expected, groups, codec="GZIP"):
         assert reader.num_record_batches == groups
         actual = reader.read_all()
     elif data.startswith(b"PAR1"):
-        reader = pq.ParquetFile(io.BytesIO(data))
+        reader = pq.ParquetFile(io.BytesIO(data), page_checksum_verification=True)
         assert reader.num_row_groups == groups
         assert reader.metadata.row_group(0).column(0).compression == codec
         if len(expected) == 10001:

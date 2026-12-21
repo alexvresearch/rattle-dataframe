@@ -350,7 +350,12 @@ use dataframe::{parquet, Column, RecordBatch};
 let batch = RecordBatch::new(vec![
     ("id".to_string(), Column::Int64(vec![Some(10), None, Some(25)])),
 ]).unwrap();
-let bytes = parquet::write_file(&[batch]).unwrap();
+let options = parquet::WriteOptions {
+    version: parquet::DataPageVersion::V2,
+    compression: parquet::Compression::Snappy,
+    checksum: true,
+};
+let bytes = parquet::write_file_with_options(&[batch], options).unwrap();
 let groups = parquet::read_file(&bytes).unwrap();
 assert_eq!(groups[0].len(), 3);
 assert!(parquet::read_i64_range(&bytes, "id", 30, 50).unwrap().is_empty());
@@ -359,7 +364,12 @@ assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
 
 `read_i64_range(bytes, name, low, high)` uses row group statistics to skip groups that cannot match the inclusive bounds. **It returns complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
 
-The reader accepts flat Int64, Double, Boolean and UTF-8 columns, required or optional. It handles Data Page V1 with PLAIN values or dictionary indices and RLE definition levels. The writer uses PLAIN values and switches to a dictionary for repeated UTF-8 strings when the column chunk has at most 256 distinct strings and the estimated space saving covers the header. `write_file` defaults to uncompressed pages. Use `write_file_with_compression(&batches, parquet::Compression::Snappy)` or `parquet::Compression::Gzip` to compress pages. Reads detect the codec per column chunk. GZIP decoding checks the checksum and length of each member. Nested fields, page checksums, Data Page V2 and other logical types are unsupported. Format errors use `parquet::Error`.
+Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. `write_file_with_options` also selects the data page version and enables CRC32 checksums on data and dictionary pages.
+
+- **Types** include required and optional Int64, Double, Boolean and UTF-8 fields. Nested fields are unsupported.
+- **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated UTF-8 strings use a dictionary when the chunk contains at most 256 distinct strings and the estimated savings cover the header.
+- **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy` and `Gzip`. V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
+- **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
 Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The reader caps the total uncompressed column chunks at 512 MiB. The text budget is 256 MiB including repeated field names.
 

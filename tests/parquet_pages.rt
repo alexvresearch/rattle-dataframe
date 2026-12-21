@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch};
+use dataframe::parquet::{Compression, DataPageVersion, Error, WriteOptions, read_file,
+                         write_file, write_file_with_options};
+
+fn batch(len: usize) -> RecordBatch {
+    let mut keys = Vec::new();
+    let mut flags = Vec::new();
+    let mut labels = Vec::new();
+    for i in 0..len {
+        keys.push(if i % 3 == 0 { None } else { Some((i as i64) - 16) });
+        flags.push(if i % 7 == 0 { None } else { Some(i % 2 == 0) });
+        labels.push(if i % 4 == 0 { None } else { Some("東京".to_string()) });
+    }
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(keys)),
+        ("flag".to_string(), Column::Boolean(flags)),
+        ("city".to_string(), Column::Utf8(labels)),
+        ("n".to_string(), Column::Float64(vec![None; len])),
+    ]).unwrap()
+}
+
+fn main() {
+    integrity();
+    v2_framing();
+    let batches = vec![batch(0), batch(1), batch(7), batch(1001)];
+    assert_eq!(write_file_with_options(&batches, WriteOptions::default()).unwrap(),
+               write_file(&batches).unwrap());
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for compression in [Compression::Uncompressed, Compression::Snappy, Compression::Gzip] {
+            for checksum in [false, true] {
+                let options = WriteOptions { compression, version, checksum };
+                let bytes = write_file_with_options(&batches, options).unwrap();
+                assert_eq!(read_file(&bytes).unwrap(), batches);
+            }
+        }
+    }
+    println!("ok V1/V2 Parquet with dictionary, nullable booleans, all nulls, empty groups and all codecs");
+}
+
+fn integrity() {
+    // Changing these bytes preserves the value encoding itself. Only a
+    // verified checksum distinguishes the corruption from a valid value.
+    let id = 0x0123456789abcdefi64;
+    let scalar = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(id)])),
+    ]).unwrap();
+    let labels = RecordBatch::new(vec![
+        ("site".to_string(), Column::Utf8(vec![Some("station-A".to_string()); 100])),
+    ]).unwrap();
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for checksum in [false, true] {
+            let options = WriteOptions { compression: Compression::Uncompressed, version, checksum };
+            let mut data = write_file_with_options(&[scalar.clone()], options).unwrap();
+            let mut dict = write_file_with_options(&[labels.clone()], options).unwrap();
+            let value = data.windows(8).position(|b| b == id.to_le_bytes()).unwrap();
+            let entry = dict.windows(9).position(|b| b == b"station-A").unwrap();
+            data[value] ^= 1;
+            dict[entry] ^= 1;
+            for file in [&data, &dict] {
+                if checksum {
+                    assert_eq!(read_file(file).unwrap_err(), Error::InvalidPage);
+                } else {
+                    assert!(read_file(file).is_ok());
+                }
+            }
+        }
+    }
+    println!("ok Parquet page CRC32 rejects corrupted data and dictionary bytes");
+}
+
+fn v2_framing() {
+    let batch = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![None, Some(1)])),
+    ]).unwrap();
+    let options = WriteOptions {
+        version: DataPageVersion::V2, compression: Compression::Gzip, checksum: false,
+    };
+    let data = write_file_with_options(&[batch.clone()], options).unwrap();
+    assert_eq!(read_file(&data).unwrap(), vec![batch]);
+    // Compact V2 header: two values, one null, two rows, PLAIN, two
+    // definition-level bytes, zero repetition levels and no compression.
+    let header = [0x15,4, 0x15,2, 0x15,4, 0x15,0, 0x15,4, 0x15,0, 0x12];
+    let pos = data.windows(header.len()).position(|bytes| bytes == header).unwrap();
+    for (field, invalid) in [(1usize,6u8), (3,0), (5,2), (9,62), (11,2), (12,0x11)] {
+        let mut corrupt = data.clone();
+        corrupt[pos + field] = invalid;
+        assert!(read_file(&corrupt).is_err());
+    }
+    println!("ok V2 rejects inconsistent row counts, nulls, level lengths and compression flags");
+}

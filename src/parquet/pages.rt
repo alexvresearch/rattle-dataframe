@@ -4,7 +4,8 @@ use crate::Column;
 use super::{Compression, gzip, snappy};
 use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, Error};
 use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature, UnsupportedType};
-use super::compact::Cursor;
+use super::compact::{Cursor, Value};
+use std::borrow::Cow;
 
 // Decode a complete hybrid stream, excluding any length prefix. Only the
 // final group of eight packed values may contain padding.
@@ -112,6 +113,9 @@ fn indexed(
     out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &[u32], budget: &mut usize,
 ) -> Result<(), Error> {
     let count = levels.iter().filter(|v| **v == 1).count();
+    if count == 0 && source.rest.is_empty() {
+        return plain(out, &[], levels, budget);
+    }
     let width = source.byte()? as usize;
     let ids = hybrid(source.rest, count, width)?;
     match (out, dictionary) {
@@ -126,6 +130,96 @@ fn indexed(
     }
 }
 
+fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &[u32]) -> Result<(), Error> {
+    let Column::Boolean(out) = column else { return Err(UnsupportedEncoding); };
+    let count = levels.iter().filter(|v| **v == 1).count();
+    let size = source.length()?;
+    if size != source.rest.len() { return Err(InvalidPage); }
+    let values = hybrid(source.rest, count, 1)?;
+    let mut bits = values.iter();
+    for level in levels {
+        if *level == 0 {
+            out.push(None);
+        } else {
+            out.push(Some(*bits.next().ok_or(InvalidPage)? == 1));
+        }
+    }
+    Ok(())
+}
+
+// V1 and dictionary pages compress the entire body. V2 levels are outside
+// the compressed values section. A V2 page can independently opt out.
+struct PageBody<'a> {
+    levels: &'a [u8],
+    values: Cow<'a, [u8]>,
+}
+
+fn page_body<'a>(
+    data: &'a [u8], header: &Value<'_>, mut codec: Compression, raw_len: usize,
+) -> Result<PageBody<'a>, Error> {
+    if let Some(crc) = header.get(4) {
+        match crc {
+            Value::Num(5, n) if *n as u32 == gzip::crc32(data) => {}
+            _ => return Err(InvalidPage),
+        }
+    }
+    let kind = header.small(1)?;
+    let detail = match kind { 0 => 5, 2 => 7, 3 => 8, _ => return Err(UnsupportedFeature) };
+    for id in 5..=8 {
+        if header.get(id).is_some() != (id == detail) { return Err(InvalidPage); }
+    }
+    let mut source = Cursor { rest: data };
+    let levels = if kind == 3 {
+        let v2 = header.field(8)?;
+        if v2.small(6)? != 0 { return Err(Error::UnsupportedNesting); }
+        match v2.get(7) {
+            None | Some(Value::Num(1, _)) => {}
+            Some(Value::Num(2, _)) => codec = Compression::Uncompressed,
+            _ => return Err(InvalidPage),
+        }
+        source.take(v2.small(5)?)?
+    } else { &data[..0] };
+    let size = raw_len.checked_sub(levels.len()).ok_or(InvalidPage)?;
+    let values = match codec {
+        Compression::Uncompressed => {
+            if source.rest.len() != size { return Err(InvalidPage); }
+            Cow::Borrowed(source.rest)
+        }
+        Compression::Gzip => Cow::Owned(gzip::decode(source.rest, size).ok_or(InvalidPage)?),
+        Compression::Snappy => Cow::Owned(snappy::decode(source.rest, size).ok_or(InvalidPage)?),
+    };
+    Ok(PageBody { levels, values })
+}
+
+fn data_levels(
+    header: &Value<'_>, prefix: &[u8], source: &mut Cursor<'_>, optional: bool, remaining: usize,
+) -> Result<(usize, Vec<u32>), Error> {
+    let v2 = header.small(1)? == 3;
+    let data = header.field(if v2 { 8 } else { 5 })?;
+    let n = data.small(1)?;
+    if n > remaining { return Err(InvalidPage); }
+    let encoding = if v2 {
+        if data.small(3)? != n || data.small(2)? > n { return Err(InvalidPage); }
+        data.small(4)?
+    } else {
+        if data.small(3)? != RLE || data.small(4)? != RLE { return Err(UnsupportedEncoding); }
+        data.small(2)?
+    };
+    let levels = if !optional {
+        if !prefix.is_empty() { return Err(InvalidPage); }
+        vec![1; n]
+    } else if v2 {
+        hybrid(prefix, n, 1)?
+    } else {
+        let size = source.length()?;
+        hybrid(source.take(size)?, n, 1)?
+    };
+    if v2 && data.small(2)? != levels.iter().filter(|v| **v == 0).count() {
+        return Err(InvalidPage);
+    }
+    Ok((encoding, levels))
+}
+
 pub(super) fn decode(
     input: &[u8], ty: usize, optional: bool, count: usize, data_offset: usize,
     compression: Compression, mut uncompressed: usize, budget: &mut usize,
@@ -137,29 +231,14 @@ pub(super) fn decode(
     while !pages.rest.is_empty() {
         let offset = input.len() - pages.rest.len();
         let header = pages.object(512)?;
-        if header.get(4).is_some() { return Err(UnsupportedFeature); } // CRC
         let size = header.small(3)?;
         let raw_len = header.small(2)?;
         let header_len = input.len() - pages.rest.len() - offset;
         uncompressed = uncompressed.checked_sub(header_len)
             .and_then(|n| n.checked_sub(raw_len)).ok_or(InvalidPage)?;
         let data = pages.take(size)?;
-        let decoded;
-        let body = match compression {
-            Compression::Uncompressed => {
-                if raw_len != size { return Err(InvalidPage); }
-                data
-            }
-            Compression::Gzip => {
-                decoded = gzip::decode(data, raw_len).ok_or(InvalidPage)?;
-                decoded.as_slice()
-            }
-            Compression::Snappy => {
-                decoded = snappy::decode(data, raw_len).ok_or(InvalidPage)?;
-                decoded.as_slice()
-            }
-        };
-        let mut source = Cursor { rest: body };
+        let body = page_body(data, &header, compression, raw_len)?;
+        let mut source = Cursor { rest: body.values.as_ref() };
         match header.small(1)? {
             2 => {
                 if offset != 0 || data_offset == 0 { return Err(InvalidPage); }
@@ -174,21 +253,15 @@ pub(super) fn decode(
                 plain(&mut values, source.rest, &vec![1; len], &mut dictionary_budget)?;
                 dictionary = Some(values);
             }
-            0 => {
+            0 | 3 => {
                 if first_data && offset != data_offset { return Err(InvalidPage); }
                 first_data = false;
-                let data = header.field(5)?;
-                let n = data.small(1)?;
-                if n > count - column.len() { return Err(InvalidPage); }
-                if data.small(3)? != RLE || data.small(4)? != RLE {
-                    return Err(UnsupportedEncoding);
-                }
-                let levels = if optional {
-                    let size = source.length()?;
-                    hybrid(source.take(size)?, n, 1)?
-                } else { vec![1; n] };
-                match data.small(2)? {
+                let (encoding, levels) = data_levels(
+                    &header, body.levels, &mut source, optional, count - column.len(),
+                )?;
+                match encoding {
                     PLAIN => plain(&mut column, source.rest, &levels, budget)?,
+                    RLE => boolean_rle(&mut column, &mut source, &levels)?,
                     2 | 8 => indexed(&mut column, dictionary.as_ref().ok_or(InvalidPage)?,
                                       &mut source, &levels, budget)?,
                     _ => return Err(UnsupportedEncoding),

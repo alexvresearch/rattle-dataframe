@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{Column, RecordBatch};
-use super::{Compression, gzip, snappy};
+use super::{Compression, DataPageVersion, WriteOptions, gzip, snappy};
 use std::lang::rust::native::BTreeMap;
 use super::{Error, BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
 
@@ -96,7 +96,7 @@ fn schema(file: &mut Message, batch: &RecordBatch) {
 }
 
 // Definition levels use the RLE/bit-packed hybrid with one bit per entry.
-fn levels<T>(out: &mut Vec<u8>, values: &[Option<T>]) {
+fn levels<T>(values: &[Option<T>]) -> Vec<u8> {
     let mut packed = Vec::new();
     if !values.is_empty() {
         let groups = (values.len() + 7) / 8;
@@ -109,30 +109,25 @@ fn levels<T>(out: &mut Vec<u8>, values: &[Option<T>]) {
             packed.push(bits);
         }
     }
-    out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-    out.extend_from_slice(&packed);
+    packed
 }
 
-fn page(col: &Column) -> Vec<u8> {
+fn plain_values(col: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     match col {
         Column::Int64(values) => {
-            levels(&mut out, values);
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
         Column::Float64(values) => {
-            levels(&mut out, values);
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
         Column::Utf8(values) => {
-            levels(&mut out, values);
             for s in values.iter().flatten() {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
         }
         Column::Boolean(values) => {
-            levels(&mut out, values);
             let mut bits = 0u8;
             let mut bit = 0;
             for value in values.iter().flatten() {
@@ -192,7 +187,6 @@ fn text_dictionary(values: &[Option<String>]) -> Option<(usize, Vec<u8>, Vec<u8>
     // Allow for the dictionary header, offsets and packed run length.
     if entries.len() + ids.len() + 64 >= plain_bytes { return None; }
     let mut data = Vec::new();
-    levels(&mut data, values);
     data.push(8);
     let groups = (ids.len() + 7) / 8;
     varint(&mut data, ((groups as u64) << 1) | 1);
@@ -201,29 +195,52 @@ fn text_dictionary(values: &[Option<String>]) -> Option<(usize, Vec<u8>, Vec<u8>
     Some((keys.len(), entries, data))
 }
 
-fn write_page(
-    out: &mut Vec<u8>, raw: Vec<u8>, compression: Compression, kind: usize, detail: Message,
-) -> usize {
-    let start = out.len();
-    let raw_len = raw.len();
-    let body = match compression {
-        Compression::Uncompressed => raw,
+fn compress(raw: Vec<u8>, codec: Compression, allow_plain: bool) -> (Vec<u8>, bool) {
+    let encoded = match codec {
+        Compression::Uncompressed => return (raw, false),
         Compression::Snappy => snappy::encode(&raw),
         Compression::Gzip => gzip::encode(&raw),
     };
+    if allow_plain && encoded.len() >= raw.len() { (raw, false) } else { (encoded, true) }
+}
+
+fn write_page(
+    out: &mut Vec<u8>, raw_len: usize, body: &[u8], checksum: bool, kind: usize, detail: Message,
+) -> usize {
+    let start = out.len();
     let mut header = Message::new();
     header.small(1, kind);
     header.small(2, raw_len);
     header.small(3, body.len());
-    header.nested(if kind == 2 { 7 } else { 5 }, detail);
+    if checksum {
+        // The unsigned CRC bit pattern occupies a signed Thrift i32.
+        let crc = gzip::crc32(body);
+        header.field(4, 5);
+        varint(&mut header.bytes, ((crc << 1) ^ (((crc as i32) >> 31) as u32)) as u64);
+    }
+    let detail_id = match kind { 2 => 7, 3 => 8, _ => 5 };
+    header.nested(detail_id, detail);
     header.finish(out);
     let uncompressed = out.len() - start + raw_len;
-    out.extend_from_slice(&body);
+    out.extend_from_slice(body);
     uncompressed
 }
 
+// Boolean RLE has a four-byte length even on V2 pages. The packed run
+// uses the same LSB-first bit order as PLAIN booleans.
+fn boolean_rle(bits: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 4];
+    if !bits.is_empty() {
+        varint(&mut out, (bits.len() as u64) * 2 + 1);
+        out.extend_from_slice(bits);
+        let size = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&size.to_le_bytes());
+    }
+    out
+}
+
 fn write_column(
-    out: &mut Vec<u8>, name: &str, col: &Column, compression: Compression,
+    out: &mut Vec<u8>, name: &str, col: &Column, options: WriteOptions,
 ) -> (Message, usize) {
     let start = out.len();
     let mut uncompressed = 0;
@@ -235,28 +252,62 @@ fn write_column(
         let mut header = Message::new();
         header.small(1, len);
         header.small(2, PLAIN);
-        uncompressed += write_page(out, entries, compression, 2, header);
+        let size = entries.len();
+        let (encoded, _) = compress(entries, options.compression, false);
+        uncompressed += write_page(out, size, &encoded, options.checksum, 2, header);
         (8, data) // RLE_DICTIONARY
+    } else if physical(col) == BOOLEAN && options.version == DataPageVersion::V2 {
+        (RLE, boolean_rle(&plain_values(col)))
     } else {
-        (PLAIN, page(col))
+        (PLAIN, plain_values(col))
+    };
+    let mut defs = match col {
+        Column::Int64(values) => levels(values),
+        Column::Float64(values) => levels(values),
+        Column::Utf8(values) => levels(values),
+        Column::Boolean(values) => levels(values),
     };
     let data_start = out.len();
     let mut data = Message::new();
     data.small(1, col.len());
-    data.small(2, encoding);
-    data.small(3, RLE);
-    data.small(4, RLE);
-    uncompressed += write_page(out, raw, compression, 0, data);
+    match options.version {
+        DataPageVersion::V1 => {
+            data.small(2, encoding);
+            data.small(3, RLE);
+            data.small(4, RLE);
+            let mut body = Vec::with_capacity(4 + defs.len() + raw.len());
+            body.extend_from_slice(&(defs.len() as u32).to_le_bytes());
+            body.extend_from_slice(&defs);
+            body.extend_from_slice(&raw);
+            let size = body.len();
+            let (encoded, _) = compress(body, options.compression, false);
+            uncompressed += write_page(out, size, &encoded, options.checksum, 0, data);
+        }
+        DataPageVersion::V2 => {
+            // Only values may be compressed. The level length lives in the header.
+            let size = defs.len() + raw.len();
+            let (encoded, compressed) = compress(raw, options.compression, true);
+            data.small(2, col.null_count());
+            data.small(3, col.len());
+            data.small(4, encoding);
+            data.small(5, defs.len());
+            data.small(6, 0); // no repetition levels in a flat schema
+            data.field(7, if compressed { 1 } else { 2 });
+            defs.extend_from_slice(&encoded);
+            uncompressed += write_page(out, size, &defs, options.checksum, 3, data);
+        }
+    }
 
     let mut metadata = Message::new();
     metadata.small(1, physical(col));
-    metadata.list(2, 5, if encoding == PLAIN { 2 } else { 3 });
-    varint(&mut metadata.bytes, (PLAIN as u64) << 1);
+    let encodings = match encoding { RLE => 1, PLAIN => 2, _ => 3 };
+    metadata.list(2, 5, encodings);
+    if encoding != RLE { varint(&mut metadata.bytes, (PLAIN as u64) << 1); }
     varint(&mut metadata.bytes, (RLE as u64) << 1);
-    if encoding != PLAIN { varint(&mut metadata.bytes, (encoding as u64) << 1); }
+    if encoding == 8 { varint(&mut metadata.bytes, (encoding as u64) << 1); }
     metadata.list(3, 8, 1);
     metadata.string(name.as_bytes());
-    metadata.small(4, compression.id());
+    metadata.small(4, options.compression.id());
     metadata.large(5, col.len());
     metadata.large(6, uncompressed);
     metadata.large(7, out.len() - start);
@@ -276,6 +327,13 @@ pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
 
 pub fn write_file_with_compression(
     batches: &[RecordBatch], compression: Compression,
+) -> Result<Vec<u8>, Error> {
+    write_file_with_options(batches, WriteOptions { compression, ..WriteOptions::default() })
+}
+
+/// Select data page framing, compression and optional per-page CRC32.
+pub fn write_file_with_options(
+    batches: &[RecordBatch], options: WriteOptions,
 ) -> Result<Vec<u8>, Error> {
     let first = batches.first().ok_or(Error::MissingSchema)?;
     let width = first.columns().len();
@@ -300,7 +358,7 @@ pub fn write_file_with_compression(
                     text = text.checked_sub(s.len()).ok_or(Error::Limit)?;
                 }
             }
-            let (chunk, size) = write_column(&mut out, name, col, compression);
+            let (chunk, size) = write_column(&mut out, name, col, options);
             uncompressed += size;
             chunk.finish(&mut group.bytes);
         }
