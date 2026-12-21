@@ -25,8 +25,15 @@
 | Batch operations | [Editing and concatenation](https://github.com/alexvresearch/rattle-dataframe/commit/925c64279996de37ceb1b0ca9c281a0f76274cf1) combine record batches. [Null masks and fills](https://github.com/alexvresearch/rattle-dataframe/commit/5a91a0c08e20705ddfce59c377d691918b39dbb9) handle missing observations. |
 | Statistical analysis | [Table and group statistics](https://github.com/alexvresearch/rattle-dataframe/commit/b532569e2b8bc1ef899572faee1fc6142a542cac) add variance, standard deviation, covariance and Pearson correlation. |
 | Query benchmarks | [Top-k and Parquet workloads](https://github.com/alexvresearch/rattle-dataframe/commit/0099e9d41b9423b55a6e2d735e9980df5eb61906) compare identical results across Rattle, pandas and Polars. |
+| Named columns | [Checked arithmetic and casts](https://github.com/alexvresearch/rattle-dataframe/commit/710e1d23e376a25c90dce57b0f75c95513ec17ab) produce nullable columns for filters and [grouped sums and means](https://github.com/alexvresearch/rattle-dataframe/commit/c3110270b500b0916fa827e90567dccdc681df7e). |
+| Bounded reads | Visitors deliver [CSV blocks](https://github.com/alexvresearch/rattle-dataframe/commit/82a2f07e5933fa2f7dec357fc4bcece36654b338), [Arrow batches](https://github.com/alexvresearch/rattle-dataframe/commit/a167ef1daf7154b7ce3a46f0ed16f98673516578) and [Parquet row groups](https://github.com/alexvresearch/rattle-dataframe/commit/fdf8452b91f28b1490029d84c1c87f5ce98fb50c). Callers can stop after any batch. |
+| Dates and timestamps | [ISO parsing](https://github.com/alexvresearch/rattle-dataframe/commit/44873ab2804fb7c7954c6d037179ba80fe4d7b87), [temporal columns and file annotations](https://github.com/alexvresearch/rattle-dataframe/commit/5266af22eb321c6e2edc4a28b63562dd204a0959) and [calendar expressions](https://github.com/alexvresearch/rattle-dataframe/commit/9a981c849b2cb2270c38637c387b476765d7b4a5) support monthly reports. |
+| Scan performance | [CSV buffer reuse](https://github.com/alexvresearch/rattle-dataframe/commit/4f3af3900729b51e91cdef8e217befb63bbc6c2f) and [preallocated filter results](https://github.com/alexvresearch/rattle-dataframe/commit/35b3eeca9417900ed715ebaac635678f0d182116) reduce allocation in batch queries. |
 
 ### Compatibility notes
+
+- Exhaustive matches on `Column` now need `Date32` and `Timestamp`. Timestamp units and zones must agree when combining batches. Parquet rejects second precision.
+- `BatchError` adds `SumOverflow` for named integer sums. `arrow::Error` and `parquet::Error` add `Io` for reader failures.
 
 - Exhaustive matches on `BatchError` need `SchemaMismatch` and `IndexOutOfBounds` for the batch editing methods.
 - Exhaustive matches on `Column` now need arms for `Int32`, `Float32` and `Binary`. Matches on `parquet::Compression` need `Lz4Raw`.
