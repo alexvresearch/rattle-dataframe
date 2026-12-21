@@ -4,15 +4,16 @@ cd "$(dirname "$0")/.."
 
 binary=query
 driver=compare
-if [ "${1-}" = --workflows ]; then
-    shift
-    binary=workflows
-    driver=workflows
-    . ./tests/interop/pyarrow.sh
-    "$PWD/run" build-workflows
-else
-    "$PWD/run" build-benchmark
-fi
+case "${1-}" in
+    --workflows|--scan)
+        binary=${1#--}
+        driver=$binary
+        shift
+        . ./tests/interop/pyarrow.sh
+        "$PWD/run" "build-$binary"
+        ;;
+    *) "$PWD/run" build-benchmark ;;
+esac
 python_image=python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 version=$(cksum < benchmarks/requirements.txt | awk '{print $1}')
 deps=rattle-dataframe-py312-amd64-$version
@@ -31,7 +32,7 @@ if git rev-parse --verify HEAD >/dev/null 2>&1 &&
     revision=$(git rev-parse HEAD)
 fi
 set -- "$python_image" python -B /compare.py --binary /query "$@"
-if [ "$binary" = workflows ]; then
+if [ "$binary" != query ]; then
     set -- -e PYTHONPATH=/deps:/arrow -v "$arrow_deps:/arrow:ro" "$@"
 else
     set -- -e PYTHONPATH=/deps "$@"

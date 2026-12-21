@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, col, csv, parquet, Column, DataFrame, NumericType, RecordBatch};
+use dataframe::expr::lit_f64;
+use dataframe::temporal::{CalendarUnit, date_bucket};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::time::Instant;
+
+// Count bytes delivered to the reader, including buffers and rereads after seeks.
+struct Counted {
+    file: File,
+    bytes: u64,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+fn convert(r: &[&str]) -> Result<(i64, i64), &'static str> {
+    Ok((r[0].parse::<i64>().map_err(|_| "id")?, r[1].parse::<i64>().map_err(|_| "score")?))
+}
+
+fn scan(mode: &str, block: usize) -> (usize, u64, u64, u128) {
+    let csv = mode.starts_with("csv");
+    let ipc = mode.starts_with("ipc");
+    let full = mode.ends_with("_full");
+    let more = !mode.ends_with("_first");
+    let path = if csv { "data.csv" } else if ipc { "data.arrows" } else { "data.parquet" };
+    let mut count = 0usize;
+    let mut sum = 0u64;
+    let start = Instant::now();
+    let mut file = Counted { file: File::open(path).unwrap(), bytes: 0 };
+    if csv {
+        let mut visit = |rows: DataFrame<(i64, i64)>| {
+            count += rows.len();
+            for row in rows.rows() { sum += row.1 as u64; }
+            more
+        };
+        if full {
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            visit(csv::parse_with(&text, convert).unwrap());
+        } else {
+            csv::visit_with(&mut file, block, convert, visit).unwrap();
+        }
+    } else {
+        let mut visit = |batch: RecordBatch| {
+            count += batch.len();
+            for value in batch.int64("score").unwrap() { sum += value.unwrap() as u64; }
+            more
+        };
+        if full {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            let batches = if ipc { arrow::read_stream(&bytes).unwrap() }
+                else { parquet::read_file(&bytes).unwrap() };
+            for batch in batches { visit(batch); }
+        } else if ipc {
+            arrow::visit_stream(&mut file, visit).unwrap();
+        } else {
+            parquet::visit_file(&mut file, visit).unwrap();
+        }
+    }
+    (count, sum, file.bytes, start.elapsed().as_nanos())
+}
+
+fn reading(i: usize) -> (i32, i64, i64) {
+    ((i % 1461) as i32 - 730, ((i * 17) % 1009 + 1) as i64, 1i64 << (i % 3))
+}
+
+// Quarter units are exact for the three denominators in this fixture.
+fn quarters(rate: f64) -> u64 {
+    let value = (rate * 4.0) as u64;
+    assert_eq!(value as f64, rate * 4.0);
+    value
+}
+
+fn rows(n: usize) -> (Vec<(i64, u64)>, u128) {
+    let input = DataFrame::new((0..n).map(reading).collect());
+    let start = Instant::now();
+    let totals = input.select(|r| (r.0, r.1 as f64 / r.2 as f64))
+        .filter(|r| r.1 >= 100.0)
+        .group_by(|r| date_bucket(r.0, CalendarUnit::Month))
+        .agg(|group| group.iter().map(|r| r.1).sum::<f64>());
+    let elapsed = start.elapsed().as_nanos();
+    (totals.rows().iter().map(|r| (r.0, quarters(r.1))).collect(), elapsed)
+}
+
+fn named(n: usize) -> (Vec<(i64, u64)>, u128) {
+    let input = RecordBatch::new(vec![
+        ("day".to_string(), Column::Date32((0..n).map(|i| Some(reading(i).0)).collect())),
+        ("score".to_string(), Column::Int64((0..n).map(|i| Some(reading(i).1)).collect())),
+        ("hours".to_string(), Column::Int64((0..n).map(|i| Some(reading(i).2)).collect())),
+    ]).unwrap();
+    let start = Instant::now();
+    let rate = col("score").cast(NumericType::Float64).div(col("hours").cast(NumericType::Float64));
+    let totals = input.with_expr("rate".to_string(), &rate).unwrap()
+        .filter_expr(&col("rate").ge(lit_f64(100.0))).unwrap()
+        .with_expr("month".to_string(), &col("day").bucket(CalendarUnit::Month)).unwrap()
+        .group_sum("month", "rate").unwrap();
+    let elapsed = start.elapsed().as_nanos();
+    let months = totals.int64("month").unwrap();
+    let rates = totals.float64("rate").unwrap();
+    ((0..totals.len()).map(|i| (months[i].unwrap(), quarters(rates[i].unwrap()))).collect(), elapsed)
+}
+
+fn query(mode: &str, n: usize) {
+    if mode == "report_rows" || mode == "report_named" {
+        let (result, ns) = if mode == "report_rows" { rows(n) } else { named(n) };
+        let check = result.iter().map(|r| (r.0 + 1000) as u64 * r.1).sum::<u64>();
+        println!("{} {} 0 {}", result.len(), check, ns);
+        for (key, value) in result { print!("{} {} ", key, value); }
+        println!("");
+    } else {
+        let (count, total, bytes, ns) = scan(mode, n);
+        println!("{} {} {} {}", count, total, bytes, ns);
+    }
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let n = args[2].parse::<usize>().unwrap();
+    query(args[1].as_str(), n);
+    // Wait for a peak RSS sample, then time a second call in the warm process.
+    if io::stdin().read_line(&mut String::new()).unwrap() != 0 {
+        query(args[1].as_str(), n);
+    }
+}
