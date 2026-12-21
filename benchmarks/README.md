@@ -1,16 +1,67 @@
 # Rattle, pandas and Polars benchmarks
 
-On one million rows with 99,995 distinct integer IDs, Rattle computed sorted sums in **3.36 ms**. pandas took **17.05 ms** and Polars took **19.98 ms**. When the same IDs were spaced 1,000,003 apart, Rattle took **7.09 ms**. The key range affects which part of the implementation handles each group.
+[Filtering](#filtering) · [Floating-point summaries](#floating-point-summaries) · [Integer grouping](#integer-grouping) · [Reproduce locally](#reproduce-locally)
 
-[Measured revision](https://github.com/alexvresearch/rattle-dataframe/tree/0fe8f88d676eca88288bf70367f1ca5ec5129797) · [Reproduce locally](#reproduce-locally) · [Timing and validation](#timing-and-validation)
+All tables show **median milliseconds (minimum–maximum)**. Lower is faster. Measurements use one logical CPU in Linux x86-64 Docker under Rosetta on an Apple M4 Pro, with pandas 3.1.2 and Polars 2.2.0. Translation can affect each engine differently. These timings do not establish native or multicore performance.
+
+## Filtering
+
+Each query keeps rows where `value` exceeds a threshold, computes `3 * value + key` and materializes the results in input order. The three runs use the same million input rows. Each entry covers 20 rounds at [revision 87c8ae1](https://github.com/alexvresearch/rattle-dataframe/tree/87c8ae1ebe7e9bd90a3b9f3f77c61f90edc537ea). Row counts link to the raw timings.
+
+| Rows kept | Predicate | Rattle fused | Rattle lazy | Rattle eager | pandas | Polars |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [50,122](selective.json) | > 900 | 0.837 (0.782–0.904) | 0.695 (0.666–0.726) | 0.680 (0.643–0.792) | 1.630 (1.350–1.736) | 1.260 (1.025–1.526) |
+| [499,554](transforms.json) | > 0 | 1.449 (1.334–1.538) | 3.330 (3.095–3.406) | 3.504 (3.453–3.916) | 3.038 (2.873–3.202) | 1.906 (1.782–2.091) |
+| [949,500](dense.json) | > -900 | 1.884 (1.649–1.993) | 1.645 (1.495–1.739) | 2.286 (2.185–2.564) | 6.774 (6.534–7.252) | 2.332 (2.194–4.279) |
+
+[`filter_select`](../src/selection.rt) stores matching offsets in a fixed array for up to 256 rows, then projects only those rows. At 50% selectivity it took 1.449 ms, compared with 3.330 ms for the lazy pipeline and 1.906 ms for Polars. The lazy pipeline had a lower median than the fused method at both 5% and 95%. Use a lazy query when you need an early limit.
+
+### From CSV to projected values
+
+The timer includes parsing the CSV from memory, converting both integer columns, filtering and materializing the projection. Rattle uses `filter_select`.
+
+| Rows kept | Rattle | pandas | Polars |
+| ---: | ---: | ---: | ---: |
+| [50,122](selective.json) | 19.839 (19.100–20.355) | 34.990 (34.430–36.527) | 25.676 (25.207–28.724) |
+| [499,554](transforms.json) | 20.435 (19.670–20.735) | 36.453 (35.691–43.805) | 26.755 (25.961–30.870) |
+| [949,500](dense.json) | 20.832 (20.059–21.291) | 40.181 (39.328–41.308) | 26.880 (26.423–31.030) |
+
+At the default threshold, Rattle's standalone CSV read took 18.902 (18.433–19.366) ms, close to the full query's 20.435 ms median. The in-memory filter alone took about 7% of the end-to-end time. These queries were timed separately.
+
+## Floating-point summaries
+
+The [default run](transforms.json) measures count, sum, minimum, maximum and mean on a preloaded `f64` column. Inputs are integers divided by 16. Every partial sum is exactly representable for these inputs, so all implementations must return identical results. This workload measures throughput. It does not test numerical accuracy under cancellation.
+
+| Input rows | Rattle compensated | Rattle pairwise | pandas | Polars |
+| ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 0.159 (0.147–0.188) | 0.056 (0.050–0.069) | 0.540 (0.515–0.611) | 0.117 (0.103–0.155) |
+| 1,000,000 | 1.589 (1.492–1.640) | 0.549 (0.500–0.600) | 4.870 (4.711–4.987) | 1.003 (0.762–1.148) |
+
+- [`describe_f64`](../src/group/numeric.rt) compensates for rounding in input order. A single finite check on the corrected prefix catches a nonfinite input or an overflowing addition. The method checks the input on failure to distinguish the two errors.
+- [`describe_f64_pairwise`](../src/group/pairwise.rt) accumulates four independent sums and extrema and combines the sums in pairs. It checks for nonfinite values after the scan. The order can change rounding and overflow. For `[1e16, 1, -1e16, 0]`, the compensated sum is 1 and the pairwise sum is 0. See the [numeric contracts](../API.md#numeric-summaries).
+
+### Changes since the baseline
+
+The [baseline](before-transforms.json) used [revision 2b00ec2](https://github.com/alexvresearch/rattle-dataframe/tree/2b00ec2dacc13fa7543ad35e503fe55a0c2520ad) and 12 rounds. The [updated run](transforms.json) used 20 rounds on the same input. Engines alternate within each run. The revisions ran separately.
+
+| One million rows | Baseline | Updated |
+| --- | ---: | ---: |
+| Compensated summary | 2.865 (2.653–2.985) | 1.589 (1.492–1.640) |
+| Eager filter then select | 3.398 (3.211–3.670) | 3.504 (3.453–3.916) |
+| Lazy filter then select | 3.172 (3.077–3.322) | 3.330 (3.095–3.406) |
+| CSV read | 19.532 (19.076–21.076) | 18.902 (18.433–19.366) |
+| Integer group sum | 1.618 (1.532–1.695) | 1.304 (1.233–1.359) |
+| CSV to integer group sum | 21.528 (20.650–28.848) | 20.401 (20.084–21.131) |
+
+The compensated median fell by 45%. The eager and lazy paths are unchanged and their ranges overlap across revisions. The fused filter and pairwise summary are new methods. CSV and grouping timings provide context for variation between runs.
+
+All three threshold runs used the same compiled binary and checked all 1,760 timed results. Including warmups and separate CPU probes, the driver verified 20,610 calls. In the default filter probe, the Rattle worker used 0.14 CPU seconds over 0.252 seconds of wall time for 73 calls. Wall time includes output transfer and validation by the driver.
 
 ## Integer grouping
 
-All queries below use one million rows. Entries show **median milliseconds (minimum–maximum)** over 12 rounds. Lower is faster. Click a distribution for the raw samples.
+The following grouping tables use [revision 0fe8f88](https://github.com/alexvresearch/rattle-dataframe/tree/0fe8f88d676eca88288bf70367f1ca5ec5129797) and 12 rounds on one million rows. Click a distribution for the raw samples.
 
 The input is an in-memory table of two signed 64-bit integers. Each engine groups by the first column, sums the second and returns the key and sum in ascending key order. Rattle calls `group_sum_i64` with overflow checks. The other engines receive values whose totals fit in 64 bits. No engine gets a prebuilt index or the range of possible keys.
-
-The local Docker runs used one logical CPU on an Apple M4 Pro. All three engines ran as Linux x86-64 processes under Rosetta. Translation can affect each engine differently, and the results do not establish native or multicore performance.
 
 | Distinct IDs | Distribution | Rattle | pandas | Polars |
 | ---: | --- | ---: | ---: | ---: |
@@ -36,7 +87,7 @@ This query starts with CSV in memory. The timer includes parsing the fields, con
 | 1,024 | [Stride 16,384](quoted.json) | 25.568 (25.185–26.370) | 81.716 (80.287–86.341) | 41.543 (40.008–43.673) |
 | 1,024 | [Stride 16,381](collisions.json) | 25.797 (25.410–27.471) | 76.838 (75.456–79.609) | 41.454 (40.009–46.898) |
 
-## Before and after
+## Integer grouping before and after
 
 The [previous revision](https://github.com/alexvresearch/rattle-dataframe/tree/f408ea4b53c8d4dd22ce98c49d12ddd57cd5976d) ran the same benchmark on the same 99,995-key input. The CSV and compiler settings were identical. These [before](previous.json) and [after](many.json) runs were separate, with all three engines interleaved within each run.
 
@@ -48,30 +99,13 @@ The [previous revision](https://github.com/alexvresearch/rattle-dataframe/tree/f
 
 Only `group_sum_i64` changed. The generic `group_sum` API still uses an ordered map and supports any ordered key. Differences between its two runs indicate measurement variability.
 
-## Other workloads
-
-The [default run](local.json) uses 1,024 possible keys. Rattle uses lazy evaluation for filter and project. The samples also include the eager version.
-
-| Rows | Query | Rattle | pandas | Polars |
-| ---: | --- | ---: | ---: | ---: |
-| 1,000,000 | CSV read | 19.115 (18.736–19.924) | 50.499 (49.600–55.559) | 24.420 (24.039–26.883) |
-| 1,000,000 | Group sum | 1.595 (1.580–1.666) | 9.504 (9.095–9.660) | 5.330 (4.930–5.628) |
-| 1,000,000 | CSV to group sum | 20.536 (20.378–20.763) | 58.695 (57.393–59.854) | 29.917 (29.302–31.786) |
-| 1,000,000 | Filter and project | 3.193 (2.953–3.619) | 2.903 (2.703–3.799) | 1.940 (1.788–2.355) |
-| 1,000,000 | Floating-point summary | 2.793 (2.666–2.867) | 4.745 (4.657–4.922) | 0.909 (0.744–1.106) |
-| 100,000 | CSV read | 1.868 (1.845–1.924) | 5.661 (5.361–5.811) | 2.868 (2.685–3.089) |
-| 100,000 | Group sum | 0.161 (0.157–0.173) | 1.117 (1.046–1.472) | 0.890 (0.805–1.196) |
-| 100,000 | CSV to group sum | 2.019 (1.914–2.101) | 7.161 (6.754–7.728) | 4.015 (3.416–4.491) |
-| 100,000 | Filter and project | 0.273 (0.261–0.307) | 0.518 (0.467–0.599) | 0.316 (0.282–0.533) |
-| 100,000 | Floating-point summary | 0.275 (0.260–0.322) | 0.542 (0.496–0.593) | 0.120 (0.108–0.149) |
-
 ## Environment
 
 The local Docker runs used Colima with eight virtual CPUs, Python 3.12.16, NumPy 2.5.5, pandas 3.1.2 and Polars 2.2.0. The [runner](../run) pins the Rattle compiler. The driver and its child shared one logical CPU with one Polars worker. For the compact 99,995-key case, the one-minute VM load average was 1.48 before measurement and 1.37 afterward.
 
 In a separate probe of that query, the Rattle worker used 0.21 CPU seconds over 0.254 seconds of wall time for 63 calls. The driver performed output checks outside the timed query. The group-only median was about 14% of the CSV-to-sum median.
 
-The six runs used the same compiled binary. All 1,428 timed comparisons passed, with 14,870 calls checked including warmups and CPU probes. The [earlier CSV baseline](baseline.json) and [older native Intel measurements](results.json) used different code and are excluded from these tables.
+The six earlier grouping runs used the same compiled binary. All 1,428 timed comparisons passed, with 14,870 calls checked including warmups and CPU probes. The [earlier CSV baseline](baseline.json) and [older native Intel measurements](results.json) used different code and are excluded from these tables.
 
 ## How it works
 
@@ -84,6 +118,16 @@ The [Polars CSV reader](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/p
 ## Reproduce locally
 
 Run the commands from the repository root with Docker. The first run downloads the pinned Linux x86-64 images and caches [Python dependencies](requirements.txt) in a Docker volume. Measurement runs with networking disabled.
+
+For filtering and summaries, use revision `87c8ae1`.
+
+```sh
+./run benchmark --rounds 20 > transforms.json
+./run benchmark --rounds 20 --sizes 1000000 --threshold 900 > selective.json
+./run benchmark --rounds 20 --sizes 1000000 --threshold -900 > dense.json
+```
+
+For the earlier grouping tables, use revision `0fe8f88`.
 
 ```sh
 ./run benchmark > default.json
@@ -103,8 +147,9 @@ The [driver](compare.py) uses NumPy's `default_rng(12345)` to generate two signe
 1. **CSV read** parses the in-memory CSV into a table of integer pairs. Rattle receives a UTF-8 string. pandas and Polars read bytes with explicit integer schemas. All three materialize the full table.
 2. **Group sum** groups the preloaded table by `key` and returns the key and sum of `value` in ascending key order. pandas uses sorted groups. Polars aggregates and sorts in a lazy query ending in `collect()`.
 3. **CSV to group sum** includes the read, conversion and grouping in one timed operation.
-4. **Filter and project** materializes `3 * value + key` in input order for rows with positive values. Rattle and Polars collect lazy queries. pandas uses a boolean mask and Series arithmetic.
-5. **Floating-point summary** computes count, sum, minimum, maximum and mean on a preloaded column of exact binary fractions, `value / 16`. Rattle uses compensated summation, pandas uses five Series reductions and Polars selects five aggregate expressions.
+4. **Filter and project** materializes `3 * value + key` in input order for rows with `value > threshold`. The threshold defaults to zero. Rattle runs the fused, eager and lazy methods. Polars collects a lazy query and pandas uses a boolean mask and Series arithmetic.
+5. **CSV to filter and project** includes parsing and integer conversion in the same timed operation as the filter and projection.
+6. **Floating-point summary** computes count, sum, minimum, maximum and mean on a preloaded column of exact binary fractions, `value / 16`. Rattle measures compensated and four-lane summation separately, pandas uses five Series reductions and Polars selects five aggregate expressions.
 
 ## Timing and validation
 
