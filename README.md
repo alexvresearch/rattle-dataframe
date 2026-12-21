@@ -192,3 +192,7 @@ sh tests/interop/run.sh  # Cross-read files with PyArrow
 ```
 
 See the [benchmark results](benchmarks/) for query definitions, timings and hardware details.
+
+## License
+
+Copyright 2026 [alexvresearch](https://github.com/alexvresearch). Licensed under the [Apache License 2.0](LICENSE).
