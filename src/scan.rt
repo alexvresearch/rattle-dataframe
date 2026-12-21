@@ -16,6 +16,7 @@ use std::lang::rust::native::BTreeSet;
 #[derive(Debug, PartialEq)]
 pub enum ScanError {
     Schema(crate::SchemaError),
+    AsOf(crate::GroupAsOfError),
     File { index: usize, error: Box<ScanError> },
     Open { path: std::path::PathBuf, kind: std::io::ErrorKind },
     Expr(ExprError),
@@ -56,6 +57,7 @@ impl fmt::Display for ScanPlan {
 #[derive(Clone, Debug)]
 enum Operation {
     Filter(Expr),
+    AsOf(crate::GroupAsOf),
     Select(Vec<String>),
     SelectBy(Selector),
     Window(Vec<String>, Vec<Window>),
@@ -76,6 +78,7 @@ pub struct Scan {
 struct State {
     remaining: Vec<usize>,
     selections: Vec<Vec<String>>,
+    asofs: Vec<crate::GroupAsOf>,
     windows: Vec<GroupWindow>,
     time_windows: Vec<TimeWindow>,
 }
@@ -86,6 +89,17 @@ impl Scan {
     pub fn filter(mut self, expr: Expr) -> Self {
         self.operations.push(Operation::Filter(expr));
         self
+    }
+
+    /// Match the closest admissible timestamp per key. Order is checked
+    /// within each key across all batches and files in this execution.
+    pub fn asof_join_by(
+        mut self, right: RecordBatch, keys: &[&str], time: &str,
+        strategy: crate::AsOfStrategy, tolerance: Option<u64>,
+    ) -> Result<Self, crate::GroupAsOfError> {
+        let index = crate::GroupAsOf::new(right, keys, time, strategy, tolerance)?;
+        self.operations.push(Operation::AsOf(index));
+        Ok(self)
     }
 
     pub fn select(mut self, names: &[&str]) -> Self {
@@ -132,7 +146,7 @@ impl Scan {
             Operation::Limit(n) => Some(*n),
             _ => None,
         }).collect();
-        State { remaining, selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
+        State { remaining, asofs: Vec::new(), selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
     }
 
     fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
@@ -140,8 +154,14 @@ impl Scan {
         let mut selected = 0;
         let mut window = 0;
         let mut timed = 0;
+        let mut asof = 0;
         for op in &self.operations {
             match op {
+                Operation::AsOf(index) => {
+                    if asof == state.asofs.len() { state.asofs.push(index.clone()); }
+                    batch = state.asofs[asof].update(batch).map_err(ScanError::AsOf)?;
+                    asof += 1;
+                }
                 Operation::Filter(expr) => {
                     batch = batch.filter_expr(expr).map_err(ScanError::Expr)?;
                 }
@@ -237,6 +257,9 @@ impl Scan {
                     }
                     if let Operation::WithExpr(name, _) = op { added.insert(name.as_str()); }
                 }
+                // Suffixes depend on every name in the left schema. An earlier
+                // explicit projection still narrows the physical read above.
+                Operation::AsOf(_) => break,
                 Operation::Limit(_) => {}
             }
         }
