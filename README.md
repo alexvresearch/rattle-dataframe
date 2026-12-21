@@ -4,11 +4,11 @@
 
 [API reference](API.md) · [Examples](examples/) · [Installation](#installation) · [Formal verification](API.md#proofs)
 
-**rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>` and evaluates operations eagerly. Use structs or tuples for your schema and closures to select columns.
+**rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>`. Define your schema with a struct or tuple, then run transformations eagerly or build a [lazy pipeline](API.md#lazy-execution).
 
 - [Read and write CSV](API.md#csv) with named columns and explicit type conversion.
 - [Transform rows](API.md#transformations) with filters, projections, stable sorting, deduplication and missing-value handling.
-- [Aggregate by key](API.md#groups) with counts, summary statistics or a custom function. Compute [rolling and cumulative statistics](API.md#windows) in row order.
+- [Aggregate by key](API.md#groups) with counts, [integer and floating-point summaries](API.md#numeric-summaries) or a custom function. Compute [rolling and cumulative statistics](API.md#windows) in row order.
 - [Reshape tables](API.md#reshaping) with pivot and unpivot, concatenate rows, or combine tables with [left, semi and anti joins](API.md#joins).
 
 ## DataFrame API
@@ -42,6 +42,21 @@ fn main() {
 group,count,sum,mean
 b,2,12,6
 a,2,4,2
+```
+
+### Lazy execution
+
+Use `lazy()` to filter and project rows in one pass. This query stops after two matches and leaves the original table available.
+
+```rust
+let df = DataFrame::new(vec![("a", 3i64), ("b", -1), ("c", 7), ("d", 5)]);
+let keys = df.lazy()
+    .filter(|row| row.1 > 0)
+    .select(|row| row.0)
+    .limit(2)
+    .collect();
+
+assert_eq!(keys.rows(), &["a", "c"]);
 ```
 
 ## Installation
