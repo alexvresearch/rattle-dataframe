@@ -15,27 +15,24 @@ fn combine<T: Copy, F: Fn(T, T, usize) -> Result<T, ExprError>>(
     Ok(())
 }
 
-// All operations on two signed 64-bit values fit in i128, except division by zero.
-fn integer(a: i128, b: i128, op: Arithmetic, row: usize) -> Result<i128, ExprError> {
-    Ok(match op {
-        Arithmetic::Add => a + b,
-        Arithmetic::Sub => a - b,
-        Arithmetic::Mul => a * b,
-        Arithmetic::Div => {
-            if b == 0 { return Err(ExprError::DivisionByZero(row)); }
-            a / b
-        }
-    })
-}
-
 pub(super) fn int32(a: i32, b: i32, op: Arithmetic, row: usize) -> Result<i32, ExprError> {
-    let v = integer(a as i128, b as i128, op, row)?;
-    i32::try_from(v).map_err(|_| ExprError::Overflow(row))
+    match op {
+        Arithmetic::Add => a.checked_add(b),
+        Arithmetic::Sub => a.checked_sub(b),
+        Arithmetic::Mul => a.checked_mul(b),
+        Arithmetic::Div if b == 0 => return Err(ExprError::DivisionByZero(row)),
+        Arithmetic::Div => a.checked_div(b),
+    }.ok_or(ExprError::Overflow(row))
 }
 
 pub(super) fn int64(a: i64, b: i64, op: Arithmetic, row: usize) -> Result<i64, ExprError> {
-    let v = integer(a as i128, b as i128, op, row)?;
-    i64::try_from(v).map_err(|_| ExprError::Overflow(row))
+    match op {
+        Arithmetic::Add => a.checked_add(b),
+        Arithmetic::Sub => a.checked_sub(b),
+        Arithmetic::Mul => a.checked_mul(b),
+        Arithmetic::Div if b == 0 => return Err(ExprError::DivisionByZero(row)),
+        Arithmetic::Div => a.checked_div(b),
+    }.ok_or(ExprError::Overflow(row))
 }
 
 pub(super) fn float32(a: f32, b: f32, op: Arithmetic, row: usize) -> Result<f32, ExprError> {
@@ -92,6 +89,35 @@ pub(super) fn promote(left: &Column, right: &Column, op: Arithmetic) -> Option<R
         (Column::Int64(x), Column::Int64(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
         _ => return None,
     })
+}
+
+// Borrowed equal-length inputs can write the result directly. Only a
+// scalar broadcast or an existing temporary needs the in-place kernel.
+fn ordered<T: Copy, F: Fn(T, T, usize) -> Result<T, ExprError>>(
+    left: &[Option<T>], right: &[Option<T>], f: F,
+) -> Result<Vec<Option<T>>, ExprError> {
+    let mut out = Vec::with_capacity(left.len());
+    for (i, (&a, &b)) in left.iter().zip(right).enumerate() {
+        out.push(match (a, b) {
+            (Some(x), Some(y)) => Some(f(x, y, i)?),
+            _ => None,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn borrowed(left: &Column, right: &Column, op: Arithmetic) -> Result<Column, ExprError> {
+    match (left, right) {
+        (Column::Int32(a), Column::Int32(b)) =>
+            Ok(Column::Int32(ordered(a, b, |x, y, i| int32(x, y, op, i))?)),
+        (Column::Int64(a), Column::Int64(b)) =>
+            Ok(Column::Int64(ordered(a, b, |x, y, i| int64(x, y, op, i))?)),
+        (Column::Float32(a), Column::Float32(b)) =>
+            Ok(Column::Float32(ordered(a, b, |x, y, i| float32(x, y, op, i))?)),
+        (Column::Float64(a), Column::Float64(b)) =>
+            Ok(Column::Float64(ordered(a, b, |x, y, i| float64(x, y, op, i))?)),
+        _ => Err(ExprError::TypeMismatch),
+    }
 }
 
 pub(super) fn apply(mut left: Column, right: &Column, op: Arithmetic, n: usize) -> Result<Column, ExprError> {
