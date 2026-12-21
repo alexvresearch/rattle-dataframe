@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use crate::{DataFrame, GroupBy};
+use std::lang::rust::native::Ord;
+
+/// An exact unsigned total and an approximate floating-point mean.
+#[derive(Debug, PartialEq)]
+pub struct UnsignedSummary {
+    pub count: usize,
+    pub sum: u128,
+    pub min: u64,
+    pub max: u64,
+    pub mean: f64,
+}
+
+fn unsigned<T, F: Fn(&T) -> u64>(rows: &[T], value: F) -> Option<UnsignedSummary> {
+    let (first, rest) = rows.split_first()?;
+    let count = rows.len();
+    let mut min = value(first);
+    let mut max = min;
+    let mut sum = min as u128;
+    for row in rest {
+        let n = value(row);
+        sum += n as u128;
+        min = min.min(n);
+        max = max.max(n);
+    }
+    Some(UnsignedSummary { count, sum, min, max, mean: (sum as f64) / (count as f64) })
+}
+
+impl<T> DataFrame<T> {
+    pub fn describe_u64<F: Fn(&T) -> u64>(&self, value: F) -> Option<UnsignedSummary> {
+        unsigned(self.rows(), value)
+    }
+}
+
+impl<'a, K: Ord + Clone, T> GroupBy<'a, K, T> {
+    pub fn describe_u64<F: Fn(&T) -> u64>(&self, value: F) -> DataFrame<(K, UnsignedSummary)> {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, rows) in &self.groups {
+            if let Some(stats) = unsigned(rows.as_slice(), |row| value(*row)) {
+                output.push((key.clone(), stats));
+            }
+        }
+        DataFrame::new(output)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FloatSummary {
+    pub count: usize,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum FloatError {
+    NonFinite,
+    Overflow,
+}
+
+fn floating<T, F: Fn(&T) -> f64>(rows: &[T], value: F) -> Result<Option<FloatSummary>, FloatError> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let count = rows.len();
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    let mut correction = 0.0f64;
+    for row in rows {
+        let n = value(row);
+        if !n.is_finite() {
+            return Err(FloatError::NonFinite);
+        }
+        min = min.min(n);
+        max = max.max(n);
+        let next = sum + n;
+        if !next.is_finite() {
+            return Err(FloatError::Overflow);
+        }
+        // Neumaier compensation retains low-order terms across cancellation.
+        correction += if sum.abs() >= n.abs() {
+            (sum - next) + n
+        } else {
+            (n - next) + sum
+        };
+        sum = next;
+    }
+    sum += correction;
+    if !sum.is_finite() {
+        return Err(FloatError::Overflow);
+    }
+    Ok(Some(FloatSummary { count, sum, min, max, mean: sum / count as f64 }))
+}
+
+impl<T> DataFrame<T> {
+    /// Reject NaN and infinity. Return Ok(None) for an empty table.
+    pub fn describe_f64<F: Fn(&T) -> f64>(&self, value: F) -> Result<Option<FloatSummary>, FloatError> {
+        floating(self.rows(), value)
+    }
+}
+
+impl<'a, K: Ord + Clone, T> GroupBy<'a, K, T> {
+    /// On error, return the first failing key in key order.
+    pub fn describe_f64<F: Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<DataFrame<(K, FloatSummary)>, (K, FloatError)> {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, rows) in &self.groups {
+            let stats = floating(rows.as_slice(), |row| value(*row))
+                .map_err(|err| (key.clone(), err))?;
+            if let Some(stats) = stats {
+                output.push((key.clone(), stats));
+            }
+        }
+        Ok(DataFrame::new(output))
+    }
+}
