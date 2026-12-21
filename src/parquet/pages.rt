@@ -53,25 +53,119 @@ fn byte_array<'a>(source: &mut Cursor<'a>, budget: &mut usize) -> Result<&'a [u8
     source.take(len)
 }
 
-fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) -> Result<(), Error> {
+// The reader has already bounded the entire group, including projected-out cells.
+fn reserve_numeric(column: &mut Column, count: usize) {
+    match column {
+        Column::Int32(v) | Column::Date32(v) => v.reserve_exact(count),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => v.reserve_exact(count),
+        Column::Float32(v) => v.reserve_exact(count),
+        Column::Float64(v) => v.reserve_exact(count),
+        _ => {}
+    }
+}
+
+// Keep complete RLE and packed runs compact. Mixed runs use the shared
+// hybrid decoder, including its checks for trailing bytes and padding.
+enum Levels<'a> {
+    Present(usize),
+    Missing(usize),
+    Packed(usize, &'a [u8]),
+    Flags(Vec<u32>),
+}
+
+impl<'a> Levels<'a> {
+    fn decode(input: &'a [u8], count: usize) -> Result<Self, Error> {
+        if count > MAX_CELLS { return Err(InvalidPage); }
+        if count != 0 {
+            let mut source = Cursor { rest: input };
+            let header = source.varint()?;
+            if header == 2 * count as u64 && source.rest.len() == 1 {
+                return match source.rest[0] {
+                    0 => Ok(Self::Missing(count)),
+                    1 => Ok(Self::Present(count)),
+                    _ => Err(InvalidPage),
+                };
+            }
+            // Ignore unused high bits only in the final group of eight.
+            let groups = (count + 7) / 8;
+            if header == 2 * groups as u64 + 1 && source.rest.len() == groups {
+                let mask = 255u8 >> (groups * 8 - count);
+                if source.rest[groups - 1] & mask == mask &&
+                    source.rest[..groups - 1].iter().all(|byte| *byte == 255) {
+                    return Ok(Self::Present(count));
+                }
+                return Ok(Self::Packed(count, source.rest));
+            }
+        }
+        Ok(Self::Flags(hybrid(input, count, 1)?))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Present(n) | Self::Missing(n) | Self::Packed(n, _) => *n,
+            Self::Flags(flags) => flags.len(),
+        }
+    }
+
+    fn present(&self, i: usize) -> bool {
+        match self {
+            Self::Present(_) => true,
+            Self::Missing(_) => false,
+            Self::Packed(_, bytes) => bytes[i / 8] & (1 << (i % 8)) != 0,
+            Self::Flags(flags) => flags[i] == 1,
+        }
+    }
+
+    fn null_count(&self) -> usize {
+        match self {
+            Self::Present(_) => 0,
+            Self::Missing(n) => *n,
+            _ => (0..self.len()).filter(|i| !self.present(*i)).count(),
+        }
+    }
+}
+
+fn numeric<T, const N: usize, F: Fn([u8; N]) -> T>(
+    out: &mut Vec<Option<T>>, input: &[u8], levels: &Levels<'_>, decode: F,
+) -> Result<(), Error> {
+    let mut chunks = input.chunks_exact(N);
+    let read = |bytes: &[u8]| {
+        let mut word = [0; N];
+        word.copy_from_slice(bytes);
+        Some(decode(word))
+    };
+    match levels {
+        Levels::Present(n) => {
+            if input.len() < *n * N { return Err(Error::Truncated); }
+            if input.len() != *n * N { return Err(InvalidPage); }
+            out.extend(chunks.map(read));
+        }
+        _ => {
+            for i in 0..levels.len() {
+                out.push(if levels.present(i) {
+                    read(chunks.next().ok_or(Error::Truncated)?)
+                } else { None });
+            }
+            if chunks.next().is_some() || !chunks.remainder().is_empty() { return Err(InvalidPage); }
+        }
+    }
+    Ok(())
+}
+
+fn plain(column: &mut Column, input: &[u8], levels: &Levels<'_>, budget: &mut usize) -> Result<(), Error> {
+    match column {
+        Column::Int32(v) | Column::Date32(v) => return numeric(v, input, levels, i32::from_le_bytes),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => return numeric(v, input, levels, i64::from_le_bytes),
+        Column::Float32(v) => return numeric(v, input, levels, f32::from_le_bytes),
+        Column::Float64(v) => return numeric(v, input, levels, f64::from_le_bytes),
+        _ => {}
+    }
     let mut source = Cursor { rest: input };
     let mut bit = 0usize;
     let mut bits = 0u8;
-    for level in levels {
-        let present = *level == 1;
+    for i in 0..levels.len() {
+        let present = levels.present(i);
         match column {
-            Column::Int32(v) | Column::Date32(v) => {
-                v.push(if present { Some(i32::from_le_bytes(source.word32()?)) } else { None });
-            }
-            Column::Int64(v) | Column::Timestamp(_, _, v) => {
-                v.push(if present { Some(i64::from_le_bytes(source.word()?)) } else { None });
-            }
-            Column::Float32(v) => {
-                v.push(if present { Some(f32::from_le_bytes(source.word32()?)) } else { None });
-            }
-            Column::Float64(v) => {
-                v.push(if present { Some(f64::from_le_bytes(source.word()?)) } else { None });
-            }
             Column::Boolean(v) => {
                 if present {
                     if bit == 0 { bits = source.byte()?; }
@@ -82,7 +176,6 @@ fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) 
             Column::Binary(v) => {
                 v.push(if present { Some(byte_array(&mut source, budget)?.to_vec()) } else { None });
             }
-            Column::Categorical(_) => return Err(Error::UnsupportedType),
             Column::Utf8(v) => {
                 if present {
                     let bytes = byte_array(&mut source, budget)?;
@@ -90,6 +183,7 @@ fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) 
                     v.push(Some(String::from(text)));
                 } else { v.push(None); }
             }
+            _ => return Err(Error::UnsupportedType),
         }
     }
     if !source.rest.is_empty() { return Err(InvalidPage); }
@@ -98,11 +192,11 @@ fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) 
 
 fn lookup<T: Clone, F: FnMut(&T) -> Result<(), Error>>(
     out: &mut Vec<Option<T>>, dictionary: &[Option<T>], indices: &[u32],
-    levels: &[u32], mut check: F,
+    levels: &Levels<'_>, mut check: F,
 ) -> Result<(), Error> {
     let mut ids = indices.iter();
-    for level in levels {
-        if *level == 0 {
+    for i in 0..levels.len() {
+        if !levels.present(i) {
             out.push(None);
         } else {
             let i = *ids.next().ok_or(InvalidPage)? as usize;
@@ -115,9 +209,9 @@ fn lookup<T: Clone, F: FnMut(&T) -> Result<(), Error>>(
 }
 
 fn indexed(
-    out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &[u32], budget: &mut usize,
+    out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &Levels<'_>, budget: &mut usize,
 ) -> Result<(), Error> {
-    let count = levels.iter().filter(|v| **v == 1).count();
+    let count = levels.len() - levels.null_count();
     if count == 0 && source.rest.is_empty() {
         return plain(out, &[], levels, budget);
     }
@@ -144,15 +238,15 @@ fn indexed(
     }
 }
 
-fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &[u32]) -> Result<(), Error> {
+fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &Levels<'_>) -> Result<(), Error> {
     let Column::Boolean(out) = column else { return Err(UnsupportedEncoding); };
-    let count = levels.iter().filter(|v| **v == 1).count();
+    let count = levels.len() - levels.null_count();
     let size = source.length()?;
     if size != source.rest.len() { return Err(InvalidPage); }
     let values = hybrid(source.rest, count, 1)?;
     let mut bits = values.iter();
-    for level in levels {
-        if *level == 0 {
+    for i in 0..levels.len() {
+        if !levels.present(i) {
             out.push(None);
         } else {
             out.push(Some(*bits.next().ok_or(InvalidPage)? == 1));
@@ -206,9 +300,9 @@ fn page_body<'a>(
     Ok(PageBody { levels, values })
 }
 
-fn data_levels(
-    header: &Value<'_>, prefix: &[u8], source: &mut Cursor<'_>, optional: bool, remaining: usize,
-) -> Result<(usize, Vec<u32>), Error> {
+fn data_levels<'a>(
+    header: &Value<'_>, prefix: &'a [u8], source: &mut Cursor<'a>, optional: bool, remaining: usize,
+) -> Result<(usize, Levels<'a>), Error> {
     let v2 = header.small(1)? == 3;
     let data = header.field(if v2 { 8 } else { 5 })?;
     let n = data.small(1)?;
@@ -222,14 +316,14 @@ fn data_levels(
     };
     let levels = if !optional {
         if !prefix.is_empty() { return Err(InvalidPage); }
-        vec![1; n]
+        Levels::Present(n)
     } else if v2 {
-        hybrid(prefix, n, 1)?
+        Levels::decode(prefix, n)?
     } else {
         let size = source.length()?;
-        hybrid(source.take(size)?, n, 1)?
+        Levels::decode(source.take(size)?, n)?
     };
-    if v2 && data.small(2)? != levels.iter().filter(|v| **v == 0).count() {
+    if v2 && data.small(2)? != levels.null_count() {
         return Err(InvalidPage);
     }
     Ok((encoding, levels))
@@ -265,15 +359,18 @@ pub(super) fn decode(
                 // The temporary dictionary is dropped after this chunk. Charge
                 // expanded bytes to the file budget when resolving the indices.
                 let mut dictionary_budget = super::MAX_TEXT;
-                plain(&mut values, source.rest, &vec![1; len], &mut dictionary_budget)?;
+                plain(&mut values, source.rest, &Levels::Present(len), &mut dictionary_budget)?;
                 dictionary = Some(values);
             }
             0 | 3 => {
                 if first_data && offset != data_offset { return Err(InvalidPage); }
-                first_data = false;
                 let (encoding, levels) = data_levels(
                     &header, body.levels, &mut source, optional, count - column.len(),
                 )?;
+                if first_data {
+                    reserve_numeric(&mut column, count);
+                    first_data = false;
+                }
                 match encoding {
                     PLAIN => plain(&mut column, source.rest, &levels, budget)?,
                     RLE => boolean_rle(&mut column, &mut source, &levels)?,

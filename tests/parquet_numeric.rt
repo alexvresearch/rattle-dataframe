@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, TimeUnit, TimeZone, parquet};
+use parquet::{Compression, DataPageVersion, Error, WriteOptions, read_file, write_file_with_options};
+
+fn values(len: usize, nullable: bool) -> RecordBatch {
+    let input = |i: usize| if nullable && i % 7 == 2 { None } else { Some(i as i32 - 9) };
+    let ints: Vec<_> = (0..len).map(input).collect();
+    let wide: Vec<_> = ints.iter().map(|n| n.map(|n| (n as i64) << 36)).collect();
+    RecordBatch::new(vec![
+        ("i".to_string(), Column::Int32(ints.clone())),
+        ("wide".to_string(), Column::Int64(wide.clone())),
+        ("day".to_string(), Column::Date32(ints.clone())),
+        ("time".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, wide)),
+        ("a".to_string(), Column::Float32(ints.iter().map(|n| n.map(|v| v as f32 / 4.0)).collect())),
+        ("b".to_string(), Column::Float64(ints.iter().map(|n| n.map(|v| v as f64 / 2.0)).collect())),
+    ]).unwrap()
+}
+
+fn numeric_rows() {
+    let mut groups = Vec::new();
+    for n in [0, 1, 7, 8, 9, 511, 513, 4097] {
+        groups.push(values(n, false));
+        groups.push(values(n, true));
+    }
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for compression in [Compression::Uncompressed, Compression::Snappy] {
+            let options = WriteOptions { version, compression, checksum: true };
+            let file = write_file_with_options(&groups, options).unwrap();
+            assert_eq!(read_file(&file).unwrap(), groups);
+        }
+    }
+}
+
+fn definition_runs() {
+    let marker = 0x0102030405060708i64;
+    let rows = RecordBatch::new(vec![
+        ("v".to_string(), Column::Int64(vec![Some(marker); 7])),
+    ]).unwrap();
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let options = WriteOptions { version, compression: Compression::Uncompressed, checksum: false };
+        let mut file = write_file_with_options(&[rows.clone()], options).unwrap();
+        let first = file.windows(8).position(|w| w == marker.to_le_bytes()).unwrap();
+        // Seven present rows in one packed byte. The high bit is padding.
+        assert_eq!(&file[first - 2..first], &[3, 127]);
+        file[first - 1] = 255;
+        assert_eq!(read_file(&file).unwrap(), vec![rows.clone()]);
+        // The same seven definition levels encoded as one RLE run.
+        file[first - 2..first].copy_from_slice(&[14, 1]);
+        assert_eq!(read_file(&file).unwrap(), vec![rows.clone()]);
+        for invalid in [[16, 1], [14, 2], [14, 0], [5, 255]] {
+            file[first - 2..first].copy_from_slice(&invalid);
+            assert_eq!(read_file(&file).unwrap_err(), Error::InvalidPage);
+        }
+
+        // A declared seventh value cannot be decoded from six physical values.
+        let sparse = RecordBatch::new(vec![
+            ("v".to_string(), Column::Int64(vec![None, Some(marker), Some(2), Some(3),
+                                                 Some(4), Some(5), Some(6)])),
+        ]).unwrap();
+        let mut short = write_file_with_options(&[sparse], options).unwrap();
+        let first = short.windows(8).position(|w| w == marker.to_le_bytes()).unwrap();
+        short[first - 2..first].copy_from_slice(&[14, 1]);
+        let error = if version == DataPageVersion::V1 { Error::Truncated } else { Error::InvalidPage };
+        assert_eq!(read_file(&short).unwrap_err(), error);
+    }
+}
+
+fn float_bits() {
+    let bits = [0u64, 1, 1u64 << 63, 0x7ff8000000000123, 0x7ff0000000000000];
+    let values = bits.iter().map(|v| Some(f64::from_bits(*v))).collect();
+    let batch = RecordBatch::new(vec![("x".to_string(), Column::Float64(values))]).unwrap();
+    let file = parquet::write_file(&[batch]).unwrap();
+    let rows = read_file(&file).unwrap();
+    let decoded: Vec<u64> = rows[0].float64("x").unwrap().iter().map(|n| n.unwrap().to_bits()).collect();
+    assert_eq!(decoded, bits);
+}
+
+fn main() {
+    numeric_rows();
+    definition_runs();
+    float_bits();
+    println!("ok numeric Parquet pages, nullable values, packed padding and invalid runs");
+}
