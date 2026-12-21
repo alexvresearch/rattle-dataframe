@@ -73,6 +73,13 @@ A key repeated `m` times on the left and `n` times on the right produces
 `JoinError::OutputLimit` stops expansion before gathering the columns.
 Use semi or anti joins for membership tests.
 
+If you are finished with both inputs, use `left.into_join_on(right, &keys, kind)`
+or `left.into_join_with(right, &pairs, options)`. These calls move columns
+already in output order. Borrowing the inputs leaves both available for
+other queries and copies the result columns instead. Both paths check
+whether matching keys are already in the same strictly increasing or
+decreasing order. In that case they skip the index.
+
 The index covers the right table. Dense integer domains can use direct
 slots. Sparse domains use a hash table. The result owns its columns, so
 the row ceiling alone cannot bound the bytes in repeated strings.

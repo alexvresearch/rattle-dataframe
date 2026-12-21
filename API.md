@@ -372,13 +372,13 @@ Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or
 
 ### Named joins
 
-[Join nullable columns](docs/named-joins.md) on at least one key. Both
-methods borrow two `RecordBatch` values and return `Result<RecordBatch, JoinError>`.
+[Join nullable columns](docs/named-joins.md) on at least one key. Join methods return `Result<RecordBatch, JoinError>`. `join_on` and `join_with` borrow both tables.
 
 | Call | Meaning |
 | --- | --- |
 | `left.join_on(&right, names, kind)` | Match each name in `&[&str]` to the same name on the right. |
 | `left.join_with(&right, pairs, options)` | Match `&[(&str, &str)]` pairs of left and right key names. |
+| `left.into_join_on(right, names, kind)`, `left.into_join_with(right, pairs, options)` | Consume both batches. Columns in output order can reuse their buffers. |
 | `JoinOptions::new(kind)` | Choose `NamedJoin::Inner`, `Left`, `Right`, `Full`, `Semi` or `Anti`. |
 | `.nulls_equal(bool)` | Default false. When true, null matches null in the same key position. |
 | `.suffix(text)` | Append `_right` by default to conflicting right names. |
