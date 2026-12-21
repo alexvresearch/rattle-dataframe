@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, ExprError, RecordBatch, Scan, ScanError, col, parquet};
+use dataframe::expr::{lit_i32, lit_i64};
+use std::io::{self, Read, Seek, SeekFrom};
+
+struct Source {
+    file: io::Cursor<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Source {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { file: io::Cursor::new(bytes), bytes: 0 }
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let len = output.len().min(3);
+        let n = self.file.read(&mut output[..len])?;
+        self.bytes += n;
+        Ok(n)
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.file.seek(pos) }
+}
+
+fn group(id: i64) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(id), None, Some(id + 4), Some(id + 7)])),
+        ("score".to_string(), Column::Int32(vec![Some(7), Some(2), Some(-1), Some(3)])),
+        ("photo".to_string(), Column::Binary(vec![Some(vec![9; 512]), None, None, None])),
+    ]).unwrap()
+}
+
+fn file() -> Vec<u8> {
+    parquet::write_file(&[group(0), group(10), group(20), group(30)]).unwrap()
+}
+
+fn framing(data: &[u8]) -> usize {
+    let end = data.len() - 8;
+    let mut length = [0; 4];
+    length.copy_from_slice(&data[end..end + 4]);
+    12 + u32::from_le_bytes(length) as usize
+}
+
+fn hidden_filter() {
+    let query = Scan::new().filter(col("id").ge(lit_i64(14)))
+        .filter(col("id").lt(lit_i64(25))).select(&["score"]).limit(3);
+    let mut input = Source::new(file());
+    let batches = query.collect_parquet(&mut input).unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].columns().len(), 1);
+    assert_eq!(batches[0].int32("score").unwrap(), &[Some(-1), Some(3)]);
+    assert_eq!(batches[1].int32("score").unwrap(), &[Some(7)]);
+    let mut explicit = Source::new(file());
+    parquet::visit_columns_i64_range(&mut explicit, &["id", "score"], "id", 14, 24, |_| true).unwrap();
+    assert_eq!(input.bytes, explicit.bytes);
+}
+
+fn explain() {
+    let query = Scan::new().filter(col("id").ge(lit_i64(14)))
+        .filter(col("id").lt(lit_i64(25))).select(&["score"]).limit(3);
+    let data = file();
+    let metadata = framing(&data);
+    let mut input = Source::new(data);
+    let plan = query.explain_parquet(&mut input).unwrap();
+    assert_eq!(input.bytes, metadata);
+    assert_eq!(plan.read_columns, vec!["id".to_string(), "score".to_string()]);
+    assert_eq!(plan.output_columns, vec!["score".to_string()]);
+    assert_eq!(plan.candidate_groups, vec![1, 2]);
+    assert_eq!(plan.limits, vec![3]);
+    assert!(format!("{plan}").contains("14..=24"));
+}
+
+fn ordered_limits() {
+    let query = Scan::new().limit(5).filter(col("id").ge(lit_i64(10))).select(&["score"]).limit(2);
+    let plan = query.explain_parquet(&mut Source::new(file())).unwrap();
+    assert_eq!(plan.range, None);
+    assert_eq!(plan.limits, vec![5, 2]);
+    let mut input = Source::new(file());
+    let rows = query.collect_parquet(&mut input).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].int32("score").unwrap(), &[Some(7)]);
+    let mut explicit = Source::new(file());
+    let mut groups = 0;
+    parquet::visit_columns(&mut explicit, &["id", "score"], |_| {
+        groups += 1;
+        groups < 2
+    }).unwrap();
+    assert_eq!(input.bytes, explicit.bytes);
+
+    let query = Scan::new().filter(col("id").ge(lit_i64(10))).select(&["score"]).limit(1);
+    let mut input = Source::new(file());
+    let count = query.visit_parquet(&mut input, |batch| {
+        assert_eq!(batch.len(), 1);
+        true
+    }).unwrap();
+    assert_eq!(count, 1);
+    let mut explicit = Source::new(file());
+    parquet::visit_columns_i64_range(&mut explicit, &["id", "score"], "id", 10, i64::MAX, |_| false).unwrap();
+    assert_eq!(input.bytes, explicit.bytes);
+    input.bytes = 0;
+    let stop = Scan::new().filter(col("id").ge(lit_i64(10))).select(&["score"]);
+    assert_eq!(stop.visit_parquet(&mut input, |_| false), Ok(1));
+    assert_eq!(input.bytes, explicit.bytes);
+}
+
+fn computed_columns() {
+    let query = Scan::new().filter(lit_i32(3).gt(col("score")))
+        .with_expr("next", col("id").add(lit_i64(1)))
+        .filter(col("next").gt(lit_i64(4)))
+        .with_expr("score", col("next").mul(lit_i64(2)))
+        .select(&["score", "next"]).limit(1);
+    let mut source = Source::new(file());
+    let plan = query.explain_parquet(&mut source).unwrap();
+    assert_eq!(plan.range, Some(("score".to_string(), i32::MIN as i64, 2)));
+    assert_eq!(plan.read_columns, vec!["id".to_string(), "score".to_string()]);
+    let output = query.collect_parquet(&mut source).unwrap();
+    assert_eq!(output[0].int64("score").unwrap(), &[Some(10)]);
+    assert_eq!(output[0].int64("next").unwrap(), &[Some(5)]);
+    let failing = Scan::new().with_expr("risk", lit_i64(1).div(col("id")))
+        .filter(col("id").ge(lit_i64(20))).select(&["score"]);
+    assert_eq!(failing.explain_parquet(&mut source).unwrap().range, None);
+    assert_eq!(failing.collect_parquet(&mut source),
+        Err(ScanError::Expr(ExprError::DivisionByZero(0))));
+}
+
+fn empty_results() {
+    let metadata = framing(&file());
+    for query in [
+        Scan::new().limit(0),
+        Scan::new().filter(col("id").gt(lit_i64(100))),
+        Scan::new().filter(col("id").lt(lit_i64(i64::MIN))),
+        Scan::new().filter(col("score").gt(lit_i32(i32::MAX))),
+        Scan::new().filter(col("id").ge(lit_i64(8))).filter(col("id").lt(lit_i64(8))),
+    ] {
+        let mut source = Source::new(file());
+        assert_eq!(query.visit_parquet(&mut source, |_| false), Ok(0));
+        assert_eq!(source.bytes, metadata);
+        assert_eq!(query.clone().select(&["missing"]).collect_parquet(&mut source),
+            Err(ScanError::Batch(BatchError::UnknownColumn("missing".to_string()))));
+        assert_eq!(query.clone().select(&["score", "score"]).explain_parquet(&mut source),
+            Err(ScanError::Batch(BatchError::DuplicateName("score".to_string()))));
+        assert_eq!(query.clone().select(&["score"]).filter(col("id")).collect_parquet(&mut source),
+            Err(ScanError::Expr(ExprError::UnknownColumn("id".to_string()))));
+        assert_eq!(query.filter(col("id").eq(lit_i32(1))).collect_parquet(&mut source),
+            Err(ScanError::Expr(ExprError::TypeMismatch)));
+    }
+    // The first group's statistics overlap, but none of its rows match.
+    let query = Scan::new().filter(col("id").eq(lit_i64(1)));
+    let mut source = Source::new(file());
+    assert_eq!(query.explain_parquet(&mut source).unwrap().candidate_groups, vec![0]);
+    assert_eq!(query.visit_parquet(&mut source, |_| false), Ok(0));
+}
+
+fn int32_groups() {
+    let scores = |values| group(1).with_column("score".to_string(), Column::Int32(values)).unwrap();
+    let bytes = parquet::write_file(&[
+        scores(vec![None; 4]),
+        scores(vec![Some(i32::MIN), Some(-3), Some(0), Some(1)]),
+        scores(vec![Some(3), Some(4), Some(6), None]),
+        scores(vec![Some(12), Some(i32::MAX), None, Some(9)]),
+    ]).unwrap();
+    let query = Scan::new().filter(lit_i32(2).le(col("score")))
+        .filter(col("score").lt(lit_i32(6))).select(&["id"]);
+    let mut source = Source::new(bytes.clone());
+    assert_eq!(query.explain_parquet(&mut source).unwrap().candidate_groups, vec![2]);
+    source.bytes = 0;
+    let rows = query.collect_parquet(&mut source).unwrap();
+    assert_eq!(rows[0].int64("id").unwrap(), &[Some(1), None]);
+    let mut explicit = Source::new(bytes);
+    parquet::visit_columns_i32_range(&mut explicit, &["id", "score"], "score", 2, 5, |_| true).unwrap();
+    assert_eq!(source.bytes, explicit.bytes);
+}
+
+fn invalid_metadata() {
+    let mut data = file();
+    let path = data.windows(5).rposition(|w| w == b"photo").unwrap();
+    data[path] = b'X';
+    let mut source = Source::new(data);
+    let query = Scan::new().select(&["score"]).limit(0);
+    assert_eq!(query.explain_parquet(&mut source), Err(ScanError::Parquet(parquet::Error::InvalidSchema)));
+    assert_eq!(query.collect_parquet(&mut source), Err(ScanError::Parquet(parquet::Error::InvalidSchema)));
+}
+
+fn fallible_filter() {
+    let bytes = file();
+    let first = col("id").ge(lit_i64(10));
+    let divide = lit_i64(3).div(col("id")).ge(lit_i64(0));
+    let risky = Scan::new().filter(divide.clone()).filter(first.clone());
+    assert_eq!(risky.explain_parquet(&mut Source::new(bytes.clone())).unwrap().range, None);
+    assert_eq!(risky.collect_parquet(&mut Source::new(bytes.clone())).unwrap_err(),
+        dataframe::ScanError::Expr(dataframe::ExprError::DivisionByZero(0)));
+    let safe = Scan::new().filter(first).filter(divide);
+    assert!(safe.collect_parquet(&mut Source::new(bytes)).is_ok());
+}
+
+fn main() {
+    fallible_filter();
+    explain();
+    hidden_filter();
+    ordered_limits();
+    computed_columns();
+    empty_results();
+    int32_groups();
+    invalid_metadata();
+    println!("ok Parquet scan plans, ordered operations, projection, pruning and bounded reads");
+}

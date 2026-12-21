@@ -43,15 +43,30 @@ pub fn visit_columns_i64_range<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
 fn stream<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
     reader: &mut R, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>, visit: F,
 ) -> Result<usize, Error> {
+    let footer = open(reader)?;
+    let plan = footer.parse()?.plan(names, range)?;
+    plan.visit(reader, visit)
+}
+
+fn fetch<R: Read + Seek>(reader: &mut R, start: usize, end: usize) -> Result<Cow<'static, [u8]>, Error> {
+    reader.seek(SeekFrom::Start(start as u64)).map_err(|_| Error::Io)?;
+    let mut buffer = vec![0u8; end - start];
+    reader.read_exact(&mut buffer).map_err(|e| {
+        if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
+    })?;
+    Ok(Cow::Owned(buffer))
+}
+
+pub(crate) fn open<R: Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
     let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
     let len = usize::try_from(len).map_err(|_| Error::Limit)?;
-    reader::scan(len, names, range, reader::Budget::Group,
-        |start, end| {
-            reader.seek(SeekFrom::Start(start as u64)).map_err(|_| Error::Io)?;
-            let mut buffer = vec![0u8; end - start];
-            reader.read_exact(&mut buffer).map_err(|e| {
-                if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
-            })?;
-            Ok(Cow::Owned(buffer))
-        }, visit)
+    reader::footer(len, reader::Budget::Group, &mut |start, end| fetch(reader, start, end))
+}
+
+impl<'a> reader::Plan<'a> {
+    pub(crate) fn visit<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+        self, reader: &mut R, visit: F,
+    ) -> Result<usize, Error> {
+        self.decode(|start, end| fetch(reader, start, end), visit)
+    }
 }

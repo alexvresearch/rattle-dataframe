@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+use crate::{BatchError, Expr, ExprError, RecordBatch, parquet};
+use crate::batch::DataType;
+use std::fmt;
+use std::io::{Read, Seek};
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Debug, PartialEq)]
+pub enum ScanError {
+    Expr(ExprError),
+    Batch(BatchError),
+    Parquet(parquet::Error),
+}
+
+/// The groups are zero-based candidates. Row filters and limits run during execution.
+#[derive(Debug, PartialEq)]
+pub struct ScanPlan {
+    pub read_columns: Vec<String>,
+    pub output_columns: Vec<String>,
+    pub candidate_groups: Vec<usize>,
+    pub limits: Vec<usize>,
+    pub range: Option<(String, i64, i64)>,
+    pub(crate) output_schema: RecordBatch,
+}
+
+impl fmt::Display for ScanPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Parquet read {:?}", self.read_columns)?;
+        if let Some((name, low, high)) = &self.range {
+            if low > high { writeln!(f, "  empty range for {name}")?; }
+            else { writeln!(f, "  range {name} {low}..={high}")?; }
+        }
+        writeln!(f, "  candidate groups {:?}", self.candidate_groups)?;
+        writeln!(f, "  limits {:?}", self.limits)?;
+        write!(f, "  output {:?}", self.output_columns)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Operation {
+    Filter(Expr),
+    Select(Vec<String>),
+    WithExpr(String, Expr),
+    Limit(usize),
+}
+
+/// Ordered operations shared by the batch sources. Scans can be reused.
+#[derive(Clone, Debug, Default)]
+pub struct Scan {
+    operations: Vec<Operation>,
+}
+
+impl Scan {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn filter(mut self, expr: Expr) -> Self {
+        self.operations.push(Operation::Filter(expr));
+        self
+    }
+
+    pub fn select(mut self, names: &[&str]) -> Self {
+        self.operations.push(Operation::Select(names.iter().map(|s| s.to_string()).collect()));
+        self
+    }
+
+    pub fn with_expr(mut self, name: &str, expr: Expr) -> Self {
+        self.operations.push(Operation::WithExpr(name.to_string(), expr));
+        self
+    }
+
+    /// Bound the number of rows reaching the next operation, across all batches.
+    pub fn limit(mut self, rows: usize) -> Self {
+        self.operations.push(Operation::Limit(rows));
+        self
+    }
+
+    fn limits(&self) -> Vec<usize> {
+        self.operations.iter().filter_map(|op| match op {
+            Operation::Limit(n) => Some(*n),
+            _ => None,
+        }).collect()
+    }
+
+    fn apply(&self, mut batch: RecordBatch, remaining: &mut [usize]) -> Result<RecordBatch, ScanError> {
+        let mut limits = remaining.iter_mut();
+        for op in &self.operations {
+            match op {
+                Operation::Filter(expr) => {
+                    batch = batch.filter_expr(expr).map_err(ScanError::Expr)?;
+                }
+                Operation::Select(names) => {
+                    let keys: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                    batch = batch.project(&keys).map_err(ScanError::Batch)?;
+                }
+                Operation::WithExpr(name, expr) => {
+                    batch = batch.with_expr(name.clone(), expr).map_err(ScanError::Expr)?;
+                }
+                Operation::Limit(_) => {
+                    let left = limits.next().unwrap();
+                    if batch.len() > *left { batch = batch.slice(0, *left); }
+                    *left -= batch.len();
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    pub(crate) fn executor<F: FnMut(RecordBatch) -> bool>(&self, visit: F) -> Executor<'_, F> {
+        Executor {
+            scan: self, remaining: self.limits(), visit, delivered: 0,
+            stopped: false, validated: false, error: None,
+        }
+    }
+
+    // The first projection fixes the schema visible to all later operations.
+    // Include dependencies read before that point, excluding computed names.
+    fn inputs(&self, schema: &RecordBatch) -> Vec<String> {
+        let mut needed = BTreeSet::new();
+        let mut added = BTreeSet::new();
+        for op in &self.operations {
+            match op {
+                Operation::Select(names) => {
+                    for name in names {
+                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
+                    }
+                    let mut inputs = Vec::new();
+                    for (name, _) in schema.columns() {
+                        if needed.contains(name.as_str()) { inputs.push(name.clone()); }
+                    }
+                    // A constant-only projection still needs a row count.
+                    if inputs.is_empty() { inputs.push(schema.columns()[0].0.clone()); }
+                    return inputs;
+                }
+                Operation::Filter(expr) | Operation::WithExpr(_, expr) => {
+                    for name in expr.input_names() {
+                        if !added.contains(name) { needed.insert(name); }
+                    }
+                    if let Operation::WithExpr(name, _) = op { added.insert(name.as_str()); }
+                }
+                Operation::Limit(_) => {}
+            }
+        }
+        schema.columns().iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    fn range(&self) -> Option<(&str, DataType, i64, i64)> {
+        let mut range = None;
+        for op in &self.operations {
+            let Operation::Filter(expr) = op else { break; };
+            let Some((key, ty, lo, hi)) = expr.bounds() else { break; };
+            if let Some((name, kind, low, high)) = range {
+                if key != name || kind != ty { break; }
+                range = Some((key, ty, lo.max(low), hi.min(high)));
+            } else {
+                range = Some((key, ty, lo, hi));
+            }
+        }
+        range
+    }
+
+    fn prepare<'a>(&self, metadata: parquet::Metadata<'a>) -> Result<(parquet::Plan<'a>, ScanPlan), ScanError> {
+        let schema = metadata.empty_batch().map_err(ScanError::Parquet)?;
+        let read_columns = self.inputs(&schema);
+        let mut limits = self.limits();
+        let output_schema = self.apply(schema, &mut limits)?;
+        let output_columns = output_schema.columns().iter().map(|(name, _)| name.clone()).collect();
+        let names: Vec<&str> = read_columns.iter().map(|s| s.as_str()).collect();
+        let bounds = self.range();
+        let impossible = bounds.is_some_and(|(_, _, lo, hi)| lo > hi);
+        let range = bounds.map(|(name, _, lo, hi)| (name.to_string(), lo, hi));
+        let plan = metadata.plan(Some(&names), if impossible { None } else { bounds })
+            .map_err(ScanError::Parquet)?;
+        let candidate_groups = if impossible || limits.contains(&0) {
+            Vec::new()
+        } else { plan.group_indices() };
+        Ok((plan, ScanPlan { read_columns, output_columns, candidate_groups, limits, range, output_schema }))
+    }
+
+    /// Read the footer and validate the full query without fetching a data page.
+    pub fn explain_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
+        let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
+        let (_, plan) = self.prepare(footer.parse().map_err(ScanError::Parquet)?)?;
+        Ok(plan)
+    }
+
+    pub fn visit_parquet<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: F,
+    ) -> Result<usize, ScanError> {
+        let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
+        let (plan, info) = self.prepare(footer.parse().map_err(ScanError::Parquet)?)?;
+        if info.candidate_groups.is_empty() { return Ok(0); }
+        let mut exec = self.executor(visit);
+        exec.validated = true;
+        plan.visit(reader, |batch| exec.accept(batch)).map_err(ScanError::Parquet)?;
+        exec.finish()
+    }
+
+    pub fn collect_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {
+        let mut output = Vec::new();
+        self.visit_parquet(reader, |batch| { output.push(batch); true })?;
+        Ok(output)
+    }
+}
+
+pub(crate) struct Executor<'a, F> {
+    scan: &'a Scan,
+    remaining: Vec<usize>,
+    visit: F,
+    delivered: usize,
+    stopped: bool,
+    validated: bool,
+    error: Option<ScanError>,
+}
+
+impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
+    pub(crate) fn validate(&self, schema: &RecordBatch) -> Result<(), ScanError> {
+        self.scan.apply(schema.slice(0, 0), &mut self.scan.limits()).map(|_| ())
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.stopped || self.remaining.contains(&0)
+    }
+
+    pub(crate) fn accept(&mut self, batch: RecordBatch) -> bool {
+        if !self.validated {
+            self.validated = true;
+            if let Err(error) = self.validate(&batch) {
+                self.error = Some(error);
+                self.stopped = true;
+            }
+        }
+        if self.done() { return false; }
+        match self.scan.apply(batch, &mut self.remaining) {
+            Ok(output) if !output.is_empty() => {
+                self.delivered += 1;
+                self.stopped = !(self.visit)(output);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.error = Some(error);
+                self.stopped = true;
+            }
+        }
+        !self.done()
+    }
+
+    pub(crate) fn finish(self) -> Result<usize, ScanError> {
+        match self.error {
+            None => Ok(self.delivered),
+            Some(error) => Err(error),
+        }
+    }
+}

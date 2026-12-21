@@ -224,9 +224,10 @@ fn read(
     bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
 ) -> Result<Vec<RecordBatch>, Error> {
     let mut batches = Vec::new();
-    scan(bytes.len(), names, range, Budget::File,
-        |start, end| Ok(Cow::Borrowed(&bytes[start..end])),
-        |batch| { batches.push(batch); true })?;
+    let mut fetch = |start: usize, end: usize| Ok(Cow::Borrowed(&bytes[start..end]));
+    let footer = footer(bytes.len(), Budget::File, &mut fetch)?;
+    let plan = footer.parse()?.plan(names, range)?;
+    plan.decode(fetch, |batch| { batches.push(batch); true })?;
     Ok(batches)
 }
 
@@ -238,13 +239,17 @@ pub(super) enum Budget { File, Group }
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_FOOTER: usize = 64 * 1024 * 1024;
 
-pub(super) fn scan<'a, Fetch, F>(
-    len: usize, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
-    scope: Budget, mut fetch: Fetch, mut visit: F,
-) -> Result<usize, Error>
-where
-    Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
-    F: FnMut(RecordBatch) -> bool,
+// Fields in a parsed footer borrow its bytes for the lifetime of the plan.
+pub(crate) struct Footer<'a> {
+    metadata: Cow<'a, [u8]>,
+    start: usize,
+    scope: Budget,
+}
+
+pub(super) fn footer<'a, Fetch>(
+    len: usize, scope: Budget, fetch: &mut Fetch,
+) -> Result<Footer<'a>, Error>
+where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
 {
     if len < 12 { return Err(Error::Truncated); }
     let end = len - 8;
@@ -257,89 +262,139 @@ where
     if start < 4 { return Err(InvalidMetadata); }
     if scope == Budget::Group && size > MAX_FOOTER { return Err(Limit); }
     let metadata = fetch(start, end)?;
-    let mut footer = Cursor { rest: &metadata };
-    let file = footer.object(1_000_000)?;
-    if !footer.rest.is_empty() { return Err(InvalidMetadata); }
-    if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
-        return Err(UnsupportedFeature);
+    Ok(Footer { metadata, start, scope })
+}
+
+pub(crate) struct Metadata<'a> {
+    file: Value<'a>,
+    schema: Schema<'a>,
+    start: usize,
+    scope: Budget,
+}
+
+impl<'a> Footer<'a> {
+    pub(crate) fn parse(&self) -> Result<Metadata<'_>, Error> {
+        let mut footer = Cursor { rest: &self.metadata };
+        let file = footer.object(1_000_000)?;
+        if !footer.rest.is_empty() { return Err(InvalidMetadata); }
+        if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
+            return Err(UnsupportedFeature);
+        }
+        let schema = schema(&file)?;
+        Ok(Metadata { file, schema, start: self.start, scope: self.scope })
     }
-    let schema = schema(&file)?;
-    let fields = &schema.fields;
-    let selected = schema.projection(names)?;
-    let groups = file.field(4)?.items(12)?;
-    if groups.len() > 16384 / fields.len() { return Err(Limit); }
-    let rows = file.large(3)?;
-    let max_rows = MAX_CELLS / fields.len();
-    if scope == Budget::File && rows > max_rows { return Err(Limit); }
-    let mut filter = None;
-    if let Some((name, ty, low, high)) = range {
-        let index = schema.index(name)?;
-        if fields[index].ty != ty { return Err(UnsupportedType); }
-        if high < low { return Err(InvalidMetadata); }
-        let ordered = if let Some(order) = file.get(7) {
-            let orders = order.items(12)?;
-            if orders.len() != fields.len() { return Err(InvalidMetadata); }
-            matches!(orders[index].get(1), Some(Value::Struct(_)))
-        } else { false };
-        filter = Some((index, ordered, low, high));
+}
+
+impl<'a> Metadata<'a> {
+    pub(crate) fn empty_batch(&self) -> Result<RecordBatch, Error> {
+        let columns = self.schema.fields.iter()
+            .map(|field| (field.name.to_string(), field.ty.empty())).collect();
+        RecordBatch::new(columns).map_err(|_| InvalidSchema)
     }
 
-    // Check all sizes and disjoint byte ranges before expanding any pages.
-    let mut spans = Vec::new();
-    let mut plan = Vec::new();
-    let mut total = 0;
-    let mut remaining = MAX_BYTES;
-    for group in groups {
-        let cols = group.field(1)?.items(12)?;
-        if cols.len() != fields.len() { return Err(InvalidSchema); }
-        let count = group.large(3)?;
-        if count > rows - total { return Err(InvalidMetadata); }
-        if count > max_rows { return Err(Limit); }
-        if scope == Budget::Group { remaining = MAX_BYTES; }
-        total += count;
-        let mut chunks = Vec::new();
-        let mut bytes_in_group = 0usize;
-        for (field, item) in fields.iter().zip(cols.iter()) {
-            let c = chunk(item, field, count, start)?;
-            if scope == Budget::Group && c.end - c.start > MAX_BYTES { return Err(Limit); }
-            if c.end > c.start { spans.push((c.start, c.end)); }
-            remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
-            bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
-            chunks.push(c);
+    pub(crate) fn plan(
+        self, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
+    ) -> Result<Plan<'a>, Error> {
+        let Metadata { file, schema, start, scope } = self;
+        let fields = &schema.fields;
+        let selected = schema.projection(names)?;
+        let groups = file.field(4)?.items(12)?;
+        if groups.len() > 16384 / fields.len() { return Err(Limit); }
+        let rows = file.large(3)?;
+        let max_rows = MAX_CELLS / fields.len();
+        if scope == Budget::File && rows > max_rows { return Err(Limit); }
+        let mut filter = None;
+        if let Some((name, ty, low, high)) = range {
+            let index = schema.index(name)?;
+            if fields[index].ty != ty { return Err(UnsupportedType); }
+            if high < low { return Err(InvalidMetadata); }
+            let ordered = if let Some(order) = file.get(7) {
+                let orders = order.items(12)?;
+                if orders.len() != fields.len() { return Err(InvalidMetadata); }
+                matches!(orders[index].get(1), Some(Value::Struct(_)))
+            } else { false };
+            filter = Some((index, ordered, low, high));
         }
-        if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
-        if let Some((index, ordered, low, high)) = filter {
-            if count == 0 || !overlaps(cols[index].field(3)?, fields[index].ty, ordered, count, low, high)? {
-                continue;
+
+        // Check all sizes and disjoint byte ranges before expanding any pages.
+        let mut spans = Vec::new();
+        let mut plan = Vec::new();
+        let mut total = 0;
+        let mut remaining = MAX_BYTES;
+        for (index, group) in groups.iter().enumerate() {
+            let cols = group.field(1)?.items(12)?;
+            if cols.len() != fields.len() { return Err(InvalidSchema); }
+            let count = group.large(3)?;
+            if count > rows - total { return Err(InvalidMetadata); }
+            if count > max_rows { return Err(Limit); }
+            if scope == Budget::Group { remaining = MAX_BYTES; }
+            total += count;
+            let mut chunks = Vec::new();
+            let mut bytes_in_group = 0usize;
+            for (field, item) in fields.iter().zip(cols.iter()) {
+                let c = chunk(item, field, count, start)?;
+                if scope == Budget::Group && c.end - c.start > MAX_BYTES { return Err(Limit); }
+                if c.end > c.start { spans.push((c.start, c.end)); }
+                remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
+                bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
+                chunks.push(c);
             }
+            if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
+            if let Some((index, ordered, low, high)) = filter {
+                if count == 0 || !overlaps(cols[index].field(3)?, fields[index].ty, ordered, count, low, high)? {
+                    continue;
+                }
+            }
+            plan.push((index, count, chunks));
         }
-        plan.push((count, chunks));
+        if total != rows { return Err(InvalidMetadata); }
+        spans.sort_by_key(|p| p.0);
+        let mut previous = 4;
+        for (from, to) in spans {
+            if from < previous { return Err(InvalidMetadata); }
+            previous = to;
+        }
+
+        Ok(Plan { fields: schema.fields, selected, groups: plan, scope })
     }
-    if total != rows { return Err(InvalidMetadata); }
-    spans.sort_by_key(|p| p.0);
-    let mut previous = 4;
-    for (from, to) in spans {
-        if from < previous { return Err(InvalidMetadata); }
-        previous = to;
+}
+
+pub(crate) struct Plan<'a> {
+    fields: Vec<Field<'a>>,
+    selected: Vec<usize>,
+    groups: Vec<(usize, usize, Vec<Chunk>)>,
+    scope: Budget,
+}
+
+impl<'a> Plan<'a> {
+    pub(crate) fn group_indices(&self) -> Vec<usize> {
+        self.groups.iter().map(|group| group.0).collect()
     }
 
-    let mut delivered = 0;
-    let mut budget = MAX_TEXT;
-    for (count, chunks) in plan {
-        if scope == Budget::Group { budget = MAX_TEXT; }
-        let mut columns = Vec::with_capacity(selected.len());
-        for &i in &selected {
-            let field = &fields[i];
-            let c = &chunks[i];
-            budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
-            let bytes = fetch(c.start, c.end)?;
-            let col = pages::decode(&bytes, field.ty, field.optional,
-                                    count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
-            columns.push((String::from(field.name), col));
+    pub(super) fn decode<'b, Fetch, F>(self, mut fetch: Fetch, mut visit: F) -> Result<usize, Error>
+    where
+        Fetch: FnMut(usize, usize) -> Result<Cow<'b, [u8]>, Error>,
+        F: FnMut(RecordBatch) -> bool,
+    {
+        let Plan { fields, selected, groups, scope } = self;
+        let mut delivered = 0;
+        let mut budget = MAX_TEXT;
+        for (_, count, chunks) in groups {
+            if scope == Budget::Group { budget = MAX_TEXT; }
+            let mut columns = Vec::with_capacity(selected.len());
+            for &i in &selected {
+                let field = &fields[i];
+                let c = &chunks[i];
+                budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
+                let bytes = fetch(c.start, c.end)?;
+                let col = pages::decode(&bytes, field.ty, field.optional,
+                                        count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
+                columns.push((String::from(field.name), col));
+            }
+            let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
+            delivered += 1;
+            if !visit(batch) { break; }
         }
-        let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
-        delivered += 1;
-        if !visit(batch) { break; }
+        Ok(delivered)
     }
-    Ok(delivered)
 }
