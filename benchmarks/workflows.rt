@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+use dataframe::{DataFrame, RecordBatch, parquet};
+use std::cmp::Reverse;
+use std::io::{self, Write};
+use std::time::Instant;
+
+type Row = (i64, i64);
+
+fn int(bytes: &[u8]) -> i64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    i64::from_le_bytes(word)
+}
+
+fn top(frame: &DataFrame<Row>, bounded: bool) -> DataFrame<Row> {
+    if bounded {
+        frame.top_k_by(100, |r| r.1).select(|row| **row)
+    } else {
+        // Keep the input available for reuse on both paths.
+        let ordered = DataFrame::new(frame.rows().to_vec()).sort_by_key(|r| Reverse(r.1));
+        DataFrame::new(ordered.head(100).to_vec())
+    }
+}
+
+fn read(bytes: &[u8], projected: bool) -> RecordBatch {
+    let mut batches = if projected {
+        parquet::read_columns(bytes, &["id", "score"]).unwrap()
+    } else {
+        parquet::read_file(bytes).unwrap()
+    };
+    assert_eq!(batches.len(), 1);
+    batches.pop().unwrap()
+}
+
+fn rows(batch: &RecordBatch) -> DataFrame<Row> {
+    let ids = batch.int64("id").unwrap();
+    let scores = batch.int64("score").unwrap();
+    batch.to_frame(|i| (ids[i].unwrap(), scores[i].unwrap()))
+}
+
+fn reply(ns: u128, frame: &DataFrame<Row>) {
+    let mut bytes = Vec::with_capacity(16 * frame.len());
+    for (id, score) in frame.rows() {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&score.to_le_bytes());
+    }
+    println!("{} {}", ns, bytes.len());
+    io::stdout().write_all(&bytes).unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    let data = std::fs::read("rows.bin").unwrap();
+    let file = std::fs::read("wide.parquet").unwrap();
+    let frame = DataFrame::new(data.chunks_exact(16).map(|pair| {
+        (int(&pair[..8]), int(&pair[8..]))
+    }).collect());
+    for line in io::stdin().lines() {
+        let command = line.unwrap();
+        let new = command.ends_with("_new");
+        match command.as_str() {
+            "project_old" | "project_new" => {
+                let start = Instant::now();
+                let batch = read(&file, new);
+                let result = if new { batch } else { batch.project(&["id", "score"]).unwrap() };
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(result.columns().len(), 2);
+                reply(ns, &rows(&result));
+            }
+            "top_old" | "top_new" => {
+                let start = Instant::now();
+                let result = top(&frame, new);
+                reply(start.elapsed().as_nanos(), &result);
+            }
+            "file_top_old" | "file_top_new" => {
+                let start = Instant::now();
+                let batch = read(&file, new);
+                let input = rows(&batch);
+                let result = top(&input, new);
+                reply(start.elapsed().as_nanos(), &result);
+            }
+            _ => panic!("unknown benchmark request"),
+        }
+    }
+}

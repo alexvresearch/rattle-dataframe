@@ -1,16 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
-image=python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
-deps=rattle-dataframe-pyarrow27
-docker run --rm --platform linux/amd64 --cap-drop ALL -v "$deps:/deps" "$image" sh -ec '
-    PYTHONPATH=/deps python -c "import pyarrow as pa; assert pa.__version__ == \"27.0.0\"" 2>/dev/null ||
-    python -m pip install --only-binary=:all: --no-cache-dir --target=/deps --upgrade pyarrow==27.0.0
-'
+. ./tests/interop/pyarrow.sh
 fixtures() {
     docker run --rm -i --platform linux/amd64 --network none --cap-drop ALL --read-only \
-        -e PYTHONPATH=/deps -v "$deps:/deps:ro" -v "$PWD/tests/interop/fixtures.py:/fixtures.py:ro" \
-        "$image" python -B /fixtures.py "$1"
+        -e PYTHONPATH=/deps -v "$arrow_deps:/deps:ro" -v "$PWD/tests/interop/fixtures.py:/fixtures.py:ro" \
+        "$arrow_image" python -B /fixtures.py "$1"
 }
 mkdir -p .work
 cases=$(mktemp -d .work/interop.XXXXXX)

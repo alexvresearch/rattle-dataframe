@@ -2,7 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-"$PWD/run" build-benchmark
+binary=query
+driver=compare
+if [ "${1-}" = --workflows ]; then
+    shift
+    binary=workflows
+    driver=workflows
+    . ./tests/interop/pyarrow.sh
+    "$PWD/run" build-workflows
+else
+    "$PWD/run" build-benchmark
+fi
 python_image=python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 version=$(cksum < benchmarks/requirements.txt | awk '{print $1}')
 deps=rattle-dataframe-py312-amd64-$version
@@ -20,10 +30,15 @@ if git rev-parse --verify HEAD >/dev/null 2>&1 &&
     [ -z "$(git status --porcelain -- src run benchmarks)" ]; then
     revision=$(git rev-parse HEAD)
 fi
+set -- "$python_image" python -B /compare.py --binary /query "$@"
+if [ "$binary" = workflows ]; then
+    set -- -e PYTHONPATH=/deps:/arrow -v "$arrow_deps:/arrow:ro" "$@"
+else
+    set -- -e PYTHONPATH=/deps "$@"
+fi
 exec docker run --rm --platform linux/amd64 --network none --cap-drop ALL \
     --read-only --tmpfs /tmp:rw,noexec,nosuid \
     -e "RATTLE_REVISION=$revision" -e "RATTLE_HOST_ARCH=$(uname -m)" \
-    -v "$PWD/benchmarks/compare.py:/compare.py:ro" \
-    -v "$PWD/.work/bench/query:/query:ro" \
-    -e PYTHONPATH=/deps -v "$deps:/deps:ro" \
-    "$python_image" python -B /compare.py --binary /query "$@"
+    -v "$PWD/benchmarks/$driver.py:/compare.py:ro" \
+    -v "$PWD/.work/bench/$binary:/query:ro" \
+    -v "$deps:/deps:ro" "$@"
