@@ -22,7 +22,7 @@ cd rattle-dataframe
 ./run example
 ```
 
-The example groups revenue by region and assigns unmatched orders to `"Unknown"`.
+The example groups revenue by region. A region named `"Unknown"` gets its own total. An order with no customer keeps the key `None` until display.
 
 ```rust
 #![dialect(Rust)]
@@ -30,24 +30,25 @@ The example groups revenue by region and assigns unmatched orders to `"Unknown"`
 use dataframe::DataFrame;
 
 fn main() {
-    let sales = DataFrame::new(vec![(7, 10i64), (7, 20), (8, 5)]);
-    let customers = DataFrame::new(vec![(7, "West")]);
+    let sales = DataFrame::new(vec![(7, 10i64), (7, 20), (8, 5), (9, 11)]);
+    let customers = DataFrame::new(vec![(7, "West"), (9, "Unknown")]);
 
     let joined = sales.left_join(&customers, |s| s.0, |c| c.0).unwrap();
-    let totals = joined.group_sum(
-        |pair| pair.1.map(|c| c.1).unwrap_or("Unknown"),
-        |pair| pair.0.1,
-    ).unwrap();
+    let totals = joined.group_sum(|pair| pair.1.map(|c| c.1), |pair| pair.0.1).unwrap();
 
     for (region, amount) in totals.rows() {
-        println!("{region}: {amount}");
+        match region {
+            Some(name) => println!("Region {name}: {amount}"),
+            None => println!("Unmatched: {amount}"),
+        }
     }
 }
 ```
 
 ```text
-Unknown: 5
-West: 30
+Unmatched: 5
+Region Unknown: 11
+Region West: 30
 ```
 
 To try another query, save a single-file program as `report.rt` and run `./run report.rt`. The runner compiles `dataframe` as a separate crate.
