@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 mod sources;
+mod grouped;
+pub use grouped::GroupedScan;
 
 use crate::{BatchError, Expr, ExprError, RecordBatch, parquet};
 use crate::batch::DataType;
@@ -11,6 +13,7 @@ use std::lang::rust::native::BTreeSet;
 #[derive(Debug, PartialEq)]
 pub enum ScanError {
     Expr(ExprError),
+    Report(crate::ReportError),
     Batch(BatchError),
     Parquet(parquet::Error),
     Arrow(crate::arrow::Error),
@@ -53,6 +56,8 @@ enum Operation {
 #[derive(Clone, Debug, Default)]
 pub struct Scan {
     operations: Vec<Operation>,
+    // Grouped queries bind types before any data, including a fully pruned scan.
+    emit_schema: bool,
 }
 
 impl Scan {
@@ -189,10 +194,11 @@ impl Scan {
     }
 
     pub fn visit_parquet<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
-        &self, reader: &mut R, visit: F,
+        &self, reader: &mut R, mut visit: F,
     ) -> Result<usize, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
         let (plan, info) = self.prepare(footer.parse().map_err(ScanError::Parquet)?)?;
+        if self.emit_schema && !visit(info.output_schema) { return Ok(0); }
         if info.candidate_groups.is_empty() { return Ok(0); }
         let mut exec = self.executor(visit);
         plan.visit(reader, |batch| exec.accept(batch)).map_err(ScanError::Parquet)?;
@@ -216,8 +222,10 @@ pub(crate) struct Executor<'a, F> {
 }
 
 impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
-    pub(crate) fn validate(&self, schema: &RecordBatch) -> Result<(), ScanError> {
-        self.scan.apply(schema.slice(0, 0), &mut self.scan.limits()).map(|_| ())
+    fn validate(&mut self, schema: &RecordBatch) -> Result<(), ScanError> {
+        let empty = self.scan.apply(schema.slice(0, 0), &mut self.scan.limits())?;
+        if self.scan.emit_schema { self.stopped = !(self.visit)(empty); }
+        Ok(())
     }
 
     pub(crate) fn done(&self) -> bool {
