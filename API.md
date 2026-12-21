@@ -2,7 +2,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Transformations](#transformations) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Typed columns](#typed-columns) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -299,6 +299,29 @@ Supported IPC messages use V5 metadata, little-endian buffers, the continuation 
 
 Limits apply to reads and writes. A schema may contain up to 65,536 columns and 1 MiB of field names. A message sequence may contain up to 16,777,216 cells and 64 MiB of field names summed across batches. A zero-row batch counts as one row for this limit.
 
+## Parquet
+
+[Apache Parquet](https://parquet.apache.org/docs/file-format/) files use one row group per `RecordBatch`. Supply at least one batch. The names, column order and types must agree. The writer emits flat, nullable columns and records minimum and maximum values for nonempty Int64 columns.
+
+```rust
+use dataframe::{parquet, Column, RecordBatch};
+
+let batch = RecordBatch::new(vec![
+    ("id".to_string(), Column::Int64(vec![Some(10), None, Some(25)])),
+]).unwrap();
+let bytes = parquet::write_file(&[batch]).unwrap();
+let groups = parquet::read_file(&bytes).unwrap();
+assert_eq!(groups[0].len(), 3);
+assert!(parquet::read_i64_range(&bytes, "id", 30, 50).unwrap().is_empty());
+assert_eq!(parquet::read_i64_range(&bytes, "id", 10, 10).unwrap(), groups);
+```
+
+`read_i64_range(bytes, name, low, high)` uses row group statistics to skip groups that cannot match the inclusive bounds. **It returns complete candidate groups**. Apply a row predicate to remove nonmatching rows. Missing bounds keep a group. The call trusts the producer's statistics.
+
+The reader accepts flat Int64, Double, Boolean and UTF-8 columns, required or optional. It handles uncompressed Data Page V1 with PLAIN values or dictionary indices and RLE definition levels. The writer uses uncompressed PLAIN values. Nested fields, page checksums, Data Page V2 and other logical types are unsupported. Format errors use `parquet::Error`.
+
+Files are limited to 4,096 columns, 16,384 column chunks and 8,388,608 cells. The text budget is 256 MiB including repeated field names.
+
 ## CSV
 
 ### Typed rows
@@ -344,4 +367,4 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 A successful left join preserves every left row in order. The two partition lengths add up to the input length. Claims about matching, group assignment and totals depend on the key comparator and on what the supplied functions promise about their results.
 
-The [runtime tests](tests/) and examples use `--unproved`. The specialized `group_sum_i64` method, lazy pipelines, CSV, pivoting, windows and descriptive statistics have runtime coverage without formal specifications of their results.
+The [runtime tests](tests/) and examples use `--unproved`. Runtime coverage includes `group_sum_i64`, filtering and lazy pipelines, as-of joins, time series, windows, pivoting, numeric summaries, typed columns and the CSV, Arrow and Parquet codecs. These operations have no formal specification of their results.

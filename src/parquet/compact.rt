@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+// Apache Thrift Compact Protocol, limited to the types used by parquet.thrift.
+use super::Error;
+use super::Error::{InvalidMetadata, Limit, Truncated, UnsupportedFeature};
+
+pub(super) struct Cursor<'a> {
+    pub rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if n > self.rest.len() { return Err(Truncated); }
+        let (prefix, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        Ok(prefix)
+    }
+
+    pub fn byte(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn length(&mut self) -> Result<usize, Error> {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(bytes) as usize)
+    }
+
+    pub fn word(&mut self) -> Result<[u8; 8], Error> {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        Ok(bytes)
+    }
+
+    pub fn varint(&mut self) -> Result<u64, Error> {
+        let mut result = 0u64;
+        for i in 0..10 {
+            let b = self.byte()?;
+            if i == 9 && b > 1 { return Err(InvalidMetadata); }
+            result |= ((b & 127) as u64) << (i * 7);
+            if b < 128 { return Ok(result); }
+        }
+        Err(InvalidMetadata)
+    }
+
+    fn integer(&mut self) -> Result<i64, Error> {
+        let n = self.varint()?;
+        Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
+    }
+
+    pub fn object(&mut self, limit: usize) -> Result<Value<'a>, Error> {
+        let mut budget = limit;
+        self.value(12, 0, &mut budget)
+    }
+
+    fn value(&mut self, kind: u8, depth: usize, budget: &mut usize) -> Result<Value<'a>, Error> {
+        if depth > 16 || *budget == 0 { return Err(Limit); }
+        *budget -= 1;
+        match kind {
+            1 | 2 => Ok(Value::Num(kind, (kind == 1) as i64)),
+            3 => Ok(Value::Num(kind, self.byte()? as i8 as i64)),
+            4 | 5 | 6 => {
+                let n = self.integer()?;
+                if (kind == 4 && n != n as i16 as i64) || (kind == 5 && n != n as i32 as i64) {
+                    return Err(InvalidMetadata);
+                }
+                Ok(Value::Num(kind, n))
+            }
+            7 => { self.take(8)?; Ok(Value::Double) }
+            8 => {
+                let n = self.varint()?;
+                if n > i32::MAX as u64 { return Err(InvalidMetadata); }
+                Ok(Value::Bytes(self.take(n as usize)?))
+            }
+            9 => {
+                let tag = self.byte()?;
+                let element = tag & 15;
+                let mut n = (tag >> 4) as u64;
+                if n == 15 { n = self.varint()?; }
+                if n > *budget as u64 { return Err(Limit); }
+                if n > self.rest.len() as u64 { return Err(Truncated); }
+                let mut list = Vec::new();
+                for _ in 0..n {
+                    let item = if element == 1 || element == 2 { self.byte()? } else { element };
+                    list.push(self.value(item, depth + 1, budget)?);
+                }
+                Ok(Value::List(element, list))
+            }
+            12 => {
+                let mut fields = Vec::new();
+                let mut id = 0i64;
+                loop {
+                    let tag = self.byte()?;
+                    if tag == 0 { break; }
+                    let delta = (tag >> 4) as i64;
+                    id = if delta == 0 { self.integer()? } else { id + delta };
+                    if id <= 0 || id > i16::MAX as i64 || fields.len() >= 128 {
+                        return Err(InvalidMetadata);
+                    }
+                    if fields.iter().any(|(key, _)| *key == id) { return Err(InvalidMetadata); }
+                    fields.push((id, self.value(tag & 15, depth + 1, budget)?));
+                }
+                Ok(Value::Struct(fields))
+            }
+            _ => Err(UnsupportedFeature),
+        }
+    }
+}
+
+pub(super) enum Value<'a> {
+    Num(u8, i64),
+    Double,
+    Bytes(&'a [u8]),
+    Struct(Vec<(i64, Value<'a>)>),
+    List(u8, Vec<Value<'a>>),
+}
+
+impl<'a> Value<'a> {
+    pub fn get(&self, id: i64) -> Option<&Self> {
+        if let Self::Struct(fields) = self {
+            for (key, value) in fields {
+                if *key == id { return Some(value); }
+            }
+        }
+        None
+    }
+
+    pub fn field(&self, id: i64) -> Result<&Self, Error> {
+        self.get(id).ok_or(InvalidMetadata)
+    }
+
+    pub fn items(&self, element: u8) -> Result<&[Self], Error> {
+        match self {
+            Self::List(kind, list) if *kind == element => Ok(list.as_slice()),
+            _ => Err(InvalidMetadata),
+        }
+    }
+
+    pub fn number(&self, ty: u8) -> Result<usize, Error> {
+        match self {
+            Self::Num(kind, value) if *kind == ty && *value >= 0 => Ok(*value as usize),
+            _ => Err(InvalidMetadata),
+        }
+    }
+
+    pub fn small(&self, id: i64) -> Result<usize, Error> { self.field(id)?.number(5) }
+    pub fn large(&self, id: i64) -> Result<usize, Error> { self.field(id)?.number(6) }
+
+    pub fn bytes(&self) -> Result<&'a [u8], Error> {
+        match self {
+            Self::Bytes(raw) => Ok(*raw),
+            _ => Err(InvalidMetadata),
+        }
+    }
+}

@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+use crate::Column;
+use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, Error};
+use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature, UnsupportedType};
+use super::compact::Cursor;
+
+// Decode a complete hybrid stream, excluding any length prefix. Only the
+// final group of eight packed values may contain padding.
+fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
+    if width > 32 || count > MAX_CELLS { return Err(InvalidPage); }
+    let mut source = Cursor { rest: input };
+    let mut values = Vec::new();
+    let mask = (1u64 << width) - 1;
+    while values.len() < count {
+        let header = source.varint()?;
+        if header < 2 || header > u32::MAX as u64 { return Err(InvalidPage); }
+        let n = (header >> 1) as usize;
+        let left = count - values.len();
+        if header & 1 == 0 {
+            if n > left { return Err(InvalidPage); }
+            let mut v = 0u64;
+            for i in 0..(width + 7) / 8 {
+                v |= (source.byte()? as u64) << (i * 8);
+            }
+            if v > mask { return Err(InvalidPage); }
+            values.resize(values.len() + n, v as u32);
+        } else {
+            if n > (left + 7) / 8 { return Err(InvalidPage); }
+            let mut bits = 0u64;
+            let mut available = 0;
+            for _ in 0..n * 8 {
+                while available < width {
+                    bits |= (source.byte()? as u64) << available;
+                    available += 8;
+                }
+                if values.len() < count { values.push((bits & mask) as u32); }
+                bits >>= width;
+                available -= width;
+            }
+        }
+    }
+    if !source.rest.is_empty() { return Err(InvalidPage); }
+    Ok(values)
+}
+
+fn empty(ty: usize) -> Result<Column, Error> {
+    match ty {
+        BOOLEAN => Ok(Column::Boolean(Vec::new())),
+        INT64 => Ok(Column::Int64(Vec::new())),
+        DOUBLE => Ok(Column::Float64(Vec::new())),
+        BYTE_ARRAY => Ok(Column::Utf8(Vec::new())),
+        _ => Err(UnsupportedType),
+    }
+}
+
+fn plain(column: &mut Column, input: &[u8], levels: &[u32], budget: &mut usize) -> Result<(), Error> {
+    let mut source = Cursor { rest: input };
+    let mut bit = 0usize;
+    let mut bits = 0u8;
+    for level in levels {
+        let present = *level == 1;
+        match column {
+            Column::Int64(v) => {
+                v.push(if present { Some(i64::from_le_bytes(source.word()?)) } else { None });
+            }
+            Column::Float64(v) => {
+                v.push(if present { Some(f64::from_le_bytes(source.word()?)) } else { None });
+            }
+            Column::Boolean(v) => {
+                if present {
+                    if bit == 0 { bits = source.byte()?; }
+                    v.push(Some((bits >> bit) & 1 != 0));
+                    bit = (bit + 1) % 8;
+                } else { v.push(None); }
+            }
+            Column::Utf8(v) => {
+                if present {
+                    let len = source.length()?;
+                    *budget = budget.checked_sub(len).ok_or(Limit)?;
+                    let bytes = source.take(len)?;
+                    let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
+                    v.push(Some(String::from(text)));
+                } else { v.push(None); }
+            }
+        }
+    }
+    if !source.rest.is_empty() { return Err(InvalidPage); }
+    Ok(())
+}
+
+fn lookup<T: Clone, F: FnMut(&T) -> Result<(), Error>>(
+    out: &mut Vec<Option<T>>, dictionary: &[Option<T>], indices: &[u32],
+    levels: &[u32], mut check: F,
+) -> Result<(), Error> {
+    let mut ids = indices.iter();
+    for level in levels {
+        if *level == 0 {
+            out.push(None);
+        } else {
+            let i = *ids.next().ok_or(InvalidPage)? as usize;
+            let value = dictionary.get(i).ok_or(InvalidPage)?.as_ref().ok_or(InvalidPage)?;
+            check(value)?;
+            out.push(Some(value.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn indexed(
+    out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &[u32], budget: &mut usize,
+) -> Result<(), Error> {
+    let count = levels.iter().filter(|v| **v == 1).count();
+    let width = source.byte()? as usize;
+    let ids = hybrid(source.rest, count, width)?;
+    match (out, dictionary) {
+        (Column::Int64(v), Column::Int64(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
+        (Column::Float64(v), Column::Float64(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
+        (Column::Boolean(v), Column::Boolean(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
+        (Column::Utf8(v), Column::Utf8(d)) => lookup(v, d, &ids, levels, |s| {
+            *budget = budget.checked_sub(s.len()).ok_or(Limit)?;
+            Ok(())
+        }),
+        _ => Err(InvalidPage),
+    }
+}
+
+pub(super) fn decode(
+    input: &[u8], ty: usize, optional: bool, count: usize, data_offset: usize, budget: &mut usize,
+) -> Result<Column, Error> {
+    let mut column = empty(ty)?;
+    let mut pages = Cursor { rest: input };
+    let mut dictionary = None;
+    let mut first_data = true;
+    while !pages.rest.is_empty() {
+        let offset = input.len() - pages.rest.len();
+        let header = pages.object(512)?;
+        if header.get(4).is_some() { return Err(UnsupportedFeature); } // CRC
+        let size = header.small(3)?;
+        if size != header.small(2)? { return Err(InvalidPage); }
+        let mut source = Cursor { rest: pages.take(size)? };
+        match header.small(1)? {
+            2 => {
+                if offset != 0 || data_offset == 0 { return Err(InvalidPage); }
+                let dict = header.field(7)?;
+                let len = dict.small(1)?;
+                if len > MAX_CELLS { return Err(Limit); }
+                if !matches!(dict.small(2)?, PLAIN | 2) { return Err(UnsupportedEncoding); }
+                let mut values = empty(ty)?;
+                plain(&mut values, source.rest, &vec![1; len], budget)?;
+                dictionary = Some(values);
+            }
+            0 => {
+                if first_data && offset != data_offset { return Err(InvalidPage); }
+                first_data = false;
+                let data = header.field(5)?;
+                let n = data.small(1)?;
+                if n > count - column.len() { return Err(InvalidPage); }
+                if data.small(3)? != RLE || data.small(4)? != RLE {
+                    return Err(UnsupportedEncoding);
+                }
+                let levels = if optional {
+                    let size = source.length()?;
+                    hybrid(source.take(size)?, n, 1)?
+                } else { vec![1; n] };
+                match data.small(2)? {
+                    PLAIN => plain(&mut column, source.rest, &levels, budget)?,
+                    2 | 8 => indexed(&mut column, dictionary.as_ref().ok_or(InvalidPage)?,
+                                      &mut source, &levels, budget)?,
+                    _ => return Err(UnsupportedEncoding),
+                }
+            }
+            _ => return Err(UnsupportedFeature),
+        }
+    }
+    if column.len() != count { return Err(InvalidPage); }
+    Ok(column)
+}

@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+use super::compact::{Cursor, Value};
+use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
+use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
+use crate::RecordBatch;
+use std::lang::rust::native::BTreeSet;
+
+struct Field<'a> {
+    name: &'a str,
+    ty: usize,
+    optional: bool,
+}
+
+fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
+    let nodes = file.field(2)?.items(12)?;
+    let (root, leaves) = nodes.split_first().ok_or(InvalidSchema)?;
+    if leaves.is_empty() || leaves.len() > 4096 { return Err(InvalidSchema); }
+    if root.get(1).is_some() || root.small(5)? != leaves.len() {
+        return Err(Error::UnsupportedNesting);
+    }
+    root.field(4)?.bytes()?;
+    let mut fields = Vec::new();
+    let mut names = BTreeSet::new();
+    for node in leaves {
+        if node.get(5).is_some() || node.small(3)? > 1 { return Err(Error::UnsupportedNesting); }
+        let ty = node.small(1)?;
+        let name = std::str::from_utf8(node.field(4)?.bytes()?).map_err(|_| Error::InvalidUtf8)?;
+        if name.is_empty() || !names.insert(name) { return Err(InvalidSchema); }
+        let converted = match node.get(6) { Some(v) => Some(v.number(5)?), None => None };
+        let logical = node.get(10);
+        if let Some(value) = logical {
+            match value {
+                Value::Struct(tags) if tags.len() == 1 => {}
+                _ => return Err(InvalidSchema),
+            }
+        }
+        match ty {
+            INT64 => {
+                if converted.is_some() && converted != Some(18) { return Err(UnsupportedType); }
+                if let Some(tag) = logical {
+                    let attr = tag.get(10).ok_or(UnsupportedType)?;
+                    if attr.field(1)?.number(3)? != 64 || !matches!(attr.get(2), Some(Value::Num(1, 1))) {
+                        return Err(UnsupportedType);
+                    }
+                }
+            }
+            BYTE_ARRAY => {
+                if converted != Some(0) && logical.is_none() { return Err(UnsupportedType); }
+                if converted.is_some() && converted != Some(0) { return Err(UnsupportedType); }
+                if let Some(tag) = logical {
+                    if !matches!(tag.get(1), Some(Value::Struct(_))) { return Err(UnsupportedType); }
+                }
+            }
+            BOOLEAN | DOUBLE if logical.is_none() && converted.is_none() => {}
+            _ => return Err(UnsupportedType),
+        }
+        fields.push(Field { name, ty, optional: node.small(3)? == 1 });
+    }
+    Ok(fields)
+}
+
+struct Chunk {
+    start: usize,
+    end: usize,
+    dictionary_bytes: usize,
+}
+
+fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Result<Chunk, Error> {
+    if item.get(1).is_some() || item.get(8).is_some() || item.get(9).is_some() {
+        return Err(UnsupportedFeature);
+    }
+    item.large(2)?;
+    let meta = item.field(3)?;
+    let path = meta.field(3)?.items(8)?;
+    if meta.small(1)? != field.ty || path.len() != 1 || path[0].bytes()? != field.name.as_bytes() {
+        return Err(InvalidSchema);
+    }
+    if meta.small(4)? != 0 { return Err(Error::UnsupportedCompression); }
+    for enc in meta.field(2)?.items(5)? {
+        if !matches!(enc.number(5)?, PLAIN | RLE | 2 | 8) { return Err(Error::UnsupportedEncoding); }
+    }
+    let size = meta.large(7)?;
+    if meta.large(5)? != rows || meta.large(6)? != size { return Err(InvalidMetadata); }
+    let data = meta.large(9)?;
+    let start = match meta.get(11) { Some(v) => v.number(6)?, None => data };
+    let end = start.checked_add(size).ok_or(InvalidMetadata)?;
+    if end > footer || (start < 4 && (rows > 0 || size > 0)) { return Err(InvalidMetadata); }
+    let dictionary_bytes = if rows == 0 && data == 0 {
+        size
+    } else {
+        if data < start || data > end { return Err(InvalidMetadata); }
+        data - start
+    };
+    Ok(Chunk { start, end, dictionary_bytes })
+}
+
+fn bound(value: &Value<'_>) -> Result<i64, Error> {
+    let raw = value.bytes()?;
+    if raw.len() != 8 { return Err(InvalidMetadata); }
+    let mut source = Cursor { rest: raw };
+    Ok(i64::from_le_bytes(source.word()?))
+}
+
+fn overlaps(
+    meta: &Value<'_>, ordered: bool, count: usize, low: i64, high: i64,
+) -> Result<bool, Error> {
+    let Some(stats) = meta.get(12) else { return Ok(true); };
+    if let Some(nulls) = stats.get(3) {
+        let n = nulls.number(6)?;
+        if n > count { return Err(InvalidMetadata); }
+        if n == count { return Ok(false); }
+    }
+    if ordered {
+        if let (Some(min), Some(max)) = (stats.get(6), stats.get(5)) {
+            let lo = bound(min)?;
+            let hi = bound(max)?;
+            if hi < lo { return Err(InvalidMetadata); }
+            return Ok(lo <= high && hi >= low);
+        }
+    }
+    Ok(true)
+}
+
+/// Return one batch per row group. Only uncompressed, flat DataPageV1 columns are supported.
+pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, None)
+}
+
+/// Skip groups whose Int64 statistics rule out the inclusive range. Returned
+/// groups are complete and can contain nonmatching rows. Missing bounds keep a group.
+pub fn read_i64_range(
+    bytes: &[u8], column: &str, low: i64, high: i64,
+) -> Result<Vec<RecordBatch>, Error> {
+    read(bytes, Some((column, low, high)))
+}
+
+fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch>, Error> {
+    if bytes.len() < 12 { return Err(Error::Truncated); }
+    if !bytes.starts_with(b"PAR1") || !bytes.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
+    let end = bytes.len() - 8;
+    let mut trailer = Cursor { rest: &bytes[end..] };
+    let size = trailer.length()?;
+    let start = end.checked_sub(size).ok_or(InvalidMetadata)?;
+    if start < 4 { return Err(InvalidMetadata); }
+    let mut footer = Cursor { rest: &bytes[start..end] };
+    let file = footer.object(1_000_000)?;
+    if !footer.rest.is_empty() { return Err(InvalidMetadata); }
+    if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
+        return Err(UnsupportedFeature);
+    }
+    let fields = schema(&file)?;
+    let groups = file.field(4)?.items(12)?;
+    if groups.len() > 16384 / fields.len() { return Err(Limit); }
+    let rows = file.large(3)?;
+    if rows > MAX_CELLS / fields.len() { return Err(Limit); }
+    let mut filter = None;
+    if let Some((name, low, high)) = range {
+        let index = fields.iter().position(|f| f.name == name).ok_or(InvalidSchema)?;
+        if fields[index].ty != INT64 { return Err(UnsupportedType); }
+        if high < low { return Err(InvalidMetadata); }
+        let ordered = if let Some(order) = file.get(7) {
+            let orders = order.items(12)?;
+            if orders.len() != fields.len() { return Err(InvalidMetadata); }
+            matches!(orders[index].get(1), Some(Value::Struct(_)))
+        } else { false };
+        filter = Some((index, ordered, low, high));
+    }
+
+    // Check all sizes and disjoint byte ranges before expanding any pages.
+    let mut spans = Vec::new();
+    let mut plan = Vec::new();
+    let mut total = 0;
+    for group in groups {
+        let cols = group.field(1)?.items(12)?;
+        if cols.len() != fields.len() { return Err(InvalidSchema); }
+        let count = group.large(3)?;
+        if count > rows - total { return Err(InvalidMetadata); }
+        total += count;
+        let mut chunks = Vec::new();
+        let mut bytes_in_group = 0usize;
+        for (field, item) in fields.iter().zip(cols.iter()) {
+            let c = chunk(item, field, count, start)?;
+            if c.end > c.start { spans.push((c.start, c.end)); }
+            bytes_in_group = bytes_in_group.checked_add(c.end - c.start).ok_or(Limit)?;
+            chunks.push(c);
+        }
+        if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
+        if let Some((index, ordered, low, high)) = filter {
+            if count == 0 || !overlaps(cols[index].field(3)?, ordered, count, low, high)? {
+                continue;
+            }
+        }
+        plan.push((count, chunks));
+    }
+    if total != rows { return Err(InvalidMetadata); }
+    spans.sort_by_key(|p| p.0);
+    let mut previous = 4;
+    for (from, to) in spans {
+        if from < previous { return Err(InvalidMetadata); }
+        previous = to;
+    }
+
+    let mut batches = Vec::new();
+    let mut budget = MAX_TEXT;
+    for (count, chunks) in plan {
+        let mut columns = Vec::new();
+        for (field, c) in fields.iter().zip(chunks) {
+            budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
+            let col = pages::decode(&bytes[c.start..c.end], field.ty, field.optional,
+                                    count, c.dictionary_bytes, &mut budget)?;
+            columns.push((String::from(field.name), col));
+        }
+        batches.push(RecordBatch::new(columns).map_err(|_| InvalidSchema)?);
+    }
+    Ok(batches)
+}

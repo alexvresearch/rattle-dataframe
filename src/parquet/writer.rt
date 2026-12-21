@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+use crate::{Column, RecordBatch};
+use super::{Error, BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
+
+fn varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push((n as u8) | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+// Fields are written in increasing order using the compact field-id delta.
+struct Message {
+    bytes: Vec<u8>,
+    last: u8,
+}
+
+impl Message {
+    fn new() -> Self { Self { bytes: Vec::new(), last: 0 } }
+
+    fn field(&mut self, id: u8, kind: u8) {
+        self.bytes.push(((id - self.last) << 4) | kind);
+        self.last = id;
+    }
+
+    fn small(&mut self, id: u8, n: usize) {
+        self.field(id, 5);
+        varint(&mut self.bytes, (n as u64) << 1);
+    }
+
+    fn large(&mut self, id: u8, n: usize) {
+        self.field(id, 6);
+        varint(&mut self.bytes, (n as u64) << 1);
+    }
+
+    fn binary(&mut self, id: u8, value: &[u8]) {
+        self.field(id, 8);
+        self.string(value);
+    }
+
+    fn string(&mut self, value: &[u8]) {
+        varint(&mut self.bytes, value.len() as u64);
+        self.bytes.extend_from_slice(value);
+    }
+
+    fn nested(&mut self, id: u8, other: Message) {
+        self.field(id, 12);
+        other.finish(&mut self.bytes);
+    }
+
+    fn list(&mut self, id: u8, kind: u8, len: usize) {
+        self.field(id, 9);
+        self.bytes.push(((len.min(15) as u8) << 4) | kind);
+        if len >= 15 { varint(&mut self.bytes, len as u64); }
+    }
+
+    fn finish(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.bytes);
+        out.push(0);
+    }
+}
+
+fn physical(col: &Column) -> usize {
+    match col {
+        Column::Int64(_) => INT64,
+        Column::Float64(_) => DOUBLE,
+        Column::Boolean(_) => BOOLEAN,
+        Column::Utf8(_) => BYTE_ARRAY,
+    }
+}
+
+fn schema(file: &mut Message, batch: &RecordBatch) {
+    let count = batch.columns().len();
+    file.list(2, 12, count + 1);
+    let mut root = Message::new();
+    root.binary(4, b"schema");
+    root.small(5, count);
+    root.finish(&mut file.bytes);
+    for (name, col) in batch.columns() {
+        let mut leaf = Message::new();
+        leaf.small(1, physical(col));
+        leaf.small(3, 1); // optional
+        leaf.binary(4, name.as_bytes());
+        if physical(col) == BYTE_ARRAY {
+            leaf.small(6, 0); // UTF8
+            let mut logical = Message::new();
+            logical.nested(1, Message::new()); // STRING
+            leaf.nested(10, logical);
+        }
+        leaf.finish(&mut file.bytes);
+    }
+}
+
+// Definition levels use the RLE/bit-packed hybrid with one bit per entry.
+fn levels<T>(out: &mut Vec<u8>, values: &[Option<T>]) {
+    let mut packed = Vec::new();
+    if !values.is_empty() {
+        let groups = (values.len() + 7) / 8;
+        varint(&mut packed, (groups as u64) * 2 + 1);
+        for chunk in values.chunks(8) {
+            let mut bits = 0u8;
+            for (bit, v) in chunk.iter().enumerate() {
+                bits |= (v.is_some() as u8) << bit;
+            }
+            packed.push(bits);
+        }
+    }
+    out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&packed);
+}
+
+fn page(col: &Column) -> Vec<u8> {
+    let mut out = Vec::new();
+    match col {
+        Column::Int64(values) => {
+            levels(&mut out, values);
+            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
+        }
+        Column::Float64(values) => {
+            levels(&mut out, values);
+            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
+        }
+        Column::Utf8(values) => {
+            levels(&mut out, values);
+            for s in values.iter().flatten() {
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+        Column::Boolean(values) => {
+            levels(&mut out, values);
+            let mut bits = 0u8;
+            let mut bit = 0;
+            for value in values.iter().flatten() {
+                bits |= (*value as u8) << bit;
+                bit += 1;
+                if bit == 8 {
+                    out.push(bits);
+                    bits = 0;
+                    bit = 0;
+                }
+            }
+            if bit != 0 { out.push(bits); }
+        }
+    }
+    out
+}
+
+fn statistics(col: &Column) -> Message {
+    let mut result = Message::new();
+    result.large(3, col.null_count());
+    if let Column::Int64(values) = col {
+        let mut nums = values.iter().flatten();
+        if let Some(first) = nums.next() {
+            let (mut low, mut high) = (*first, *first);
+            for n in nums {
+                low = low.min(*n);
+                high = high.max(*n);
+            }
+            result.binary(5, &high.to_le_bytes());
+            result.binary(6, &low.to_le_bytes());
+        }
+    }
+    result
+}
+
+fn write_column(out: &mut Vec<u8>, name: &str, col: &Column) -> Message {
+    let start = out.len();
+    let body = page(col);
+    let mut data = Message::new();
+    data.small(1, col.len());
+    data.small(2, PLAIN);
+    data.small(3, RLE);
+    data.small(4, RLE);
+    let mut header = Message::new();
+    header.small(1, 0); // DATA_PAGE
+    header.small(2, body.len());
+    header.small(3, body.len());
+    header.nested(5, data);
+    header.finish(out);
+    out.extend_from_slice(&body);
+
+    let mut metadata = Message::new();
+    metadata.small(1, physical(col));
+    metadata.list(2, 5, 2);
+    varint(&mut metadata.bytes, (PLAIN as u64) << 1);
+    varint(&mut metadata.bytes, (RLE as u64) << 1);
+    metadata.list(3, 8, 1);
+    metadata.string(name.as_bytes());
+    metadata.small(4, 0); // UNCOMPRESSED
+    metadata.large(5, col.len());
+    metadata.large(6, out.len() - start);
+    metadata.large(7, out.len() - start);
+    metadata.large(9, start);
+    metadata.nested(12, statistics(col));
+    let mut chunk = Message::new();
+    chunk.large(2, 0);
+    chunk.nested(3, metadata);
+    chunk
+}
+
+/// Write one row group per batch, each with the same ordered, flat schema.
+pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
+    let first = batches.first().ok_or(Error::MissingSchema)?;
+    let width = first.columns().len();
+    if width > 4096 || batches.len() > 16384 / width { return Err(Error::Limit); }
+    let mut text = MAX_TEXT;
+    let mut total = 0usize;
+    let mut out = b"PAR1".to_vec();
+    let mut groups = Vec::new();
+    for batch in batches {
+        if batch.columns().len() != width { return Err(Error::SchemaMismatch); }
+        if batch.len() > MAX_CELLS / width - total { return Err(Error::Limit); }
+        total += batch.len();
+        let mut group = Message::new();
+        group.list(1, 12, width);
+        let start = out.len();
+        for (i, (name, col)) in batch.columns().iter().enumerate() {
+            let (expected, ty) = &first.columns()[i];
+            if name != expected || physical(col) != physical(ty) { return Err(Error::SchemaMismatch); }
+            text = text.checked_sub(name.len()).ok_or(Error::Limit)?;
+            if let Column::Utf8(values) = col {
+                for s in values.iter().flatten() {
+                    text = text.checked_sub(s.len()).ok_or(Error::Limit)?;
+                }
+            }
+            write_column(&mut out, name, col).finish(&mut group.bytes);
+        }
+        group.large(2, out.len() - start);
+        group.large(3, batch.len());
+        group.finish(&mut groups);
+    }
+    let mut file = Message::new();
+    file.small(1, 1);
+    schema(&mut file, first);
+    file.large(3, total);
+    file.list(4, 12, batches.len());
+    file.bytes.extend_from_slice(&groups);
+    file.binary(6, b"rattle-dataframe");
+    file.list(7, 12, width);
+    for _ in 0..width {
+        let mut order = Message::new();
+        order.nested(1, Message::new());
+        order.finish(&mut file.bytes);
+    }
+    let start = out.len();
+    file.finish(&mut out);
+    let size = (out.len() - start) as u32;
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(b"PAR1");
+    Ok(out)
+}
