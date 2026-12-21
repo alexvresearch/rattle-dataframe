@@ -103,7 +103,22 @@ assert_eq!(counts.describe_u64(|n| *n).unwrap().sum, 1u128 << 64);
 
 Floating-point summaries use Neumaier compensated summation. `df.describe_f64(value)` returns `Result<Option<FloatSummary>, FloatError>`. Empty input gives `Ok(None)`. NaN and infinite inputs give `FloatError::NonFinite`. A non-finite running sum before or after compensation gives `FloatError::Overflow`, even if later inputs would cancel it. For grouped summaries the result is `Ok(DataFrame<(K, FloatSummary)>)` or `Err((key, error))` for the first failing key in sorted order.
 
-Use `df.group_sum(key, value)` when totals must fit in `i64`. It accumulates in input order without storing groups of borrowed rows. It returns `Ok(DataFrame<(K, i64)>)` in key order or `Err(SumOverflow(key))` at the first out-of-range addition. A later cancellation cannot undo that error.
+### Checked group sums
+
+Both methods below accumulate values in input order without storing groups of row references. They return `Ok(DataFrame<(K, i64)>)` in key order or `Err(SumOverflow(key))` at the first out-of-range addition. A later cancellation cannot undo that error.
+
+| Method | Key | Implementation |
+| --- | --- | --- |
+| `df.group_sum(key, value)` | Any `K: Ord` | Update an ordered map in place. This method has an [AnTT specification](#proofs). |
+| `df.group_sum_i64(key, value)` | `i64` | Accumulate in a bounded table, handle collisions with an ordered map and sort the output once. |
+
+Use `group_sum_i64` for repeated integer IDs. Negative keys and gaps are valid. A large number of distinct keys or frequent collisions can make the generic method more efficient.
+
+```rust
+let readings = DataFrame::new(vec![(17i64, 4i64), (-2, 3), (17, -4)]);
+let totals = readings.group_sum_i64(|row| row.0, |row| row.1).unwrap();
+assert_eq!(totals.rows(), &[(-2, 3), (17, 0)]);
+```
 
 [Grouped query](examples/quickstart.rt) · [Aggregation tests](tests/group.rt)
 
@@ -156,6 +171,27 @@ Both preserve left order. Keys use `Ord`. For optional keys, `None` matches `Non
 
 ## CSV
 
+### Typed rows
+
+Use `dataframe::csv::parse_with` to convert each record as it is read. The callback receives the fields in header order as a slice of strings. It returns a row or an error. Only the converted rows go into the output table.
+
+```rust
+let text = "station,mm\n3,7\n1,4\n3,2\n";
+let rain = dataframe::csv::parse_with(text, |fields| {
+    let [station, mm] = fields else { return Err("expected two columns"); };
+    let id = station.parse::<i64>().map_err(|_| "station")?;
+    let amount = mm.parse::<i64>().map_err(|_| "mm")?;
+    Ok((id, amount))
+}).unwrap();
+
+let totals = rain.group_sum_i64(|row| row.0, |row| row.1).unwrap();
+assert_eq!(totals.rows(), &[(1, 4), (3, 9)]);
+```
+
+The reader checks the header and each record's width before calling the converter. It stops on the first failure. `ReadError::Csv` wraps a syntax error. `ReadError::Conversion { record, error }` includes the callback's error and the record number, counting the header as 1.
+
+### String tables
+
 `dataframe::csv::parse(text)` reads a header and comma-separated UTF-8 records into a `CsvTable`. Its `columns` are strings and its `rows` are a `DataFrame<Vec<String>>`. Empty fields stay empty strings. Convert values explicitly with `try_select` when you need typed rows.
 
 ```rust
@@ -178,4 +214,4 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 A successful left join preserves every left row in order. The two partition lengths add up to the input length. Claims about matching, group assignment and totals depend on the key comparator and on what the supplied functions promise about their results.
 
-The [runtime tests](tests/) and examples use `--unproved`. Lazy pipelines, CSV, pivoting, windows and descriptive statistics have runtime coverage without formal specifications of their results.
+The [runtime tests](tests/) and examples use `--unproved`. The specialized `group_sum_i64` method, lazy pipelines, CSV, pivoting, windows and descriptive statistics have runtime coverage without formal specifications of their results.
