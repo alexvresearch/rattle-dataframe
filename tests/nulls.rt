@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, RecordBatch};
+
+fn masks() {
+    let batch = RecordBatch::new(vec![
+        ("value".to_string(), Column::Float64(vec![None, Some(f64::NAN), Some(0.0), None])),
+        ("id".to_string(), Column::Int32(vec![Some(1), Some(2), Some(3), Some(4)])),
+    ]).unwrap();
+    let value = batch.column("value").unwrap();
+    let missing = value.is_null();
+    let present = value.is_not_null();
+    assert_eq!(missing, vec![Some(true), Some(false), Some(false), Some(true)]);
+    assert_eq!(present, vec![Some(false), Some(true), Some(true), Some(false)]);
+    assert_eq!(batch.filter(&missing).unwrap().int32("id").unwrap(), &[Some(1), Some(4)]);
+    assert_eq!(batch.filter(&present).unwrap().int32("id").unwrap(), &[Some(2), Some(3)]);
+    println!("ok filter masks distinguish null from NaN and zero");
+}
+
+fn gaps<T: Clone, F: Fn(Vec<Option<T>>) -> Column>(column: F, a: T, b: T) {
+    let a = Some(a);
+    let b = Some(b);
+    let source = column(vec![None, a.clone(), None, None, b.clone(), None]);
+    assert_eq!(source.forward_fill(), column(vec![
+        None, a.clone(), a.clone(), a.clone(), b.clone(), b.clone(),
+    ]));
+    assert_eq!(source.backward_fill(), column(vec![
+        a.clone(), a, b.clone(), b.clone(), b, None,
+    ]));
+    assert_eq!(source.is_null(), vec![Some(true), Some(false), Some(true), Some(true), Some(false), Some(true)]);
+    assert_eq!(source.null_count(), 4);
+    for edge in [column(vec![]), column(vec![None, None])] {
+        assert_eq!(edge.forward_fill(), edge);
+        assert_eq!(edge.backward_fill(), edge);
+    }
+}
+
+fn fills() {
+    gaps(Column::Int32, i32::MIN, i32::MAX);
+    gaps(Column::Int64, i64::MAX, i64::MIN);
+    gaps(Column::Float32, -1.25, 0.0);
+    gaps(Column::Float64, 8.0, f64::INFINITY);
+    gaps(Column::Boolean, false, true);
+    gaps(Column::Binary, vec![0, 255, 129], vec![]);
+    gaps(Column::Utf8, "".to_string(), "東京".to_string());
+    println!("ok directional fills preserve every type and unbounded edge gaps");
+}
+
+fn missing_rows() {
+    let rows = RecordBatch::new(vec![
+        ("z".to_string(), Column::Int32(vec![Some(1), None, Some(3), Some(4)])),
+        ("key".to_string(), Column::Utf8(vec![None, None, Some("".to_string()), Some("A".to_string())])),
+        ("active".to_string(), Column::Boolean(vec![Some(true), Some(true), Some(false), None])),
+    ]).unwrap();
+    assert_eq!(rows.null_counts(), vec![("z", 1), ("key", 2), ("active", 1)]);
+    assert_eq!(rows.drop_nulls(&[]).unwrap(), rows.slice(2, 1));
+    assert_eq!(rows.drop_nulls(&["key"]).unwrap(), rows.slice(2, 2));
+    let subset = rows.drop_nulls(&["active", "z"]).unwrap();
+    assert_eq!(subset, rows.filter(&[Some(true), None, Some(true), None]).unwrap());
+    assert_eq!(rows.drop_nulls(&["z", "z"]).unwrap_err(), BatchError::DuplicateName("z".to_string()));
+    assert_eq!(rows.drop_nulls(&["?", "z"]).unwrap_err(), BatchError::UnknownColumn("?".to_string()));
+    let empty = rows.slice(0, 0);
+    assert_eq!(empty.null_counts(), vec![("z", 0), ("key", 0), ("active", 0)]);
+    assert_eq!(empty.drop_nulls(&[]).unwrap(), empty);
+    assert_eq!(empty.drop_nulls(&["?"]).unwrap_err(), BatchError::UnknownColumn("?".to_string()));
+    assert_eq!(rows.slice(1, 1).drop_nulls(&[]).unwrap(), empty);
+    println!("ok drop_nulls checks named columns and retains the full schema");
+}
+
+fn nan_bits() {
+    let bits32 = 0x7fc0_002au32;
+    let bits64 = 0x7ff8_0000_0000_002au64;
+    let rows = RecordBatch::new(vec![
+        ("f32".to_string(), Column::Float32(vec![None, Some(f32::from_bits(bits32)), None])),
+        ("f64".to_string(), Column::Float64(vec![None, Some(f64::from_bits(bits64)), None])),
+    ]).unwrap();
+    let kept = rows.drop_nulls(&[]).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.float32("f32").unwrap()[0].unwrap().to_bits(), bits32);
+    assert_eq!(kept.float64("f64").unwrap()[0].unwrap().to_bits(), bits64);
+    let filled = RecordBatch::new(vec![
+        ("f32".to_string(), rows.column("f32").unwrap().forward_fill()),
+        ("f64".to_string(), rows.column("f64").unwrap().backward_fill()),
+    ]).unwrap();
+    assert_eq!(filled.float32("f32").unwrap()[2].unwrap().to_bits(), bits32);
+    assert_eq!(filled.float64("f64").unwrap()[0].unwrap().to_bits(), bits64);
+    println!("ok null handling preserves NaN payloads");
+}
+
+fn main() {
+    masks();
+    nan_bits();
+    missing_rows();
+    fills();
+}

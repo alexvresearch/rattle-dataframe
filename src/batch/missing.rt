@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+use super::{BatchError, Column, RecordBatch};
+use std::lang::rust::native::BTreeSet;
+
+fn mark_nulls<T>(values: &[Option<T>], mask: &mut [Option<bool>], mark: bool) {
+    for (value, slot) in values.iter().zip(mask.iter_mut()) {
+        if value.is_none() {
+            *slot = Some(mark);
+        }
+    }
+}
+
+impl Column {
+    fn mark_nulls(&self, mask: &mut [Option<bool>], mark: bool) {
+        match self {
+            Self::Int32(v) => mark_nulls(v, mask, mark),
+            Self::Int64(v) => mark_nulls(v, mask, mark),
+            Self::Float32(v) => mark_nulls(v, mask, mark),
+            Self::Float64(v) => mark_nulls(v, mask, mark),
+            Self::Boolean(v) => mark_nulls(v, mask, mark),
+            Self::Binary(v) => mark_nulls(v, mask, mark),
+            Self::Utf8(v) => mark_nulls(v, mask, mark),
+        }
+    }
+
+    /// A filter mask with Some(true) at null rows. NaNs count as present.
+    pub fn is_null(&self) -> Vec<Option<bool>> {
+        let mut mask = vec![Some(false); self.len()];
+        self.mark_nulls(&mut mask, true);
+        mask
+    }
+
+    /// A filter mask with Some(true) at rows containing a value.
+    pub fn is_not_null(&self) -> Vec<Option<bool>> {
+        let mut mask = vec![Some(true); self.len()];
+        self.mark_nulls(&mut mask, false);
+        mask
+    }
+}
+
+fn carry<'a, T: Clone + 'a, I: Iterator<Item = &'a mut Option<T>>>(rows: I) {
+    let mut last: Option<&T> = None;
+    for cell in rows {
+        match cell {
+            Some(value) => last = Some(value),
+            None => *cell = last.cloned(),
+        }
+    }
+}
+
+fn fill<T: Clone>(values: &[Option<T>], backward: bool) -> Vec<Option<T>> {
+    let mut result = values.to_vec();
+    if backward {
+        carry(result.iter_mut().rev());
+    } else {
+        carry(result.iter_mut());
+    }
+    result
+}
+
+impl Column {
+    fn fill(&self, backward: bool) -> Self {
+        match self {
+            Self::Int32(v) => Self::Int32(fill(v, backward)),
+            Self::Int64(v) => Self::Int64(fill(v, backward)),
+            Self::Float32(v) => Self::Float32(fill(v, backward)),
+            Self::Float64(v) => Self::Float64(fill(v, backward)),
+            Self::Boolean(v) => Self::Boolean(fill(v, backward)),
+            Self::Binary(v) => Self::Binary(fill(v, backward)),
+            Self::Utf8(v) => Self::Utf8(fill(v, backward)),
+        }
+    }
+
+    /// Copy the previous value into each null, leaving leading nulls in place.
+    pub fn forward_fill(&self) -> Self {
+        self.fill(false)
+    }
+
+    /// Copy the next value into each null, leaving trailing nulls in place.
+    pub fn backward_fill(&self) -> Self {
+        self.fill(true)
+    }
+}
+
+impl RecordBatch {
+    /// Number of null cells per column, in schema order.
+    pub fn null_counts(&self) -> Vec<(&str, usize)> {
+        self.columns.iter().map(|(name, column)| (name.as_str(), column.null_count())).collect()
+    }
+
+    /// Keep rows present in every named column. An empty list checks all columns.
+    /// Preserve all columns and the original row order.
+    pub fn drop_nulls(&self, names: &[&str]) -> Result<Self, BatchError> {
+        let mut keep = vec![Some(true); self.len()];
+        if names.is_empty() {
+            for (_, column) in &self.columns {
+                column.mark_nulls(&mut keep, false);
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for &name in names {
+                if !seen.insert(name) {
+                    return Err(BatchError::DuplicateName(name.to_string()));
+                }
+                self.require(name)?.mark_nulls(&mut keep, false);
+            }
+        }
+        self.filter(&keep)
+    }
+}
