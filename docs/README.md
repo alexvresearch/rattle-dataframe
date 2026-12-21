@@ -1,0 +1,33 @@
+# DataFrames for Rattle documentation
+
+[Project home](../README.md) · [API reference](../API.md) · [Examples](../examples/) · [Project history](history.md)
+
+[Get started](getting-started.md) with a temperature summary, then run a query of
+your own. Each guide includes examples you can [run locally](getting-started.md#run-a-guide-example).
+
+## User guide
+
+| Task | Guide |
+| --- | --- |
+| Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
+| Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
+| Filter rows, handle missing values, sort and limit a lazy query | [Querying rows](queries.md) |
+| Compute grouped totals, quantiles, rolling means and time buckets | [Grouping and time series](statistics.md) |
+| Match keys, align timestamps or reshape a table | [Joining and reshaping tables](joins.md) |
+| Work with nullable columns, convert files and skip Parquet row groups | [Arrow and Parquet](columnar.md) |
+| Read a contract and run the AnTT checker | [Formal verification](verification.md) |
+
+## Choosing a table type
+
+- **[`DataFrame<T>`](../API.md#rows)** owns rows of one type. Use tuples for small queries and structs for records with named fields. A query can change the row type.
+- **[`LazyFrame`](../API.md#lazy-execution)** defers a sequence of row operations until you collect, count or fold the result. Use it to stop early or avoid intermediate tables.
+- **[`RecordBatch`](../API.md#typed-columns)** stores nullable columns by name. Use it for Arrow and Parquet or when you learn the schema at runtime.
+- **[`CsvTable`](../API.md#string-tables)** holds the header and string fields from a CSV document. Use [`parse_with`](../API.md#typed-rows) to build typed rows directly.
+
+## Reference
+
+The [API reference](../API.md) lists methods, input constraints, errors and ordering rules.
+The [proof coverage table](../API.md#proofs) identifies the properties checked by AnTT.
+The [benchmark report](../benchmarks/README.md) includes raw measurements and reproduction commands.
+
+For changes to the library, see [Contributing](../CONTRIBUTING.md).
