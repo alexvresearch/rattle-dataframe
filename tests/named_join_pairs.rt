@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, JoinOptions, JoinError};
+use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
+
+type Pair = (Option<i64>, Option<i64>);
+
+fn batch(keys: &[Pair], name: &str, narrow: bool) -> RecordBatch {
+    let second = if narrow {
+        Column::Int32(keys.iter().map(|p| p.1.map(|x| x as i32)).collect())
+    } else {
+        Column::Int64(keys.iter().map(|p| p.1).collect())
+    };
+    RecordBatch::new(vec![
+        ("a".to_string(), Column::Int64(keys.iter().map(|p| p.0).collect())),
+        ("b".to_string(), second),
+        (name.to_string(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn check(a: &[Pair], b: &[Pair], narrow: bool) {
+    let left = batch(a, "left", narrow);
+    let right = batch(b, "right", narrow);
+    let keys = [("a", "a"), ("b", "b")];
+    for equal in [false, true] {
+        for kind in [Inner, Left, Right, Full, Semi, Anti] {
+            let mut seen = vec![false; b.len()];
+            let mut l = Vec::new();
+            let mut r = Vec::new();
+            let membership = kind == Semi || kind == Anti;
+            for (i, x) in a.iter().enumerate() {
+                let mut found = false;
+                for (j, y) in b.iter().enumerate() {
+                    if x == y && (equal || (x.0.is_some() && x.1.is_some())) {
+                        found = true;
+                        seen[j] = true;
+                        if !membership {
+                            l.push(Some(i as i64));
+                            r.push(Some(j as i64));
+                        }
+                    }
+                }
+                if (kind == Semi && found) || (kind == Anti && !found)
+                    || (!found && (kind == Left || kind == Full)) {
+                    l.push(Some(i as i64));
+                    r.push(None);
+                }
+            }
+            if kind == Full || kind == Right {
+                for (j, found) in seen.iter().enumerate() {
+                    if !*found {
+                        l.push(None);
+                        r.push(Some(j as i64));
+                    }
+                }
+            }
+            let opts = JoinOptions::new(kind).nulls_equal(equal);
+            let joined = left.join_with(&right, &keys, opts.clone().max_output_rows(l.len())).unwrap();
+            assert_eq!(joined.int64("left").unwrap(), l.as_slice());
+            if !membership { assert_eq!(joined.int64("right").unwrap(), r.as_slice()); }
+            if !l.is_empty() {
+                let limit = l.len() - 1;
+                assert_eq!(left.join_with(&right, &keys, opts.max_output_rows(limit)).unwrap_err(),
+                    JoinError::OutputLimit(limit));
+            }
+        }
+    }
+}
+
+fn main() {
+    let dense = [
+        (Some(-1), Some(7)), (Some(0), Some(7)), (Some(-1), Some(8)),
+        (Some(0), Some(8)), (Some(-1), Some(7)), (None, Some(7)),
+        (Some(0), None), (None, None), (None, Some(8)),
+    ];
+    let mut probes = dense.to_vec();
+    // An out-of-range low digit must never carry into the next key.
+    probes.extend_from_slice(&[
+        (Some(-1), Some(9)), (Some(0), Some(6)), (Some(i64::MIN), Some(7)),
+        (Some(i64::MAX), None), (Some(-1), Some(7)),
+    ]);
+    check(&probes, &dense, false);
+    check(&probes, &dense, true);
+    check(&probes, &[], false);
+    check(&[], &dense, false);
+    check(&probes, &[(None, None), (None, None)], false);
+    let extremes = [
+        (Some(i64::MIN), Some(1)), (Some(i64::MAX), Some(1)), (Some(i64::MAX), None),
+        (Some(0), Some(i64::MAX)), (Some(0), Some(i64::MIN)), (None, None),
+    ];
+    check(&extremes, &extremes, false);
+    // Each axis fits in usize but the product of the two spans does not.
+    let huge = [
+        (Some(0), Some(0)), (Some(1i64 << 40), Some(1i64 << 40)),
+        (Some(0), Some(1i64 << 40)), (Some(0), Some(0)),
+    ];
+    check(&huge, &huge, false);
+    check(&probes, &huge, false);
+    let sparse = [(Some(4), Some(-9)), (Some(400000), Some(12)), (None, Some(12))];
+    check(&sparse, &sparse, true);
+    println!("ok pair joins against nested loops for dense keys, sparse extremes, nulls and overflow");
+}

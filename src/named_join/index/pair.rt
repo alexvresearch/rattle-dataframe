@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use super::{Column, JoinError, JoinOptions, Links, Pairs, MISSING};
+use std::collections::HashMap;
+use std::hash::Hash;
+
+pub(super) enum Integer<'a> {
+    Narrow(&'a [Option<i32>], &'a [Option<i32>]),
+    Wide(&'a [Option<i64>], &'a [Option<i64>]),
+}
+
+pub(super) fn integer<'a>(pair: (&'a Column, &'a Column)) -> Option<Integer<'a>> {
+    match pair {
+        (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
+            Some(Integer::Narrow(l, r)),
+        (Column::Int64(l), Column::Int64(r)) |
+        (Column::Timestamp(_, _, l), Column::Timestamp(_, _, r)) => Some(Integer::Wide(l, r)),
+        _ => None,
+    }
+}
+
+pub(super) fn join(
+    a: Integer<'_>, b: Integer<'_>, links: Links, options: &JoinOptions,
+) -> Result<Pairs, JoinError> {
+    use Integer::{Narrow, Wide};
+    match (a, b) {
+        (Wide(x, u), Wide(y, v)) => pairs(x, y, u, v, links, options),
+        (Wide(x, u), Narrow(y, v)) => pairs(x, y, u, v, links, options),
+        (Narrow(x, u), Wide(y, v)) => pairs(x, y, u, v, links, options),
+        (Narrow(x, u), Narrow(y, v)) => pairs(x, y, u, v, links, options),
+    }
+}
+
+// Reserve a separate digit for null only if it occurs in a matchable key.
+// A full-width signed domain cannot be represented by a dense array.
+struct Axis { low: i64, high: i64, null: bool }
+
+impl Axis {
+    fn new() -> Self { Self { low: i64::MAX, high: i64::MIN, null: false } }
+
+    fn add(&mut self, value: Option<i64>) {
+        if let Some(n) = value {
+            self.low = self.low.min(n);
+            self.high = self.high.max(n);
+        } else {
+            self.null = true;
+        }
+    }
+
+    fn width(&self) -> Option<usize> {
+        if self.low > self.high { return Some(self.null as usize); }
+        let span = usize::try_from(self.high.abs_diff(self.low)).ok()?;
+        span.checked_add(1 + self.null as usize)
+    }
+
+    #[inline(always)]
+    fn digit(&self, value: Option<i64>) -> Option<usize> {
+        match value {
+            Some(n) if self.low <= n && n <= self.high =>
+                Some((n as u64).wrapping_sub(self.low as u64) as usize + self.null as usize),
+            None if self.null => Some(0),
+            _ => None,
+        }
+    }
+}
+
+fn pairs<A: Copy + Eq + Hash + Into<i64>, B: Copy + Eq + Hash + Into<i64>>(
+    x: &[Option<A>], y: &[Option<B>], u: &[Option<A>], v: &[Option<B>],
+    mut links: Links, options: &JoinOptions,
+) -> Result<Pairs, JoinError> {
+    let left = |i: usize| (x[i].map(Into::into), y[i].map(Into::into));
+    let right = |j: usize| (u[j].map(Into::into), v[j].map(Into::into));
+    let mut first = Axis::new();
+    let mut second = Axis::new();
+    for j in 0..links.rows {
+        let (a, b) = right(j);
+        if options.nulls_equal || (a.is_some() && b.is_some()) {
+            first.add(a);
+            second.add(b);
+        }
+    }
+    if let (Some(width), Some(radix)) = (first.width(), second.width()) {
+        if let Some(size) = width.checked_mul(radix) {
+            if size <= links.rows.saturating_mul(2) {
+                // Both digits are range checked independently before combining.
+                // The checked product above bounds the multiply and addition.
+                let slot = |(a, b)| Some(first.digit(a)? * radix + second.digit(b)?);
+                let mut slots = vec![MISSING; size];
+                for j in (0..links.rows).rev() {
+                    if let Some(k) = slot(right(j)) {
+                        links.add(j, slots[k]);
+                        slots[k] = j;
+                    }
+                }
+                return links.probe(x.len(), options, |i| {
+                    slot(left(i)).map(|k| slots[k]).unwrap_or(MISSING)
+                });
+            }
+        }
+    }
+    // Sparse keys keep both native widths and both null tags in the hash table.
+    let mut slots = HashMap::with_capacity(links.rows);
+    for j in (0..links.rows).rev() {
+        let key = (u[j], v[j]);
+        if !options.nulls_equal && (key.0.is_none() || key.1.is_none()) { continue; }
+        if let Some(prev) = slots.insert(key, j) { links.add(j, prev); }
+    }
+    links.probe(x.len(), options, |i| slots.get(&(x[i], y[i])).copied().unwrap_or(MISSING))
+}
