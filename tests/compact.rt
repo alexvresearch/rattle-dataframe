@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use dataframe::{Column, CompactBatch, CompactColumn, CompactError, DataType, RecordBatch, TimeUnit, TimeZone, Value};
+use dataframe::{BatchError, Column, CompactBatch, CompactColumn, CompactError, DataType, RecordBatch, TimeUnit, TimeZone, Value};
 
 fn buffers() {
     let c = CompactColumn::from_buffers(DataType::Int64, 2, vec![0xfd], vec![
@@ -66,8 +66,69 @@ fn filtering() {
     assert_eq!(overflow.sum_i64().unwrap_err(), CompactError::SumOverflow(2));
 }
 
+fn invalid_buffers() {
+    for ty in [DataType::Binary, DataType::Utf8, DataType::Categorical] {
+        assert_eq!(CompactColumn::from_buffers(ty, 0, vec![], vec![]).unwrap_err(),
+            CompactError::UnsupportedType(ty));
+    }
+    assert_eq!(CompactColumn::from_buffers(DataType::Int64, usize::MAX, vec![], vec![]).unwrap_err(),
+        CompactError::LengthOverflow);
+    for count in [7, 9] {
+        assert_eq!(CompactColumn::from_buffers(DataType::Int64, 1, vec![], vec![0; count]).unwrap_err(),
+            CompactError::ValuesLength { expected: 8, actual: count });
+    }
+    for count in [1, 3] {
+        assert_eq!(CompactColumn::from_buffers(DataType::Boolean, 9, vec![], vec![0; count]).unwrap_err(),
+            CompactError::ValuesLength { expected: 2, actual: count });
+        assert_eq!(CompactColumn::from_buffers(DataType::Boolean, 9, vec![0; count], vec![0; 2]).unwrap_err(),
+            CompactError::ValidityLength { expected: 2, actual: count });
+    }
+    assert_eq!(CompactColumn::from_buffers(DataType::Boolean, 0, vec![0], vec![]).unwrap_err(),
+        CompactError::ValidityLength { expected: 0, actual: 1 });
+    let column = CompactColumn::pack(&Column::Int32(vec![Some(1)])).unwrap();
+    let other = CompactColumn::pack(&Column::Int32(vec![])).unwrap();
+    assert_eq!(CompactBatch::new(vec![]).unwrap_err(), CompactError::Batch(BatchError::NoColumns));
+    assert_eq!(CompactBatch::new(vec![("".to_string(), column.clone())]).unwrap_err(),
+        CompactError::Batch(BatchError::EmptyName(0)));
+    assert_eq!(CompactBatch::new(vec![("x".to_string(), column.clone()), ("x".to_string(), column.clone())]).unwrap_err(),
+        CompactError::Batch(BatchError::DuplicateName("x".to_string())));
+    assert_eq!(CompactBatch::new(vec![("x".to_string(), column), ("y".to_string(), other)]).unwrap_err(),
+        CompactError::Batch(BatchError::LengthMismatch { name: "y".to_string(), expected: 1, actual: 0 }));
+}
+
+fn boundaries() {
+    for n in 0..74usize {
+        let mask: Vec<Option<bool>> = (0..n).map(|i| if i % 9 == 1 { None } else { Some(i % 3 != 1) }).collect();
+        let source = RecordBatch::new(vec![
+            ("flag".to_string(), Column::Boolean((0..n).map(|i| if i % 5 == 0 { None } else { Some(i % 2 == 0) }).collect())),
+            ("num".to_string(), Column::Int64((0..n).map(|i| if i % 7 == 2 { None } else { Some(i as i64) }).collect())),
+            ("plain".to_string(), Column::Float32((0..n).map(|i| Some(i as f32)).collect())),
+        ]).unwrap();
+        let expected = CompactBatch::pack(&source.filter(&mask).unwrap()).unwrap();
+        let packed_mask = CompactColumn::pack(&Column::Boolean(mask)).unwrap();
+        let packed = CompactBatch::pack(&source).unwrap();
+        assert!(packed.column("plain").unwrap().validity().is_empty());
+        for (name, c) in packed.columns() {
+            let filtered = c.filter(&packed_mask).unwrap();
+            assert_eq!(filtered.null_count(), filtered.to_column().null_count());
+            assert_eq!(Some(&filtered), expected.column(name));
+        }
+    }
+
+    // Padding and null payloads may differ between wire formats.
+    let a = CompactColumn::from_buffers(DataType::Boolean, 3, vec![0xfd], vec![0xff]).unwrap();
+    let b = CompactColumn::pack(&Column::Boolean(vec![Some(true), None, Some(true)])).unwrap();
+    assert_eq!(a, b);
+    let explicit = CompactColumn::from_buffers(DataType::Boolean, 2, vec![3], vec![1]).unwrap();
+    let dense = CompactColumn::from_buffers(DataType::Boolean, 2, vec![], vec![1]).unwrap();
+    assert_eq!(explicit, dense);
+}
+
 fn main() {
+    invalid_buffers();
+    boundaries();
     filtering();
     roundtrip();
     buffers();
+    println!("ok packed layouts, masks, lengths, nullable filters and sums");
 }
