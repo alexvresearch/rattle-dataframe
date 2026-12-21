@@ -84,6 +84,27 @@ key partitions and the generic `group_sum` method. For example, a successful lef
 preserves every left row in its original order. A duplicate key in the lookup
 table returns `DuplicateKey`.
 
+## Integer grouping performance
+
+The query sums an `i64` column by integer ID and returns the totals in ascending ID order.
+Each library starts with **one million rows in memory**. The table shows median milliseconds
+over 12 runs on one logical CPU. Lower is faster.
+
+| Distinct IDs | Distribution | Rattle | pandas | Polars |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Compact | 1.59 | 9.50 | 5.33 |
+| 99,995 | Compact | 3.36 | 17.05 | 19.98 |
+| 99,995 | Widely spaced | 7.09 | 26.04 | 20.80 |
+| 632,406 | Compact | 37.28 | 50.06 | 50.49 |
+
+Rattle uses [`group_sum_i64`](API.md#checked-group-sums). The widely spaced case multiplies
+each ID by 1,000,003 without changing which rows belong to each group.
+
+All three libraries ran in a Linux x86-64 Docker container under Rosetta on an Apple M4 Pro.
+These results cover this single-CPU query with pandas 3.1.2 and Polars 2.2.0.
+See the [benchmark report](benchmarks/README.md#integer-grouping) for ranges, raw samples,
+CSV queries and reproduction commands.
+
 ## Installation
 
 ### Add to a Rattle project
