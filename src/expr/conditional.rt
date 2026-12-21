@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+use super::{Column, Expr, ExprError, Step};
+
+impl Expr {
+    /// Replace missing rows with the corresponding value of a same-typed expression.
+    pub fn fill_null(self, fallback: Self) -> Self {
+        self.binary(fallback, Step::FillNull)
+    }
+
+    /// Evaluate both branches in order. False and missing conditions take the second branch.
+    pub fn if_else(mut self, when_true: Self, when_false: Self) -> Self {
+        self.steps.extend(when_true.steps);
+        self.binary(when_false, Step::IfElse)
+    }
+
+    /// A non-null Boolean mask, true where the input is missing.
+    pub fn is_null(mut self) -> Self {
+        self.steps.push(Step::IsNull);
+        self
+    }
+
+    /// A non-null Boolean mask, true where the input is present.
+    pub fn is_not_null(mut self) -> Self {
+        self.steps.push(Step::IsNotNull);
+        self
+    }
+}
+
+// A single-element operand can be a literal. Only clone the selected value.
+fn at<T>(values: &[T], row: usize) -> &T {
+    &values[if values.len() == 1 { 0 } else { row }]
+}
+
+fn choose<T: Clone>(
+    mask: Option<&[Option<bool>]>, left: &[Option<T>], right: &[Option<T>], n: usize,
+) -> Vec<Option<T>> {
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        let a = at(left, row);
+        let keep = match mask {
+            Some(values) => *at(values, row) == Some(true),
+            None => a.is_some(),
+        };
+        let selected = if keep { a } else { at(right, row) };
+        out.push(selected.clone());
+    }
+    out
+}
+
+pub(super) fn apply(
+    condition: Option<&Column>, left: &Column, right: &Column, n: usize,
+) -> Result<Column, ExprError> {
+    let mask = match condition {
+        Some(Column::Boolean(values)) => Some(values.as_slice()),
+        Some(_) => return Err(ExprError::TypeMismatch),
+        None => None,
+    };
+    use Column::{Int32, Int64, Float32, Float64, Date32, Timestamp, Boolean, Binary, Utf8, Categorical};
+    Ok(match (left, right) {
+        (Int32(a), Int32(b)) => Int32(choose(mask, a, b, n)),
+        (Int64(a), Int64(b)) => Int64(choose(mask, a, b, n)),
+        (Float32(a), Float32(b)) => Float32(choose(mask, a, b, n)),
+        (Float64(a), Float64(b)) => Float64(choose(mask, a, b, n)),
+        (Date32(a), Date32(b)) => Date32(choose(mask, a, b, n)),
+        (Timestamp(u, z, a), Timestamp(v, w, b)) if u == v && z == w =>
+            Timestamp(*u, *z, choose(mask, a, b, n)),
+        (Boolean(a), Boolean(b)) => Boolean(choose(mask, a, b, n)),
+        (Binary(a), Binary(b)) => Binary(choose(mask, a, b, n)),
+        (Utf8(a), Utf8(b)) => Utf8(choose(mask, a, b, n)),
+        (Categorical(a), Categorical(b)) if a.labels() == b.labels() =>
+            Categorical(a.with_codes(choose(mask, a.codes(), b.codes(), n))),
+        (Categorical(a), Categorical(b)) => {
+            // The merged dictionary starts with a's labels. Appending b to
+            // empty codes translates b's rows into that shared code space.
+            let mut merged = a.with_codes(Vec::new());
+            merged.append(b.clone()).map_err(ExprError::Batch)?;
+            Categorical(merged.with_codes(choose(mask, a.codes(), merged.codes(), n)))
+        }
+        _ => return Err(ExprError::TypeMismatch),
+    })
+}

@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use dataframe::{Categorical, Column, ExprError, RecordBatch, Scan, ScanError, TimeUnit, TimeZone, col, parquet};
+use std::io::Cursor;
+use dataframe::expr::{lit_bool, lit_i64, lit_timestamp, lit_utf8};
+
+fn sample() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("flag".to_string(), Column::Boolean(vec![Some(true), Some(false), None, Some(true)])),
+        ("a".to_string(), Column::Int64(vec![Some(1), None, Some(3), None])),
+        ("b".to_string(), Column::Int64(vec![None, Some(20), Some(30), None])),
+        ("extra".to_string(), Column::Binary(vec![Some(vec![9]); 4])),
+    ]).unwrap()
+}
+
+fn null_masks() {
+    let data = sample();
+    assert_eq!(data.eval(&col("a").is_null()).unwrap(),
+        Column::Boolean(vec![Some(false), Some(true), Some(false), Some(true)]));
+    assert_eq!(data.filter_expr(&col("flag").is_not_null()).unwrap(), data.slice(0, 2)
+        .concat(data.slice(3, 1)).unwrap());
+    assert_eq!(data.eval(&lit_bool(false).is_not_null()).unwrap(), Column::Boolean(vec![Some(true); 4]));
+    assert_eq!(data.slice(0, 0).eval(&lit_i64(1).is_null()).unwrap(), Column::Boolean(vec![]));
+}
+
+fn branch_selection() {
+    let data = sample();
+    let filled = col("a").fill_null(col("b"));
+    assert_eq!(data.eval(&filled).unwrap(), Column::Int64(vec![Some(1), Some(20), Some(3), None]));
+    let defaulted = filled.fill_null(lit_i64(-1));
+    assert_eq!(data.eval(&defaulted).unwrap(), Column::Int64(vec![Some(1), Some(20), Some(3), Some(-1)]));
+    let chosen = col("flag").if_else(col("a"), col("b"));
+    assert_eq!(data.eval(&chosen).unwrap(), Column::Int64(vec![Some(1), Some(20), Some(30), None]));
+    let binary = lit_bool(true).if_else(col("extra"), col("extra"));
+    assert_eq!(data.eval(&binary).unwrap(), data.column("extra").unwrap().clone());
+    let labels = col("flag").if_else(lit_i64(7), lit_i64(8));
+    assert_eq!(data.eval(&labels).unwrap(), Column::Int64(vec![Some(7), Some(8), Some(8), Some(7)]));
+    let nested = col("a").is_null().if_else(col("b").fill_null(lit_i64(0)), col("a").add(lit_i64(1)));
+    assert_eq!(data.eval(&nested).unwrap(), Column::Int64(vec![Some(2), Some(20), Some(4), Some(0)]));
+    let empty = data.slice(0, 0);
+    assert_eq!(empty.eval(&chosen).unwrap(), Column::Int64(vec![]));
+    assert_eq!(empty.eval(&lit_bool(true).if_else(lit_i64(3), lit_i64(5))).unwrap(), Column::Int64(vec![]));
+    assert_eq!(empty.eval(&col("a").fill_null(lit_bool(false))), Err(ExprError::TypeMismatch));
+    assert_eq!(data.eval(&col("a").if_else(lit_i64(1), lit_i64(2))), Err(ExprError::TypeMismatch));
+}
+
+fn logical_types() {
+    let a = Categorical::from_codes(vec!["A".to_string(), "B".to_string()],
+        vec![Some(0), None, Some(1), None]).unwrap();
+    let b = Categorical::from_codes(vec!["B".to_string(), "A".to_string(), "東京".to_string()],
+        vec![Some(0), Some(0), Some(2), Some(1)]).unwrap();
+    let data = sample()
+        .with_column("a".to_string(), Column::Categorical(a)).unwrap()
+        .with_column("b".to_string(), Column::Categorical(b)).unwrap();
+    let result = data.clone().with_expr("chosen".to_string(), &col("flag").if_else(col("a"), col("b"))).unwrap();
+    let chosen = result.categorical("chosen").unwrap();
+    assert_eq!(chosen.labels(), &["A".to_string(), "B".to_string(), "東京".to_string()]);
+    assert_eq!(chosen.codes(), &[Some(0), Some(1), Some(2), None]);
+    let filled = data.clone().with_expr("filled".to_string(), &col("a").fill_null(col("b"))).unwrap();
+    assert_eq!(filled.categorical("filled").unwrap().codes(), &[Some(0), Some(1), Some(1), Some(0)]);
+    assert_eq!(data.eval(&col("a").fill_null(lit_utf8("A"))), Err(ExprError::TypeMismatch));
+
+    let stamp = lit_timestamp(TimeUnit::Second, TimeZone::Utc, 0);
+    let later = lit_timestamp(TimeUnit::Second, TimeZone::Utc, 12);
+    let times = col("flag").if_else(stamp.clone(), later);
+    assert_eq!(data.eval(&times).unwrap(), Column::Timestamp(TimeUnit::Second, TimeZone::Utc,
+        vec![Some(0), Some(12), Some(12), Some(0)]));
+    for wrong in [
+        lit_timestamp(TimeUnit::Second, TimeZone::Naive, 0),
+        lit_timestamp(TimeUnit::Millisecond, TimeZone::Utc, 0),
+        lit_i64(0),
+    ] {
+        let incompatible = lit_bool(true).if_else(stamp.clone(), wrong);
+        assert_eq!(data.eval(&incompatible), Err(ExprError::TypeMismatch));
+        assert_eq!(data.slice(0, 0).eval(&incompatible), Err(ExprError::TypeMismatch));
+    }
+}
+
+fn eager_errors() {
+    let data = sample();
+    let divide = lit_i64(1).div(lit_i64(0));
+    let overflow = lit_i64(i64::MAX).add(lit_i64(1));
+    let first = lit_bool(false).if_else(overflow.clone(), divide.clone());
+    assert_eq!(data.eval(&first), Err(ExprError::Overflow(0)));
+    let second = lit_bool(true).if_else(lit_i64(1), divide.clone());
+    assert_eq!(data.eval(&second), Err(ExprError::DivisionByZero(0)));
+    assert_eq!(data.eval(&lit_i64(1).fill_null(divide.clone())), Err(ExprError::DivisionByZero(0)));
+    let failing_mask = divide.gt(lit_i64(1)).if_else(overflow, lit_i64(2));
+    assert_eq!(data.eval(&failing_mask), Err(ExprError::DivisionByZero(0)));
+    assert_eq!(data.slice(0, 0).eval(&first).unwrap(), Column::Int64(vec![]));
+}
+
+fn parquet_plan() {
+    let mut file = Cursor::new(parquet::write_file(&[sample()]).unwrap());
+    let query = Scan::new()
+        .with_expr("picked", col("flag").if_else(col("a"), col("b")))
+        .filter(col("picked").is_not_null())
+        .select(&["picked"]);
+    let plan = query.explain_parquet(&mut file).unwrap();
+    assert_eq!(plan.read_columns, vec!["flag".to_string(), "a".to_string(), "b".to_string()]);
+    assert_eq!(plan.output_columns, vec!["picked".to_string()]);
+    assert_eq!(plan.range, None);
+    let output = query.collect_parquet(&mut file).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].int64("picked").unwrap(), &[Some(1), Some(20), Some(30)]);
+
+    let invalid = Scan::new().limit(0).with_expr("v", lit_bool(true)
+        .if_else(col("a"), col("missing"))).select(&["v"]);
+    assert_eq!(invalid.explain_parquet(&mut file).unwrap_err(),
+        ScanError::Expr(ExprError::UnknownColumn("missing".to_string())));
+
+    // A projection or later filter must not hide eager fallback errors.
+    let risky = Scan::new().with_expr("v", lit_i64(1).fill_null(col("b").div(lit_i64(0))))
+        .filter(col("a").gt(lit_i64(100))).select(&["a"]);
+    let plan = risky.explain_parquet(&mut file).unwrap();
+    assert_eq!(plan.read_columns, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(plan.range, None);
+    assert_eq!(risky.collect_parquet(&mut file), Err(ScanError::Expr(ExprError::DivisionByZero(1))));
+}
+
+fn main() {
+    eager_errors();
+    parquet_plan();
+    logical_types();
+    branch_selection();
+    null_masks();
+    println!("ok conditional expressions, nullable branches, remapped dictionaries and Parquet dependencies");
+}
