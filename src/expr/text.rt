@@ -1,10 +1,13 @@
 #![dialect(Rust)]
 
 use super::{Column, Expr, ExprError, Step};
+use crate::Categorical;
 
 #[derive(Clone, Debug)]
 pub(super) enum Op {
     Transform(Transform),
+    Categorize,
+    ToUtf8,
     StartsWith(String),
     Contains(String),
     EndsWith(String),
@@ -32,6 +35,10 @@ impl Expr {
     pub fn len_chars(self) -> Self { self.text(Op::LenChars) }
     /// Count UTF-8 bytes.
     pub fn len_bytes(self) -> Self { self.text(Op::LenBytes) }
+
+    /// Intern distinct text labels in order of appearance.
+    pub fn categorize(self) -> Self { self.text(Op::Categorize) }
+    pub fn to_utf8(self) -> Self { self.text(Op::ToUtf8) }
 
     pub fn starts_with(self, prefix: &str) -> Self { self.text(Op::StartsWith(prefix.to_string())) }
     /// Match a literal, case-sensitive substring. Empty patterns match every non-null string.
@@ -74,6 +81,10 @@ impl Transform {
 
 fn map<T: Clone, F: Fn(&str) -> T>(input: &Column, f: F) -> Result<Vec<Option<T>>, ExprError> {
     match input {
+        Column::Categorical(v) => {
+            let evaluated: Vec<T> = v.labels().iter().map(|s| f(s)).collect();
+            Ok(v.codes().iter().map(|code| code.map(|k| evaluated[k as usize].clone())).collect())
+        }
         Column::Utf8(v) => Ok(v.iter().map(|x| x.as_deref().map(|s| f(s))).collect()),
         _ => Err(ExprError::TypeMismatch),
     }
@@ -86,6 +97,23 @@ pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
         Op::StartsWith(p) => Column::Boolean(map(input, |s| s.starts_with(p.as_str()))?),
         Op::Contains(p) => Column::Boolean(map(input, |s| s.contains(p.as_str()))?),
         Op::EndsWith(p) => Column::Boolean(map(input, |s| s.ends_with(p.as_str()))?),
-        Op::Transform(kind) => Column::Utf8(map(input, |s| kind.apply(s))?),
+        Op::Categorize => match input {
+            Column::Utf8(v) => Column::Categorical(Categorical::try_encode(v).map_err(ExprError::Batch)?),
+            Column::Categorical(_) => input.clone(),
+            _ => return Err(ExprError::TypeMismatch),
+        },
+        Op::ToUtf8 => match input {
+            Column::Categorical(v) => Column::Utf8(v.decode()),
+            Column::Utf8(_) => input.clone(),
+            _ => return Err(ExprError::TypeMismatch),
+        },
+        Op::Transform(kind) => match input {
+            Column::Categorical(v) => {
+                // Different labels may become equal after trimming or case conversion.
+                let labels = v.labels().iter().map(|s| kind.apply(s)).collect();
+                Column::Categorical(Categorical::from_codes(labels, v.codes().to_vec()).map_err(ExprError::Batch)?)
+            }
+            _ => Column::Utf8(map(input, |s| kind.apply(s))?),
+        },
     })
 }
