@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+use super::{Column, ExprError, NumericType};
+use std::borrow::Cow;
+
+fn convert<T: Copy, U, F: Fn(T) -> Option<U>>(
+    values: &[Option<T>], cast: F,
+) -> Result<Vec<Option<U>>, ExprError> {
+    let mut result = Vec::with_capacity(values.len());
+    for (i, x) in values.iter().enumerate() {
+        result.push(match *x {
+            Some(value) => Some(cast(value).ok_or(ExprError::CastOutOfRange(i))?),
+            None => None,
+        });
+    }
+    Ok(result)
+}
+
+// Positive bounds are exclusive. In particular, i64::MAX as f64 rounds to 2^63.
+fn int64(x: f64) -> Option<i64> {
+    let n = x.trunc();
+    if n < -9223372036854775808.0 || n >= 9223372036854775808.0 { None } else { Some(n as i64) }
+}
+
+fn int32(x: f64) -> Option<i32> {
+    let n = x.trunc();
+    if n < -2147483648.0 || n >= 2147483648.0 { None } else { Some(n as i32) }
+}
+
+pub(super) fn apply<'a>(
+    input: Cow<'a, Column>, target: NumericType,
+) -> Result<Cow<'a, Column>, ExprError> {
+    use NumericType::{Int32, Int64, Float32, Float64};
+    let result = match (&*input, target) {
+        (Column::Int32(_), Int32) | (Column::Int64(_), Int64)
+        | (Column::Float32(_), Float32) | (Column::Float64(_), Float64) => return Ok(input),
+
+        (Column::Int32(v), Int64) => Column::Int64(convert(v, |x| Some(x as i64))?),
+        (Column::Int32(v), Float32) => Column::Float32(convert(v, |x| Some(x as f32))?),
+        (Column::Int32(v), Float64) => Column::Float64(convert(v, |x| Some(x as f64))?),
+
+        (Column::Int64(v), Int32) => Column::Int32(convert(v, |x| {
+            if x == x as i32 as i64 { Some(x as i32) } else { None }
+        })?),
+        (Column::Int64(v), Float32) => Column::Float32(convert(v, |x| Some(x as f32))?),
+        (Column::Int64(v), Float64) => Column::Float64(convert(v, |x| Some(x as f64))?),
+
+        (Column::Float32(v), Int32) => Column::Int32(convert(v, |x| int32(x as f64))?),
+        (Column::Float32(v), Int64) => Column::Int64(convert(v, |x| int64(x as f64))?),
+        (Column::Float32(v), Float64) => Column::Float64(convert(v, |x| Some(x as f64))?),
+
+        (Column::Float64(v), Int32) => Column::Int32(convert(v, int32)?),
+        (Column::Float64(v), Int64) => Column::Int64(convert(v, int64)?),
+        (Column::Float64(v), Float32) => Column::Float32(convert(v, |x| {
+            let n = x as f32;
+            if n.is_finite() { Some(n) } else { None }
+        })?),
+        _ => return Err(ExprError::TypeMismatch),
+    };
+    Ok(Cow::Owned(result))
+}

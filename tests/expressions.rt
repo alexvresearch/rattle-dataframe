@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+use dataframe::{col, Column, ExprError, NumericType, RecordBatch};
+use dataframe::expr::{lit_i32, lit_i64, lit_bool, lit_utf8, lit_f32, lit_f64};
+
+fn arithmetic() {
+    let batch = RecordBatch::new(vec![
+        ("units".to_string(), Column::Int64(vec![Some(3), None, Some(-1), Some(4)])),
+        ("price".to_string(), Column::Int64(vec![Some(7), Some(8), Some(9), None])),
+    ]).unwrap();
+    let total = col("units").mul(col("price")).sub(lit_i64(2));
+    let expected = Column::Int64(vec![Some(19), None, Some(-11), None]);
+    assert_eq!(batch.eval(&total).unwrap(), expected);
+    let next = batch.with_expr("net".to_string(), &total).unwrap();
+    assert_eq!(next.column("net"), Some(&expected));
+    let adjusted = lit_i64(3).add(col("net")).div(lit_i64(2));
+    let replaced = next.with_expr("net".to_string(), &adjusted).unwrap();
+    assert_eq!(replaced.int64("net").unwrap(), &[Some(11), None, Some(-4), None]);
+    assert_eq!(replaced.int64("units").unwrap()[0], Some(3));
+    assert_eq!(replaced.eval(&col("units").add(lit_i32(1))).unwrap_err(), ExprError::TypeMismatch);
+}
+
+fn masks() {
+    let batch = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int32(vec![Some(1), Some(2), None, Some(4)])),
+        ("city".to_string(), Column::Utf8(vec![Some("Oslo".to_string()), Some("東京".to_string()), None, Some("".to_string())])),
+        ("ok".to_string(), Column::Boolean(vec![Some(true), Some(false), None, Some(false)])),
+    ]).unwrap();
+    let ids = col("id");
+    assert_eq!(batch.eval(&ids.clone().gt(lit_i32(2))).unwrap(),
+        Column::Boolean(vec![Some(false), Some(false), None, Some(true)]));
+    assert_eq!(batch.filter_expr(&ids.clone().ge(lit_i32(2))).unwrap(), batch.take(&[1, 3]).unwrap());
+    assert_eq!(batch.filter_expr(&lit_i32(3).lt(ids.clone())).unwrap(), batch.slice(3, 1));
+    assert_eq!(batch.filter_expr(&ids.clone().le(lit_i32(1))).unwrap(), batch.slice(0, 1));
+    assert_eq!(batch.filter_expr(&col("city").eq(lit_utf8("東京"))).unwrap(), batch.slice(1, 1));
+    assert_eq!(batch.filter_expr(&col("ok").ne(lit_bool(false))).unwrap(), batch.slice(0, 1));
+    assert_eq!(batch.filter_expr(&col("ok")).unwrap(), batch.slice(0, 1));
+    assert_eq!(batch.filter_expr(&ids).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(batch.eval(&col("id").eq(col("city"))).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(batch.eval(&col("other")).unwrap_err(), ExprError::UnknownColumn("other".to_string()));
+    let empty = batch.slice(0, 0);
+    assert_eq!(empty.eval(&lit_i32(1)).unwrap(), Column::Int32(vec![]));
+    assert_eq!(empty.filter_expr(&lit_i32(1).ne(lit_i32(2))).unwrap(), empty);
+    assert_eq!(batch.eval(&lit_i64(1)).unwrap(), Column::Int64(vec![Some(1); 4]));
+}
+
+fn conversions() {
+    use NumericType::{Int32, Int64, Float32, Float64};
+    let batch = RecordBatch::new(vec![
+        ("units".to_string(), Column::Int32(vec![Some(3), None, Some(-1)])),
+        ("price".to_string(), Column::Float64(vec![Some(2.5), Some(9.0), Some(0.75)])),
+    ]).unwrap();
+    let cost = col("units").cast(Float64).mul(col("price"));
+    assert_eq!(batch.eval(&cost).unwrap(), Column::Float64(vec![Some(7.5), None, Some(-0.75)]));
+    assert_eq!(batch.eval(&cost.clone().cast(Int32)).unwrap(), Column::Int32(vec![Some(7), None, Some(0)]));
+    let wide = col("units").cast(Int64).cast(Float32).div(lit_f32(2.0));
+    assert_eq!(batch.eval(&wide).unwrap(), Column::Float32(vec![Some(1.5), None, Some(-0.5)]));
+    assert_eq!(batch.eval(&wide.cast(Float64).gt(lit_f64(0.0))).unwrap(),
+        Column::Boolean(vec![Some(true), None, Some(false)]));
+    let edge = 9223372036854775808.0f64;
+    assert_eq!(batch.eval(&lit_f64(-edge).cast(Int64)).unwrap(), Column::Int64(vec![Some(i64::MIN); 3]));
+    for expr in [
+        lit_f64(edge).cast(Int64), lit_f64(-edge * 2.0).cast(Int64),
+        lit_f32(2147483648.0).cast(Int32), lit_i64(i64::MAX).cast(Int32),
+        lit_f64(f64::MAX).cast(Float32),
+    ] {
+        assert_eq!(batch.eval(&expr).unwrap_err(), ExprError::CastOutOfRange(0));
+    }
+    assert_eq!(batch.eval(&lit_bool(true).cast(Int64)).unwrap_err(), ExprError::TypeMismatch);
+    let limits = RecordBatch::new(vec![
+        ("v".to_string(), Column::Float64(vec![None, Some(edge - 1024.0), Some(edge)])),
+    ]).unwrap();
+    assert_eq!(limits.eval(&col("v").cast(Int64)).unwrap_err(), ExprError::CastOutOfRange(2));
+}
+
+fn checked_errors() {
+    let batch = RecordBatch::new(vec![
+        ("num".to_string(), Column::Int64(vec![None, Some(7), Some(i64::MIN)])),
+        ("den".to_string(), Column::Int64(vec![Some(0), Some(-2), Some(-1)])),
+        ("bad".to_string(), Column::Float64(vec![Some(0.5), None, Some(f64::NAN)])),
+        ("small".to_string(), Column::Int32(vec![Some(-1), Some(i32::MAX), None])),
+    ]).unwrap();
+    let ratio = col("num").div(col("den"));
+    assert_eq!(batch.slice(0, 2).eval(&ratio).unwrap(), Column::Int64(vec![None, Some(-3)]));
+    assert_eq!(batch.eval(&ratio).unwrap_err(), ExprError::Overflow(2));
+    assert_eq!(batch.eval(&col("num").div(lit_i64(0))).unwrap_err(), ExprError::DivisionByZero(1));
+    assert_eq!(batch.eval(&col("small").mul(lit_i32(2))).unwrap_err(), ExprError::Overflow(1));
+    assert_eq!(batch.eval(&col("small").add(lit_i32(1))).unwrap_err(), ExprError::Overflow(1));
+    assert_eq!(batch.eval(&col("num").sub(lit_i64(1))).unwrap_err(), ExprError::Overflow(2));
+    assert_eq!(batch.eval(&lit_i64(i64::MAX).mul(lit_i64(i64::MAX))).unwrap_err(), ExprError::Overflow(0));
+    assert_eq!(batch.eval(&lit_i32(i32::MIN).div(lit_i32(-1))).unwrap_err(), ExprError::Overflow(0));
+    for zero in [0.0f64, -0.0f64] {
+        assert_eq!(batch.eval(&lit_f64(1.0).div(lit_f64(zero))).unwrap_err(), ExprError::DivisionByZero(0));
+        assert_eq!(batch.eval(&lit_f32(1.0).div(lit_f32(zero as f32))).unwrap_err(), ExprError::DivisionByZero(0));
+    }
+    assert_eq!(batch.eval(&lit_f64(f64::MAX).mul(lit_f64(2.0))).unwrap_err(), ExprError::Overflow(0));
+    assert_eq!(batch.eval(&lit_f32(f32::MAX).add(lit_f32(f32::MAX))).unwrap_err(), ExprError::Overflow(0));
+    assert_eq!(batch.eval(&col("bad").gt(lit_f64(0.0))).unwrap_err(), ExprError::NonFinite(2));
+    assert_eq!(batch.eval(&col("bad").cast(NumericType::Int64)).unwrap_err(), ExprError::NonFinite(2));
+    for invalid in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        assert_eq!(batch.eval(&lit_f32(invalid)).unwrap_err(), ExprError::NonFinite(0));
+    }
+}
+
+fn reusable() {
+    let batch = RecordBatch::new(vec![
+        ("v".to_string(), Column::Int32(vec![Some(1), None, Some(-2)])),
+        ("bin".to_string(), Column::Binary(vec![Some(vec![0, 255]), None, Some(vec![])])),
+    ]).unwrap();
+    let mut expression = col("v");
+    for _ in 0..2048 { expression = expression.add(lit_i32(1)); }
+    assert_eq!(batch.eval(&expression).unwrap(), Column::Int32(vec![Some(2049), None, Some(2046)]));
+    assert_eq!(batch.slice(2, 1).eval(&expression).unwrap(), Column::Int32(vec![Some(2046)]));
+    assert_eq!(batch.eval(&col("bin").eq(col("bin"))).unwrap(),
+        Column::Boolean(vec![Some(true), None, Some(true)]));
+    assert_eq!(batch.eval(&col("bin").add(col("bin"))).unwrap_err(), ExprError::TypeMismatch);
+    assert_eq!(batch.filter_expr(&lit_bool(true)).unwrap(), batch);
+    let types = [NumericType::Int32, NumericType::Int64, NumericType::Float32, NumericType::Float64];
+    for from in types {
+        for to in types {
+            let converted = col("v").cast(from).cast(to);
+            assert_eq!(batch.eval(&converted), batch.eval(&col("v").cast(to)));
+        }
+    }
+}
+
+fn main() {
+    reusable();
+    checked_errors();
+    conversions();
+    masks();
+    arithmetic();
+    println!("ok nullable expressions, checked casts, masks and arithmetic");
+}

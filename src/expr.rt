@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+mod arithmetic;
+mod cast;
+mod comparison;
+
+use crate::{BatchError, Column, RecordBatch};
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumericType { Int32, Int64, Float32, Float64 }
+
+/// Arithmetic and conversion errors identify the zero-based row.
+#[derive(Debug, PartialEq)]
+pub enum ExprError {
+    UnknownColumn(String),
+    TypeMismatch,
+    Overflow(usize),
+    DivisionByZero(usize),
+    NonFinite(usize),
+    CastOutOfRange(usize),
+    Batch(BatchError),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Arithmetic { Add, Sub, Mul, Div }
+
+#[derive(Clone, Copy, Debug)]
+enum Comparison { Eq, Ne, Lt, Le, Gt, Ge }
+
+#[derive(Clone, Debug)]
+enum Step {
+    Name(String),
+    Literal(Column),
+    Calculate(Arithmetic),
+    Compare(Comparison),
+    Cast(NumericType),
+}
+
+/// Reusable postfix instructions. Even long chains evaluate without recursion.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    steps: Vec<Step>,
+}
+
+pub fn col(name: &str) -> Expr {
+    Expr { steps: vec![Step::Name(name.to_string())] }
+}
+
+fn literal(column: Column) -> Expr {
+    Expr { steps: vec![Step::Literal(column)] }
+}
+
+pub fn lit_i32(n: i32) -> Expr { literal(Column::Int32(vec![Some(n)])) }
+pub fn lit_i64(n: i64) -> Expr { literal(Column::Int64(vec![Some(n)])) }
+pub fn lit_f32(n: f32) -> Expr { literal(Column::Float32(vec![Some(n)])) }
+pub fn lit_f64(n: f64) -> Expr { literal(Column::Float64(vec![Some(n)])) }
+pub fn lit_bool(b: bool) -> Expr { literal(Column::Boolean(vec![Some(b)])) }
+pub fn lit_utf8(s: &str) -> Expr { literal(Column::Utf8(vec![Some(s.to_string())])) }
+
+impl Expr {
+    fn binary(mut self, rhs: Self, op: Step) -> Self {
+        self.steps.extend(rhs.steps);
+        self.steps.push(op);
+        self
+    }
+
+    /// Change numeric width or kind explicitly. Float-to-integer casts truncate toward zero.
+    pub fn cast(mut self, target: NumericType) -> Self {
+        self.steps.push(Step::Cast(target));
+        self
+    }
+
+    pub fn add(self, rhs: Self) -> Self { self.binary(rhs, Step::Calculate(Arithmetic::Add)) }
+    pub fn sub(self, rhs: Self) -> Self { self.binary(rhs, Step::Calculate(Arithmetic::Sub)) }
+    pub fn mul(self, rhs: Self) -> Self { self.binary(rhs, Step::Calculate(Arithmetic::Mul)) }
+    pub fn div(self, rhs: Self) -> Self { self.binary(rhs, Step::Calculate(Arithmetic::Div)) }
+    pub fn eq(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Eq)) }
+    pub fn ne(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Ne)) }
+    pub fn lt(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Lt)) }
+    pub fn le(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Le)) }
+    pub fn gt(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Gt)) }
+    pub fn ge(self, rhs: Self) -> Self { self.binary(rhs, Step::Compare(Comparison::Ge)) }
+}
+
+// Only literals have one element independent of the batch length.
+fn broadcast<T: Clone>(values: &mut Vec<T>, n: usize) {
+    if values.len() != n {
+        let value = values[0].clone();
+        values.resize(n, value);
+    }
+}
+
+fn check(column: &Column) -> Result<(), ExprError> {
+    let row = match column {
+        Column::Float32(v) => v.iter().position(|x| x.is_some_and(|v| !v.is_finite())),
+        Column::Float64(v) => v.iter().position(|x| x.is_some_and(|v| !v.is_finite())),
+        _ => None,
+    };
+    if let Some(i) = row { return Err(ExprError::NonFinite(i)); }
+    Ok(())
+}
+
+impl RecordBatch {
+    /// Evaluate in operand order, borrowing named columns and scalar literals.
+    pub fn eval(&self, expr: &Expr) -> Result<Column, ExprError> {
+        let mut stack: Vec<Cow<'_, Column>> = Vec::new();
+        for step in &expr.steps {
+            let result = match step {
+                Step::Name(name) => {
+                    let column = self.column(name).ok_or_else(|| ExprError::UnknownColumn(name.clone()))?;
+                    check(column)?;
+                    Cow::Borrowed(column)
+                }
+                Step::Literal(column) => {
+                    check(column)?;
+                    Cow::Borrowed(column)
+                }
+                Step::Cast(target) => {
+                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    cast::apply(input, *target)?
+                }
+                Step::Compare(op) => {
+                    let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    Cow::Owned(comparison::apply(&left, &right, *op, self.len())?)
+                }
+                Step::Calculate(op) => {
+                    let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
+                    Cow::Owned(arithmetic::apply(left.into_owned(), &right, *op, self.len())?)
+                }
+            };
+            stack.push(result);
+        }
+        let mut output = stack.pop().ok_or(ExprError::TypeMismatch)?.into_owned();
+        if output.len() != self.len() {
+            match &mut output {
+                Column::Int32(v) => broadcast(v, self.len()),
+                Column::Int64(v) => broadcast(v, self.len()),
+                Column::Float32(v) => broadcast(v, self.len()),
+                Column::Float64(v) => broadcast(v, self.len()),
+                Column::Boolean(v) => broadcast(v, self.len()),
+                Column::Utf8(v) => broadcast(v, self.len()),
+                _ => return Err(ExprError::TypeMismatch),
+            }
+        }
+        Ok(output)
+    }
+
+    /// Keep only rows where the Boolean expression evaluates to Some(true).
+    pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError> {
+        match self.eval(expr)? {
+            Column::Boolean(mask) => self.filter(&mask).map_err(ExprError::Batch),
+            _ => Err(ExprError::TypeMismatch),
+        }
+    }
+
+    /// Evaluate against the original schema, then append or replace by name.
+    pub fn with_expr(self, name: String, expr: &Expr) -> Result<Self, ExprError> {
+        let column = self.eval(expr)?;
+        self.with_column(name, column).map_err(ExprError::Batch)
+    }
+}

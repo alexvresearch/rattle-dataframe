@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+use super::{Arithmetic, Column, ExprError, broadcast};
+
+fn combine<T: Copy, F: Fn(T, T, usize) -> Result<T, ExprError>>(
+    left: &mut Vec<Option<T>>, right: &[Option<T>], n: usize, f: F,
+) -> Result<(), ExprError> {
+    broadcast(left, n);
+    for (i, (x, y)) in left.iter_mut().zip(right.iter().cycle()).enumerate() {
+        *x = match (*x, *y) {
+            (Some(a), Some(b)) => Some(f(a, b, i)?),
+            _ => None,
+        };
+    }
+    Ok(())
+}
+
+// All operations on two signed 64-bit values fit in i128, except division by zero.
+fn integer(a: i128, b: i128, op: Arithmetic, row: usize) -> Result<i128, ExprError> {
+    Ok(match op {
+        Arithmetic::Add => a + b,
+        Arithmetic::Sub => a - b,
+        Arithmetic::Mul => a * b,
+        Arithmetic::Div => {
+            if b == 0 { return Err(ExprError::DivisionByZero(row)); }
+            a / b
+        }
+    })
+}
+
+pub(super) fn apply(mut left: Column, right: &Column, op: Arithmetic, n: usize) -> Result<Column, ExprError> {
+    match (&mut left, right) {
+        (Column::Int32(x), Column::Int32(y)) => combine(x, y, n, |a, b, i| {
+            let v = integer(a as i128, b as i128, op, i)?;
+            if v != v as i32 as i128 { return Err(ExprError::Overflow(i)); }
+            Ok(v as i32)
+        })?,
+        (Column::Int64(x), Column::Int64(y)) => combine(x, y, n, |a, b, i| {
+            let v = integer(a as i128, b as i128, op, i)?;
+            if v != v as i64 as i128 { return Err(ExprError::Overflow(i)); }
+            Ok(v as i64)
+        })?,
+        (Column::Float32(x), Column::Float32(y)) => combine(x, y, n, |a, b, i| {
+            let v = match op {
+                Arithmetic::Add => a + b,
+                Arithmetic::Sub => a - b,
+                Arithmetic::Mul => a * b,
+                Arithmetic::Div => {
+                    if b == 0.0 { return Err(ExprError::DivisionByZero(i)); }
+                    a / b
+                }
+            };
+            if !v.is_finite() { return Err(ExprError::Overflow(i)); }
+            Ok(v)
+        })?,
+        (Column::Float64(x), Column::Float64(y)) => combine(x, y, n, |a, b, i| {
+            let v = match op {
+                Arithmetic::Add => a + b,
+                Arithmetic::Sub => a - b,
+                Arithmetic::Mul => a * b,
+                Arithmetic::Div => {
+                    if b == 0.0 { return Err(ExprError::DivisionByZero(i)); }
+                    a / b
+                }
+            };
+            if !v.is_finite() { return Err(ExprError::Overflow(i)); }
+            Ok(v)
+        })?,
+        _ => return Err(ExprError::TypeMismatch),
+    }
+    Ok(left)
+}
