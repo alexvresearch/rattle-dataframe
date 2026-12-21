@@ -691,8 +691,10 @@ columns become null. Floats must be finite. Booleans use `true` or `false`.
 Dates and timestamps use the [ISO parsers](#dates-and-timestamps).
 
 Return `false` from the callback to stop. The same [record limits](#bounded-reads)
-apply. Header and conversion errors identify one-based field positions.
-Record 1 is the header. See the [CSV query example](docs/scans.md#process-results-as-they-arrive).
+apply. Header name mismatches and cell conversion errors identify one-based
+field positions. Width errors report expected and actual field counts.
+Duplicate headers report the repeated name. Record 1 is the header.
+See the [CSV query example](docs/scans.md#process-results-as-they-arrive).
 
 ### Typed rows
 
