@@ -6,6 +6,16 @@ use super::{block_at, footer_root, size, wide, word, Table};
 use std::io::{Read, Seek, SeekFrom};
 use std::lang::rust::native::BTreeMap;
 
+pub(crate) enum Input {
+    Schema(RecordBatch),
+    Rows(RecordBatch),
+}
+
+fn schema_input(fields: &[Field<'_>]) -> Result<Input, Error> {
+    let columns = fields.iter().map(|field| (field.name.to_string(), field.ty.empty())).collect();
+    RecordBatch::new(columns).map(Input::Schema).map_err(|_| Error::InvalidMetadata)
+}
+
 const MAX_METADATA: usize = 16 * 1024 * 1024;
 const MAX_BODY: usize = 256 * 1024 * 1024;
 
@@ -102,12 +112,13 @@ impl State {
     }
 }
 
-pub(crate) fn stream<R: Read, F: FnMut(RecordBatch) -> bool>(
-    reader: &mut R, mut visit: F,
+pub(crate) fn stream<R: Read, F: FnMut(Input) -> bool>(
+    reader: &mut R, include_schema: bool, mut visit: F,
 ) -> Result<usize, Error> {
     let mut metadata = Vec::new();
     let fields = fields(reader, &mut metadata)?;
     let mut state = State::new(&fields)?;
+    if include_schema && !visit(schema_input(&fields)?) { return Ok(0); }
     let mut scratch = Scratch::new();
     let mut count = 0usize;
     while let Some(msg) = scratch.next(reader, 0)? {
@@ -116,7 +127,7 @@ pub(crate) fn stream<R: Read, F: FnMut(RecordBatch) -> bool>(
             BATCH => {
                 let rows = state.decode(&fields, msg)?;
                 count = count.checked_add(1).ok_or(Error::LimitExceeded)?;
-                if !visit(rows) { break; }
+                if !visit(Input::Rows(rows)) { break; }
             }
             _ => return Err(Error::UnsupportedEncoding),
         }
@@ -183,8 +194,8 @@ impl Scratch {
     }
 }
 
-pub(crate) fn file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
-    reader: &mut R, mut visit: F,
+pub(crate) fn file<R: Read + Seek, F: FnMut(Input) -> bool>(
+    reader: &mut R, include_schema: bool, mut visit: F,
 ) -> Result<usize, Error> {
     let mut footer = Vec::new();
     let (end, root) = index(reader, &mut footer)?;
@@ -199,6 +210,7 @@ pub(crate) fn file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
     let records = root.vector(3, 24)?;
     layout(defs, records, start, end)?;
     let mut state = State::new(&fields)?;
+    if include_schema && !visit(schema_input(&fields)?) { return Ok(0); }
     let mut scratch = Scratch::new();
     for item in defs.chunks_exact(24) {
         state.define(scratch.indexed(reader, item, DICTIONARY)?, true)?;
@@ -208,7 +220,7 @@ pub(crate) fn file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
         let msg = scratch.indexed(reader, item, BATCH)?;
         let rows = state.decode(&fields, msg)?;
         count += 1;
-        if !visit(rows) { break; }
+        if !visit(Input::Rows(rows)) { break; }
     }
     Ok(count)
 }

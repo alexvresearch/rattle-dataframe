@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+use super::{Scan, ScanError, Executor};
+use crate::{RecordBatch, arrow, csv};
+use std::io::{Read, Seek};
+
+impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
+    // Schema events validate the plan even for a zero limit or a stream
+    // with no record batches. They do not appear in the output.
+    fn ipc(&mut self, event: arrow::Input) -> bool {
+        match event {
+            arrow::Input::Schema(batch) => {
+                if let Err(error) = self.validate(&batch) {
+                    self.error = Some(error);
+                    return false;
+                }
+                !self.done()
+            }
+            arrow::Input::Rows(batch) => self.accept(batch),
+        }
+    }
+}
+
+impl Scan {
+    pub fn visit_arrow_stream<R: Read, F: FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: F,
+    ) -> Result<usize, ScanError> {
+        let mut exec = self.executor(visit);
+        arrow::scan_stream(reader, true, |event| exec.ipc(event)).map_err(ScanError::Arrow)?;
+        exec.finish()
+    }
+
+    pub fn visit_arrow_file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: F,
+    ) -> Result<usize, ScanError> {
+        let mut exec = self.executor(visit);
+        arrow::scan_file(reader, true, |event| exec.ipc(event)).map_err(ScanError::Arrow)?;
+        exec.finish()
+    }
+
+    pub fn visit_csv<R: Read, F: FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize, visit: F,
+    ) -> Result<usize, ScanError> {
+        let mut exec = self.executor(visit);
+        exec.validate(&csv::empty_batch(schema).map_err(ScanError::Csv)?)?;
+        csv::visit_typed(reader, schema, batch_rows, exec.done(), |batch| exec.accept(batch))
+            .map_err(ScanError::Csv)?;
+        exec.finish()
+    }
+
+    pub fn collect_csv<R: Read>(
+        &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize,
+    ) -> Result<Vec<RecordBatch>, ScanError> {
+        let mut rows = Vec::new();
+        self.visit_csv(reader, schema, batch_rows, |b| { rows.push(b); true })?;
+        Ok(rows)
+    }
+
+    pub fn collect_arrow_file<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {
+        let mut rows = Vec::new();
+        self.visit_arrow_file(reader, |b| { rows.push(b); true })?;
+        Ok(rows)
+    }
+
+    pub fn collect_arrow_stream<R: Read>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {
+        let mut rows = Vec::new();
+        self.visit_arrow_stream(reader, |b| { rows.push(b); true })?;
+        Ok(rows)
+    }
+}

@@ -1,0 +1,39 @@
+#![dialect(Rust)]
+
+use dataframe::{arrow, col, Column, RecordBatch, Scan, ScanError, ExprError};
+use dataframe::expr::lit_i64;
+use std::io::Cursor;
+
+fn group(i: i64) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(i), None, Some(i + 1)])),
+        ("city".to_string(), Column::Utf8(vec![Some(" Lima ".to_string()), None, Some("LONDON".to_string())])),
+    ]).unwrap()
+}
+
+fn main() {
+    let batches = [group(10), group(20), group(30)];
+    let bytes = arrow::write_stream_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    let disk = arrow::write_file(&batches).unwrap();
+    let plan = Scan::new().filter(col("city").trim().lowercase().starts_with("l"))
+        .with_expr("value", col("id").add(lit_i64(1))).limit(3).select(&["value"]);
+    let mut stream = bytes.as_slice();
+    let result = plan.collect_arrow_stream(&mut stream).unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].int64("value").unwrap(), &[Some(11), Some(12)]);
+    assert_eq!(result[1].int64("value").unwrap(), &[Some(21)]);
+    assert!(stream.len() > 8);
+    assert_eq!(plan.collect_arrow_file(&mut Cursor::new(&disk)).unwrap(), result);
+    assert_eq!(plan.visit_arrow_stream(&mut bytes.as_slice(), |_| false).unwrap(), 1);
+    assert_eq!(plan.visit_arrow_file(&mut Cursor::new(&disk), |_| false).unwrap(), 1);
+    let zero = Scan::new().limit(0);
+    let mut rest = bytes.as_slice();
+    assert_eq!(zero.visit_arrow_stream(&mut rest, |_| panic!("unexpected rows")).unwrap(), 0);
+    assert!(rest.len() > stream.len());
+    let missing = zero.filter(col("absent"));
+    let err = ScanError::Expr(ExprError::UnknownColumn("absent".to_string()));
+    assert_eq!(missing.collect_arrow_stream(&mut bytes.as_slice()).unwrap_err(), err);
+    assert_eq!(missing.collect_arrow_file(&mut Cursor::new(&disk)).unwrap_err(), err);
+    assert!(Scan::new().collect_arrow_stream(&mut &bytes[..7]).is_err());
+    println!("ok Arrow plan reuse, ordered operations, limit and schema validation");
+}
