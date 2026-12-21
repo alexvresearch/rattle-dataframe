@@ -48,9 +48,17 @@ fn stream<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
     plan.visit(reader, visit)
 }
 
-fn fetch<R: Read + Seek>(reader: &mut R, start: usize, end: usize) -> Result<Cow<'static, [u8]>, Error> {
+fn fetch<R: Read + Seek>(
+    reader: &mut R, start: usize, end: usize, mut buffer: Vec<u8>,
+) -> Result<Cow<'static, [u8]>, Error> {
     reader.seek(SeekFrom::Start(start as u64)).map_err(|_| Error::Io)?;
-    let mut buffer = vec![0u8; end - start];
+    let len = end - start;
+    // Avoid copying stale bytes on growth or retaining a large outlier.
+    if buffer.capacity() < len || buffer.capacity() / 2 > len {
+        buffer = vec![0u8; len];
+    } else {
+        buffer.resize(len, 0);
+    }
     reader.read_exact(&mut buffer).map_err(|e| {
         if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
     })?;
@@ -60,13 +68,13 @@ fn fetch<R: Read + Seek>(reader: &mut R, start: usize, end: usize) -> Result<Cow
 pub(crate) fn open<R: Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
     let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
     let len = usize::try_from(len).map_err(|_| Error::Limit)?;
-    reader::footer(len, reader::Budget::Group, &mut |start, end| fetch(reader, start, end))
+    reader::footer(len, reader::Budget::Group, &mut |start, end| fetch(reader, start, end, Vec::new()))
 }
 
 impl<'a> reader::Plan<'a> {
     pub(crate) fn visit<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
         self, reader: &mut R, visit: F,
     ) -> Result<usize, Error> {
-        self.decode(|start, end| fetch(reader, start, end), visit)
+        self.decode(|start, end, scratch| fetch(reader, start, end, scratch), visit)
     }
 }

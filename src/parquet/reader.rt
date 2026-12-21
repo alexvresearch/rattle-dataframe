@@ -223,11 +223,11 @@ pub fn read_columns_i64_range(
 fn read(
     bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
 ) -> Result<Vec<RecordBatch>, Error> {
-    let mut batches = Vec::new();
     let mut fetch = |start: usize, end: usize| Ok(Cow::Borrowed(&bytes[start..end]));
     let footer = footer(bytes.len(), Budget::File, &mut fetch)?;
     let plan = footer.parse()?.plan(names, range)?;
-    plan.decode(fetch, |batch| { batches.push(batch); true })?;
+    let mut batches = Vec::with_capacity(plan.groups.len());
+    plan.decode(|start, end, _| fetch(start, end), |batch| { batches.push(batch); true })?;
     Ok(batches)
 }
 
@@ -317,7 +317,7 @@ impl<'a> Metadata<'a> {
         }
 
         // Check all sizes and disjoint byte ranges before expanding any pages.
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(groups.len() * fields.len());
         let mut plan = Vec::new();
         let mut total = 0;
         let mut remaining = MAX_BYTES;
@@ -329,7 +329,7 @@ impl<'a> Metadata<'a> {
             if count > max_rows { return Err(Limit); }
             if scope == Budget::Group { remaining = MAX_BYTES; }
             total += count;
-            let mut chunks = Vec::new();
+            let mut chunks = Vec::with_capacity(fields.len());
             let mut bytes_in_group = 0usize;
             for (field, item) in fields.iter().zip(cols.iter()) {
                 let c = chunk(item, field, count, start)?;
@@ -377,12 +377,15 @@ impl<'a> Plan<'a> {
 
     pub(super) fn decode<'b, Fetch, F>(self, mut fetch: Fetch, mut visit: F) -> Result<usize, Error>
     where
-        Fetch: FnMut(usize, usize) -> Result<Cow<'b, [u8]>, Error>,
+        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error>,
         F: FnMut(RecordBatch) -> bool,
     {
         let Plan { fields, selected, groups, scope } = self;
         let mut delivered = 0;
         let mut budget = MAX_TEXT;
+        // The decoded column owns its values. A seek reader may reuse the
+        // previous chunk allocation, while a slice reader borrows throughout.
+        let mut scratch = Vec::new();
         for (_, count, chunks) in groups {
             if scope == Budget::Group { budget = MAX_TEXT; }
             let mut columns = Vec::with_capacity(selected.len());
@@ -390,9 +393,13 @@ impl<'a> Plan<'a> {
                 let field = &fields[i];
                 let c = &chunks[i];
                 budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
-                let bytes = fetch(c.start, c.end)?;
+                let bytes = fetch(c.start, c.end, scratch)?;
                 let col = pages::decode(&bytes, field.ty, field.optional,
                                         count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
+                scratch = match bytes {
+                    Cow::Owned(buffer) => buffer,
+                    Cow::Borrowed(_) => Vec::new(),
+                };
                 columns.push((String::from(field.name), col));
             }
             let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
