@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+use dataframe::{DataFrame, TimeUnit, TimeZone};
+use dataframe::temporal::{date_bucket, timestamp_bucket, timestamp_parts, CalendarUnit};
+use dataframe::temporal::{date_parts, parse_date, parse_timestamp, TemporalError};
+
+fn dates() {
+    for (text, days) in [
+        ("0000-01-01", -719528i32), ("0001-01-01", -719162),
+        ("1969-12-31", -1), ("1970-01-01", 0), ("2000-02-29", 11016),
+        ("2024-03-01", 19783), ("9999-12-31", 2932896),
+    ] {
+        assert_eq!(parse_date(text), Ok(days));
+    }
+    assert_eq!(date_parts(0), (1970, 1, 1));
+    assert_eq!(date_parts(11016), (2000, 2, 29));
+    assert_eq!(date_parts(-719528), (0, 1, 1));
+    for text in ["", "1900-02-29", "2100-02-29", "2024-04-31", "2001-02-29",
+        "2020-00-01", "2020-13-01", "2020-01-00", "2020-2-01", "1970/01/01",
+        "1970-01-01 ", "20é0-01-01", "1970-0x-01"] {
+        assert_eq!(parse_date(text), Err(TemporalError::InvalidDate));
+    }
+}
+
+// Step through the calendar independently of the epoch-day conversion.
+fn gregorian_cycle() {
+    let mut days = parse_date("1601-01-01").unwrap();
+    for year in 1601..=2000i32 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year == 2000);
+        let lengths = [31u8, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (i, &length) in lengths.iter().enumerate() {
+            let month = (i + 1) as u8;
+            let start = days;
+            for day in 1..=length {
+                assert_eq!(date_parts(days), (year, month, day));
+                assert_eq!(date_parts(days - 5 * 146097), (year - 2000, month, day));
+                assert_eq!(date_bucket(days, CalendarUnit::Month), start as i64);
+                days += 1;
+            }
+        }
+    }
+    assert_eq!(days, parse_date("2001-01-01").unwrap());
+}
+
+fn timestamps() {
+    let utc = TimeZone::Utc;
+    let naive = TimeZone::Naive;
+    let sec = TimeUnit::Second;
+    let ms = TimeUnit::Millisecond;
+    let us = TimeUnit::Microsecond;
+    let ns = TimeUnit::Nanosecond;
+    assert_eq!(parse_timestamp("1970-01-01T00:00:00", sec, naive), Ok(0));
+    assert_eq!(parse_timestamp("1970-01-01T00:00:00Z", sec, utc), Ok(0));
+    assert_eq!(parse_timestamp("1970-01-01T00:15:00+01:30", sec, utc), Ok(-4500));
+    assert_eq!(parse_timestamp("1969-12-31T23:45:00-01:00", sec, utc), Ok(2700));
+    assert_eq!(parse_timestamp("1970-01-01T00:00:00.125000Z", ms, utc), Ok(125));
+    assert_eq!(parse_timestamp("1969-12-31T23:59:59.9", us, naive), Ok(-100000));
+    assert_eq!(parse_timestamp("1969-12-31T23:59:59.999999999Z", ns, utc), Ok(-1));
+    assert_eq!(parse_timestamp("1677-09-21T00:12:43.145224192Z", ns, utc), Ok(i64::MIN));
+    assert_eq!(parse_timestamp("2262-04-11T23:47:16.854775807Z", ns, utc), Ok(i64::MAX));
+    for text in ["1677-09-21T00:12:43.145224191Z", "2262-04-11T23:47:16.854775808Z",
+        "9999-12-31T23:59:59Z"] {
+        assert_eq!(parse_timestamp(text, ns, utc), Err(TemporalError::Overflow));
+    }
+    for (text, unit) in [
+        ("1970-01-01T00:00:00.1Z", sec), ("1970-01-01T00:00:00.0001Z", ms),
+        ("1970-01-01T00:00:00.0000001Z", us), ("1970-01-01T00:00:00.0000000001Z", ns),
+    ] {
+        assert_eq!(parse_timestamp(text, unit, utc), Err(TemporalError::PrecisionLoss));
+    }
+    assert_eq!(parse_timestamp("1970-01-01T00:00:00", sec, utc), Err(TemporalError::ZoneMismatch));
+    assert_eq!(parse_timestamp("1970-01-01T00:00:00Z", sec, naive), Err(TemporalError::ZoneMismatch));
+    for text in ["", "1970-01-01T00:00", "1970-01-01 00:00:00Z", "1970-01-01T24:00:00Z",
+        "1970-01-01T00:60:00Z", "1970-01-01T00:00:60Z", "1970-01-01T00:00:00.Z",
+        "1970-01-01T00:00:00+24:00", "1970-01-01T00:00:00-01:60", "1970-01-01T00:00:00+0000",
+        "1970-01-01T00:00:00Z!", "1970-01-01T00:00:00UTC", "1970-01-0éT00:00:00Z"] {
+        assert!(parse_timestamp(text, sec, utc).is_err());
+    }
+}
+
+fn buckets() {
+    let sec = TimeUnit::Second;
+    let ns = TimeUnit::Nanosecond;
+    let week = CalendarUnit::Week;
+    let month = CalendarUnit::Month;
+    let quarter = CalendarUnit::Quarter;
+    let year = CalendarUnit::Year;
+    for unit in [sec, TimeUnit::Millisecond, TimeUnit::Microsecond, ns] {
+        assert_eq!(timestamp_bucket(-1, unit, CalendarUnit::Day), -1);
+        assert_eq!(timestamp_bucket(-1, unit, month), -31);
+        assert_eq!(timestamp_bucket(-1, unit, quarter), -92);
+        assert_eq!(timestamp_bucket(-1, unit, year), -365);
+        assert_eq!(timestamp_parts(-1, unit), (1969, 12, 31));
+    }
+    for monday in [-10i64, -3, 4, 11] {
+        let midnight = monday * 86400;
+        assert_eq!(timestamp_bucket(midnight - 1, sec, week), monday - 7);
+        assert_eq!(timestamp_bucket(midnight, sec, week), monday);
+        assert_eq!(date_bucket(monday as i32, week), monday);
+    }
+
+    let day = parse_date("2024-05-31").unwrap();
+    assert_eq!(date_bucket(day, CalendarUnit::Day), day as i64);
+    assert_eq!(date_bucket(day, month), parse_date("2024-05-01").unwrap() as i64);
+    assert_eq!(date_bucket(day, quarter), parse_date("2024-04-01").unwrap() as i64);
+    assert_eq!(date_bucket(day, year), parse_date("2024-01-01").unwrap() as i64);
+    assert_eq!(date_parts(i32::MIN), (-5877641, 6, 23));
+    assert_eq!(date_parts(i32::MAX), (5881580, 7, 11));
+    assert_eq!(date_bucket(i32::MIN, week), -2147483649i64);
+    assert_eq!(date_bucket(i32::MIN, year), -2147483821i64);
+    assert_eq!(timestamp_parts(i64::MIN, sec), (-292277022657i64, 1, 27));
+    assert_eq!(timestamp_parts(i64::MAX, sec), (292277026596i64, 12, 4));
+    assert_eq!(timestamp_bucket(i64::MIN, sec, year), -106751991167327i64);
+    assert_eq!(timestamp_bucket(i64::MAX, sec, year), 106751991166962i64);
+    assert_eq!(timestamp_parts(i64::MIN, ns), (1677, 9, 21));
+    assert_eq!(timestamp_parts(i64::MAX, ns), (2262, 4, 11));
+}
+
+fn monthly_totals() {
+    let sec = TimeUnit::Second;
+    let utc = |text: &str| parse_timestamp(text, sec, TimeZone::Utc).unwrap();
+    let readings = DataFrame::new(vec![
+        (utc("2024-03-01T00:10:00+01:00"), 12i64),
+        (utc("2024-02-29T23:55:00-01:00"), 8),
+        (utc("2024-02-01T00:00:00Z"), 5),
+    ]);
+    let totals = readings.group_sum(|r| timestamp_bucket(r.0, sec, CalendarUnit::Month), |r| r.1).unwrap();
+    assert_eq!(totals.rows(), &[
+        (parse_date("2024-02-01").unwrap() as i64, 17i64),
+        (parse_date("2024-03-01").unwrap() as i64, 8),
+    ]);
+}
+
+fn main() {
+    dates();
+    gregorian_cycle();
+    timestamps();
+    buckets();
+    monthly_totals();
+    println!("ok Gregorian dates, exact ISO timestamps and calendar grouping");
+}
