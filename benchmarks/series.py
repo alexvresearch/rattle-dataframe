@@ -37,9 +37,10 @@ def run_peer(mode, engine, rows, batch):
 
 def sample(args, cwd, mode, engine, expected, nbytes):
     count, check, details = expected
-    if engine in ("rattle", "rattle_owned"):
+    if engine in ("rattle", "rattle_owned", "rattle_table"):
         command = "owned_" + mode if engine == "rattle_owned" else mode
-        cmd = [args.binary, command, str(args.rows), str(args.batch)]
+        block = args.rows if engine == "rattle_table" else args.batch
+        cmd = [args.binary, command, str(args.rows), str(block)]
     else:
         cmd = [sys.executable, "-B", SCRIPT, "_peer", mode, engine, str(args.rows), str(args.batch)]
     # The shared gate checks all (index, checksum) pairs on both calls.
@@ -54,7 +55,11 @@ def sample(args, cwd, mode, engine, expected, nbytes):
 def measure(args, cwd, mode, info):
     expected = ADAPTERS[mode].reference(mode, args.rows, args.batch)
     result = {}
-    engines = (*ENGINES, "rattle_owned") if ADAPTERS[mode] is joins else ENGINES
+    engines = ENGINES
+    if ADAPTERS[mode] is joins:
+        engines = (*engines, "rattle_owned")
+    if ADAPTERS[mode] is timed:
+        engines = (*engines, "rattle_table")
     for engine in engines:
         nbytes = None if info.get("bytes_read") == -1 else 0
         result[engine] = dict(count=expected[0], checksum=expected[1], checks=expected[2],

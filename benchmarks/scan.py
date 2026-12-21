@@ -227,7 +227,7 @@ def summary(values):
 def slower_than_pandas(results):
     median = results["pandas"]["summary_ns"]["median"]
     return [name for name, data in results.items()
-            if name.startswith("rattle_") and name != "rattle_first"
+            if (name == "rattle" or name.startswith("rattle_")) and name != "rattle_first"
             and data["summary_ns"]["median"] > median]
 
 
