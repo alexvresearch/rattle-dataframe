@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+use dataframe::DataFrame;
+
+fn shift_borrowed_rows() {
+    #[derive(Debug, PartialEq)]
+    struct Sample(i64);
+    let df = DataFrame::new(vec![Sample(11), Sample(17), Sample(23)]);
+    let r = df.rows();
+    assert_eq!(df.shift(1).rows(), &[None, Some(&r[0]), Some(&r[1])]);
+    assert_eq!(df.shift(-1).rows(), &[Some(&r[1]), Some(&r[2]), None]);
+    assert_eq!(df.shift(0).rows(), &[Some(&r[0]), Some(&r[1]), Some(&r[2])]);
+    for periods in [i64::MIN, -3, 3, i64::MAX] {
+        assert_eq!(df.shift(periods).rows(), &[None, None, None]);
+    }
+}
+
+// Find the requested neighbor by scanning rows in the requested direction.
+fn neighbor(rows: &[(i64, i64)], i: usize, periods: i64, grouped: bool) -> Option<usize> {
+    let mut remaining = periods;
+    let mut j = i;
+    while remaining != 0 {
+        if remaining > 0 {
+            j = j.checked_sub(1)?;
+        } else {
+            j += 1;
+            if j == rows.len() { return None; }
+        }
+        if !grouped || rows[j].0 == rows[i].0 {
+            remaining += if remaining > 0 { -1 } else { 1 };
+        }
+    }
+    Some(j)
+}
+
+fn compare_neighbors() {
+    let df = DataFrame::new(vec![
+        (7i64, i64::MAX), (1, 20), (7, i64::MIN), (2, 9),
+        (1, 20), (7, -2), (1, 3), (1, 4),
+    ]);
+    let rows = df.rows();
+    for periods in [i64::MIN, -8, -4, -3, -2, -1, 0, 1, 2, 3, 4, 8, i64::MAX] {
+        let shifted = df.shift(periods);
+        let grouped = df.shift_by(periods, |r| r.0);
+        let delta = df.diff_i64(periods, |r| r.1);
+        let group_delta = df.diff_i64_by(periods, |r| r.0, |r| r.1);
+        for i in 0..rows.len() {
+            let other = neighbor(rows, i, periods, false);
+            let peer = neighbor(rows, i, periods, true);
+            assert_eq!(shifted.rows()[i], other.map(|j| &rows[j]));
+            assert_eq!(grouped.rows()[i], peer.map(|j| &rows[j]));
+            let change = |j: usize| rows[i].1 as i128 - rows[j].1 as i128;
+            assert_eq!(delta.rows()[i], other.map(change));
+            assert_eq!(group_delta.rows()[i], peer.map(change));
+        }
+    }
+}
+
+fn difference_selects_once() {
+    let values = DataFrame::new(vec![i64::MIN, i64::MAX, i64::MIN]);
+    let calls = std::cell::Cell::new(0usize);
+    let delta = values.diff_i64(1, |value| {
+        calls.set(calls.get() + 1);
+        *value
+    });
+    let range = u64::MAX as i128;
+    assert_eq!(delta.rows(), &[None, Some(range), Some(-range)]);
+    assert_eq!(calls.get(), values.len());
+}
+
+fn broadcast() {
+    struct Reading(i64, i64);
+    let df = DataFrame::new(vec![Reading(4, 12), Reading(2, 7), Reading(4, -3), Reading(1, 9), Reading(2, 8)]);
+    let calls = std::cell::Cell::new(0usize);
+    let first = df.transform_by(|r| r.0, |group| {
+        calls.set(calls.get() + 1);
+        group[0]
+    });
+    let r = df.rows();
+    assert_eq!(first.select(|row| row.1).rows(), &[12i64, 7, 12, 9, 7]);
+    assert_eq!(calls.get(), 3);
+    let limits = df.transform_by(|r| r.0, |group| vec![group[0].1, group[group.len() - 1].1]);
+    assert_eq!(limits.rows(), &[
+        vec![12i64, -3], vec![7, 8], vec![12, -3], vec![9, 9], vec![7, 8],
+    ]);
+    let lag = df.shift_by(1, |row| row.0);
+    assert_eq!(lag.rows()[2].unwrap().1, r[0].1);
+}
+
+fn empty() {
+    let df = DataFrame::new(Vec::<i64>::new());
+    assert!(df.shift(i64::MIN).is_empty());
+    assert!(df.shift_by(0, |x| *x).is_empty());
+    assert!(df.diff_i64(1, |x| *x).is_empty());
+    assert!(df.diff_i64_by(-1, |x| *x, |x| *x).is_empty());
+    assert!(df.transform_by(|x| *x, |group| *group[0]).is_empty());
+}
+
+fn main() {
+    broadcast();
+    empty();
+    difference_selects_once();
+    compare_neighbors();
+    shift_borrowed_rows();
+    println!("ok aligned shifts, exact differences and group broadcasts");
+}
