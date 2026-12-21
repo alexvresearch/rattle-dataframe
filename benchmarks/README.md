@@ -1,6 +1,6 @@
 # Rattle, pandas and Polars benchmarks
 
-[Lazy queries, grouped reports and text](queries.md) · [File reads, peak memory and monthly reports](scan.md) · [Top-k and Parquet](workflows.md) · [Filtering](#filtering) · [Floating-point summaries](#floating-point-summaries) · [Integer grouping](#integer-grouping) · [Reproduce locally](#reproduce-locally)
+[Windows, JSON Lines and input distribution](pipelines.md) · [Lazy queries, grouped reports and text](queries.md) · [File reads, peak memory and monthly reports](scan.md) · [Top-k and Parquet](workflows.md) · [Filtering](#filtering) · [Floating-point summaries](#floating-point-summaries) · [Integer grouping](#integer-grouping) · [Reproduce locally](#reproduce-locally)
 
 All tables show **median milliseconds (minimum–maximum)**. Lower is faster. Measurements use one logical CPU in Linux x86-64 Docker under Rosetta on an Apple M4 Pro, with pandas 3.1.2 and Polars 2.2.0. Translation can affect each engine differently. These timings do not establish native or multicore performance.
 
