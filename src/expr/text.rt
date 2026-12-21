@@ -154,13 +154,43 @@ fn measure<T: Clone, F: Fn(&str) -> T>(
     })
 }
 
+// Case conversion can expand Unicode text. An ASCII edge, however, can
+// be compared in place without copying or converting the rest of the label.
+fn affix(input: &Column, edits: &[Transform], pattern: &str, prefix: bool)
+    -> Result<Vec<Option<bool>>, ExprError>
+{
+    let matches = |s: &str| if prefix { s.starts_with(pattern) } else { s.ends_with(pattern) };
+    let (trim, upper) = match edits {
+        [Transform::Lowercase] => (false, false),
+        [Transform::Uppercase] => (false, true),
+        [Transform::Trim, Transform::Lowercase] => (true, false),
+        [Transform::Trim, Transform::Uppercase] => (true, true),
+        _ => return measure(input, edits, matches),
+    };
+    let canonical = pattern.bytes().all(|b| if upper { !b.is_ascii_lowercase() } else { !b.is_ascii_uppercase() });
+    let n = pattern.len();
+    map(input, |s| {
+        let s = if trim { s.trim() } else { s };
+        let bytes = s.as_bytes();
+        let edge = if prefix { &bytes[..n.min(bytes.len())] }
+            else { &bytes[bytes.len().saturating_sub(n)..] };
+        if edge.is_ascii() {
+            canonical && edge.eq_ignore_ascii_case(pattern.as_bytes())
+        } else if upper {
+            matches(&s.to_uppercase())
+        } else {
+            matches(&s.to_lowercase())
+        }
+    })
+}
+
 pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
     Ok(match &op.output {
         Output::LenChars => Column::Int64(measure(input, &op.edits, |s| s.chars().count() as i64)?),
         Output::LenBytes => Column::Int64(measure(input, &op.edits, |s| s.len() as i64)?),
-        Output::StartsWith(p) => Column::Boolean(measure(input, &op.edits, |s| s.starts_with(p.as_str()))?),
+        Output::StartsWith(p) => Column::Boolean(affix(input, &op.edits, p, true)?),
         Output::Contains(p) => Column::Boolean(measure(input, &op.edits, |s| s.contains(p.as_str()))?),
-        Output::EndsWith(p) => Column::Boolean(measure(input, &op.edits, |s| s.ends_with(p.as_str()))?),
+        Output::EndsWith(p) => Column::Boolean(affix(input, &op.edits, p, false)?),
         Output::Categorize => match input {
             Column::Utf8(v) => Column::Categorical(Categorical::try_encode(v).map_err(ExprError::Batch)?),
             Column::Categorical(_) => input.clone(),
