@@ -1,0 +1,336 @@
+#![dialect(Rust)]
+
+use crate::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
+use std::lang::rust::native::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Int32(i32),
+    Int64(i64),
+    Date32(i32),
+    Timestamp(TimeUnit, TimeZone, i64),
+    Float32(f32),
+    Float64(f64),
+    Boolean(bool),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CompactError {
+    UnsupportedType(DataType),
+    TypeMismatch,
+    IndexOutOfBounds { index: usize, len: usize },
+    ValidityLength { expected: usize, actual: usize },
+    ValuesLength { expected: usize, actual: usize },
+    MaskLength { expected: usize, actual: usize },
+    LengthOverflow,
+    SumOverflow(usize),
+    Batch(BatchError),
+}
+
+pub(crate) fn bitmap_len(len: usize) -> usize {
+    len / 8 + (len % 8 != 0) as usize
+}
+
+#[inline(always)]
+pub(crate) fn bit(bytes: &[u8], row: usize) -> bool {
+    bytes[row / 8] & (1 << (row % 8)) != 0
+}
+
+#[inline(always)]
+pub(crate) fn set_bit(bytes: &mut [u8], row: usize) {
+    bytes[row / 8] |= 1 << (row % 8);
+}
+
+pub(crate) fn size(ty: DataType, len: usize) -> Result<usize, CompactError> {
+    let width = match ty {
+        DataType::Int32 | DataType::Float32 | DataType::Date32 => 4,
+        DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _) => 8,
+        DataType::Boolean => return Ok(bitmap_len(len)),
+        _ => return Err(CompactError::UnsupportedType(ty)),
+    };
+    len.checked_mul(width).ok_or(CompactError::LengthOverflow)
+}
+
+#[inline(always)]
+fn word32(bytes: &[u8], row: usize) -> [u8; 4] {
+    let mut word = [0; 4];
+    let start = row * 4;
+    word.copy_from_slice(&bytes[start..start + 4]);
+    word
+}
+
+#[inline(always)]
+fn word64(bytes: &[u8], row: usize) -> [u8; 8] {
+    let mut word = [0; 8];
+    let start = row * 8;
+    word.copy_from_slice(&bytes[start..start + 8]);
+    word
+}
+
+/// Arrow-compatible fixed-width values. The validity bitmap may be omitted
+/// when every row is present. Both bitmaps use the low bit for the first row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactColumn {
+    ty: DataType,
+    len: usize,
+    validity: Vec<u8>,
+    values: Vec<u8>,
+}
+
+impl CompactColumn {
+    pub fn from_buffers(
+        ty: DataType, len: usize, validity: Vec<u8>, values: Vec<u8>,
+    ) -> Result<Self, CompactError> {
+        let expected = size(ty, len)?;
+        if values.len() != expected {
+            return Err(CompactError::ValuesLength { expected, actual: values.len() });
+        }
+        if !validity.is_empty() && validity.len() != bitmap_len(len) {
+            return Err(CompactError::ValidityLength { expected: bitmap_len(len), actual: validity.len() });
+        }
+        Ok(Self { ty, len, validity, values })
+    }
+
+    pub fn data_type(&self) -> DataType { self.ty }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn validity(&self) -> &[u8] { &self.validity }
+    pub fn values(&self) -> &[u8] { &self.values }
+    pub fn buffer_bytes(&self) -> usize { self.validity.len() + self.values.len() }
+
+    pub fn null_count(&self) -> usize {
+        if self.validity.is_empty() { return 0; }
+        let full = self.len / 8;
+        let mut present = 0;
+        for &b in &self.validity[..full] { present += b.count_ones() as usize; }
+        for i in full * 8..self.len { present += bit(&self.validity, i) as usize; }
+        self.len - present
+    }
+
+    #[inline(always)]
+    fn present(&self, row: usize) -> bool {
+        self.validity.is_empty() || bit(&self.validity, row)
+    }
+
+    #[inline(always)]
+    fn valid(&self, row: usize) -> Result<bool, CompactError> {
+        if row >= self.len { return Err(CompactError::IndexOutOfBounds { index: row, len: self.len }); }
+        Ok(self.present(row))
+    }
+
+    pub fn get(&self, row: usize) -> Result<Option<Value>, CompactError> {
+        if !self.valid(row)? { return Ok(None); }
+        let v = &self.values;
+        Ok(Some(match self.ty {
+            DataType::Int32 => Value::Int32(i32::from_le_bytes(word32(v, row))),
+            DataType::Int64 => Value::Int64(i64::from_le_bytes(word64(v, row))),
+            DataType::Float32 => Value::Float32(f32::from_le_bytes(word32(v, row))),
+            DataType::Float64 => Value::Float64(f64::from_le_bytes(word64(v, row))),
+            DataType::Date32 => Value::Date32(i32::from_le_bytes(word32(v, row))),
+            DataType::Timestamp(unit, zone) => Value::Timestamp(unit, zone, i64::from_le_bytes(word64(v, row))),
+            DataType::Boolean => Value::Boolean(bit(v, row)),
+            _ => return Err(CompactError::UnsupportedType(self.ty)),
+        }))
+    }
+
+    #[inline(always)]
+    pub fn int64(&self, row: usize) -> Result<Option<i64>, CompactError> {
+        if self.ty != DataType::Int64 { return Err(CompactError::TypeMismatch); }
+        if !self.valid(row)? { return Ok(None); }
+        Ok(Some(i64::from_le_bytes(word64(&self.values, row))))
+    }
+
+    #[inline(always)]
+    pub fn float64(&self, row: usize) -> Result<Option<f64>, CompactError> {
+        if self.ty != DataType::Float64 { return Err(CompactError::TypeMismatch); }
+        if !self.valid(row)? { return Ok(None); }
+        Ok(Some(f64::from_le_bytes(word64(&self.values, row))))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactBatch {
+    columns: Vec<(String, CompactColumn)>,
+}
+
+impl CompactBatch {
+    pub fn new(columns: Vec<(String, CompactColumn)>) -> Result<Self, CompactError> {
+        let Some((_, first)) = columns.first() else {
+            return Err(CompactError::Batch(BatchError::NoColumns));
+        };
+        let len = first.len();
+        let mut seen = BTreeSet::new();
+        for (i, (name, column)) in columns.iter().enumerate() {
+            if name.is_empty() { return Err(CompactError::Batch(BatchError::EmptyName(i))); }
+            if !seen.insert(name.as_str()) {
+                return Err(CompactError::Batch(BatchError::DuplicateName(name.clone())));
+            }
+            if column.len() != len {
+                return Err(CompactError::Batch(BatchError::LengthMismatch {
+                    name: name.clone(), expected: len, actual: column.len(),
+                }));
+            }
+        }
+        Ok(Self { columns })
+    }
+
+    pub fn len(&self) -> usize { self.columns[0].1.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn columns(&self) -> &[(String, CompactColumn)] { &self.columns }
+    pub fn into_columns(self) -> Vec<(String, CompactColumn)> { self.columns }
+
+    pub fn column(&self, name: &str) -> Option<&CompactColumn> {
+        self.columns.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    }
+
+    pub fn buffer_bytes(&self) -> usize {
+        self.columns.iter().map(|(_, c)| c.buffer_bytes()).sum()
+    }
+}
+
+// Null payloads are zeroed. Allocate no persistent validity buffer for dense inputs.
+fn encode<T: Copy, F: Fn(&mut [u8], usize, T)>(
+    ty: DataType, input: &[Option<T>], put: F,
+) -> Result<CompactColumn, CompactError> {
+    let len = input.len();
+    let mut values = vec![0u8; size(ty, len)?];
+    let mut validity = vec![0u8; bitmap_len(len)];
+    let mut dense = true;
+    for (i, value) in input.iter().enumerate() {
+        if let Some(x) = value {
+            put(&mut values, i, *x);
+            set_bit(&mut validity, i);
+        } else {
+            dense = false;
+        }
+    }
+    if dense { validity = Vec::new(); }
+    Ok(CompactColumn { ty, len, validity, values })
+}
+
+impl CompactColumn {
+    pub fn pack(column: &Column) -> Result<Self, CompactError> {
+        let ty = column.data_type();
+        match column {
+            Column::Int32(v) | Column::Date32(v) => encode(ty, v, |buf, i, x| {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => encode(ty, v, |buf, i, x| {
+                buf[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+            }),
+            Column::Float32(v) => encode(ty, v, |buf, i, x| {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }),
+            Column::Float64(v) => encode(ty, v, |buf, i, x| {
+                buf[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+            }),
+            Column::Boolean(v) => encode(ty, v, |buf, i, x| {
+                if x { set_bit(buf, i); }
+            }),
+            _ => Err(CompactError::UnsupportedType(ty)),
+        }
+    }
+
+    fn decode<T, F: Fn(usize) -> T>(&self, read: F) -> Vec<Option<T>> {
+        (0..self.len).map(|i| if self.present(i) { Some(read(i)) } else { None }).collect()
+    }
+
+    pub fn to_column(&self) -> Column {
+        let v = &self.values;
+        match self.ty {
+            DataType::Int32 => Column::Int32(self.decode(|i| i32::from_le_bytes(word32(v, i)))),
+            DataType::Int64 => Column::Int64(self.decode(|i| i64::from_le_bytes(word64(v, i)))),
+            DataType::Float32 => Column::Float32(self.decode(|i| f32::from_le_bytes(word32(v, i)))),
+            DataType::Float64 => Column::Float64(self.decode(|i| f64::from_le_bytes(word64(v, i)))),
+            DataType::Date32 => Column::Date32(self.decode(|i| i32::from_le_bytes(word32(v, i)))),
+            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone,
+                self.decode(|i| i64::from_le_bytes(word64(v, i)))),
+            DataType::Boolean => Column::Boolean(self.decode(|i| bit(v, i))),
+            _ => unreachable!("only fixed-width types are accepted"),
+        }
+    }
+}
+
+impl CompactBatch {
+    pub fn pack(batch: &RecordBatch) -> Result<Self, CompactError> {
+        let mut columns = Vec::with_capacity(batch.columns().len());
+        for (name, v) in batch.columns() {
+            columns.push((name.clone(), CompactColumn::pack(v)?));
+        }
+        Ok(Self { columns })
+    }
+
+    pub fn to_batch(&self) -> RecordBatch {
+        let columns = self.columns.iter().map(|(name, v)| (name.clone(), v.to_column())).collect();
+        RecordBatch::new(columns).expect("validated compact batch")
+    }
+}
+
+impl CompactColumn {
+    fn sum<F: Fn(usize) -> i64>(&self, read: F) -> Result<Option<i64>, CompactError> {
+        let mut total = 0i64;
+        let mut any = false;
+        for i in 0..self.len {
+            if self.present(i) {
+                total = total.checked_add(read(i)).ok_or(CompactError::SumOverflow(i))?;
+                any = true;
+            }
+        }
+        Ok(if any { Some(total) } else { None })
+    }
+
+    /// Sum present integer values in row order, reporting the first overflowing row.
+    pub fn sum_i64(&self) -> Result<Option<i64>, CompactError> {
+        match self.ty {
+            DataType::Int32 => self.sum(|i| i32::from_le_bytes(word32(&self.values, i)) as i64),
+            DataType::Int64 => self.sum(|i| i64::from_le_bytes(word64(&self.values, i))),
+            _ => Err(CompactError::TypeMismatch),
+        }
+    }
+
+    // Ignore null predicate values and unused high bits of the last byte.
+    fn selected(&self, byte: usize) -> u8 {
+        let mut bits = self.values[byte];
+        if !self.validity.is_empty() { bits &= self.validity[byte]; }
+        let remaining = self.len - byte * 8;
+        if remaining < 8 { bits &= (1u8 << remaining) - 1; }
+        bits
+    }
+
+    /// Keep only rows selected by a present, true Boolean mask entry.
+    pub fn filter(&self, mask: &Self) -> Result<Self, CompactError> {
+        if mask.ty != DataType::Boolean { return Err(CompactError::TypeMismatch); }
+        if mask.len != self.len {
+            return Err(CompactError::MaskLength { expected: self.len, actual: mask.len });
+        }
+        let mut len = 0;
+        for i in 0..mask.values.len() { len += mask.selected(i).count_ones() as usize; }
+        let mut values = vec![0; size(self.ty, len)?];
+        let mut validity = if self.validity.is_empty() { Vec::new() } else { vec![0u8; bitmap_len(len)] };
+        let width = size(self.ty, 1)?;
+        let mut dense = true;
+        let mut next = 0;
+        for i in 0..mask.values.len() {
+            let mut bits = mask.selected(i);
+            while bits != 0 {
+                let row = i * 8 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.present(row) {
+                    if !validity.is_empty() { set_bit(&mut validity, next); }
+                    if self.ty == DataType::Boolean {
+                        if bit(&self.values, row) { set_bit(&mut values, next); }
+                    } else {
+                        let pos = row * width;
+                        let dest = next * width;
+                        values[dest..dest + width].copy_from_slice(&self.values[pos..pos + width]);
+                    }
+                } else {
+                    dense = false;
+                }
+                next += 1;
+            }
+        }
+        if dense { validity = Vec::new(); }
+        Ok(Self { ty: self.ty, len, validity, values })
+    }
+}
