@@ -4,6 +4,7 @@ use super::compact::{Cursor, Value};
 use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
 use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
 use crate::RecordBatch;
+use super::Compression;
 use std::lang::rust::native::BTreeSet;
 
 struct Field<'a> {
@@ -61,6 +62,8 @@ fn schema<'a>(file: &Value<'a>) -> Result<Vec<Field<'a>>, Error> {
 }
 
 struct Chunk {
+    compression: Compression,
+    uncompressed: usize,
     start: usize,
     end: usize,
     dictionary_bytes: usize,
@@ -76,12 +79,13 @@ fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Res
     if meta.small(1)? != field.ty || path.len() != 1 || path[0].bytes()? != field.name.as_bytes() {
         return Err(InvalidSchema);
     }
-    if meta.small(4)? != 0 { return Err(Error::UnsupportedCompression); }
+    let compression = Compression::from_id(meta.small(4)?)?;
     for enc in meta.field(2)?.items(5)? {
         if !matches!(enc.number(5)?, PLAIN | RLE | 2 | 8) { return Err(Error::UnsupportedEncoding); }
     }
     let size = meta.large(7)?;
-    if meta.large(5)? != rows || meta.large(6)? != size { return Err(InvalidMetadata); }
+    let uncompressed = meta.large(6)?;
+    if meta.large(5)? != rows || (compression == Compression::Uncompressed && uncompressed != size) { return Err(InvalidMetadata); }
     let data = meta.large(9)?;
     let start = match meta.get(11) { Some(v) => v.number(6)?, None => data };
     let end = start.checked_add(size).ok_or(InvalidMetadata)?;
@@ -92,7 +96,7 @@ fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Res
         if data < start || data > end { return Err(InvalidMetadata); }
         data - start
     };
-    Ok(Chunk { start, end, dictionary_bytes })
+    Ok(Chunk { start, end, dictionary_bytes, compression, uncompressed })
 }
 
 fn bound(value: &Value<'_>) -> Result<i64, Error> {
@@ -122,7 +126,7 @@ fn overlaps(
     Ok(true)
 }
 
-/// Return one batch per row group. Only uncompressed, flat DataPageV1 columns are supported.
+/// Return one batch per row group. Only flat DataPageV1 columns are supported.
 pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
     read(bytes, None)
 }
@@ -171,6 +175,7 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
     let mut spans = Vec::new();
     let mut plan = Vec::new();
     let mut total = 0;
+    let mut remaining = 512usize * 1024 * 1024;
     for group in groups {
         let cols = group.field(1)?.items(12)?;
         if cols.len() != fields.len() { return Err(InvalidSchema); }
@@ -182,7 +187,8 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
         for (field, item) in fields.iter().zip(cols.iter()) {
             let c = chunk(item, field, count, start)?;
             if c.end > c.start { spans.push((c.start, c.end)); }
-            bytes_in_group = bytes_in_group.checked_add(c.end - c.start).ok_or(Limit)?;
+            remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
+            bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
             chunks.push(c);
         }
         if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
@@ -208,7 +214,7 @@ fn read(bytes: &[u8], range: Option<(&str, i64, i64)>) -> Result<Vec<RecordBatch
         for (field, c) in fields.iter().zip(chunks) {
             budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
             let col = pages::decode(&bytes[c.start..c.end], field.ty, field.optional,
-                                    count, c.dictionary_bytes, &mut budget)?;
+                                    count, c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
             columns.push((String::from(field.name), col));
         }
         batches.push(RecordBatch::new(columns).map_err(|_| InvalidSchema)?);

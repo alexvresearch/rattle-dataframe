@@ -1,5 +1,6 @@
 """Cross-read flat nullable records with the independent PyArrow implementation."""
 import io
+from itertools import product
 import struct
 import sys
 
@@ -36,10 +37,10 @@ def cases():
                 for batch in batches:
                     writer.write_batch(batch)
             yield table, len(batches), buf.getvalue()
-        for dictionary in (False, True):
+        for codec, dictionary in product(("NONE", "SNAPPY"), (False, True)):
             buf = io.BytesIO()
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
-                           compression="NONE", use_dictionary=dictionary,
+                           compression=codec, use_dictionary=dictionary,
                            data_page_version="1.0")
             yield table, len(batches), buf.getvalue()
 

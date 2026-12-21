@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{Column, RecordBatch};
+use super::{Compression, snappy};
 use super::{Error, BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -166,9 +167,16 @@ fn statistics(col: &Column) -> Message {
     result
 }
 
-fn write_column(out: &mut Vec<u8>, name: &str, col: &Column) -> Message {
+fn write_column(
+    out: &mut Vec<u8>, name: &str, col: &Column, compression: Compression,
+) -> (Message, usize) {
     let start = out.len();
-    let body = page(col);
+    let raw = page(col);
+    let raw_len = raw.len();
+    let body = match compression {
+        Compression::Uncompressed => raw,
+        Compression::Snappy => snappy::encode(&raw),
+    };
     let mut data = Message::new();
     data.small(1, col.len());
     data.small(2, PLAIN);
@@ -176,10 +184,11 @@ fn write_column(out: &mut Vec<u8>, name: &str, col: &Column) -> Message {
     data.small(4, RLE);
     let mut header = Message::new();
     header.small(1, 0); // DATA_PAGE
-    header.small(2, body.len());
+    header.small(2, raw_len);
     header.small(3, body.len());
     header.nested(5, data);
     header.finish(out);
+    let uncompressed = out.len() - start + raw_len;
     out.extend_from_slice(&body);
 
     let mut metadata = Message::new();
@@ -189,20 +198,26 @@ fn write_column(out: &mut Vec<u8>, name: &str, col: &Column) -> Message {
     varint(&mut metadata.bytes, (RLE as u64) << 1);
     metadata.list(3, 8, 1);
     metadata.string(name.as_bytes());
-    metadata.small(4, 0); // UNCOMPRESSED
+    metadata.small(4, compression.id());
     metadata.large(5, col.len());
-    metadata.large(6, out.len() - start);
+    metadata.large(6, uncompressed);
     metadata.large(7, out.len() - start);
     metadata.large(9, start);
     metadata.nested(12, statistics(col));
     let mut chunk = Message::new();
     chunk.large(2, 0);
     chunk.nested(3, metadata);
-    chunk
+    (chunk, uncompressed)
 }
 
 /// Write one row group per batch, each with the same ordered, flat schema.
 pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
+    write_file_with_compression(batches, Compression::Uncompressed)
+}
+
+pub fn write_file_with_compression(
+    batches: &[RecordBatch], compression: Compression,
+) -> Result<Vec<u8>, Error> {
     let first = batches.first().ok_or(Error::MissingSchema)?;
     let width = first.columns().len();
     if width > 4096 || batches.len() > 16384 / width { return Err(Error::Limit); }
@@ -216,7 +231,7 @@ pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
         total += batch.len();
         let mut group = Message::new();
         group.list(1, 12, width);
-        let start = out.len();
+        let mut uncompressed = 0;
         for (i, (name, col)) in batch.columns().iter().enumerate() {
             let (expected, ty) = &first.columns()[i];
             if name != expected || physical(col) != physical(ty) { return Err(Error::SchemaMismatch); }
@@ -226,9 +241,11 @@ pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
                     text = text.checked_sub(s.len()).ok_or(Error::Limit)?;
                 }
             }
-            write_column(&mut out, name, col).finish(&mut group.bytes);
+            let (chunk, size) = write_column(&mut out, name, col, compression);
+            uncompressed += size;
+            chunk.finish(&mut group.bytes);
         }
-        group.large(2, out.len() - start);
+        group.large(2, uncompressed);
         group.large(3, batch.len());
         group.finish(&mut groups);
     }

@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::Column;
+use super::{Compression, snappy};
 use super::{BOOLEAN, INT64, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, Error};
 use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature, UnsupportedType};
 use super::compact::Cursor;
@@ -126,7 +127,8 @@ fn indexed(
 }
 
 pub(super) fn decode(
-    input: &[u8], ty: usize, optional: bool, count: usize, data_offset: usize, budget: &mut usize,
+    input: &[u8], ty: usize, optional: bool, count: usize, data_offset: usize,
+    compression: Compression, mut uncompressed: usize, budget: &mut usize,
 ) -> Result<Column, Error> {
     let mut column = empty(ty)?;
     let mut pages = Cursor { rest: input };
@@ -137,8 +139,23 @@ pub(super) fn decode(
         let header = pages.object(512)?;
         if header.get(4).is_some() { return Err(UnsupportedFeature); } // CRC
         let size = header.small(3)?;
-        if size != header.small(2)? { return Err(InvalidPage); }
-        let mut source = Cursor { rest: pages.take(size)? };
+        let raw_len = header.small(2)?;
+        let header_len = input.len() - pages.rest.len() - offset;
+        uncompressed = uncompressed.checked_sub(header_len)
+            .and_then(|n| n.checked_sub(raw_len)).ok_or(InvalidPage)?;
+        let data = pages.take(size)?;
+        let decoded;
+        let body = match compression {
+            Compression::Uncompressed => {
+                if raw_len != size { return Err(InvalidPage); }
+                data
+            }
+            Compression::Snappy => {
+                decoded = snappy::decode(data, raw_len).ok_or(InvalidPage)?;
+                decoded.as_slice()
+            }
+        };
+        let mut source = Cursor { rest: body };
         match header.small(1)? {
             2 => {
                 if offset != 0 || data_offset == 0 { return Err(InvalidPage); }
@@ -173,6 +190,6 @@ pub(super) fn decode(
             _ => return Err(UnsupportedFeature),
         }
     }
-    if column.len() != count { return Err(InvalidPage); }
+    if uncompressed != 0 || column.len() != count { return Err(InvalidPage); }
     Ok(column)
 }
