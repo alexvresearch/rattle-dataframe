@@ -39,7 +39,6 @@ def tables():
         yield pa.table([column.take(indices) for column in values], schema=narrow)
     yield pa.table([pa.nulls(31, type=f.type) for f in narrow], schema=narrow)
 
-
     for unit in ("ms", "us", "ns"):
         dates = pa.schema([("day", pa.date32()), ("local", pa.timestamp(unit)),
                            ("time", pa.timestamp(unit, tz="UTC"))])
@@ -195,14 +194,18 @@ def check(data, expected, groups, codec="GZIP"):
         for group in range(groups):
             meta = reader.metadata.row_group(group)
             for index, field in enumerate(expected.schema):
-                if field.type not in (pa.int32(), pa.int64()):
-                    continue
                 values = expected.column(index).slice(start, meta.num_rows)
+                if pa.types.is_date32(field.type):
+                    values = values.cast(pa.int32())
+                elif pa.types.is_timestamp(field.type):
+                    values = values.cast(pa.int64())
+                elif field.type not in (pa.int32(), pa.int64()):
+                    continue
                 present = [value for value in values.to_pylist() if value is not None]
                 stats = meta.column(index).statistics
                 assert stats.null_count == values.null_count
                 if present:
-                    assert (stats.min, stats.max) == (min(present), max(present))
+                    assert (stats.min_raw, stats.max_raw) == (min(present), max(present))
                 else:
                     assert not stats.has_min_max
             start += meta.num_rows
