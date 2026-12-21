@@ -1,80 +1,70 @@
-# rattle-dataframe
+# Rattle DataFrame
 
-Filter, join and group a `Vec<T>` in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores your rows in memory. Use ordinary structs or tuples and pick fields with closures.
+[![CI](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml/badge.svg)](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml)
 
-## Unpaid balances by customer
+[API reference](API.md) · [Examples](examples/) · [Installation](#installation) · [Formal verification](API.md#proofs)
 
-Try [balances.rt](examples/balances.rt) with Git and Docker. The first run pulls a [Rattle image](https://github.com/rattle-tools/rattle-toolchain) for Linux x86-64 with AVX2.
+**rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>` and evaluates operations eagerly. Use structs or tuples for your schema and closures to select columns.
 
-```sh
-git clone https://github.com/alexvresearch/rattle-dataframe.git
-cd rattle-dataframe
-./run examples/balances.rt
-```
+- [Read and write CSV](API.md#csv) with named columns and explicit type conversion.
+- [Transform rows](API.md#transformations) with filters, projections, stable sorting, deduplication and missing-value handling.
+- [Aggregate by key](API.md#groups) with counts, summary statistics or a custom function. Compute [rolling and cumulative statistics](API.md#windows) in row order.
+- [Reshape tables](API.md#reshaping) with pivot and unpivot, concatenate rows, or combine tables with [left, semi and anti joins](API.md#joins).
 
-```text
-Ada owes 750 cents
-Ben owes 100 cents
-```
+## DataFrame API
 
-Ben paid invoice 2. Its ID appears twice in the payment list, but `partition_by_key` only checks whether the ID is present. That leaves invoice 4 as Ben's only unpaid bill.
+Keep positive values, summarize each group and sort by descending sum.
 
 ```rust
 #![dialect(Rust)]
 
 use dataframe::DataFrame;
 
-struct Invoice {
-    id: u32,
-    customer: &'static str,
-    cents: i64,
-}
-
 fn main() {
-    let invoices = DataFrame::new(vec![
-        Invoice { id: 1, customer: "Ada", cents: 500 },
-        Invoice { id: 2, customer: "Ben", cents: 900 },
-        Invoice { id: 3, customer: "Ada", cents: 250 },
-        Invoice { id: 4, customer: "Ben", cents: 100 },
+    let df = DataFrame::new(vec![
+        ("a", 3i64), ("b", 7), ("a", -1), ("b", 5), ("a", 1),
     ]);
-    let paid = DataFrame::new(vec![2, 2]);
 
-    let split = invoices.partition_by_key(&paid, |bill| bill.id, |id| *id);
-    let balances = split.unmatched
-        .group_sum(|bill| bill.customer, |bill| bill.cents)
-        .unwrap();
+    let summary = df
+        .filter(|(_, value)| *value > 0)
+        .group_by(|(key, _)| *key)
+        .describe(|(_, value)| *value)
+        .sort_by_key(|(_, stats)| -stats.sum);
 
-    for (name, cents) in balances.rows() {
-        println!("{name} owes {cents} cents");
+    println!("group,count,sum,mean");
+    for (key, stats) in summary.rows() {
+        println!("{key},{},{},{}", stats.count, stats.sum, stats.mean);
     }
 }
 ```
 
-Edit the example or save your own program as `report.rt` and run `./run report.rt`.
-
-## Working with rows
-
-| Method | Result |
-| --- | --- |
-| `filter(keep)` | A new table of cloned rows that pass the predicate. |
-| `select(project)` | A new table with one computed value per input row. |
-| `sort_by_key(key)` | A stable sort that consumes the table. |
-| `partition_by_key(&right, left_key, right_key)` | Split left rows into `matched` and `unmatched` tables. Both borrow left rows in input order. |
-| `left_join(&right, left_key, right_key)` | Attach a matching right row or `None` to each left row. The first repeated right key returns `Err(DuplicateKey(key))`. |
-| `group_sum(key, value)` | One `(key, i64)` per group in key order. The first addition that overflows returns `Err(SumOverflow(key))`. |
-
-Use `rows()` to borrow the rows or `into_rows()` to take the vector back without cloning. For optional keys, `None` matches `None`.
-
-[Sales by region](examples/sales.rt) uses a left join to attach customer data. [Payment reconciliation](examples/reconcile.rt) reads [invoice records](examples/invoices.txt) from stdin and flags payments without invoices.
-
-```sh
-./run example
-./run examples/reconcile.rt < examples/invoices.txt
+```text
+group,count,sum,mean
+b,2,12,6
+a,2,4,2
 ```
 
-## Add to a Rattle project
+## Installation
 
-Clone this repository beside your project and add the following to your project's `MODULE.bazel`.
+### Run with Docker
+
+The [runner](run) downloads a pinned [Rattle toolchain](https://github.com/rattle-tools/rattle-toolchain) for Linux x86-64 with AVX2.
+
+```sh
+git clone https://github.com/alexvresearch/rattle-dataframe.git
+cd rattle-dataframe
+./run
+```
+
+`./run` executes the [example above](examples/quickstart.rt). To group a CSV file by its `group` column and summarize its integer `value` column, run the [CSV example](examples/summarize.rt).
+
+```sh
+./run examples/summarize.rt < examples/data.csv
+```
+
+### Use with Bazel
+
+Clone this repository next to your Rattle project. Add the dependency to your project's `MODULE.bazel`.
 
 ```starlark
 bazel_dep(name = "rattle_dataframe")
@@ -84,14 +74,14 @@ local_path_override(
 )
 ```
 
-Add `"@rattle_dataframe//:dataframe"` to your Bazel target's `deps` alongside `"@rattle//library/std"`. Import the type with `use dataframe::DataFrame;`.
+Add `"@rattle_dataframe//:dataframe"` alongside `"@rattle//library/std"` in your target's `deps`. Import the library with `use dataframe::DataFrame;`.
 
-## Tests and proofs
+## Development
 
 ```sh
-./run test        # library tests
-sh tests/cli.sh   # example output and error handling
-./run prove       # check the library's AnTT proofs
+./run test       # DataFrame tests
+sh tests/cli.sh  # examples and error handling
+./run prove      # AnTT contract checks
 ```
 
-The examples and tests compile with `--unproved`. The separate proof check covers the [library contracts](src/lib.rt) for joins, partitions and sums. For example, a successful left join [preserves every left row in order](proofs/Invariants.antt). The [specifications](specs/Lib.antt) for matches and totals rely on the key comparator and the postconditions of your selectors.
+The library includes [AnTT proofs](API.md#proofs) for concatenation, left joins, key partitions and checked group sums. Examples and runtime tests compile with `--unproved`.
