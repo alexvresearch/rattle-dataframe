@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
-//! Apache Arrow IPC V5 files and streams for flat, uncompressed record batches.
-//! All byte slices and return values are in memory.
+//! Apache Arrow IPC V5 files and streams for flat record batches.
+//! All byte slices and return values are in memory. Readers detect LZ4 compression
+//! per batch. Compressed batches share a 256 MiB limit on decoded buffer bytes.
 
 mod encode;
 mod decode;
@@ -25,6 +26,14 @@ pub enum Error {
     UnsupportedMetadata,
 }
 
+/// IPC body compression applied separately to each buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compression {
+    None,
+    /// Use an LZ4 frame when smaller and the Arrow raw-buffer marker otherwise.
+    Lz4,
+}
+
 const INT: u8 = 2;
 const FLOAT: u8 = 3;
 const TEXT: u8 = 5;
@@ -32,6 +41,7 @@ const BOOL: u8 = 6;
 const VERSION: u8 = 4;
 const SCHEMA: u8 = 1;
 const BATCH: u8 = 3;
+const COMPRESSED_BODY: i64 = 2;
 
 fn kind(column: &Column) -> u8 {
     match column {
@@ -49,11 +59,21 @@ const MAX_SCHEMA_NAMES: usize = 1024 * 1024;
 struct Budget {
     cells: usize,
     names: usize,
+    buffer_bytes: usize,
 }
 
 impl Budget {
     fn new() -> Self {
-        Self { cells: 16 * 1024 * 1024, names: 64 * 1024 * 1024 }
+        Self {
+            cells: 16 * 1024 * 1024,
+            names: 64 * 1024 * 1024,
+            buffer_bytes: 256 * 1024 * 1024,
+        }
+    }
+
+    fn take_buffer(&mut self, len: usize) -> Result<(), Error> {
+        self.buffer_bytes = self.buffer_bytes.checked_sub(len).ok_or(Error::LimitExceeded)?;
+        Ok(())
     }
 
     fn take(&mut self, rows: usize, columns: usize, names: usize) -> Result<(), Error> {
@@ -73,11 +93,19 @@ struct Block {
 
 /// The first batch supplies the schema. All fields are emitted nullable.
 pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
-    encode::write(batches, true)
+    write_file_with_compression(batches, Compression::None)
 }
 
 pub fn write_stream(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
-    encode::write(batches, false)
+    write_stream_with_compression(batches, Compression::None)
+}
+
+pub fn write_file_with_compression(batches: &[RecordBatch], compression: Compression) -> Result<Vec<u8>, Error> {
+    encode::write(batches, true, compression)
+}
+
+pub fn write_stream_with_compression(batches: &[RecordBatch], compression: Compression) -> Result<Vec<u8>, Error> {
+    encode::write(batches, false, compression)
 }
 
 pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {

@@ -3,7 +3,7 @@
 mod dictionary;
 use dictionary::{Dictionaries, Encoding};
 use super::flat::{size, span, wide, word, Table};
-use super::{Block, Budget, Error, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BOOL, TEXT};
+use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BOOL, TEXT};
 use crate::{Column, RecordBatch};
 use std::lang::rust::native::BTreeSet;
 
@@ -25,7 +25,7 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
     if table.present(3)? {
         let features = table.vector(3, 8)?;
         for feature in features.chunks_exact(8) {
-            if wide(feature, 0)? != 1 {
+            if !matches!(wide(feature, 0)?, 1 | COMPRESSED_BODY) {
                 return Err(Error::UnsupportedEncoding);
             }
         }
@@ -69,14 +69,31 @@ fn bit(bytes: &[u8], i: usize) -> bool {
     bytes[i / 8] & (1u8 << (i % 8)) != 0
 }
 
-struct Buffers<'a> {
+// Plain and -1 buffers borrow the input. Only a compressed buffer owns storage.
+enum Buffer<'a> {
+    Raw(&'a [u8]),
+    Decoded(Vec<u8>),
+}
+
+impl<'a> Buffer<'a> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Decoded(bytes) => bytes,
+        }
+    }
+}
+
+struct Buffers<'a, 'b> {
+    compressed: bool,
+    budget: &'b mut Budget,
     descriptors: &'a [u8],
     data: &'a [u8],
     end: usize,
 }
 
-impl<'a> Buffers<'a> {
-    fn take(&mut self) -> Result<&'a [u8], Error> {
+impl<'a, 'b> Buffers<'a, 'b> {
+    fn take(&mut self) -> Result<Buffer<'a>, Error> {
         let start = size(wide(self.descriptors, 0)?)?;
         let len = size(wide(self.descriptors, 8)?)?;
         self.descriptors = &self.descriptors[16..];
@@ -85,11 +102,29 @@ impl<'a> Buffers<'a> {
         }
         let data = span(self.data, start, len)?;
         self.end = start + len;
-        Ok(data)
+        if !self.compressed || data.is_empty() {
+            return Ok(Buffer::Raw(data));
+        }
+        if len < 8 {
+            return Err(Error::InvalidBuffer);
+        }
+        let expected = wide(data, 0)?;
+        let payload = &data[8..];
+        if expected == -1 {
+            self.budget.take_buffer(payload.len())?;
+            return Ok(Buffer::Raw(payload));
+        }
+        if expected < 0 {
+            return Err(Error::InvalidBuffer);
+        }
+        self.budget.take_buffer(expected as usize)?;
+        let decoded = crate::lz4::decode_frame(payload, expected as usize).ok_or(Error::InvalidBuffer)?;
+        Ok(Buffer::Decoded(decoded))
     }
 
-    fn validity(&mut self, n: usize, nulls: usize) -> Result<&'a [u8], Error> {
-        let validity = self.take()?;
+    fn validity(&mut self, n: usize, nulls: usize) -> Result<Buffer<'a>, Error> {
+        let buffer = self.take()?;
+        let validity = buffer.bytes();
         let bitmap_len = (n + 7) / 8;
         if !validity.is_empty() || nulls != 0 {
             if validity.len() < bitmap_len {
@@ -100,13 +135,15 @@ impl<'a> Buffers<'a> {
                 return Err(Error::InvalidBuffer);
             }
         }
-        Ok(validity)
+        Ok(buffer)
     }
 
     fn column(&mut self, tag: u8, n: usize, nulls: usize) -> Result<Column, Error> {
-        let validity = self.validity(n, nulls)?;
+        let bitmap = self.validity(n, nulls)?;
+        let validity = bitmap.bytes();
         let present = |i| validity.is_empty() || bit(validity, i);
-        let data = self.take()?;
+        let values = self.take()?;
+        let data = values.bytes();
         match tag {
             INT => {
                 if data.len() < n * 8 {
@@ -140,7 +177,8 @@ impl<'a> Buffers<'a> {
                 Ok(Column::Boolean(values))
             }
             TEXT => {
-                let text = self.take()?;
+                let strings = self.take()?;
+                let text = strings.bytes();
                 if n == 0 && data.is_empty() {
                     return Ok(Column::Utf8(Vec::new()));
                 }
@@ -170,10 +208,14 @@ impl<'a> Buffers<'a> {
     }
 }
 
-fn payload<'a>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &mut Budget)
-    -> Result<(usize, &'a [u8], Buffers<'a>), Error> {
-    if meta.present(3)? {
-        return Err(Error::UnsupportedEncoding);
+fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &'b mut Budget)
+    -> Result<(usize, &'a [u8], Buffers<'a, 'b>), Error> {
+    let compressed = meta.present(3)?;
+    if compressed {
+        let config = meta.child(3)?;
+        if config.byte(0)? != 0 || config.byte(1)? != 0 {
+            return Err(Error::UnsupportedEncoding);
+        }
     }
     meta.require_empty(4)?;
     let n = meta.count(0)?;
@@ -182,7 +224,7 @@ fn payload<'a>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, bu
     if nodes.len() != columns * 16 {
         return Err(Error::InvalidMetadata);
     }
-    let buffers = Buffers { descriptors: meta.vector(2, 16)?, data: body, end: 0 };
+    let buffers = Buffers { compressed, budget, descriptors: meta.vector(2, 16)?, data: body, end: 0 };
     Ok((n, nodes, buffers))
 }
 
@@ -205,7 +247,11 @@ fn batch(fields: &[Field<'_>], msg: Message<'_>, dictionaries: &mut Dictionaries
             return Err(Error::InvalidMetadata);
         }
         let column = match &field.encoding {
-            Some(encoding) => dictionaries.expand(encoding, n, buffers.validity(n, nulls)?, buffers.take()?)?,
+            Some(encoding) => {
+                let validity = buffers.validity(n, nulls)?;
+                let indices = buffers.take()?;
+                dictionaries.expand(encoding, n, validity.bytes(), indices.bytes())?
+            }
             None => buffers.column(field.tag, n, nulls)?,
         };
         columns.push((String::from(field.name), column));

@@ -32,6 +32,46 @@ fn round_trip() {
     println!("ok Arrow IPC files and streams across null bitmap boundaries");
 }
 
+fn compression() {
+    let batches = vec![bitmap_boundaries(4096), sample(), bitmap_boundaries(0)];
+    let file = arrow::write_file_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    let stream = arrow::write_stream_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    assert_eq!(arrow::read_file(&file).unwrap(), batches);
+    assert_eq!(arrow::read_stream(&stream).unwrap(), batches);
+    let plain = arrow::write_file(&batches).unwrap();
+    assert!(file.len() < plain.len());
+    assert_eq!(plain, arrow::write_file_with_compression(&batches, arrow::Compression::None).unwrap());
+
+    // A one-byte value is sent raw with a -1 marker and seven padding bytes.
+    let tiny = RecordBatch::new(vec![
+        (String::from("flag"), Column::Boolean(vec![Some(true)])),
+    ]).unwrap();
+    let raw = arrow::write_stream_with_compression(&[tiny.clone()], arrow::Compression::Lz4).unwrap();
+    let end = raw.len() - 8;
+    assert_eq!(&raw[end - 16..end - 8], &(-1i64).to_le_bytes());
+    assert_eq!(raw[end - 8], 1);
+    assert_eq!(arrow::read_stream(&raw).unwrap(), vec![tiny]);
+
+    // Compressed buffers have an i64 length prefix followed by a single LZ4 frame.
+    let frame = stream.windows(4).position(|w| w == [4, 34, 77, 24]).unwrap();
+    let mut broken = stream.clone();
+    broken[frame] = 0;
+    assert_eq!(arrow::read_stream(&broken).unwrap_err(), arrow::Error::InvalidBuffer);
+    broken[frame] = stream[frame];
+    for size in [-2i64, 1] {
+        broken[frame - 8..frame].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(arrow::read_stream(&broken).unwrap_err(), arrow::Error::InvalidBuffer);
+    }
+    broken[frame - 8..frame].copy_from_slice(&i64::MAX.to_le_bytes());
+    assert_eq!(arrow::read_stream(&broken).unwrap_err(), arrow::Error::LimitExceeded);
+    // The second buffer cannot claim the entire budget once the first consumed bytes.
+    let second = stream.windows(4).enumerate().find(|(i, w)| *i > frame && *w == [4, 34, 77, 24]).unwrap().0;
+    let mut large = stream.clone();
+    large[second - 8..second].copy_from_slice(&(256i64 * 1024 * 1024).to_le_bytes());
+    assert_eq!(arrow::read_stream(&large).unwrap_err(), arrow::Error::LimitExceeded);
+    println!("ok Arrow LZ4 files, streams, empty buffers and malformed frame rejection");
+}
+
 fn malformed() {
     let rows = RecordBatch::new(vec![
         (String::from("msg"), Column::Utf8(vec![Some(String::from("a"))])),
@@ -63,5 +103,6 @@ fn malformed() {
 
 fn main() {
     round_trip();
+    compression();
     malformed();
 }

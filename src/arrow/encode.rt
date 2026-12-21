@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{kind, Block, Budget, Error, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT};
+use super::{kind, Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT};
 use crate::{Column, RecordBatch};
 
 fn align(bytes: &mut Vec<u8>, to: usize) {
@@ -49,8 +49,15 @@ fn vector(bytes: &mut Vec<u8>, slot: usize, count: usize) -> Result<usize, Error
     Ok(bytes.len())
 }
 
-fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch) -> Result<(), Error> {
-    let schema = table(bytes, &[0, 4], 8);
+fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: bool) -> Result<(), Error> {
+    let schema = if compressed {
+        let header = table(bytes, &[0, 4, 0, 8], 12);
+        vector(bytes, header + 8, 1)?;
+        bytes.extend_from_slice(&COMPRESSED_BODY.to_le_bytes());
+        header
+    } else {
+        table(bytes, &[0, 4], 8)
+    };
     link(bytes, slot, schema)?;
     let fields = vector(bytes, schema + 4, first.columns().len())?;
     bytes.resize(fields + first.columns().len() * 4, 0);
@@ -90,6 +97,28 @@ impl Body {
     fn finish_buffer(&mut self, start: usize) {
         self.buffers.push((start, self.data.len() - start));
         align(&mut self.data, 8);
+    }
+
+    // Buffer lengths include the i64 prefix and exclude alignment padding.
+    fn compress(self, budget: &mut Budget) -> Result<Self, Error> {
+        let mut body = Body { data: Vec::new(), buffers: Vec::new() };
+        for (start, len) in self.buffers {
+            budget.take_buffer(len)?;
+            let offset = body.data.len();
+            if len != 0 {
+                let raw = &self.data[start..start + len];
+                let frame = crate::lz4::encode_frame(raw);
+                if frame.len() < len {
+                    body.data.extend_from_slice(&(len as i64).to_le_bytes());
+                    body.data.extend_from_slice(&frame);
+                } else {
+                    body.data.extend_from_slice(&(-1i64).to_le_bytes());
+                    body.data.extend_from_slice(raw);
+                }
+            }
+            body.finish_buffer(offset);
+        }
+        Ok(body)
     }
 
     fn bits<T, F: Fn(&Option<T>) -> bool>(&mut self, values: &[Option<T>], enabled: bool, set: F) {
@@ -173,13 +202,24 @@ fn emit(out: &mut Vec<u8>, mut metadata: Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
-fn batch(out: &mut Vec<u8>, rows: &RecordBatch) -> Result<Block, Error> {
+fn batch(out: &mut Vec<u8>, rows: &RecordBatch, compressed: bool, budget: &mut Budget) -> Result<Block, Error> {
     let mut body = Body { data: Vec::new(), buffers: Vec::new() };
     for (_, column) in rows.columns() {
         body.column(column)?;
     }
+    if compressed {
+        body = body.compress(budget)?;
+    }
     let (mut bytes, slot) = message(BATCH, body.data.len())?;
-    let header = table(&mut bytes, &[8, 16, 20], 24);
+    let header = if compressed {
+        let record = table(&mut bytes, &[8, 16, 20, 24], 28);
+        // Both defaults in BodyCompression are zero (LZ4_FRAME, BUFFER).
+        let compression = table(&mut bytes, &[], 4);
+        link(&mut bytes, record + 24, compression)?;
+        record
+    } else {
+        table(&mut bytes, &[8, 16, 20], 24)
+    };
     link(&mut bytes, slot, header)?;
     let count = (rows.len() as i64).to_le_bytes();
     bytes[header + 8..header + 16].copy_from_slice(&count);
@@ -200,12 +240,12 @@ fn batch(out: &mut Vec<u8>, rows: &RecordBatch) -> Result<Block, Error> {
     Ok(Block { offset, metadata, body: body.data.len() })
 }
 
-fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block]) -> Result<(), Error> {
+fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block], compressed: bool) -> Result<(), Error> {
     let mut bytes = vec![0u8; 4];
     let root = table(&mut bytes, &[4, 8, 0, 12], 16);
     link(&mut bytes, 0, root)?;
     bytes[root + 4] = VERSION;
-    schema(&mut bytes, root + 8, first)?;
+    schema(&mut bytes, root + 8, first, compressed)?;
     vector(&mut bytes, root + 12, blocks.len())?;
     for block in blocks {
         bytes.extend_from_slice(&(block.offset as i64).to_le_bytes());
@@ -219,7 +259,8 @@ fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block]) -> Result<()
     Ok(())
 }
 
-pub(super) fn write(batches: &[RecordBatch], file: bool) -> Result<Vec<u8>, Error> {
+pub(super) fn write(batches: &[RecordBatch], file: bool, compression: Compression) -> Result<Vec<u8>, Error> {
+    let compressed = compression == Compression::Lz4;
     let first = batches.first().ok_or(Error::MissingSchema)?;
     let columns = first.columns().len();
     if columns > MAX_COLUMNS {
@@ -238,7 +279,7 @@ pub(super) fn write(batches: &[RecordBatch], file: bool) -> Result<Vec<u8>, Erro
         out.extend_from_slice(b"ARROW1\0\0");
     }
     let (mut bytes, slot) = message(SCHEMA, 0)?;
-    schema(&mut bytes, slot, first)?;
+    schema(&mut bytes, slot, first, compressed)?;
     emit(&mut out, bytes)?;
     let mut blocks = Vec::new();
     for rows in batches {
@@ -250,11 +291,11 @@ pub(super) fn write(batches: &[RecordBatch], file: bool) -> Result<Vec<u8>, Erro
                 return Err(Error::SchemaMismatch);
             }
         }
-        blocks.push(batch(&mut out, rows)?);
+        blocks.push(batch(&mut out, rows, compressed, &mut budget)?);
     }
     out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
     if file {
-        footer(&mut out, first, &blocks)?;
+        footer(&mut out, first, &blocks, compressed)?;
     }
     Ok(out)
 }

@@ -32,7 +32,7 @@ def tables():
 def dictionary_cases():
     for index in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
-        for new in (pa.ipc.new_stream, pa.ipc.new_file):
+        for new, codec in product((pa.ipc.new_stream, pa.ipc.new_file), (None, "lz4")):
             batches = []
             # The second batch extends the dictionary. Streams also allow replacement.
             labels = [["Kyoto", None, "Bern"], ["Kyoto", None, "Bern", "Oslo"]]
@@ -45,7 +45,7 @@ def dictionary_cases():
                     pa.array([0, 1, None, 1], type=pa.int16()), pa.array([0.125, -0.0]))
                 batches.append(pa.record_batch([cities, numbers], names=["city", "value"]))
             buf = io.BytesIO()
-            options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)
+            options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True, compression=codec)
             with new(buf, batches[0].schema, options=options) as writer:
                 for batch in batches:
                     writer.write_batch(batch)
@@ -85,9 +85,10 @@ def cases():
         if not batches:
             batches = [pa.record_batch([pa.array([], type=f.type) for f in table.schema],
                                        schema=table.schema)]
-        for new in (pa.ipc.new_file, pa.ipc.new_stream):
+        for new, codec in product((pa.ipc.new_file, pa.ipc.new_stream), (None, "lz4")):
             buf = io.BytesIO()
-            with new(buf, table.schema) as writer:
+            options = pa.ipc.IpcWriteOptions(compression=codec)
+            with new(buf, table.schema, options=options) as writer:
                 for batch in batches:
                     writer.write_batch(batch)
             yield table, len(batches), buf.getvalue()

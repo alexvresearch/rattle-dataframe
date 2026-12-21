@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+// Compile the private codec in this test crate without exposing it in the API.
+mod src { pub mod lz4; }
+use src::lz4::{decode_block, decode_frame, encode_block, encode_frame};
+
+fn roundtrip() {
+    for n in [0usize, 1, 4, 5, 12, 13, 15, 16, 270, 271, 512, 65535, 65536, 65537, 131080] {
+        let data: Vec<u8> = (0..n).map(|i| ((i * 31) % 251) as u8).collect();
+        let raw = encode_block(&data);
+        let frame = encode_frame(&data);
+        assert_eq!(decode_block(&raw, n).unwrap(), data);
+        assert_eq!(decode_frame(&frame, n).unwrap(), data);
+        assert!(decode_block(&raw, n + 1).is_none());
+        assert!(decode_frame(&frame, n + 1).is_none());
+        if n != 0 {
+            assert!(decode_block(&raw, n - 1).is_none());
+            assert!(decode_frame(&frame, n - 1).is_none());
+        }
+        if n >= 512 {
+            assert!(raw.len() < n);
+            assert!(frame.len() < n);
+        }
+    }
+    let run = vec![8u8; 300000];
+    let block = encode_block(&run);
+    assert!(block.len() < 1500);
+    assert_eq!(decode_block(&block, run.len()).unwrap(), run);
+}
+
+fn sequences() {
+    assert_eq!(decode_block(&[0], 0), Some(Vec::new()));
+    // The last token's low nibble is ignored.
+    assert_eq!(decode_block(&[0x1f, 42], 1), Some(vec![42]));
+    let valid = [0x13, 1, 1, 0, 0x50, 2, 3, 4, 5, 6];
+    assert_eq!(decode_block(&valid, 13).unwrap(), &[1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6]);
+    for end in 0..valid.len() {
+        assert!(decode_block(&valid[..end], 13).is_none());
+    }
+    for offset in [0, 2] {
+        let mut bad = valid;
+        bad[2] = offset;
+        assert!(decode_block(&bad, 13).is_none());
+    }
+    assert!(decode_block(&[0xf0, 255, 255], 0).is_none());
+    assert!(decode_block(&[0x1f, 1, 1, 0, 255], 275).is_none());
+    assert!(decode_block(&[0x14, 1, 1, 0, 0x40, 1, 2, 3, 4], 13).is_none());
+    assert!(decode_block(&[0x12, 1, 1, 0, 0x50, 1, 2, 3, 4, 5], 12).is_none());
+    assert!(decode_block(&valid, usize::MAX).is_none());
+}
+
+fn frames() {
+    // These two frames also decode with PyArrow's LZ4 frame codec.
+    // The first has a stored empty block, stored "abc", and both checksum flags.
+    let checked = [
+        4, 34, 77, 24, 116, 64, 189,
+        0, 0, 0, 128, 5, 93, 204, 2,
+        3, 0, 0, 128, 97, 98, 99, 255, 83, 209, 50,
+        0, 0, 0, 0, 255, 83, 209, 50,
+    ];
+    assert_eq!(decode_frame(&checked, 3).unwrap(), b"abc");
+    for end in 0..checked.len() {
+        assert!(decode_frame(&checked[..end], 3).is_none());
+    }
+    for i in [0, 4, 5, 6, 11, 19, 22, 30] {
+        let mut broken = checked;
+        broken[i] ^= 1;
+        assert!(decode_frame(&broken, 3).is_none());
+    }
+    let mut extra = checked.to_vec();
+    extra.push(0);
+    assert!(decode_frame(&extra, 3).is_none());
+
+    // The second block refers to the first byte of the preceding block.
+    let mut linked = [
+        4, 34, 77, 24, 64, 64, 192,
+        1, 0, 0, 128, 97,
+        9, 0, 0, 0, 3, 1, 0, 80, 98, 99, 100, 101, 102,
+        0, 0, 0, 0,
+    ];
+    assert_eq!(decode_frame(&linked, 13).unwrap(), b"aaaaaaaabcdef");
+    linked[4] = 96;
+    linked[6] = 130;
+    assert!(decode_frame(&linked, 13).is_none());
+    let mut oversized = vec![4, 34, 77, 24, 96, 64, 130];
+    let packed = encode_block(&vec![0; 65537]);
+    oversized.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+    oversized.extend_from_slice(&packed);
+    oversized.extend_from_slice(&[0; 4]);
+    assert!(decode_frame(&oversized, 65537).is_none());
+    assert!(decode_frame(&checked, usize::MAX).is_none());
+}
+
+fn main() {
+    roundtrip();
+    sequences();
+    frames();
+    println!("ok LZ4 blocks, frames, linked history, checksums and malformed inputs");
+}

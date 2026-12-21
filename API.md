@@ -330,13 +330,15 @@ let batch = RecordBatch::new(vec![
 ]).unwrap();
 let bytes = arrow::write_file(&[batch]).unwrap();
 let records = arrow::read_file(&bytes).unwrap();
-let stream = arrow::write_stream(&records).unwrap();
+let stream = arrow::write_stream_with_compression(&records, arrow::Compression::Lz4).unwrap();
 assert_eq!(arrow::read_stream(&stream).unwrap(), records);
 ```
 
 The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
 
-Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. Nested arrays, compression and custom schema metadata are unsupported. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata.
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and flat Int64, Float64, Boolean or Utf8 columns. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
+
+`write_file` and `write_stream` default to uncompressed buffers. For LZ4 frames, pass `arrow::Compression::Lz4` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
@@ -426,7 +428,7 @@ Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt
 | [Joins and partitions](src/lib.rt) | A successful `left_join` preserves every left row in order. Duplicate lookup keys produce an error. The two outputs of `partition_by_key` together account for the input rows. |
 | [Grouped totals](src/lib.rt) | The generic `group_sum` follows the ordered map of checked sums, including integer overflow. |
 | [Windows](src/window.rt) | Signed and unsigned cumulative sums give the exact prefix totals. Rolling sums and means reject zero width, preserve length on success and return `None` exactly where a full window is unavailable. |
-| Binary reads | [Arrow byte ranges](src/arrow/flat.rt) and [Parquet cursor reads](src/parquet/compact.rt) terminate without panic. They return the exact bytes on success. Out-of-bounds reads fail, leaving the cursor unchanged. |
+| Binary reads | [Arrow byte ranges](src/arrow/flat.rt), [Parquet cursor reads](src/parquet/compact.rt) and [LZ4 cursor reads](src/lz4.rt) terminate without panic. They return the exact bytes on success. Out-of-bounds reads fail, leaving the cursor unchanged. |
 
 Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
 
