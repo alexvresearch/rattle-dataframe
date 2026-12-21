@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use dataframe::{col, Column, GroupWindow, RecordBatch, Selector, Window, jsonl};
+use dataframe::expr::lit_i64;
+use dataframe::jsonl::JsonType;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+fn score(i: usize) -> i64 { (i * 17 % 1009 + 1) as i64 }
+fn weight(i: usize) -> i64 { (1 + i % 997) as i64 }
+
+fn select(n: usize) {
+    let primary = (0..n).map(|i| if i % 13 == 0 { None } else { Some(score(i)) }).collect();
+    let input = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64((0..n).map(|i| Some(i as i64)).collect())),
+        ("v_score".to_string(), Column::Int64(primary)),
+        ("v_backup".to_string(), Column::Int64((0..n).map(|i| Some((i * 29 % 1009 + 1) as i64)).collect())),
+    ]).unwrap();
+    let start = Instant::now();
+    let selected = input.select_by(&Selector::starts_with("v_")).unwrap()
+        .with_expr("v".to_string(), &col("v_score").fill_null(col("v_backup"))).unwrap();
+    let expr = col("v").ge(lit_i64(500)).if_else(col("v"), lit_i64(0));
+    let result = selected.eval(&expr).unwrap();
+    let ns = start.elapsed().as_nanos();
+    assert_eq!(selected.columns().len(), 3);
+    assert_eq!(selected.columns()[0].0.as_str(), "v_score");
+    assert_eq!(selected.columns()[1].0.as_str(), "v_backup");
+    let Column::Int64(values) = result else { panic!("expected Int64"); };
+    let mut sum = 0i64;
+    let mut check = 0i64;
+    for (i, value) in values.iter().enumerate() {
+        sum += value.unwrap();
+        check += value.unwrap() * weight(i);
+    }
+    println!("{} {} 0 {}", values.len(), check, ns);
+    println!("0 {}", sum);
+}
+
+fn inputs(from: usize, to: usize, sites: usize) -> RecordBatch {
+    let site = (from..to).map(|i| Some((i % sites) as i64)).collect();
+    let kind = (from..to).map(|i| Some((i / sites % 4) as i64)).collect();
+    let x = (from..to).map(|i| Some(score(i))).collect();
+    RecordBatch::new(vec![
+        ("site".to_string(), Column::Int64(site)),
+        ("kind".to_string(), Column::Int64(kind)),
+        ("x".to_string(), Column::Int64(x)),
+    ]).unwrap()
+}
+
+// Retain only the window state between batches. No prebuilt table or output list.
+fn window(n: usize, block: usize, sites: usize, width: usize) {
+    let start = Instant::now();
+    let mut state = GroupWindow::new(&["site", "kind"], &[
+        Window::lag("x", 1, "prev"),
+        Window::cumulative_sum("x", "total"),
+        Window::rolling_mean("x", width, "avg"),
+    ]).unwrap();
+    let mut ns = start.elapsed().as_nanos();
+    let mut from = 0usize;
+    let mut lag = 0i64;
+    let mut missing = 0usize;
+    let mut total = 0i64;
+    let mut avg = 0i64;
+    while from < n {
+        let to = n.min(from + block);
+        let input = inputs(from, to, sites);
+        let start = Instant::now();
+        let out = state.update(input).unwrap();
+        ns += start.elapsed().as_nanos();
+        assert_eq!(out.len(), to - from);
+        let prev = out.int64("prev").unwrap();
+        let cumulative = out.int64("total").unwrap();
+        let rolling = out.float64("avg").unwrap();
+        for j in 0..out.len() {
+            let w = weight(from + j);
+            if let Some(value) = prev[j] { lag += value * w; }
+            else { missing += 1; }
+            total += cumulative[j].unwrap() * w;
+            avg += ((rolling[j].unwrap() * 65536.0 + 0.5) as i64) * w;
+        }
+        from = to;
+    }
+    println!("{} {} 0 {}", from, lag, ns);
+    println!("0 {} 1 {} 2 {}", missing, total, avg);
+}
+
+struct Counted {
+    file: File,
+    bytes: usize,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(buf)?;
+        self.bytes += read;
+        Ok(read)
+    }
+}
+
+fn lines(block: usize) {
+    let schema = [("score", JsonType::Int64), ("site", JsonType::Utf8)];
+    let labels = ["Café", "東京", "A\nB", "say \"hi\"", "🦀", "a\\b"];
+    let mut rows = 0usize;
+    let mut count = 0usize;
+    let mut sum = 0i64;
+    let mut check = 0i64;
+    let mut names = 0usize;
+    let mut validation = 0u128;
+    let start = Instant::now();
+    let mut source = Counted { file: File::open("events.jsonl").unwrap(), bytes: 0 };
+    jsonl::visit_batches(&mut source, &schema, block, |batch| {
+        let values = batch.int64("score").unwrap();
+        for value in values {
+            if let Some(x) = value { sum += *x; count += 1; }
+        }
+        // Verify every decoded value before releasing this batch, outside the query time.
+        let verify = Instant::now();
+        let sites = batch.utf8("site").unwrap();
+        for j in 0..batch.len() {
+            let i = rows + j;
+            let expected = if i % 13 == 0 { None } else { Some(score(i) - 505) };
+            let site = if i % 17 == 0 { None } else { Some(labels[i % labels.len()]) };
+            assert_eq!(values[j], expected);
+            assert_eq!(sites[j].as_deref(), site);
+            if let Some(x) = values[j] { check += x * weight(i); }
+            if sites[j].is_some() { names += 1; }
+        }
+        rows += batch.len();
+        validation += verify.elapsed().as_nanos();
+        true
+    }).unwrap();
+    let ns = start.elapsed().as_nanos() - validation;
+    println!("{} {} {} {}", rows, sum, source.bytes, ns);
+    println!("0 {} 1 {} 2 {}", count, check, names);
+}
+
+fn query(mode: &str, n: usize, block: usize) {
+    match mode {
+        "select" => select(n),
+        "window" => window(n, block, 32, 8),
+        "window_many" => window(n, block, 1024, 8),
+        "window_wide" => window(n, block, 32, 128),
+        "jsonl" => lines(block),
+        _ => panic!("unknown pipeline"),
+    }
+    io::stdout().flush().unwrap();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let n = args[2].parse::<usize>().unwrap();
+    let block = args[3].parse::<usize>().unwrap();
+    assert!(n > 0 && block > 0);
+    query(&args[1], n, block);
+    if io::stdin().read_line(&mut String::new()).unwrap() != 0 {
+        query(&args[1], n, block);
+    }
+}

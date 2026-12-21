@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
-    --workflows|--scan|--queries|--shapes)
+    --workflows|--scan|--queries|--shapes|--pipelines)
         binary=${1#--}
         driver=$binary
         shift
@@ -48,7 +48,7 @@ if [ "$binary" = shapes ]; then
     )
     set -- -v "$PWD/.work/bench/shapes-before:/before:ro" -e "RATTLE_BASELINE=$baseline" "$@"
 fi
-if [ "$binary" = queries ] || [ "$binary" = shapes ]; then
+if [ "$binary" = queries ] || [ "$binary" = shapes ] || [ "$binary" = pipelines ]; then
     set -- -v "$PWD/benchmarks/scan.py:/scan.py:ro" "$@"
 fi
 if [ "$binary" != query ]; then
