@@ -98,6 +98,7 @@ Each summary contains `count: usize`, `min`, `max`, `sum` and `mean: f64`. The m
 | `describe(value)` | `i64` | `i128` | `Summary` |
 | `describe_u64(value)` | `u64` | `u128` | `UnsignedSummary` |
 | `describe_f64(value)` | `f64` | `f64` | `FloatSummary` |
+| `describe_f64_pairwise(value)` | `f64` | `f64` | `FloatSummary` |
 
 For a table, the integer methods return `Option` with `None` for empty input. For groups they return a table of key and summary pairs.
 
@@ -110,7 +111,15 @@ let counts = DataFrame::new(vec![u64::MAX, 1]);
 assert_eq!(counts.describe_u64(|n| *n).unwrap().sum, 1u128 << 64);
 ```
 
-Floating-point summaries use Neumaier compensated summation. `df.describe_f64(value)` returns `Result<Option<FloatSummary>, FloatError>`. Empty input gives `Ok(None)`. NaN and infinite inputs give `FloatError::NonFinite`. A non-finite running sum before or after compensation gives `FloatError::Overflow`, even if later inputs would cancel it. For grouped summaries the result is `Ok(DataFrame<(K, FloatSummary)>)` or `Err((key, error))` for the first failing key in sorted order.
+The default floating-point summaries use Neumaier compensated summation. `df.describe_f64(value)` returns `Result<Option<FloatSummary>, FloatError>`. Empty input gives `Ok(None)`. NaN and infinite inputs give `FloatError::NonFinite`. A non-finite running sum before or after compensation gives `FloatError::Overflow`, even if later inputs would cancel it. For grouped summaries the result is `Ok(DataFrame<(K, FloatSummary)>)` or `Err((key, error))` for the first failing key in sorted order.
+
+For a faster reduction on well-scaled data, `describe_f64_pairwise` returns the same result type on a table or group. It distributes rows cyclically over four sums and combines them as `(a + b) + (c + d)`. It visits every row of the current group. Nonfinite input takes precedence over overflow within that group. The different addition order can change rounding and which sums overflow. Use `describe_f64` for cancellation or to detect the first failing prefix.
+
+```rust
+let df = DataFrame::new(vec![1.0e16f64, 1.0, -1.0e16, 0.0]);
+assert_eq!(df.describe_f64(|x| *x).unwrap().unwrap().sum, 1.0);
+assert_eq!(df.describe_f64_pairwise(|x| *x).unwrap().unwrap().sum, 0.0);
+```
 
 ### Checked group sums
 
