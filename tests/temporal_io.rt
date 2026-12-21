@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, arrow, parquet};
+use parquet::{Compression, DataPageVersion, WriteOptions};
+
+fn sample(unit: TimeUnit, zone: TimeZone) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("day".to_string(), Column::Date32(vec![Some(-1), None, Some(0), Some(i32::MIN), Some(i32::MAX)])),
+        ("time".to_string(), Column::Timestamp(unit, zone,
+            vec![Some(-1), Some(0), None, Some(i64::MIN), Some(i64::MAX)])),
+        ("id".to_string(), Column::Int32(vec![Some(7), None, None, None, Some(9)])),
+    ]).unwrap()
+}
+
+fn operations() {
+    let b = sample(TimeUnit::Microsecond, TimeZone::Utc);
+    let a = b.take(&[0, 1, 2]).unwrap();
+    assert_eq!(a.date32("day").unwrap(), &[Some(-1), None, Some(0)]);
+    let (unit, zone, time) = a.timestamp("time").unwrap();
+    assert_eq!((unit, zone), (TimeUnit::Microsecond, TimeZone::Utc));
+    assert_eq!(time, &[Some(-1), Some(0), None]);
+    assert!(a.int32("day").is_err());
+    assert!(a.int64("time").is_err());
+    assert!(a.date32("id").is_err());
+    assert!(a.timestamp("day").is_err());
+    assert_eq!(a.drop_nulls(&["day", "time"]).unwrap(), a.slice(0, 1));
+    assert_eq!(a.column("time").unwrap().forward_fill(),
+        Column::Timestamp(unit, zone, vec![Some(-1), Some(0), Some(0)]));
+    assert_eq!(a.column("day").unwrap().backward_fill(),
+        Column::Date32(vec![Some(-1), Some(0), Some(0)]));
+    assert_eq!(a.concat(b.slice(3, 2)).unwrap(), b);
+    for changed in [sample(TimeUnit::Millisecond, zone), sample(unit, TimeZone::Naive)] {
+        assert_eq!(b.clone().concat(changed.clone()).unwrap_err(), BatchError::SchemaMismatch);
+        let batches = [b.clone(), changed];
+        assert_eq!(arrow::write_stream(&batches).unwrap_err(), arrow::Error::SchemaMismatch);
+        assert_eq!(parquet::write_file(&batches).unwrap_err(), parquet::Error::SchemaMismatch);
+    }
+    println!("ok temporal getters, selection, fills and exact schema matching");
+}
+
+fn formats(unit: TimeUnit, zone: TimeZone) {
+    let b = sample(unit, zone);
+    let many = b.take(&vec![0; 256]).unwrap();
+    let batches = vec![b.slice(0, 0), b.clone(), many];
+    let file = arrow::write_file(&batches).unwrap();
+    assert_eq!(arrow::read_file(&file).unwrap(), batches);
+    let stream = arrow::write_stream_with_compression(&batches, arrow::Compression::Lz4).unwrap();
+    assert_eq!(arrow::read_stream(&stream).unwrap(), batches);
+    if unit == TimeUnit::Second {
+        assert_eq!(parquet::write_file(&batches).unwrap_err(), parquet::Error::UnsupportedType);
+        return;
+    }
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let options = WriteOptions { version, compression: Compression::Snappy, checksum: true };
+        let data = parquet::write_file_with_options(&batches, options).unwrap();
+        assert_eq!(parquet::read_file(&data).unwrap(), batches);
+        let fields = ["time", "day"];
+        assert_eq!(parquet::read_columns_i32_range(&data, &fields, "id", 9, 9).unwrap(),
+            vec![b.project(&fields).unwrap()]);
+        assert_eq!(parquet::read_columns_i32_range(&data, &fields, "day", 0, 0).unwrap_err(),
+            parquet::Error::UnsupportedType);
+        assert_eq!(parquet::read_columns_i64_range(&data, &fields, "time", 0, 0).unwrap_err(),
+            parquet::Error::UnsupportedType);
+    }
+}
+
+fn annotations() {
+    let local = sample(TimeUnit::Millisecond, TimeZone::Naive);
+    let utc = sample(TimeUnit::Millisecond, TimeZone::Utc);
+    let mut stream = arrow::write_stream(&[utc.clone()]).unwrap();
+    let at = stream.windows(4).position(|w| w == b"UTC\0").unwrap();
+    stream[at..at+3].copy_from_slice(b"PST");
+    assert_eq!(arrow::read_stream(&stream).unwrap_err(), arrow::Error::UnsupportedType);
+
+    // Clear the single unit slot in each flatbuffer vtable. The defaults
+    // are milliseconds for Date (Date64) and seconds for Timestamp.
+    let stream = arrow::write_stream(&[local.clone()]).unwrap();
+    let vtable = [6, 0, 8, 0, 4, 0];
+    let mut date = stream.clone();
+    let at = date.windows(6).position(|w| w == vtable).unwrap();
+    date[at + 4] = 0;
+    assert_eq!(arrow::read_stream(&date).unwrap_err(), arrow::Error::UnsupportedType);
+    let mut time = stream;
+    let at = time.windows(6).rposition(|w| w == vtable).unwrap();
+    time[at + 4] = 0;
+    assert_eq!(arrow::read_stream(&time).unwrap(), vec![sample(TimeUnit::Second, TimeZone::Naive)]);
+
+    // Compact Thrift TIMESTAMP_MILLIS plus TIMESTAMP(false, MILLIS).
+    let file = parquet::write_file(&[local]).unwrap();
+    let tag = [0x25, 18, 0x4c, 0x8c, 0x12, 0x1c, 0x1c];
+    let at = file.windows(tag.len()).position(|w| w == tag).unwrap();
+    let mut conflict = file.clone();
+    conflict[at + 6] = 0x2c; // Logical unit MICROS conflicts with converted MILLIS.
+    assert_eq!(parquet::read_columns(&conflict, &["day"]).unwrap_err(), parquet::Error::UnsupportedType);
+    let mut legacy = file;
+    legacy[at + 2] = 0x5c; // Move the logical annotation to an unknown field.
+    assert_eq!(parquet::read_file(&legacy).unwrap(), vec![utc]);
+    println!("ok Arrow temporal defaults, unsupported zones and Parquet annotation conflicts");
+}
+
+fn main() {
+    annotations();
+    operations();
+    for unit in [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+        formats(unit, TimeZone::Naive);
+        formats(unit, TimeZone::Utc);
+    }
+    println!("ok Date32 and Timestamp in Arrow files, streams and Parquet V1/V2");
+}

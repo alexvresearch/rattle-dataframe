@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+use super::{DataType, Error, Field, Value, InvalidSchema, Limit, UnsupportedType};
+use crate::{arrow, TimeUnit, TimeZone};
+use crate::parquet::{TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
+
+pub(super) fn timestamp(converted: Option<usize>, logical: Option<&Value<'_>>) -> Result<DataType, Error> {
+    // ConvertedType has no zone flag. Only the newer LogicalType can mark local time.
+    let Some(tag) = logical else {
+        return match converted {
+            Some(TIMESTAMP_MILLIS) => Ok(DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Utc)),
+            Some(TIMESTAMP_MICROS) => Ok(DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Utc)),
+            _ => Err(UnsupportedType),
+        };
+    };
+    let detail = tag.get(8).ok_or(UnsupportedType)?;
+    let zone = match detail.field(1)? {
+        Value::Num(1, 1) => TimeZone::Utc,
+        Value::Num(2, 0) => TimeZone::Naive,
+        _ => return Err(InvalidSchema),
+    };
+    let units = match detail.field(2)? {
+        Value::Struct(items) if items.len() == 1 => items,
+        _ => return Err(InvalidSchema),
+    };
+    let (id, marker) = &units[0];
+    if !matches!(marker, Value::Struct(fields) if fields.is_empty()) { return Err(InvalidSchema); }
+    let (unit, legacy) = match *id {
+        1 => (TimeUnit::Millisecond, Some(TIMESTAMP_MILLIS)),
+        2 => (TimeUnit::Microsecond, Some(TIMESTAMP_MICROS)),
+        3 => (TimeUnit::Nanosecond, None),
+        _ => return Err(UnsupportedType),
+    };
+    if converted.is_some() && converted != legacy { return Err(UnsupportedType); }
+    Ok(DataType::Timestamp(unit, zone))
+}
+
+// A Parquet TIMESTAMP can carry only a UTC flag. Arrow producers may
+// record the original named zone, second precision or Date64 here.
+pub(super) fn check_embedded(file: &Value<'_>, fields: &[Field<'_>]) -> Result<(), Error> {
+    let Some(metadata) = file.get(5) else { return Ok(()); };
+    if !fields.iter().any(|f| matches!(f.ty, DataType::Date32 | DataType::Timestamp(_, _))) {
+        return Ok(());
+    }
+    let mut found = false;
+    for item in metadata.items(12)? {
+        if item.field(1)?.bytes()? != b"ARROW:schema" { continue; }
+        if found { return Err(InvalidSchema); }
+        found = true;
+        let bytes = base64(item.field(2)?.bytes()?)?;
+        let original = arrow::embedded_temporal(&bytes).map_err(|e| match e {
+            arrow::Error::UnsupportedType => UnsupportedType,
+            arrow::Error::LimitExceeded => Limit,
+            _ => InvalidSchema,
+        })?;
+        if original.len() != fields.len() { return Err(InvalidSchema); }
+        for ((name, ty), field) in original.iter().zip(fields) {
+            if *name != field.name { return Err(InvalidSchema); }
+            let expected = match field.ty {
+                DataType::Date32 | DataType::Timestamp(_, _) => Some(field.ty),
+                _ => None,
+            };
+            if *ty != expected { return Err(UnsupportedType); }
+        }
+    }
+    Ok(())
+}
+
+fn base64(encoded: &[u8]) -> Result<Vec<u8>, Error> {
+    if encoded.len() > 8 * 1024 * 1024 { return Err(Limit); }
+    if encoded.is_empty() || encoded.len() % 4 != 0 { return Err(InvalidSchema); }
+    let padding = if encoded.ends_with(b"==") { 2 } else if encoded.ends_with(b"=") { 1 } else { 0 };
+    let mut bytes = Vec::with_capacity(encoded.len() / 4 * 3 - padding);
+    let mut bits = 0;
+    let mut carry = 0u16;
+    for &b in &encoded[..encoded.len() - padding] {
+        let n = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(InvalidSchema),
+        };
+        carry = (carry << 6) | (n as u16);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((carry >> bits) as u8);
+            carry &= (1 << bits) - 1;
+        }
+    }
+    if carry != 0 { return Err(InvalidSchema); }
+    Ok(bytes)
+}

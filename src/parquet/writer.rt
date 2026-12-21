@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use crate::{Column, RecordBatch};
+use crate::{Column, RecordBatch, TimeUnit, TimeZone};
+use super::{DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
 use super::{Compression, DataPageVersion, WriteOptions, gzip, snappy};
 use std::lang::rust::native::{BTreeMap, Ord};
 use super::{Error, BOOLEAN, physical, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
@@ -64,7 +65,7 @@ impl Message {
     }
 }
 
-fn schema(file: &mut Message, batch: &RecordBatch) {
+fn schema(file: &mut Message, batch: &RecordBatch) -> Result<(), Error> {
     let count = batch.columns().len();
     file.list(2, 12, count + 1);
     let mut root = Message::new();
@@ -76,14 +77,41 @@ fn schema(file: &mut Message, batch: &RecordBatch) {
         leaf.small(1, physical(col.data_type()));
         leaf.small(3, 1); // optional
         leaf.binary(4, name.as_bytes());
-        if matches!(col, Column::Utf8(_)) {
-            leaf.small(6, 0); // UTF8
-            let mut logical = Message::new();
-            logical.nested(1, Message::new()); // STRING
-            leaf.nested(10, logical);
+        let mut logical = Message::new();
+        match col {
+            Column::Utf8(_) => {
+                leaf.small(6, 0); // UTF8
+                logical.nested(1, Message::new()); // STRING
+            }
+            Column::Date32(_) => {
+                leaf.small(6, DATE);
+                logical.nested(6, Message::new()); // DATE
+            }
+            Column::Timestamp(unit, zone, _) => {
+                let mut precision = Message::new();
+                match unit {
+                    TimeUnit::Second => return Err(Error::UnsupportedType),
+                    TimeUnit::Millisecond => {
+                        leaf.small(6, TIMESTAMP_MILLIS);
+                        precision.nested(1, Message::new());
+                    }
+                    TimeUnit::Microsecond => {
+                        leaf.small(6, TIMESTAMP_MICROS);
+                        precision.nested(2, Message::new());
+                    }
+                    TimeUnit::Nanosecond => precision.nested(3, Message::new()),
+                }
+                let mut timestamp = Message::new();
+                timestamp.field(1, if *zone == TimeZone::Utc { 1 } else { 2 });
+                timestamp.nested(2, precision);
+                logical.nested(8, timestamp);
+            }
+            _ => {}
         }
+        if !logical.bytes.is_empty() { leaf.nested(10, logical); }
         leaf.finish(&mut file.bytes);
     }
+    Ok(())
 }
 
 // Definition levels use the RLE/bit-packed hybrid with one bit per entry.
@@ -106,10 +134,10 @@ fn levels<T>(values: &[Option<T>]) -> Vec<u8> {
 fn plain_values(col: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     match col {
-        Column::Int32(values) => {
+        Column::Int32(values) | Column::Date32(values) => {
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
-        Column::Int64(values) => {
+        Column::Int64(values) | Column::Timestamp(_, _, values) => {
             for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
         }
         Column::Float32(values) => {
@@ -163,13 +191,13 @@ fn statistics(col: &Column) -> Message {
     let mut result = Message::new();
     result.large(3, col.null_count());
     match col {
-        Column::Int32(values) => {
+        Column::Int32(values) | Column::Date32(values) => {
             if let Some((low, high)) = bounds(values) {
                 result.binary(5, &high.to_le_bytes());
                 result.binary(6, &low.to_le_bytes());
             }
         }
-        Column::Int64(values) => {
+        Column::Int64(values) | Column::Timestamp(_, _, values) => {
             if let Some((low, high)) = bounds(values) {
                 result.binary(5, &high.to_le_bytes());
                 result.binary(6, &low.to_le_bytes());
@@ -270,7 +298,8 @@ fn write_column(
     let dictionary = match col {
         Column::Utf8(values) => dictionary(values, true, |s| s.as_bytes()),
         Column::Binary(values) => dictionary(values, true, |b| b.as_slice()),
-        Column::Int32(values) => dictionary(values, false, |n| n.to_le_bytes()),
+        Column::Int32(values) | Column::Date32(values) => dictionary(values, false, |n| n.to_le_bytes()),
+        Column::Timestamp(_, _, values) => dictionary(values, false, |n| n.to_le_bytes()),
         Column::Float32(values) => dictionary(values, false, |n| n.to_le_bytes()),
         _ => None,
     };
@@ -288,8 +317,8 @@ fn write_column(
         (PLAIN, plain_values(col))
     };
     let mut defs = match col {
-        Column::Int32(values) => levels(values),
-        Column::Int64(values) => levels(values),
+        Column::Int32(values) | Column::Date32(values) => levels(values),
+        Column::Int64(values) | Column::Timestamp(_, _, values) => levels(values),
         Column::Float32(values) => levels(values),
         Column::Float64(values) => levels(values),
         Column::Binary(values) => levels(values),
@@ -398,7 +427,7 @@ pub fn write_file_with_options(
     }
     let mut file = Message::new();
     file.small(1, 1);
-    schema(&mut file, first);
+    schema(&mut file, first)?;
     file.large(3, total);
     file.list(4, 12, batches.len());
     file.bytes.extend_from_slice(&groups);

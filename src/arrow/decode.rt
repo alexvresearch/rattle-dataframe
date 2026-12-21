@@ -4,8 +4,8 @@ mod dictionary;
 pub(super) mod visit;
 use dictionary::{Dictionaries, Encoding};
 use super::flat::{size, span, wide, word, Table};
-use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BINARY, BOOL, TEXT};
-use crate::{Column, RecordBatch};
+use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, BOOL, TEXT};
+use crate::{Column, RecordBatch, TimeUnit, TimeZone};
 use crate::batch::DataType;
 use std::lang::rust::native::BTreeSet;
 
@@ -17,6 +17,25 @@ struct Field<'a> {
     ty: DataType,
     nullable: bool,
     encoding: Option<Encoding>,
+}
+
+fn temporal_type(tag: u8, detail: Table<'_>) -> Result<DataType, Error> {
+    if tag == DATE {
+        return if detail.short_or(0, 1)? == 0 { Ok(DataType::Date32) } else { Err(Error::UnsupportedType) };
+    }
+    let unit = match detail.short(0)? {
+        0 => TimeUnit::Second,
+        1 => TimeUnit::Millisecond,
+        2 => TimeUnit::Microsecond,
+        3 => TimeUnit::Nanosecond,
+        _ => return Err(Error::UnsupportedType),
+    };
+    let zone = if detail.present(1)? { detail.string(1)? } else { "" };
+    match zone {
+        "" => Ok(DataType::Timestamp(unit, TimeZone::Naive)),
+        "UTC" => Ok(DataType::Timestamp(unit, TimeZone::Utc)),
+        _ => Err(Error::UnsupportedType),
+    }
 }
 
 fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
@@ -36,7 +55,7 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
     let mut names_size = 0usize;
     let mut fields = Vec::new();
     for field in table.fields()? {
-        let name = field.name()?;
+        let name = field.string(0)?;
         names_size += name.len();
         if names_size > MAX_SCHEMA_NAMES {
             return Err(Error::LimitExceeded);
@@ -64,6 +83,7 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
                 2 => DataType::Float64,
                 _ => return Err(Error::UnsupportedType),
             },
+            DATE | TIMESTAMP => temporal_type(tag, detail)?,
             BOOL => DataType::Boolean,
             BINARY => DataType::Binary,
             TEXT => DataType::Utf8,
@@ -153,6 +173,9 @@ impl<'a, 'b> Buffers<'a, 'b> {
         let values = self.take()?;
         let data = values.bytes();
         Ok(match ty {
+            DataType::Date32 => Column::Date32(fixed(validity, n, data.len() / 4, |i| word(data, i * 4))?),
+            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone,
+                fixed(validity, n, data.len() / 8, |i| wide(data, i * 8))?),
             DataType::Int32 => Column::Int32(fixed(validity, n, data.len() / 4, |i| word(data, i * 4))?),
             DataType::Int64 => Column::Int64(fixed(validity, n, data.len() / 8, |i| wide(data, i * 8))?),
             DataType::Float32 => Column::Float32(fixed(validity, n, data.len() / 4, |i| {
@@ -305,6 +328,30 @@ fn message<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<Message<'a>
     *cursor += body_len;
     let block = Block { offset, metadata: len + 8, body: body_len };
     Ok(Some(Message { tag, header, body, block }))
+}
+
+// Parquet's ARROW:schema value is a single encapsulated schema message.
+// Inspect only the logical date and timestamp types. User metadata and
+// dictionary encodings do not affect the Parquet column layout.
+pub(crate) fn embedded_temporal(bytes: &[u8]) -> Result<Vec<(&str, Option<DataType>)>, Error> {
+    let mut cursor = 0;
+    let msg = message(bytes, &mut cursor)?.ok_or(Error::MissingSchema)?;
+    if msg.tag != SCHEMA || !msg.body.is_empty() || cursor != bytes.len() {
+        return Err(Error::InvalidMetadata);
+    }
+    let mut result = Vec::new();
+    let mut remaining = MAX_SCHEMA_NAMES;
+    for field in msg.header.fields()? {
+        let name = field.string(0)?;
+        remaining = remaining.checked_sub(name.len()).ok_or(Error::LimitExceeded)?;
+        let tag = field.byte(2)?;
+        let ty = match tag {
+            DATE | TIMESTAMP => Some(temporal_type(tag, field.child(3)?)?),
+            _ => None,
+        };
+        result.push((name, ty));
+    }
+    Ok(result)
 }
 
 fn footer(bytes: &[u8]) -> Result<(usize, Table<'_>), Error> {

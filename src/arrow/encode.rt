@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
 use crate::batch::DataType;
-use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, BINARY, TEXT, BOOL};
-use crate::{Column, RecordBatch};
+use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, TEXT, BOOL};
+use crate::{Column, RecordBatch, TimeUnit, TimeZone};
 
 fn align(bytes: &mut Vec<u8>, to: usize) {
     while bytes.len() % to != 0 {
@@ -70,6 +70,8 @@ fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: boo
         bytes[field + 9] = match ty {
             DataType::Int32 | DataType::Int64 => INT,
             DataType::Float32 | DataType::Float64 => FLOAT,
+            DataType::Date32 => DATE,
+            DataType::Timestamp(_, _) => TIMESTAMP,
             DataType::Binary => BINARY,
             DataType::Utf8 => TEXT,
             DataType::Boolean => BOOL,
@@ -87,6 +89,25 @@ fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: boo
             DataType::Float32 | DataType::Float64 => {
                 let t = table(bytes, &[4], 8);
                 bytes[t + 4] = if ty == DataType::Float32 { 1 } else { 2 };
+                t
+            }
+            // Date defaults to milliseconds. A day unit must be explicitly present.
+            DataType::Date32 => table(bytes, &[4], 8),
+            DataType::Timestamp(unit, zone) => {
+                let t = if zone == TimeZone::Utc {
+                    let t = table(bytes, &[4, 8], 12);
+                    vector(bytes, t + 8, 3)?;
+                    bytes.extend_from_slice(b"UTC\0");
+                    t
+                } else {
+                    table(bytes, &[4], 8)
+                };
+                bytes[t + 4] = match unit {
+                    TimeUnit::Second => 0,
+                    TimeUnit::Millisecond => 1,
+                    TimeUnit::Microsecond => 2,
+                    TimeUnit::Nanosecond => 3,
+                };
                 t
             }
             _ => table(bytes, &[], 4),
@@ -180,8 +201,8 @@ impl Body {
     fn column(&mut self, col: &Column) -> Result<(), Error> {
         let validity = col.null_count() != 0;
         match col {
-            Column::Int32(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
-            Column::Int64(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
+            Column::Int32(v) | Column::Date32(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0).to_le_bytes())),
             Column::Float32(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes())),
             Column::Float64(v) => self.fixed(v, validity, |b, x| b.extend_from_slice(&x.unwrap_or(0.0).to_le_bytes())),
             Column::Boolean(v) => {

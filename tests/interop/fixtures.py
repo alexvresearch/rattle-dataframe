@@ -67,7 +67,8 @@ def dictionary_cases():
 
 def unsupported_types():
     # These have similar physical layouts to supported fields but different semantics.
-    for ty in (pa.uint32(), pa.uint64(), pa.date32(), pa.int16(), pa.timestamp("us")):
+    for ty in (pa.uint32(), pa.uint64(), pa.date64(), pa.int16(),
+               pa.timestamp("us", tz="Asia/Tokyo"), pa.timestamp("ms", tz="+01:00")):
         table = pa.table({"x": pa.array([1, 2, None], type=ty)})
         buf = io.BytesIO()
         pq.write_table(table, buf)

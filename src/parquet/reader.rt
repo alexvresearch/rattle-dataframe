@@ -4,7 +4,9 @@ use super::compact::{Cursor, Value};
 use crate::batch::DataType;
 use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
 use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
+mod temporal;
 use crate::RecordBatch;
+use super::{DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
 use super::Compression;
 use std::borrow::Cow;
 use std::lang::rust::native::BTreeMap;
@@ -65,6 +67,17 @@ fn schema<'a>(file: &Value<'a>) -> Result<Schema<'a>, Error> {
             }
         }
         let ty = match ty {
+            INT32 if converted == Some(DATE) || logical.and_then(|tag| tag.get(6)).is_some() => {
+                if converted.is_some() && converted != Some(DATE) { return Err(UnsupportedType); }
+                if let Some(tag) = logical {
+                    if !matches!(tag.get(6), Some(Value::Struct(v)) if v.is_empty()) {
+                        return Err(UnsupportedType);
+                    }
+                }
+                DataType::Date32
+            }
+            INT64 if matches!(converted, Some(TIMESTAMP_MILLIS) | Some(TIMESTAMP_MICROS))
+                || logical.and_then(|tag| tag.get(8)).is_some() => temporal::timestamp(converted, logical)?,
             INT32 | INT64 => {
                 let (kind, bits, signed) = if ty == INT32 {
                     (DataType::Int32, 32, 17)
@@ -95,6 +108,7 @@ fn schema<'a>(file: &Value<'a>) -> Result<Schema<'a>, Error> {
         };
         fields.push(Field { name, ty, optional: node.small(3)? == 1 });
     }
+    temporal::check_embedded(file, &fields)?;
     Ok(Schema { fields, indices })
 }
 
