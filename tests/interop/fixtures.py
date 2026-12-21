@@ -20,6 +20,10 @@ def tables():
                    for values, field in zip(samples, schema)]
         yield pa.table(columns, schema=schema)
     yield pa.table([pa.nulls(31, type=f.type) for f in schema], schema=schema)
+    payload, = struct.unpack("<d", struct.pack("<Q", 0x7ff80000000000ad))
+    yield pa.table([[1, 2, 3, 4, 5, 6],
+                    [payload, float("inf"), -float("inf"), -0.0, 5e-324, None],
+                    [True] * 6, ["station"] * 6], schema=schema)
     required = pa.schema([pa.field(f.name, f.type, nullable=False) for f in schema])
     yield pa.table([[v for v in column if v is not None] for column in samples],
                    schema=required)
@@ -63,9 +67,14 @@ def check(data, expected, groups):
     actual.validate(full=True)
     # RecordBatch represents every field as nullable, including required inputs.
     nullable = pa.schema([pa.field(f.name, f.type) for f in expected.schema])
-    assert actual.equals(expected.cast(nullable)), (actual, expected)
+    assert actual.schema.equals(nullable)
+    assert actual.drop(["value"]).equals(expected.cast(nullable).drop(["value"]))
+    assert actual.num_rows == expected.num_rows
     for a, b in zip(actual["value"].to_pylist(), expected["value"].to_pylist()):
-        if b is not None:
+        # Equality alone loses the sign of zero and does not compare NaN payloads.
+        if b is None:
+            assert a is None
+        else:
             assert struct.pack("<d", a) == struct.pack("<d", b)
 
 
