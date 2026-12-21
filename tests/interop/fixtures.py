@@ -28,6 +28,17 @@ def tables():
     yield pa.table([[v for v in column if v is not None] for column in samples],
                    schema=required)
 
+    narrow = pa.schema([("count", pa.int32()), ("temp", pa.float32()), ("raw", pa.binary())])
+    floats = pa.Array.from_buffers(pa.float32(), 6, [
+        None, pa.py_buffer(struct.pack("<6I", 0x80000000, 0x7fc12345, 1, 0x7f800000, 0, 0xffc12345))
+    ])
+    values = [pa.array([-(2**31), 2**31 - 1, -1, 0, 1, 777], type=pa.int32()), floats,
+              pa.array([b"", b"\xfe\xff\x00", b"abc", b"\x00\x00", b"\x80", b"\xc0\x81"])]
+    for n in (0, 1, 1033):
+        indices = pa.array([i % 6 if i % 9 != 8 else None for i in range(n)], type=pa.int16())
+        yield pa.table([column.take(indices) for column in values], schema=narrow)
+    yield pa.table([pa.nulls(31, type=f.type) for f in narrow], schema=narrow)
+
 
 def dictionary_cases():
     for index in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
@@ -52,6 +63,19 @@ def dictionary_cases():
             schema = pa.schema([("city", pa.string()), ("value", pa.float64())])
             expected = pa.Table.from_batches(batches).cast(schema)
             yield expected, len(batches), buf.getvalue()
+
+
+def unsupported_types():
+    # These have similar physical layouts to supported fields but different semantics.
+    for ty in (pa.uint32(), pa.uint64(), pa.date32(), pa.int16(), pa.timestamp("us")):
+        table = pa.table({"x": pa.array([1, 2, None], type=ty)})
+        buf = io.BytesIO()
+        pq.write_table(table, buf)
+        yield buf.getvalue()
+        buf = io.BytesIO()
+        with pa.ipc.new_file(buf, table.schema) as writer:
+            writer.write_table(table)
+        yield buf.getvalue()
 
 
 def invalid_dictionaries():
@@ -80,11 +104,21 @@ def cases():
     yield from dictionary_cases()
     for stream in invalid_dictionaries():
         yield None, 0, b"REJECT" + stream
+    for data in unsupported_types():
+        yield None, 0, b"TYPE" + data
     for table in tables():
         batches = table.to_batches(max_chunksize=4000)
         if not batches:
             batches = [pa.record_batch([pa.array([], type=f.type) for f in table.schema],
                                        schema=table.schema)]
+        if len(table) == 1033:
+            encoded = pa.table([c.combine_chunks().dictionary_encode() for c in table.columns],
+                               names=table.column_names)
+            for new in (pa.ipc.new_file, pa.ipc.new_stream):
+                buf = io.BytesIO()
+                with new(buf, encoded.schema, options=pa.ipc.IpcWriteOptions(compression="lz4")) as writer:
+                    writer.write_table(encoded)
+                yield table, 1, buf.getvalue()
         for new, codec in product((pa.ipc.new_file, pa.ipc.new_stream), (None, "lz4")):
             buf = io.BytesIO()
             options = pa.ipc.IpcWriteOptions(compression=codec)
@@ -115,6 +149,8 @@ def check(data, expected, groups, codec="GZIP"):
         assert reader.metadata.row_group(0).column(0).compression == codec
         if len(expected) == 10001:
             assert "RLE_DICTIONARY" in reader.metadata.row_group(0).column(3).encodings
+        if len(expected) == 1033:
+            assert all(reader.metadata.row_group(0).column(i).has_dictionary_page for i in range(3))
         actual = reader.read()
     else:
         batches = list(pa.ipc.open_stream(data))
@@ -124,14 +160,13 @@ def check(data, expected, groups, codec="GZIP"):
     # RecordBatch represents every field as nullable, including required inputs.
     nullable = pa.schema([pa.field(f.name, f.type) for f in expected.schema])
     assert actual.schema.equals(nullable)
-    assert actual.drop(["value"]).equals(expected.cast(nullable).drop(["value"]))
     assert actual.num_rows == expected.num_rows
-    for a, b in zip(actual["value"].to_pylist(), expected["value"].to_pylist()):
-        # Equality alone loses the sign of zero and does not compare NaN payloads.
-        if b is None:
-            assert a is None
-        else:
-            assert struct.pack("<d", a) == struct.pack("<d", b)
+    # Compare the bit patterns of valid floats, including signed zeros and NaN payloads.
+    for field, a, b in zip(nullable, actual.columns, expected.columns):
+        if pa.types.is_floating(field.type):
+            bits = pa.int32() if field.type.bit_width == 32 else pa.int64()
+            a, b = a.combine_chunks().view(bits), b.combine_chunks().view(bits)
+        assert a.equals(b), field
 
 
 if __name__ == "__main__":
