@@ -189,6 +189,32 @@ Both preserve left order. Keys use `Ord`. For optional keys, `None` matches `Non
 
 [Left join](examples/sales.rt) · [Semi-join and anti-join](examples/balances.rt)
 
+### As-of joins
+
+`left.asof_join(&right, left_time, right_time, strategy, tolerance)` aligns two tables sorted by nondecreasing `i64` timestamps. It returns one `(&T, Option<&R>)` per left row, in input order. Both inputs stay borrowed. The selectors must use the same time unit.
+
+```rust
+use dataframe::AsOfStrategy;
+
+let events = DataFrame::new(vec![1i64, 5, 8, 12]);
+let readings = DataFrame::new(vec![(4i64, 17), (4, 19), (10, 25)]);
+let aligned = events.asof_join(
+    &readings, |t| *t, |r| r.0, AsOfStrategy::Backward, Some(2),
+).unwrap();
+let values = aligned.select(|row| row.1.map(|r| r.1));
+assert_eq!(values.rows(), &[None, Some(19), None, Some(25)]);
+```
+
+| `AsOfStrategy` | Right row selected |
+| --- | --- |
+| `Backward` | Last row at or before the left time. |
+| `Forward` | First row at or after the left time. |
+| `Nearest` | Closer of the two candidates. Equal distances favor backward, including exact duplicates. |
+
+`Some(limit)` accepts distances up to and including `limit` as a `u64`. Use `Some(0)` for exact matches or `None` for unlimited distance. A missing candidate or one outside the limit gives `None`.
+
+Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or `AsOfError::UnsortedRight(i)` identifies a zero-based index where time decreases. The join takes linear time in the combined row counts and constant space apart from the output.
+
 ## CSV
 
 ### Typed rows

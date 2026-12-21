@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use crate::DataFrame;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AsOfStrategy {
+    Backward,
+    Forward,
+    Nearest,
+}
+
+/// Zero-based index of a timestamp smaller than its predecessor.
+#[derive(Debug, PartialEq)]
+pub enum AsOfError {
+    UnsortedLeft(usize),
+    UnsortedRight(usize),
+}
+
+fn choose<'a, R>(
+    time: i64,
+    before: Option<(i64, &'a R)>,
+    after: Option<(i64, &'a R)>,
+    strategy: AsOfStrategy,
+    tolerance: Option<u64>,
+) -> Option<&'a R> {
+    let (stamp, row) = match strategy {
+        AsOfStrategy::Backward => before,
+        AsOfStrategy::Forward => after,
+        AsOfStrategy::Nearest => match (before, after) {
+            (Some((a, _)), Some((b, _))) => {
+                if time.abs_diff(a) <= time.abs_diff(b) { before } else { after }
+            }
+            _ => before.or(after),
+        },
+    }?;
+    if time.abs_diff(stamp) <= tolerance.unwrap_or(u64::MAX) { Some(row) } else { None }
+}
+
+impl<T> DataFrame<T> {
+    /// Join sorted timestamps in a single sweep. Backward takes the last match,
+    /// forward takes the first, and nearest prefers backward on an equal distance.
+    /// Tolerance is inclusive and measured in the same units as both timestamps.
+    pub fn asof_join<'a, 'b, R, L: Fn(&T) -> i64, F: Fn(&R) -> i64>(
+        &'a self, right: &'b DataFrame<R>, left_time: L, right_time: F,
+        strategy: AsOfStrategy, tolerance: Option<u64>,
+    ) -> Result<DataFrame<(&'a T, Option<&'b R>)>, AsOfError> {
+        let mut rows = Vec::with_capacity(self.len());
+        let mut left = self.rows().iter().map(|r| (left_time(r), r));
+        let mut current = left.next();
+        let mut last = None;
+        let mut before = None;
+        // The final None emits all remaining left rows, even for an empty right table.
+        let times = right.rows().iter().map(|r| Some((right_time(r), r)));
+        for (i, after) in times.chain(std::iter::once(None)).enumerate() {
+            if let (Some((prev, _)), Some((next, _))) = (before, after) {
+                if next < prev {
+                    return Err(AsOfError::UnsortedRight(i));
+                }
+            }
+            while let Some((time, row)) = current {
+                if let Some((next, _)) = after {
+                    // For backward and nearest, wait until the last equal timestamp.
+                    if next < time || next == time && strategy != AsOfStrategy::Forward {
+                        break;
+                    }
+                }
+                if let Some(prev) = last {
+                    if time < prev {
+                        return Err(AsOfError::UnsortedLeft(rows.len()));
+                    }
+                }
+                rows.push((row, choose(time, before, after, strategy, tolerance)));
+                last = Some(time);
+                current = left.next();
+            }
+            before = after;
+        }
+        Ok(DataFrame::new(rows))
+    }
+}

@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use dataframe::{AsOfError, AsOfStrategy, DataFrame};
+use AsOfStrategy::{Backward, Forward, Nearest};
+
+#[derive(Debug, PartialEq)]
+struct Event(i64, usize);
+
+fn events(times: &[i64]) -> DataFrame<Event> {
+    DataFrame::new(times.iter().enumerate().map(|(i, t)| Event(*t, i)).collect())
+}
+
+fn invalid_order() {
+    let left = events(&[1, 1, 0]);
+    let empty = events(&[]);
+    let right = events(&[1, 2, 3, 2]);
+    for mode in [Backward, Forward, Nearest] {
+        let err = left.asof_join(&empty, |r| r.0, |r| r.0, mode, None).unwrap_err();
+        assert_eq!(err, AsOfError::UnsortedLeft(2));
+        for times in [vec![], vec![-7], vec![2], vec![9]] {
+            let df = events(&times);
+            let err = df.asof_join(&right, |r| r.0, |r| r.0, mode, Some(0)).unwrap_err();
+            assert_eq!(err, AsOfError::UnsortedRight(3));
+        }
+    }
+    println!("ok as-of sortedness including unmatched tails and empty inputs");
+}
+
+// Scan every right row for every left row, using wide signed distances.
+fn reference(t: i64, right: &[Event], mode: AsOfStrategy, tolerance: Option<u64>) -> Option<&Event> {
+    let mut best = None;
+    let mut distance = i128::MAX;
+    for r in right {
+        if mode == Backward && r.0 > t || mode == Forward && r.0 < t {
+            continue;
+        }
+        let delta = (r.0 as i128 - t as i128).abs();
+        if delta > tolerance.unwrap_or(u64::MAX) as i128 {
+            continue;
+        }
+        if delta < distance || delta == distance && mode != Forward && r.0 <= t {
+            distance = delta;
+            best = Some(r);
+        }
+    }
+    best
+}
+
+fn compare(left: &DataFrame<Event>, right: &DataFrame<Event>, tolerance: Option<u64>) {
+    for mode in [Backward, Forward, Nearest] {
+        let output = left.asof_join(right, |row| row.0, |row| row.0, mode, tolerance).unwrap();
+        assert_eq!(output.len(), left.len());
+        for (i, row) in left.rows().iter().enumerate() {
+            let expected = reference(row.0, right.rows(), mode, tolerance);
+            assert_eq!(output.rows()[i], (row, expected));
+        }
+    }
+}
+
+fn main() {
+    invalid_order();
+    let extremes = events(&[i64::MIN, -1, 0, i64::MAX]);
+    let ends = events(&[i64::MIN, i64::MAX]);
+    for limit in [None, Some(0), Some(1u64 << 63), Some(u64::MAX - 1), Some(u64::MAX)] {
+        compare(&extremes, &ends, limit);
+        compare(&extremes, &events(&[i64::MIN]), limit);
+        compare(&extremes, &events(&[i64::MAX]), limit);
+    }
+    let mut frames = Vec::new();
+    for length in 0..=4 {
+        for mut code in 0..5i64.pow(length) {
+            let mut times = Vec::new();
+            for _ in 0..length {
+                times.push(code % 5 - 2);
+                code /= 5;
+            }
+            if times.windows(2).all(|pair| pair[0] <= pair[1]) {
+                frames.push(events(&times));
+            }
+        }
+    }
+    assert_eq!(frames.len(), 126);
+    for left in &frames {
+        for right in &frames {
+            for limit in [None, Some(0), Some(1), Some(2)] {
+                compare(left, right, limit);
+            }
+        }
+    }
+    println!("ok 190512 as-of joins against a full scan, plus i64 extremes");
+}
