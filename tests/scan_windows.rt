@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, RecordBatch, Scan, ScanError, Selector, Window, WindowError, arrow, col, parquet};
+use dataframe::expr::lit_i64;
+use dataframe::jsonl::JsonType;
+use std::io::Cursor;
+
+fn main() {
+    let data = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(1), Some(2), Some(3), Some(4)])),
+        ("site".into(), Column::Utf8(vec![Some("A".into()), None, Some("A".into()), None])),
+        ("v".into(), Column::Int64(vec![Some(2), Some(3), Some(4), Some(7)])),
+        ("payload".into(), Column::Binary(vec![None; 4])),
+    ]).unwrap();
+    let groups = [data.slice(0,2), data.slice(2,2)];
+    let mut file = Cursor::new(parquet::write_file(&groups).unwrap());
+    let stream = arrow::write_stream(&groups).unwrap();
+    let windows = [
+        Window::lag("v", 1, "prev"),
+        Window::cumulative_sum("v", "total"),
+        Window::rolling_mean("v", 2, "avg"),
+    ];
+    let plan = Scan::new().window(&["site"], &windows)
+        .filter(col("id").gt(lit_i64(2)))
+        .select_by(Selector::named("avg").or(Selector::named("prev")).or(Selector::named("total")));
+    let info = plan.explain_parquet(&mut file).unwrap();
+    assert_eq!(info.range, None);
+    assert_eq!(info.read_columns, vec!["id", "site", "v"]);
+    assert_eq!(info.candidate_groups, vec![0,1]);
+    let out = plan.collect_parquet(&mut file).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].int64("prev").unwrap(), &[Some(2), Some(3)]);
+    assert_eq!(out[0].int64("total").unwrap(), &[Some(6), Some(10)]);
+    assert_eq!(out[0].float64("avg").unwrap(), &[Some(3.0), Some(5.0)]);
+    assert_eq!(plan.collect_parquet(&mut file).unwrap(), out);
+    assert_eq!(plan.collect_arrow_stream(&mut stream.as_slice()).unwrap(), out);
+    let filtered = Scan::new().filter(col("id").gt(lit_i64(2))).window(&["site"], &windows);
+    assert_eq!(filtered.explain_parquet(&mut file).unwrap().candidate_groups, vec![1]);
+    assert_eq!(filtered.collect_parquet(&mut file).unwrap()[0].int64("prev").unwrap(), &[None, None]);
+    assert_eq!(Scan::new().limit(0).window(&["site"], &[Window::lag("v", 1, "payload")])
+        .collect_parquet(&mut file), Err(ScanError::Window(WindowError::DuplicateName("payload".into()))));
+
+    let rows = br#"{"site":"A","v":1}
+{"site":"B","v":2}
+{"site":"A","v":3}
+{"site":"B","v":4}"#;
+    let schema = [("site", JsonType::Utf8), ("v", JsonType::Int64)];
+    for size in 1..=5 {
+        let report = Scan::new().window(&["site"], &windows)
+            .window(&["site"], &[Window::lag("total", 1, "old")])
+            .group_by(&["site"], &[Agg::max("old", "m")]).unwrap()
+            .collect_jsonl(&mut &rows[..], &schema, size).unwrap();
+        assert_eq!(report.int64("m").unwrap(), &[Some(1), Some(2)]);
+    }
+    println!("ok grouped scan windows carry hidden inputs, reset on reuse and respect filters");
+}

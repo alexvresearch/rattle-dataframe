@@ -4,7 +4,7 @@ mod sources;
 mod grouped;
 pub use grouped::GroupedScan;
 
-use crate::{BatchError, Expr, ExprError, RecordBatch, Selector, parquet};
+use crate::{BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
 use crate::batch::DataType;
 use std::fmt;
 use std::io::{Read, Seek};
@@ -14,6 +14,7 @@ use std::lang::rust::native::BTreeSet;
 pub enum ScanError {
     Expr(ExprError),
     Report(crate::ReportError),
+    Window(crate::WindowError),
     Batch(BatchError),
     Parquet(parquet::Error),
     Arrow(crate::arrow::Error),
@@ -50,6 +51,7 @@ enum Operation {
     Filter(Expr),
     Select(Vec<String>),
     SelectBy(Selector),
+    Window(Vec<String>, Vec<Window>),
     WithExpr(String, Expr),
     Limit(usize),
 }
@@ -66,6 +68,7 @@ pub struct Scan {
 struct State {
     remaining: Vec<usize>,
     selections: Vec<Vec<String>>,
+    windows: Vec<GroupWindow>,
 }
 
 impl Scan {
@@ -86,6 +89,13 @@ impl Scan {
         self
     }
 
+    /// Append row-aligned window columns. History belongs to this execution.
+    pub fn window(mut self, keys: &[&str], windows: &[Window]) -> Self {
+        let names = keys.iter().map(|key| key.to_string()).collect();
+        self.operations.push(Operation::Window(names, windows.to_vec()));
+        self
+    }
+
     pub fn with_expr(mut self, name: &str, expr: Expr) -> Self {
         self.operations.push(Operation::WithExpr(name.to_string(), expr));
         self
@@ -102,12 +112,13 @@ impl Scan {
             Operation::Limit(n) => Some(*n),
             _ => None,
         }).collect();
-        State { remaining, selections: Vec::new() }
+        State { remaining, selections: Vec::new(), windows: Vec::new() }
     }
 
     fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
         let mut limits = state.remaining.iter_mut();
         let mut selected = 0;
+        let mut window = 0;
         for op in &self.operations {
             match op {
                 Operation::Filter(expr) => {
@@ -125,6 +136,14 @@ impl Scan {
                     let keys: Vec<&str> = state.selections[selected].iter().map(|s| s.as_str()).collect();
                     batch = batch.project(&keys).map_err(ScanError::Batch)?;
                     selected += 1;
+                }
+                Operation::Window(keys, specs) => {
+                    if window == state.windows.len() {
+                        let names: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                        state.windows.push(GroupWindow::new(&names, specs).map_err(ScanError::Window)?);
+                    }
+                    batch = state.windows[window].update(batch).map_err(ScanError::Window)?;
+                    window += 1;
                 }
                 Operation::WithExpr(name, expr) => {
                     batch = batch.with_expr(name.clone(), expr).map_err(ScanError::Expr)?;
@@ -168,6 +187,12 @@ impl Scan {
                     // A constant-only projection still needs a row count.
                     if inputs.is_empty() { inputs.push(schema.columns()[0].0.clone()); }
                     return inputs;
+                }
+                Operation::Window(keys, specs) => {
+                    for name in keys.iter().chain(specs.iter().map(|w| &w.input)) {
+                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
+                    }
+                    for spec in specs { added.insert(spec.output.as_str()); }
                 }
                 Operation::Filter(expr) | Operation::WithExpr(_, expr) => {
                     for name in expr.input_names() {
