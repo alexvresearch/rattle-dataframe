@@ -2,18 +2,63 @@
 
 use crate::{DataFrame, SumOverflow};
 
-// Multiplying by the 64-bit golden ratio spreads consecutive keys across
-// the high bits. Take log2(capacity) of those bits, then probe linearly.
+const PAGE_BITS: u32 = 7;
+const PAGE_SIZE: usize = 1 << PAGE_BITS;
+
+// Distant keys share a linearly probed table. The first key always has a
+// dense page, so it can mark empty slots without excluding any input value.
+struct SparseTotals {
+    slots: Vec<(i64, i64)>,
+    used: usize,
+    empty: i64,
+}
+
+impl SparseTotals {
+    fn new(rows: usize, empty: i64) -> Self {
+        let capacity = rows.min(16384).max(2).next_power_of_two();
+        Self { slots: vec![(empty, 0); capacity], used: 0, empty }
+    }
+
+    fn grow(&mut self) {
+        let mut bigger = vec![(self.empty, 0i64); self.slots.len() * 2];
+        for &entry in &self.slots {
+            if entry.0 != self.empty {
+                let i = position(&bigger, entry.0, self.empty);
+                bigger[i] = entry;
+            }
+        }
+        self.slots = bigger;
+    }
+
+    #[inline(always)]
+    fn add(&mut self, group: i64, amount: i64) -> Result<(), SumOverflow<i64>> {
+        let mut i = position(&self.slots, group, self.empty);
+        if self.slots[i].0 == group {
+            let sum = self.slots[i].1;
+            self.slots[i].1 = sum.checked_add(amount).ok_or(SumOverflow(group))?;
+        } else {
+            if self.used == self.slots.len() / 2 {
+                self.grow();
+                i = position(&self.slots, group, self.empty);
+            }
+            self.slots[i] = (group, amount);
+            self.used += 1;
+        }
+        Ok(())
+    }
+}
+
+// Use the high bits of a multiplicative hash so large strides also spread out.
 #[inline(always)]
-fn position(slots: &[(i64, i64)], group: i64) -> usize {
+fn position(slots: &[(i64, i64)], group: i64, empty: i64) -> usize {
     let hash = (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mask = slots.len() - 1;
-    let mut index = (hash >> ((slots.len() as u64).leading_zeros() + 1)) as usize;
-    // The table stays at most half full, so probing always reaches an empty slot.
-    while slots[index].0 != 0 && slots[index].0 != group {
-        index = (index + 1) & mask;
+    let mut i = (hash >> ((slots.len() as u64).leading_zeros() + 1)) as usize;
+    // At most half the slots are occupied, so a search always terminates.
+    while slots[i].0 != empty && slots[i].0 != group {
+        i = (i + 1) & mask;
     }
-    index
+    i
 }
 
 impl<T> DataFrame<T> {
@@ -21,50 +66,51 @@ impl<T> DataFrame<T> {
     pub fn group_sum_i64<K: Fn(&T) -> i64, V: Fn(&T) -> i64>(
         &self, key: K, value: V,
     ) -> Result<DataFrame<(i64, i64)>, SumOverflow<i64>> {
-        let size = self.len().min(16384).max(2).next_power_of_two();
-        let mut slots = vec![(0i64, 0i64); size];
-        let mut used = 0usize;
-        // A zero key marks a vacant slot. Keep the real key zero separately.
-        let mut zero = None;
+        // Bound the directory to 4,097 pages and allocate only pages we touch.
+        let radius = (self.len() / (2 * PAGE_SIZE)).min(2048);
+        let mut pages: Vec<Vec<Option<i64>>> = vec![Vec::new(); radius * 2 + 1];
+        let mut center = None;
+        let mut sparse: Option<SparseTotals> = None;
         for row in self.rows() {
             let group = key(row);
             let amount = value(row);
-            if group == 0 {
-                let total = zero.get_or_insert(0i64);
-                *total = total.checked_add(amount).ok_or(SumOverflow(group))?;
-                continue;
+            let first = *center.get_or_insert(group);
+            // Shift before subtraction to avoid overflow across the signed range.
+            let offset = (group >> PAGE_BITS) - (first >> PAGE_BITS) + radius as i64;
+            if let Some(page) = pages.get_mut(offset as usize) {
+                if page.is_empty() {
+                    *page = vec![None; PAGE_SIZE];
+                }
+                let sum = page[(group as usize) & (PAGE_SIZE - 1)].get_or_insert(0i64);
+                *sum = sum.checked_add(amount).ok_or(SumOverflow(group))?;
+            } else {
+                let table = sparse.get_or_insert_with(|| SparseTotals::new(self.len(), first));
+                table.add(group, amount)?;
             }
-            let i = position(&slots, group);
-            if slots[i].0 == group {
-                slots[i].1 = slots[i].1.checked_add(amount).ok_or(SumOverflow(group))?;
-                continue;
-            }
-            if used == slots.len() / 2 {
-                let mut bigger = vec![(0i64, 0i64); slots.len() * 2];
-                for entry in slots {
-                    if entry.0 != 0 {
-                        let j = position(&bigger, entry.0);
-                        bigger[j] = entry;
+        }
+
+        let mut rows = Vec::new();
+        if let Some(first) = center {
+            let base = (first >> PAGE_BITS) - radius as i64;
+            for (i, page) in pages.into_iter().enumerate() {
+                for (j, sum) in page.into_iter().enumerate() {
+                    if let Some(sum) = sum {
+                        let group = ((base + i as i64) << PAGE_BITS) + j as i64;
+                        rows.push((group, sum));
                     }
                 }
-                slots = bigger;
-                let j = position(&slots, group);
-                slots[j] = (group, amount);
-            } else {
-                slots[i] = (group, amount);
-            }
-            used += 1;
-        }
-        let mut rows = Vec::with_capacity(used + 1);
-        if let Some(total) = zero {
-            rows.push((0, total));
-        }
-        for pair in slots {
-            if pair.0 != 0 {
-                rows.push(pair);
             }
         }
-        rows.sort_unstable_by_key(|r| r.0);
+        // The pages alone already yield increasing keys.
+        if let Some(table) = sparse {
+            rows.reserve(table.used);
+            for entry in table.slots {
+                if entry.0 != table.empty {
+                    rows.push(entry);
+                }
+            }
+            rows.sort_unstable_by_key(|r| r.0);
+        }
         Ok(DataFrame::new(rows))
     }
 }
