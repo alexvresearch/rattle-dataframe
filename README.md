@@ -1,7 +1,5 @@
 # Rattle DataFrame
 
-[![CI](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml/badge.svg)](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml)
-
 [API reference](API.md) · [Examples](examples/) · [Benchmarks](benchmarks/) · [Installation](#installation) · [Formal verification](API.md#proofs)
 
 **rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>`. Define your schema with a struct or tuple, then run transformations eagerly or build a [lazy pipeline](API.md#lazy-execution).
@@ -97,7 +95,10 @@ Add `"@rattle_dataframe//:dataframe"` alongside `"@rattle//library/std"` in your
 
 ## Development
 
+Run the full test and proof suite locally with Docker. The GitHub workflows run only when started manually.
+
 ```sh
+./run check      # all three checks below
 ./run test       # DataFrame tests
 sh tests/cli.sh  # examples and error handling
 ./run prove      # AnTT contract checks
