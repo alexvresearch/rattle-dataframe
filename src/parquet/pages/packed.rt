@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use super::{Compression, Cursor, DataType, Error, InvalidPage, PLAIN, RLE, Page, UnsupportedEncoding};
-use super::{walk, boolean_values, dictionary_ids};
+use super::{walk, boolean_values, dictionary_ids, Levels};
 use crate::CompactColumn;
 use crate::compact::{bit, bitmap_len, set_bit};
 
@@ -14,6 +14,25 @@ fn check_plain(data: &[u8], ty: DataType, count: usize) -> Result<(), Error> {
     if data.len() < expected { return Err(Error::Truncated); }
     if data.len() > expected { return Err(InvalidPage); }
     Ok(())
+}
+
+// PLAIN stores only non-null words. Specialize their width outside the
+// loop and write the output in order, without a zero-fill pass.
+fn expand<const W: usize>(
+    values: &mut Vec<u8>, validity: &mut [u8], offset: usize, levels: &Levels<'_>, bytes: &[u8],
+) {
+    let words = bytes.as_chunks::<W>().0;
+    let mut next = 0;
+    for i in 0..levels.len() {
+        if levels.present(i) {
+            values.extend_from_slice(&words[next]);
+            next += 1;
+        } else {
+            let row = offset + i;
+            validity[row / 8] &= !(1 << (row % 8));
+            values.extend_from_slice(&[0u8; W]);
+        }
+    }
 }
 
 pub(crate) fn decode_compact(
@@ -45,8 +64,14 @@ pub(crate) fn decode_compact(
             PLAIN => {
                 check_plain(bytes, ty, present)?;
                 // Parquet and Arrow store fixed-width numbers in little-endian order.
-                if !bits_only && present == n {
-                    values.extend_from_slice(bytes);
+                if !bits_only {
+                    if present == n {
+                        values.extend_from_slice(bytes);
+                    } else {
+                        if validity.is_empty() { validity = vec![255u8; bitmap_len(count)]; }
+                        if width == 8 { expand::<8>(&mut values, &mut validity, offset, &levels, bytes); }
+                        else { expand::<4>(&mut values, &mut validity, offset, &levels, bytes); }
+                    }
                     offset += n;
                     return Ok(());
                 }
