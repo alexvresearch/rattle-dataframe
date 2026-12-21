@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+use dataframe::{Categorical, Column, RecordBatch, TimeUnit, TimeZone};
+use dataframe::jsonl::{self, Error, JsonType, MAX_LINE_BYTES};
+
+fn strings() {
+    let key = "a\n\"b\\\x01";
+    let values = vec![Some(String::from("λ\"\0\u{001f}")), None, Some(String::new())];
+    let batch = RecordBatch::new(vec![
+        (String::from(key), Column::Categorical(Categorical::encode(&values))),
+    ]).unwrap();
+    let mut out = Vec::new();
+    jsonl::write_batch(&mut out, &batch).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    assert!(text.starts_with("{\"a\\n\\\"b\\\\\\u0001\":\"λ\\\"\\u0000\\u001f\"}\n"));
+    let count = jsonl::visit_batches(&mut out.as_slice(), &[(key, JsonType::Utf8)], 3, |batch| {
+        assert_eq!(batch.column(key), Some(&Column::Utf8(values.clone())));
+        true
+    });
+    assert_eq!(count, Ok(1));
+    println!("ok JSON Lines writes escaped names, controls and category labels");
+}
+
+fn numeric() {
+    let unit = TimeUnit::Nanosecond;
+    let zone = TimeZone::Naive;
+    let schema = [("t", JsonType::Timestamp(unit, zone)), ("x", JsonType::Float64), ("v", JsonType::Float32)];
+    let batch = RecordBatch::new(vec![
+        (String::from("t"), Column::Timestamp(unit, zone, vec![Some(i64::MIN), Some(i64::MAX), None])),
+        (String::from("x"), Column::Float64(vec![Some(f64::MAX), Some(f64::MIN_POSITIVE), Some(-0.0)])),
+        (String::from("v"), Column::Float32(vec![Some(f32::MAX), Some(f32::MIN_POSITIVE), Some(-0.0)])),
+    ]).unwrap();
+    let mut out = Vec::new();
+    jsonl::write_batch(&mut out, &batch).unwrap();
+    assert!(std::str::from_utf8(&out).unwrap().contains("-0.0"));
+    let count = jsonl::visit_batches(&mut out.as_slice(), &schema, 3, |actual| {
+        assert_eq!(actual, batch);
+        true
+    });
+    assert_eq!(count, Ok(1));
+    println!("ok JSON Lines round trips extreme nanosecond timestamps and finite floats");
+}
+
+fn reject() {
+    let mut out = Vec::new();
+    let batch = RecordBatch::new(vec![
+        (String::from("v"), Column::Binary(vec![None])),
+    ]).unwrap();
+    assert_eq!(jsonl::write_batch(&mut out, &batch), Err(Error::UnsupportedType { field: String::from("v") }));
+    assert!(out.is_empty());
+    for column in [
+        Column::Float32(vec![None, Some(f32::NAN)]),
+        Column::Float64(vec![None, Some(f64::INFINITY)]),
+        Column::Date32(vec![None, Some(i32::MAX)]),
+        Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![None, Some(i64::MIN)]),
+    ] {
+        out.clear();
+        let batch = RecordBatch::new(vec![(String::from("v"), column)]).unwrap();
+        assert_eq!(jsonl::write_batch(&mut out, &batch),
+            Err(Error::Conversion { line: 2, field: String::from("v") }));
+        assert_eq!(out.as_slice(), &b"{\"v\":null}\n"[..]);
+    }
+    let mut short = &mut [0u8; 3][..];
+    let batch = RecordBatch::new(vec![(String::from("v"), Column::Int64(vec![Some(1)]))]).unwrap();
+    assert_eq!(jsonl::write_batch(&mut short, &batch), Err(Error::Io));
+    println!("ok JSON Lines rejects binary, nonfinite and out-of-range values and propagates IO errors");
+}
+
+fn bounds() {
+    let mut text = String::from_utf8(vec![b'a'; MAX_LINE_BYTES - 8]).unwrap();
+    let mut out = Vec::new();
+    let exact = RecordBatch::new(vec![(String::from("v"), Column::Utf8(vec![Some(text.clone())]))]).unwrap();
+    jsonl::write_batch(&mut out, &exact).unwrap();
+    assert_eq!(out.len(), MAX_LINE_BYTES + 1);
+    text.push('x');
+    let large = RecordBatch::new(vec![(String::from("v"), Column::Utf8(vec![Some(text)]))]).unwrap();
+    assert_eq!(jsonl::write_batch(&mut out, &large), Err(Error::LineTooLarge { line: 1 }));
+    assert_eq!(out.len(), MAX_LINE_BYTES + 1);
+    println!("ok JSON Lines writer enforces exact byte limit before writing");
+}
+
+fn main() {
+    strings();
+    numeric();
+    reject();
+    bounds();
+}
