@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+use dataframe::{Categorical, Column, ExprError, RecordBatch, col};
+use dataframe::expr::{lit_i64, lit_utf8};
+
+fn main() {
+    let raw = vec![
+        Some("   [abc]  "), Some("[X]"), None, Some("\u{2003}[ΟΣ]\u{a0}"),
+        Some("[İ]"), Some("[Straße]"), Some("[X]"), Some(""), Some("[東京]"),
+        Some("     "), Some("[already lowercase]"), Some("[abc]"),
+    ];
+    let values: Vec<Option<String>> = raw.iter().map(|x| x.map(|s| s.to_string())).collect();
+    let categories = Categorical::encode(&values);
+    let batch = RecordBatch::new(vec![
+        ("s".to_string(), Column::Utf8(values)),
+        ("c".to_string(), Column::Categorical(categories)),
+    ]).unwrap();
+    let expected: Vec<Option<String>> = raw.iter().map(|x| x.map(|s| {
+        let s = s.trim();
+        let s = s.strip_prefix("[").unwrap_or(s);
+        let s = s.strip_suffix("]").unwrap_or(s);
+        s.to_lowercase().replace("x", "  ß  ").trim().to_uppercase()
+            .replace("京", "都").to_lowercase()
+    })).collect();
+    for name in ["s", "c"] {
+        let edits = col(name).trim().strip_prefix("[").strip_suffix("]")
+            .lowercase().replace("x", "  ß  ").trim().uppercase()
+            .replace("京", "都").lowercase();
+        assert_eq!(batch.eval(&edits.clone().to_utf8()).unwrap(), Column::Utf8(expected.clone()));
+        assert_eq!(batch.eval(&edits.clone().categorize()).unwrap(), Column::Categorical(Categorical::encode(&expected)));
+        assert_eq!(batch.eval(&edits.clone().len_chars()).unwrap(),
+            Column::Int64(expected.iter().map(|x| x.as_ref().map(|s| s.chars().count() as i64)).collect()));
+        assert_eq!(batch.eval(&edits.clone().len_bytes()).unwrap(),
+            Column::Int64(expected.iter().map(|x| x.as_ref().map(|s| s.len() as i64)).collect()));
+        for p in ["", "ss", "ς", "i\u{307}", "都", "bc"] {
+            assert_eq!(batch.eval(&edits.clone().starts_with(p)).unwrap(),
+                Column::Boolean(expected.iter().map(|x| x.as_ref().map(|s| s.starts_with(p))).collect()));
+            assert_eq!(batch.eval(&edits.clone().contains(p)).unwrap(),
+                Column::Boolean(expected.iter().map(|x| x.as_ref().map(|s| s.contains(p))).collect()));
+            assert_eq!(batch.eval(&edits.clone().ends_with(p)).unwrap(),
+                Column::Boolean(expected.iter().map(|x| x.as_ref().map(|s| s.ends_with(p))).collect()));
+        }
+        assert_eq!(batch.eval(&edits.clone().len_chars().trim()).unwrap_err(), ExprError::TypeMismatch);
+        assert_eq!(batch.eval(&edits.clone().contains("x").uppercase()).unwrap_err(), ExprError::TypeMismatch);
+        assert_eq!(batch.eval(&edits.clone().eq(lit_utf8("ABC").lowercase())).unwrap(),
+            Column::Boolean(expected.iter().map(|x| x.as_ref().map(|s| s == "abc")).collect()));
+        assert_eq!(batch.slice(0,0).eval(&edits.clone().contains("")).unwrap(), Column::Boolean(vec![]));
+    }
+    let count = lit_utf8(" ΣΟΣ  ").trim().lowercase().strip_suffix("ς").len_chars();
+    assert_eq!(batch.eval(&count.add(lit_i64(1))).unwrap(), Column::Int64(vec![Some(3); raw.len()]));
+    println!("ok composed text expressions, dictionary collisions, Unicode and scalar broadcasts");
+}

@@ -2,10 +2,17 @@
 
 use super::{Column, Expr, ExprError, Step};
 use crate::Categorical;
+use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
-pub(super) enum Op {
-    Transform(Transform),
+pub(super) struct Op {
+    edits: Vec<Transform>,
+    output: Output,
+}
+
+#[derive(Clone, Debug)]
+enum Output {
+    Text,
     Categorize,
     ToUtf8,
     StartsWith(String),
@@ -16,7 +23,7 @@ pub(super) enum Op {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum Transform {
+enum Transform {
     Trim,
     Lowercase,
     Uppercase,
@@ -26,60 +33,104 @@ pub(super) enum Transform {
 }
 
 impl Expr {
-    fn text(mut self, op: Op) -> Self {
-        self.steps.push(Step::Text(op));
+    fn transform(mut self, edit: Transform) -> Self {
+        if let Some(Step::Text(Op { edits, output: Output::Text })) = self.steps.last_mut() {
+            edits.push(edit);
+        } else {
+            self.steps.push(Step::Text(Op { edits: vec![edit], output: Output::Text }));
+        }
+        self
+    }
+
+    fn text(mut self, output: Output) -> Self {
+        // Conversions change the dictionary representation and remain separate steps.
+        if !matches!(output, Output::Categorize | Output::ToUtf8) {
+            if let Some(Step::Text(op)) = self.steps.last_mut() {
+                if matches!(op.output, Output::Text) {
+                    op.output = output;
+                    return self;
+                }
+            }
+        }
+        self.steps.push(Step::Text(Op { edits: Vec::new(), output }));
         self
     }
 
     /// Count Unicode scalar values, including each combining mark.
-    pub fn len_chars(self) -> Self { self.text(Op::LenChars) }
+    pub fn len_chars(self) -> Self { self.text(Output::LenChars) }
     /// Count UTF-8 bytes.
-    pub fn len_bytes(self) -> Self { self.text(Op::LenBytes) }
+    pub fn len_bytes(self) -> Self { self.text(Output::LenBytes) }
 
     /// Intern distinct text labels in order of appearance.
-    pub fn categorize(self) -> Self { self.text(Op::Categorize) }
-    pub fn to_utf8(self) -> Self { self.text(Op::ToUtf8) }
+    pub fn categorize(self) -> Self { self.text(Output::Categorize) }
+    pub fn to_utf8(self) -> Self { self.text(Output::ToUtf8) }
 
-    pub fn starts_with(self, prefix: &str) -> Self { self.text(Op::StartsWith(prefix.to_string())) }
+    pub fn starts_with(self, prefix: &str) -> Self { self.text(Output::StartsWith(prefix.to_string())) }
     /// Match a literal, case-sensitive substring. Empty patterns match every non-null string.
-    pub fn contains(self, pattern: &str) -> Self { self.text(Op::Contains(pattern.to_string())) }
-    pub fn ends_with(self, suffix: &str) -> Self { self.text(Op::EndsWith(suffix.to_string())) }
+    pub fn contains(self, pattern: &str) -> Self { self.text(Output::Contains(pattern.to_string())) }
+    pub fn ends_with(self, suffix: &str) -> Self { self.text(Output::EndsWith(suffix.to_string())) }
 
     /// Remove leading and trailing Unicode whitespace.
-    pub fn trim(self) -> Self { self.text(Op::Transform(Transform::Trim)) }
-    pub fn lowercase(self) -> Self { self.text(Op::Transform(Transform::Lowercase)) }
-    pub fn uppercase(self) -> Self { self.text(Op::Transform(Transform::Uppercase)) }
+    pub fn trim(self) -> Self { self.transform(Transform::Trim) }
+    pub fn lowercase(self) -> Self { self.transform(Transform::Lowercase) }
+    pub fn uppercase(self) -> Self { self.transform(Transform::Uppercase) }
 
     /// Remove one matching prefix. Unmatched text is unchanged.
     pub fn strip_prefix(self, prefix: &str) -> Self {
-        self.text(Op::Transform(Transform::StripPrefix(prefix.to_string())))
+        self.transform(Transform::StripPrefix(prefix.to_string()))
     }
 
     /// Remove one matching suffix. Unmatched text is unchanged.
     pub fn strip_suffix(self, suffix: &str) -> Self {
-        self.text(Op::Transform(Transform::StripSuffix(suffix.to_string())))
+        self.transform(Transform::StripSuffix(suffix.to_string()))
     }
 
     /// Replace every non-overlapping literal match.
     pub fn replace(self, pattern: &str, replacement: &str) -> Self {
-        self.text(Op::Transform(Transform::Replace(pattern.to_string(), replacement.to_string())))
+        self.transform(Transform::Replace(pattern.to_string(), replacement.to_string()))
     }
 }
 
-impl Transform {
-    pub(super) fn apply(&self, s: &str) -> String {
-        match self {
-            Self::Trim => s.trim().to_string(),
-            Self::Lowercase => s.to_lowercase(),
-            Self::Uppercase => s.to_uppercase(),
-            Self::StripPrefix(p) => s.strip_prefix(p.as_str()).unwrap_or(s).to_string(),
-            Self::StripSuffix(p) => s.strip_suffix(p.as_str()).unwrap_or(s).to_string(),
-            Self::Replace(old, new) => s.replace(old.as_str(), new.as_str()),
+// Slicing an input string is free. A shorter view of an edited string needs its own owner.
+fn narrow<'a, F: Fn(&str) -> &str>(s: Cow<'a, str>, f: F) -> Cow<'a, str> {
+    match s {
+        Cow::Borrowed(v) => Cow::Borrowed(f(v)),
+        Cow::Owned(v) => {
+            let short = f(&v);
+            if v.len() == short.len() { Cow::Owned(v) } else { Cow::Owned(short.to_string()) }
         }
     }
 }
 
-fn map<T: Clone, F: Fn(&str) -> T>(input: &Column, f: F) -> Result<Vec<Option<T>>, ExprError> {
+fn edit<'a>(input: &'a str, edits: &[Transform], scratch: &mut String) -> Cow<'a, str> {
+    let mut s = Cow::Borrowed(input);
+    for op in edits {
+        s = match op {
+            Transform::Trim => narrow(s, |v| v.trim()),
+            Transform::StripPrefix(p) => narrow(s, |v| v.strip_prefix(p.as_str()).unwrap_or(v)),
+            Transform::StripSuffix(p) => narrow(s, |v| v.strip_suffix(p.as_str()).unwrap_or(v)),
+            Transform::Replace(old, new) => Cow::Owned(s.replace(old.as_str(), new.as_str())),
+            Transform::Lowercase if !s.is_ascii() => Cow::Owned(s.to_lowercase()),
+            Transform::Uppercase if !s.is_ascii() => Cow::Owned(s.to_uppercase()),
+            Transform::Lowercase | Transform::Uppercase => {
+                let mut bytes = match s {
+                    Cow::Owned(v) => v,
+                    Cow::Borrowed(v) => {
+                        scratch.clear();
+                        scratch.push_str(v);
+                        std::mem::take(scratch)
+                    }
+                };
+                if matches!(op, Transform::Lowercase) { bytes.make_ascii_lowercase(); }
+                else { bytes.make_ascii_uppercase(); }
+                Cow::Owned(bytes)
+            }
+        };
+    }
+    s
+}
+
+fn map<T: Clone, F: FnMut(&str) -> T>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
     match input {
         Column::Categorical(v) => {
             let evaluated: Vec<T> = v.labels().iter().map(|s| f(s)).collect();
@@ -90,30 +141,43 @@ fn map<T: Clone, F: Fn(&str) -> T>(input: &Column, f: F) -> Result<Vec<Option<T>
     }
 }
 
+fn measure<T: Clone, F: Fn(&str) -> T>(
+    input: &Column, edits: &[Transform], f: F,
+) -> Result<Vec<Option<T>>, ExprError> {
+    if edits.is_empty() { return map(input, f); }
+    let mut scratch = String::new();
+    map(input, |s| {
+        let edited = edit(s, edits, &mut scratch);
+        let result = f(&edited);
+        if let Cow::Owned(s) = edited { scratch = s; }
+        result
+    })
+}
+
 pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
-    Ok(match op {
-        Op::LenChars => Column::Int64(map(input, |s| s.chars().count() as i64)?),
-        Op::LenBytes => Column::Int64(map(input, |s| s.len() as i64)?),
-        Op::StartsWith(p) => Column::Boolean(map(input, |s| s.starts_with(p.as_str()))?),
-        Op::Contains(p) => Column::Boolean(map(input, |s| s.contains(p.as_str()))?),
-        Op::EndsWith(p) => Column::Boolean(map(input, |s| s.ends_with(p.as_str()))?),
-        Op::Categorize => match input {
+    Ok(match &op.output {
+        Output::LenChars => Column::Int64(measure(input, &op.edits, |s| s.chars().count() as i64)?),
+        Output::LenBytes => Column::Int64(measure(input, &op.edits, |s| s.len() as i64)?),
+        Output::StartsWith(p) => Column::Boolean(measure(input, &op.edits, |s| s.starts_with(p.as_str()))?),
+        Output::Contains(p) => Column::Boolean(measure(input, &op.edits, |s| s.contains(p.as_str()))?),
+        Output::EndsWith(p) => Column::Boolean(measure(input, &op.edits, |s| s.ends_with(p.as_str()))?),
+        Output::Categorize => match input {
             Column::Utf8(v) => Column::Categorical(Categorical::try_encode(v).map_err(ExprError::Batch)?),
             Column::Categorical(_) => input.clone(),
             _ => return Err(ExprError::TypeMismatch),
         },
-        Op::ToUtf8 => match input {
+        Output::ToUtf8 => match input {
             Column::Categorical(v) => Column::Utf8(v.decode()),
             Column::Utf8(_) => input.clone(),
             _ => return Err(ExprError::TypeMismatch),
         },
-        Op::Transform(kind) => match input {
+        Output::Text => match input {
             Column::Categorical(v) => {
                 // Different labels may become equal after trimming or case conversion.
-                let labels = v.labels().iter().map(|s| kind.apply(s)).collect();
+                let labels = v.labels().iter().map(|s| edit(s, &op.edits, &mut String::new()).into_owned()).collect();
                 Column::Categorical(Categorical::from_codes(labels, v.codes().to_vec()).map_err(ExprError::Batch)?)
             }
-            _ => Column::Utf8(map(input, |s| kind.apply(s))?),
+            _ => Column::Utf8(map(input, |s| edit(s, &op.edits, &mut String::new()).into_owned())?),
         },
     })
 }
