@@ -2,6 +2,7 @@
 
 use crate::DataFrame;
 use std::collections::VecDeque;
+use std::ops::{Add, Sub};
 
 #[derive(Debug, PartialEq)]
 pub struct ZeroWindow;
@@ -9,10 +10,17 @@ pub struct ZeroWindow;
 impl<T> DataFrame<T> {
     /// Include the current row in the running total.
     pub fn cumulative_sum<F: Fn(&T) -> i64>(&self, value: F) -> DataFrame<i128> {
+        self.cumulative(0i128, |row| value(row) as i128)
+    }
+
+    pub fn cumulative_sum_u64<F: Fn(&T) -> u64>(&self, value: F) -> DataFrame<u128> {
+        self.cumulative(0u128, |row| value(row) as u128)
+    }
+
+    fn cumulative<A: Copy + Add<Output = A>, F: Fn(&T) -> A>(&self, mut total: A, value: F) -> DataFrame<A> {
         let mut rows = Vec::with_capacity(self.len());
-        let mut total = 0i128;
         for row in self.rows() {
-            total += value(row) as i128;
+            total = total + value(row);
             rows.push(total);
         }
         DataFrame::new(rows)
@@ -22,32 +30,44 @@ impl<T> DataFrame<T> {
     pub fn rolling_sum<F: Fn(&T) -> i64>(
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<i128>>, ZeroWindow> {
-        self.rolling(width, value, |total| total)
+        self.rolling(width, value, 0i128, |n| n as i128, |total| total)
+    }
+
+    pub fn rolling_sum_u64<F: Fn(&T) -> u64>(
+        &self, width: usize, value: F,
+    ) -> Result<DataFrame<Option<u128>>, ZeroWindow> {
+        self.rolling(width, value, 0u128, |n| n as u128, |total| total)
     }
 
     /// Convert the exact total to f64 only after the window is complete.
     pub fn rolling_mean<F: Fn(&T) -> i64>(
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<f64>>, ZeroWindow> {
-        self.rolling(width, value, |total| total as f64 / width as f64)
+        self.rolling(width, value, 0i128, |n| n as i128, |total| total as f64 / width as f64)
     }
 
-    fn rolling<U, F: Fn(&T) -> i64, G: Fn(i128) -> U>(
-        &self, width: usize, value: F, finish: G,
+    pub fn rolling_mean_u64<F: Fn(&T) -> u64>(
+        &self, width: usize, value: F,
+    ) -> Result<DataFrame<Option<f64>>, ZeroWindow> {
+        self.rolling(width, value, 0u128, |n| n as u128, |total| total as f64 / width as f64)
+    }
+
+    fn rolling<N: Copy, A: Copy + Add<Output = A> + Sub<Output = A>, U,
+               F: Fn(&T) -> N, W: Fn(N) -> A, G: Fn(A) -> U>(
+        &self, width: usize, value: F, mut total: A, widen: W, finish: G,
     ) -> Result<DataFrame<Option<U>>, ZeroWindow> {
         if width == 0 {
             return Err(ZeroWindow);
         }
-        let mut window: VecDeque<i64> = VecDeque::new();
+        let mut window = VecDeque::new();
         let mut rows = Vec::with_capacity(self.len());
-        let mut total = 0i128;
         for row in self.rows() {
             if window.len() == width {
-                total -= window.pop_front().unwrap() as i128;
+                total = total - widen(window.pop_front().unwrap());
             }
             let n = value(row);
             window.push_back(n);
-            total += n as i128;
+            total = total + widen(n);
             rows.push(if window.len() == width { Some(finish(total)) } else { None });
         }
         Ok(DataFrame::new(rows))
