@@ -121,6 +121,21 @@ assert_eq!(df.describe_f64(|x| *x).unwrap().unwrap().sum, 1.0);
 assert_eq!(df.describe_f64_pairwise(|x| *x).unwrap().unwrap().sum, 0.0);
 ```
 
+### Medians and quantiles
+
+`median_f64(value)` returns the middle observation or the midpoint of the two middle observations. `quantiles_f64(probabilities, value)` sorts a copy of the selected values once and preserves the order and duplicates of the requests. For probability `q` and sample size `n`, it interpolates linearly at zero-based rank `(n - 1) * q`.
+
+```rust
+let df = DataFrame::new(vec![40.0f64, 0.0, 20.0, 10.0]);
+let quartiles = df.quantiles_f64(&[0.25, 0.5, 0.75], |v| *v).unwrap().unwrap();
+assert_eq!(quartiles, vec![7.5, 15.0, 25.0]);
+assert_eq!(df.median_f64(|v| *v).unwrap(), Some(15.0));
+```
+
+On a table, the result is `Ok(Some(value))` or `Ok(None)` for empty input. On a `GroupBy`, both methods return a table of key and result pairs in key order. The median is an `f64`, and quantiles are a `Vec<f64>`. An empty request produces an empty vector per nonempty sample.
+
+Probabilities outside `[0, 1]` and NaNs give `QuantileError::InvalidProbability(index)` before any row is read. Nonfinite observations give `QuantileError::NonFinite(key)`, with `()` for an ungrouped table.
+
 ### Checked group sums
 
 Both methods below accumulate values in input order without storing groups of row references. They return `Ok(DataFrame<(K, i64)>)` in key order or `Err(SumOverflow(key))` at the first out-of-range addition. A later cancellation cannot undo that error.

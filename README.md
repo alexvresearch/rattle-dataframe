@@ -60,7 +60,7 @@ Oslo    8   12    10
 | [CSV](API.md#csv) | Read [typed records](API.md#typed-rows) or string tables and write CSV. |
 | [Columnar data](API.md#typed-columns) | Select and mask nullable columns. Read and write [Arrow IPC](API.md#arrow-ipc) and [Parquet](API.md#parquet). |
 | [Selection](API.md#transformations) | Filter rows, compute columns, sort, remove duplicates and fill missing values. |
-| [Aggregation](API.md#groups) | Group by key, compute [checked sums](API.md#checked-group-sums) and summary statistics or supply a custom reduction. |
+| [Aggregation](API.md#groups) | Group by key, compute [checked sums](API.md#checked-group-sums), [quantiles](API.md#medians-and-quantiles) and summary statistics or supply a custom reduction. |
 | [Time series](API.md#fixed-width-time-series) | Resample observations into time buckets or align timestamped tables with [as-of joins](API.md#as-of-joins). |
 | [Windows](API.md#windows) | Calculate cumulative sums, rolling sums and moving averages. |
 | [Reshaping](API.md#reshaping) | Pivot long data into a wide table and unpivot observed values. |
