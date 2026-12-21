@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, DataType, Input, NamedJoin, RecordBatch, Scan, Schema,
+    TimeUnit, TimeZone, arrow};
+use std::io::{self, Cursor, Read, Write};
+
+fn next(reader: &mut impl Read) -> Cursor<Vec<u8>> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).unwrap();
+    let mut data = vec![0u8; u32::from_le_bytes(len) as usize];
+    reader.read_exact(&mut data).unwrap();
+    Cursor::new(data)
+}
+
+fn main() {
+    let mut stdin = io::stdin();
+    let mut old = next(&mut stdin);
+    let mut events = next(&mut stdin);
+    let compact = arrow::read_integer_stream(&mut next(&mut stdin)).unwrap();
+    let mut sum = 0;
+    for i in 0..1021 {
+        let value = if i % 7 == 0 { None } else { Some(-(i as i64)) };
+        assert_eq!(compact.get("value", i).unwrap(), value);
+        assert_eq!(compact.get("id", i).unwrap(), Some(i as i64));
+        sum += value.unwrap_or(0);
+    }
+    assert_eq!(compact.sum("value").unwrap(), Some(sum));
+    let schema = Schema::new(&[
+        ("id", DataType::Int64), ("t", DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Utc)),
+        ("value", DataType::Int64), ("status", DataType::Utf8),
+    ]).unwrap().allow_numeric_cast("value").unwrap();
+    let bins = Scan::new().time_window(&["id"], "t", 3, &[Agg::sum("value", "trailing")])
+        .resample(&["id"], "t", 4, &[Agg::sum("trailing", "total"), Agg::count("status", "rated")])
+        .unwrap().collect_files(&schema, [Input::parquet(&mut old), Input::arrow_stream(&mut events)]).unwrap();
+    let sites = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(1), Some(1)])),
+        ("label".into(), Column::Utf8(vec![Some("A".into()), Some("C".into())])),
+    ]).unwrap();
+    let out = bins.into_join_on(sites, &["id"], NamedJoin::Left).unwrap();
+    io::stdout().write_all(&arrow::write_stream(&[out]).unwrap()).unwrap();
+}

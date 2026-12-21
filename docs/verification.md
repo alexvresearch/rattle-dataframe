@@ -54,6 +54,13 @@ The specialized `group_sum_i64` uses separate code and [runtime tests](../tests/
 
 The Arrow, Parquet and LZ4 proofs cover byte reads. Whole-file compatibility
 is tested with [independent fixtures](../tests/interop/fixtures.py).
+The [mixed-source test](../tests/interop/series.py) writes Parquet and
+Arrow inputs with different field orders and integer widths. PyArrow
+then checks the result after Rattle aligns, rolls, resamples and joins
+the batches. [Named joins](../tests/named_join_reference.rt) also have a
+nested-loop reference. These checks are runtime tests. The AnTT contracts
+do not cover equivalence of these queries.
+
 The local runner compiles example programs with `--unproved`. Running an
 example checks that input and its assertions. It does not prove the calling
 program.
