@@ -29,6 +29,16 @@ impl Read for Split<'_> {
     }
 }
 
+// Supply one byte per read.
+struct Single<'a>(&'a [u8]);
+
+impl Read for Single<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(1);
+        self.0.read(&mut out[..n])
+    }
+}
+
 fn strings(fields: &[&str]) -> Result<Vec<String>, ()> {
     Ok(fields.iter().map(|s| String::from(*s)).collect())
 }
@@ -73,6 +83,7 @@ fn malformed() {
 }
 
 fn main() {
+    byte_order_mark();
     splits();
     malformed();
     stop();
@@ -158,6 +169,50 @@ fn failures() {
     let error = csv::visit_with(&mut header, 1, strings, |_| true).unwrap_err();
     assert_eq!(error, VisitError::InvalidUtf8 { record: 1 });
     println!("ok CSV conversion, IO and UTF-8 errors preserve delivered batches");
+}
+
+fn byte_order_mark() {
+    for text in ["\u{feff}id,n\n1,2\n", "\u{feff}\"id\",n\n1,2"] {
+        for split in 0..=text.len() {
+            let mut reader = Split { bytes: text.as_bytes(), split, fail_at_end: false };
+            let mut rows = Vec::new();
+            csv::visit_with(&mut reader, 8, strings, |batch| {
+                rows.extend_from_slice(batch.rows());
+                true
+            }).unwrap();
+            assert_eq!(rows, vec![vec![String::from("1"), String::from("2")]]);
+            let mut reader = Split { bytes: text.as_bytes(), split, fail_at_end: false };
+            let schema = [("id", csv::CsvType::Int64), ("n", csv::CsvType::Int64)];
+            csv::visit_batches(&mut reader, &schema, 8, |batch| {
+                assert_eq!(batch.int64("id").unwrap(), &[Some(1)]);
+                true
+            }).unwrap();
+        }
+    }
+    // Only the first mark is a signature. Later marks stay in names and values.
+    for text in ["\u{feff}\u{feff}id,n\n\u{feff}x,y\u{feff}z\n", "\u{feff}\"\u{feff}id\",n\n\"\u{feff}x\",y\u{feff}z"] {
+        let schema = [("\u{feff}id", csv::CsvType::Utf8), ("n", csv::CsvType::Utf8)];
+        let mut seen = 0;
+        csv::visit_batches(&mut Single(text.as_bytes()), &schema, 8, |batch| {
+            seen += batch.len();
+            true
+        }).unwrap();
+        assert_eq!(seen, 1);
+        let mut rows = Vec::new();
+        csv::visit_with(&mut Single(text.as_bytes()), 8, strings, |batch| {
+            rows.extend_from_slice(batch.rows());
+            true
+        }).unwrap();
+        assert_eq!(rows, vec![vec![String::from("\u{feff}x"), String::from("y\u{feff}z")]]);
+    }
+    let missing = VisitError::Csv(csv::CsvError::MissingHeader);
+    let mut only = Split { bytes: b"\xef\xbb\xbf", split: 1, fail_at_end: false };
+    assert_eq!(csv::visit_with(&mut only, 1, strings, |_| true).unwrap_err(), missing);
+    // A truncated mark is invalid text. End of input is still read only once.
+    let mut partial = Split { bytes: b"\xef\xbb", split: 1, fail_at_end: false };
+    let error = csv::visit_with(&mut partial, 1, strings, |_| true).unwrap_err();
+    assert_eq!(error, VisitError::InvalidUtf8 { record: 1 });
+    println!("ok streamed CSV byte order mark at every read boundary");
 }
 
 fn bounds() {

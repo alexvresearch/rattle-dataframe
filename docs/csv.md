@@ -5,6 +5,10 @@
 Use `csv::parse` when the header determines which fields you need.
 Use `csv::parse_with` when you know the order and types of the fields.
 Both readers take UTF-8 text and treat the first record as the header.
+The text and streaming readers skip one UTF-8 byte order mark at the
+start of a file. A second mark, or one inside a quoted field, is data.
+The writer quotes a first column name that starts with U+FEFF so the
+name survives a round trip.
 
 ## Select fields by name
 
