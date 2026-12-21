@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, GroupReport, RecordBatch};
+
+// Each key differs from the all-zero key at a single position. Include
+// boundaries on either side of 64 and 128, plus the full signed range.
+fn wide_keys() {
+    let width = 129;
+    let names: Vec<String> = (0..width).map(|i| format!("k{}", i)).collect();
+    let keys: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let mut columns = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut values = vec![Some(0); width + 3];
+        values[i] = None;
+        values[width + 1] = Some(i64::MIN);
+        values[width + 2] = Some(i64::MAX);
+        columns.push((name.clone(), Column::Int64(values)));
+    }
+    let first = RecordBatch::new(columns).unwrap();
+    let order: Vec<usize> = (0..first.len()).rev().collect();
+    let mut report = GroupReport::new(&keys, &[Agg::size("n")]).unwrap();
+    report.update(&first).unwrap();
+    report.update(&first.take(&order).unwrap()).unwrap();
+    report.update(&first.slice(0, 1)).unwrap();
+    let output = report.finish().unwrap();
+    let mut expected = vec![Some(2); first.len()];
+    expected[0] = Some(3);
+    assert_eq!(output.int64("n").unwrap(), expected.as_slice());
+    assert_eq!(output.project(&keys).unwrap(), first);
+    println!("ok composite keys preserve null positions across 129 columns");
+}
+
+fn repeated_keys() {
+    let mut words = Vec::new();
+    let mut bytes = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..4096 {
+        words.push(if i % 16 == 0 { None } else { Some(format!("city{}", i % 16)) });
+        bytes.push(Some(vec![255, 0, (i / 16) as u8]));
+        ids.push(Some((i as i64 % 4) << 60));
+    }
+    let first = RecordBatch::new(vec![
+        ("city".to_string(), Column::Utf8(words)),
+        ("raw".to_string(), Column::Binary(bytes)),
+        ("id".to_string(), Column::Int64(ids)),
+    ]).unwrap();
+    let keys = ["id", "raw", "city"];
+    let mut report = GroupReport::new(&keys, &[Agg::size("n")]).unwrap();
+    let order: Vec<usize> = (0..first.len()).rev().collect();
+    let reversed = first.take(&order).unwrap();
+    let expected = first.categorize("city").unwrap();
+    report.update(&expected).unwrap();
+    report.update(&reversed.categorize("city").unwrap()).unwrap();
+    let output = report.finish().unwrap();
+    assert_eq!(output.int64("n").unwrap(), vec![Some(2); 4096].as_slice());
+    assert_eq!(output.project(&keys).unwrap(), expected.project(&keys).unwrap());
+    println!("ok first-seen order across resizes and reordered categorical dictionaries");
+}
+
+fn main() {
+    wide_keys();
+    repeated_keys();
+}
