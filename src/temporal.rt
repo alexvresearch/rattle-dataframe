@@ -71,8 +71,9 @@ fn parts(days: i64) -> (i64, u8, u8) {
     let years = (rest / 365).min(3);
     let year = cycles * 400 + centuries * 100 + fours * 4 + years + 1;
     let ordinal = rest - years * 365;
-    let mut month = 1usize;
-    while month < 12 && ordinal >= month_start(year, month + 1) { month += 1; }
+    // Counting 31-day months can put us at most one month behind.
+    let mut month = (ordinal / 31) as usize + 1;
+    if month < 12 && ordinal >= month_start(year, month + 1) { month += 1; }
     (year, month as u8, (ordinal - month_start(year, month) + 1) as u8)
 }
 
@@ -144,7 +145,7 @@ pub fn parse_timestamp(input: &str, unit: TimeUnit, zone: TimeZone) -> Result<i6
     Ok(ticks as i64)
 }
 
-fn epoch_day(ticks: i64, unit: TimeUnit) -> i64 {
+pub(crate) fn epoch_day(ticks: i64, unit: TimeUnit) -> i64 {
     ticks.div_euclid(86400 * per_second(unit))
 }
 
@@ -154,28 +155,52 @@ pub fn timestamp_parts(ticks: i64, unit: TimeUnit) -> (i64, u8, u8) {
     parts(epoch_day(ticks, unit))
 }
 
-fn bucket(days: i64, period: CalendarUnit) -> i64 {
-    match period {
-        CalendarUnit::Day => days,
-        // 1970-01-01 was a Thursday, three days after the start of the week.
-        CalendarUnit::Week => days - (days + 3).rem_euclid(7),
-        CalendarUnit::Month => days - parts(days).2 as i64 + 1,
-        CalendarUnit::Quarter => {
-            let (year, month, _) = parts(days);
-            let first = 1 + (month as usize - 1) / 3 * 3;
-            year_start(year) + month_start(year, first)
+// The exclusive end lets adjacent values share the same calendar calculation.
+#[inline]
+fn bounds(days: i64, period: CalendarUnit) -> (i64, i64) {
+    let months = match period {
+        CalendarUnit::Day => return (days, days + 1),
+        CalendarUnit::Week => {
+            // 1970-01-01 was a Thursday.
+            let monday = days - (days + 3).rem_euclid(7);
+            return (monday, monday + 7);
         }
-        CalendarUnit::Year => year_start(parts(days).0),
+        CalendarUnit::Month => 1,
+        CalendarUnit::Quarter => 3,
+        CalendarUnit::Year => 12,
+    };
+    let (year, month, day) = parts(days);
+    let month = month as usize;
+    let january = days - day as i64 + 1 - month_start(year, month);
+    let first = 1 + (month - 1) / months * months;
+    (january + month_start(year, first), january + month_start(year, first + months))
+}
+
+pub(crate) fn buckets<T: Copy, F: Fn(T) -> i64>(
+    values: &[Option<T>], period: CalendarUnit, day: F,
+) -> Vec<Option<i64>> {
+    if period == CalendarUnit::Day {
+        return values.iter().map(|v| v.map(|x| day(x))).collect();
     }
+    let mut range = (0, 0);
+    let mut keys = Vec::with_capacity(values.len());
+    for value in values {
+        keys.push(value.map(|x| {
+            let d = day(x);
+            if d < range.0 || d >= range.1 { range = bounds(d, period); }
+            range.0
+        }));
+    }
+    keys
 }
 
 /// First epoch day of the period. Weeks start on Monday. A period can begin
 /// before i32::MIN, so keys use i64 even for Date32 input.
 pub fn date_bucket(days: i32, period: CalendarUnit) -> i64 {
-    bucket(days as i64, period)
+    bounds(days as i64, period).0
 }
 
 /// Return the same epoch-day key as date_bucket, in UTC for normalized timestamps.
 pub fn timestamp_bucket(ticks: i64, unit: TimeUnit, period: CalendarUnit) -> i64 {
-    bucket(epoch_day(ticks, unit), period)
+    bounds(epoch_day(ticks, unit), period).0
 }
