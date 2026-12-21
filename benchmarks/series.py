@@ -23,6 +23,7 @@ ENGINES = ("rattle", "pandas", "polars")
 MODULES = (joins, aligned, timed, probe, matchtime, packed)
 ADAPTERS = {name: module for module in MODULES for name in module.MODES}
 PREFIX = {"rattle": "", "rattle_table": "", "rattle_owned": "owned_", "rattle_view": "view_",
+          "rattle_reuse": "reuse_",
           "rattle_expanded": "expanded_", "rattle_visit": "visit_"}
 
 
@@ -73,6 +74,8 @@ def measure(args, cwd, mode, info):
         engines = (*engines, "rattle_expanded", "rattle_visit")
     elif mode in ("packed_access", "packed_expr"):
         engines = (*engines, "rattle_expanded")
+    if mode in ("packed_ipc", "packed_convert"):
+        engines = (*engines, "rattle_reuse")
     for engine in engines:
         nbytes = None if info.get("bytes_read") == -1 else 0
         result[engine] = dict(count=expected[0], checksum=expected[1], checks=expected[2],

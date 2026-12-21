@@ -127,10 +127,39 @@ fn gather<F: Fn(usize) -> Option<i64>>(rows: usize, get: F) {
     check.finish(rows, Some(total), 0, ns);
 }
 
+// The first call starts with empty storage. The second opens the file
+// again and can overwrite the first result's allocations.
+pub fn reread(rows: usize, reuse: &mut Vec<CompactBatch>) {
+    let start = Instant::now();
+    let batches = arrow::read_compact_file_reusing(
+        &mut File::open(IPC).unwrap(), std::mem::take(reuse),
+    ).unwrap();
+    let mut total = 0;
+    for batch in &batches {
+        total += batch.column("score").unwrap().sum_i64().unwrap().unwrap_or(0);
+    }
+    let ns = start.elapsed().as_nanos();
+    let mut check = Check::default();
+    for batch in &batches { check.compact(batch); }
+    *reuse = batches;
+    check.finish(rows, Some(total), -1, ns);
+}
+
 fn expanded(mode: &str, rows: usize) {
     let mut batches = Vec::new();
     read_expanded(true, |b| { batches.push(b); true });
     assert_eq!(batches.len(), 1);
+    if mode == "reuse_packed_convert" {
+        let (_, mut score) = batches.pop().unwrap().into_columns().pop().unwrap();
+        let start = Instant::now();
+        let packed = CompactColumn::pack(&score).unwrap();
+        packed.unpack_into(&mut score).unwrap();
+        let ns = start.elapsed().as_nanos();
+        let Column::Int64(values) = score else { panic!("expected Int64"); };
+        let mut check = Check::default();
+        for (i, &value) in values.iter().enumerate() { check.value(value, i, false); }
+        return check.finish(rows, None, 0, ns);
+    }
     let input = &batches[0];
     if mode.ends_with("_access") {
         let values = input.int64("score").unwrap();
@@ -175,7 +204,7 @@ pub fn query(mode: &str, rows: usize, _batch: usize) {
         | "expanded_packed_ipc" | "expanded_packed_parquet"
         | "visit_packed_ipc" | "visit_packed_parquet" => file(mode, rows),
         "packed_access" | "packed_expr" => compact(mode, rows),
-        "expanded_packed_access" | "expanded_packed_expr" | "packed_convert" => expanded(mode, rows),
+        "expanded_packed_access" | "expanded_packed_expr" | "packed_convert" | "reuse_packed_convert" => expanded(mode, rows),
         _ => panic!("unknown compact column case"),
     }
 }
