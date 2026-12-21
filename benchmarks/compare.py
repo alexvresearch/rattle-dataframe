@@ -1,0 +1,227 @@
+"""Measure materialized results on one Linux CPU. Abort on any mismatch."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# Set CPU affinity before creating any library workers or child processes.
+cpus = os.sched_getaffinity(0)
+os.sched_setaffinity(0, {min(cpus)})
+for var in ("POLARS_MAX_THREADS", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[var] = "1"
+
+import numpy as np
+import pandas as pd
+import polars as pl
+
+
+SEED = 12345
+KEYS = 1024
+
+
+def fixture(size):
+    rng = np.random.default_rng(SEED)
+    data = np.column_stack((rng.integers(KEYS, size=size),
+                            rng.integers(-1000, 1001, size=size)))
+    buf = io.BytesIO()
+    np.savetxt(buf, data, fmt="%d,%d", header="key,value", comments="")
+    return buf.getvalue()
+
+
+def reference(raw):
+    """Use Python integers and the standard CSV reader as an independent oracle."""
+    records = csv.reader(io.StringIO(raw.decode("ascii")))
+    if next(records) != ["key", "value"]:
+        raise ValueError("unexpected header")
+    projected, totals = [], {}
+    for row in records:
+        key, value = map(int, row)
+        if value > 0:
+            projected.append(3 * value + key)
+        totals[key] = totals.get(key, 0) + value
+    return (np.array(projected, dtype=np.int64).reshape(-1, 1),
+            np.array(sorted(totals.items()), dtype=np.int64).reshape(-1, 2))
+
+
+def pandas_read(raw):
+    return pd.read_csv(io.BytesIO(raw), dtype={"key": "int64", "value": "int64"})
+
+
+def polars_read(raw):
+    return pl.read_csv(raw, schema={"key": pl.Int64, "value": pl.Int64})
+
+
+def pandas_project(frame):
+    rows = frame.loc[frame["value"] > 0]
+    return rows["value"] * 3 + rows["key"]
+
+
+def polars_project(frame):
+    return (frame.lazy().filter(pl.col("value") > 0)
+            .select(pl.col("value") * 3 + pl.col("key")).collect())
+
+
+def pandas_sum(frame):
+    return frame.groupby("key", sort=True, as_index=False)["value"].sum()
+
+
+def polars_sum(frame):
+    return (frame.lazy().group_by("key").agg(pl.col("value").sum())
+            .sort("key").collect())
+
+
+def timed(fn, *args):
+    start = time.perf_counter_ns()
+    result = fn(*args)
+    ns = time.perf_counter_ns() - start
+    values = result.to_numpy()
+    if values.ndim == 1:
+        values = values[:, None]
+    return ns, values
+
+
+def rattle(proc, command, expected):
+    proc.stdin.write(command.encode("ascii") + b"\n")
+    proc.stdin.flush()
+    header = proc.stdout.readline()
+    if not header:
+        raise RuntimeError(f"Rattle stopped while running {command}")
+    ns, length = map(int, header.split())
+    if length != expected.nbytes:
+        raise ValueError(f"{command} returned {length} bytes, expected {expected.nbytes}")
+    data = proc.stdout.read(length)
+    return ns, np.frombuffer(data, dtype="<i8").reshape(expected.shape)
+
+
+def queries(proc, raw):
+    pdf, pldf = pandas_read(raw), polars_read(raw)
+    projected, totals = reference(raw)
+    yield "filter_project", projected, {
+        "rattle_eager": lambda: rattle(proc, "eager", projected),
+        "rattle_lazy": lambda: rattle(proc, "lazy", projected),
+        "pandas": lambda: timed(pandas_project, pdf),
+        "polars": lambda: timed(polars_project, pldf),
+    }
+    yield "group_sum", totals, {
+        "rattle": lambda: rattle(proc, "group", totals),
+        "pandas": lambda: timed(pandas_sum, pdf),
+        "polars": lambda: timed(polars_sum, pldf),
+    }
+    yield "csv_group_sum", totals, {
+        "rattle": lambda: rattle(proc, "csv", totals),
+        "pandas": lambda: timed(lambda: pandas_sum(pandas_read(raw))),
+        "polars": lambda: timed(lambda: polars_sum(polars_read(raw))),
+    }
+
+
+def checked(name, call, expected):
+    ns, output = call()
+    if ns <= 0:
+        raise ValueError(f"{name} took {ns} ns, increase --sizes for clock resolution")
+    np.testing.assert_array_equal(output, expected, strict=True, err_msg=name)
+    return ns
+
+
+def cpu_probe(proc, name, call, expected):
+    # Separate diagnostic. Include conversion, IPC and validation here only.
+    pid = proc.pid if name.startswith("rattle") else os.getpid()
+    stat = Path(f"/proc/{pid}/stat")
+
+    def cpu_ticks():
+        fields = stat.read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+
+    before = cpu_ticks()
+    start = time.perf_counter()
+    count = 0
+    while time.perf_counter() - start < 0.25:
+        checked(name, call, expected)
+        count += 1
+    wall = time.perf_counter() - start
+    return dict(calls=count, wall_s=wall, cpu_s=(cpu_ticks() - before) / os.sysconf("SC_CLK_TCK"))
+
+
+def measure(proc, size, raw, rounds):
+    results = {}
+    for task, expected, jobs in queries(proc, raw):
+        samples = {name: [] for name in jobs}
+        names = list(jobs)
+        for i in range(-2, rounds):
+            offset = i % len(names)
+            for name in names[offset:] + names[:offset]:
+                ns = checked(name, jobs[name], expected)
+                if i >= 0:
+                    samples[name].append(ns)
+        probes = {}
+        for name, times in samples.items():
+            print(f"{size:>8} {task:<16} {name:<13} "
+                  f"{statistics.median(times)/1e6:.3f} ms "
+                  f"[{min(times)/1e6:.3f}, {max(times)/1e6:.3f}]", file=sys.stderr)
+            probes[name] = cpu_probe(proc, name, jobs[name], expected)
+        results[task] = dict(output_rows=len(expected), samples_ns=samples, probes=probes)
+    return dict(rows=size, csv_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                queries=results)
+
+
+def benchmark(binary, size, rounds):
+    raw = fixture(size)
+    with tempfile.TemporaryDirectory() as directory:
+        Path(directory, "data.csv").write_bytes(raw)
+        with subprocess.Popen([binary], cwd=directory, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as proc:
+            try:
+                result = measure(proc, size, raw, rounds)
+                proc.stdin.close()
+                if proc.wait(timeout=10):
+                    raise RuntimeError(f"Rattle exited with status {proc.returncode}")
+                return result
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path(".work/bench/query"))
+    parser.add_argument("--sizes", type=int, nargs="+", default=[100_000, 1_000_000])
+    parser.add_argument("--rounds", type=int, default=12)
+    args = parser.parse_args()
+    if args.rounds < 1 or min(args.sizes) < 1:
+        parser.error("rounds and row counts must be positive")
+    if pl.thread_pool_size() != 1:
+        raise RuntimeError("Polars must have exactly one worker")
+    cpu = next((row.split(":", 1)[1].strip() for row in Path("/proc/cpuinfo")
+                .read_text().splitlines() if row.startswith("model name")), "unknown")
+    binary = args.binary.resolve(strict=True)
+    report = dict(
+        revision=os.getenv("GITHUB_SHA"), run_id=os.getenv("GITHUB_RUN_ID"),
+        cpu=cpu, system=platform.system(), arch=platform.machine(), kernel=platform.release(),
+        available_cpus=len(cpus), pinned_cpu=min(cpus), load_before=os.getloadavg(),
+        python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__,
+        polars=pl.__version__, polars_threads=pl.thread_pool_size(),
+        binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+        seed=SEED, keys=KEYS, rounds=args.rounds, warmups=2,
+    )
+    report["datasets"] = [benchmark(binary, size, args.rounds) for size in args.sizes]
+    report["load_after"] = os.getloadavg()
+    report["validated_queries"] = sum(
+        len(times) + report["warmups"] + query["probes"][engine]["calls"]
+        for dataset in report["datasets"]
+        for query in dataset["queries"].values()
+        for engine, times in query["samples_ns"].items()
+    )
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
