@@ -29,36 +29,41 @@ SEED = 12345
 KEYS = 1024
 
 
-def fixture(size):
+def fixture(size, key_count, stride, quoted):
     rng = np.random.default_rng(SEED)
-    data = np.column_stack((rng.integers(KEYS, size=size),
+    data = np.column_stack((rng.integers(key_count, size=size) * stride,
                             rng.integers(-1000, 1001, size=size)))
     buf = io.BytesIO()
-    np.savetxt(buf, data, fmt="%d,%d", header="key,value", comments="")
+    fmt = '"%d","%d"' if quoted else "%d,%d"
+    np.savetxt(buf, data, fmt=fmt, header="key,value", comments="")
     return buf.getvalue()
 
 
-def reference(raw):
+def reference(raw, size):
     """Use Python integers and the standard CSV reader as an independent oracle."""
     records = csv.reader(io.StringIO(raw.decode("ascii")))
     if next(records) != ["key", "value"]:
         raise ValueError("unexpected header")
+    parsed = np.empty((size, 2), dtype=np.int64)
     projected, totals = [], {}
     count = 0
     smallest, largest = float("inf"), float("-inf")
     for row in records:
         key, value = map(int, row)
+        parsed[count] = (key, value)
         count += 1
         smallest = min(smallest, value)
         largest = max(largest, value)
         if value > 0:
             projected.append(3 * value + key)
         totals[key] = totals.get(key, 0) + value
+    if count != size:
+        raise ValueError("unexpected CSV row count")
     total = sum(totals.values())
     summary = [[count, total / 16, smallest / 16, largest / 16, total / (16 * count)]]
     return (np.array(projected, dtype=np.int64).reshape(-1, 1),
             np.array(sorted(totals.items()), dtype=np.int64).reshape(-1, 2),
-            np.array(summary, dtype=np.float64))
+            np.array(summary, dtype=np.float64), parsed)
 
 
 def pandas_read(raw):
@@ -121,9 +126,9 @@ def rattle(proc, command, expected):
     return ns, np.frombuffer(data, dtype=expected.dtype.newbyteorder("<")).reshape(expected.shape)
 
 
-def queries(proc, raw):
+def queries(proc, raw, size):
     pdf, pldf = pandas_read(raw), polars_read(raw)
-    projected, totals, summary = reference(raw)
+    projected, totals, summary, parsed = reference(raw, size)
     yield "filter_project", projected, {
         "rattle_eager": lambda: rattle(proc, "eager", projected),
         "rattle_lazy": lambda: rattle(proc, "lazy", projected),
@@ -132,8 +137,14 @@ def queries(proc, raw):
     }
     yield "group_sum", totals, {
         "rattle": lambda: rattle(proc, "group", totals),
+        "rattle_generic": lambda: rattle(proc, "generic", totals),
         "pandas": lambda: timed(pandas_sum, pdf),
         "polars": lambda: timed(polars_sum, pldf),
+    }
+    yield "csv_read", parsed, {
+        "rattle": lambda: rattle(proc, "read", parsed),
+        "pandas": lambda: timed(pandas_read, raw),
+        "polars": lambda: timed(polars_read, raw),
     }
     yield "csv_group_sum", totals, {
         "rattle": lambda: rattle(proc, "csv", totals),
@@ -178,7 +189,7 @@ def cpu_probe(proc, name, call, expected):
 
 def measure(proc, size, raw, rounds):
     results = {}
-    for task, expected, jobs in queries(proc, raw):
+    for task, expected, jobs in queries(proc, raw, size):
         samples = {name: [] for name in jobs}
         names = list(jobs)
         for i in range(-2, rounds):
@@ -198,14 +209,14 @@ def measure(proc, size, raw, rounds):
                 queries=results)
 
 
-def benchmark(binary, size, rounds):
-    raw = fixture(size)
+def benchmark(binary, size, args):
+    raw = fixture(size, args.keys, args.key_stride, args.quoted)
     with tempfile.TemporaryDirectory() as directory:
         Path(directory, "data.csv").write_bytes(raw)
         with subprocess.Popen([binary], cwd=directory, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as proc:
             try:
-                result = measure(proc, size, raw, rounds)
+                result = measure(proc, size, raw, args.rounds)
                 proc.stdin.close()
                 if proc.wait(timeout=10):
                     raise RuntimeError(f"Rattle exited with status {proc.returncode}")
@@ -220,7 +231,12 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path(".work/bench/query"))
     parser.add_argument("--sizes", type=int, nargs="+", default=[100_000, 1_000_000])
     parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--keys", type=int, default=KEYS)
+    parser.add_argument("--key-stride", type=int, default=1)
+    parser.add_argument("--quoted", action="store_true", help="quote every numeric CSV field")
     args = parser.parse_args()
+    if min(args.keys, args.key_stride) < 1 or args.keys * args.key_stride > 2**63 - 3001:
+        parser.error("keys and stride must be positive and keep projected values in int64")
     if args.rounds < 1 or min(args.sizes) < 1:
         parser.error("rounds and row counts must be positive")
     if pl.thread_pool_size() != 1:
@@ -236,9 +252,10 @@ def main():
         python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__,
         polars=pl.__version__, polars_threads=pl.thread_pool_size(),
         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-        seed=SEED, keys=KEYS, rounds=args.rounds, warmups=2,
+        seed=SEED, keys=args.keys, key_stride=args.key_stride, quoted=args.quoted,
+        rounds=args.rounds, warmups=2,
     )
-    report["datasets"] = [benchmark(binary, size, args.rounds) for size in args.sizes]
+    report["datasets"] = [benchmark(binary, size, args) for size in args.sizes]
     report["load_after"] = os.getloadavg()
     report["validated_queries"] = sum(
         len(times) + report["warmups"] + query["probes"][engine]["calls"]
