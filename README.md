@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml/badge.svg)](https://github.com/alexvresearch/rattle-dataframe/actions/workflows/check.yml)
 
-[API reference](API.md) · [Examples](examples/) · [Installation](#installation) · [Formal verification](API.md#proofs)
+[API reference](API.md) · [Examples](examples/) · [Benchmarks](benchmarks/) · [Installation](#installation) · [Formal verification](API.md#proofs)
 
 **rattle-dataframe** is a library for tabular data analysis in [Rattle](https://github.com/anthropics/rattle). A `DataFrame<T>` stores rows in memory as a `Vec<T>`. Define your schema with a struct or tuple, then run transformations eagerly or build a [lazy pipeline](API.md#lazy-execution).
 
@@ -58,6 +58,10 @@ let keys = df.lazy()
 
 assert_eq!(keys.rows(), &["a", "c"]);
 ```
+
+## Performance
+
+The [benchmarks against pandas and Polars](benchmarks/) cover filtering, floating-point summaries, grouped sums and CSV parsing on 100,000 and one million rows. They include the queries, raw timings and instructions for reproducing the comparison.
 
 ## Installation
 
