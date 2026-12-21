@@ -1,0 +1,62 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, Input, JoinError, JoinIndex, JoinOptions, NamedJoin, RecordBatch,
+    Scan, ScanError, Schema, arrow, parquet};
+use std::io::Cursor;
+
+fn table(ids: Vec<Option<i64>>, vals: &[i64]) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".into(), Column::Int64(ids)),
+        ("v".into(), Column::Int64(vals.iter().copied().map(Some).collect())),
+    ]).unwrap()
+}
+
+fn dim() -> RecordBatch { table(vec![Some(1), None, Some(1)], &[7, 8, 9]) }
+
+fn main() {
+    let a = table(vec![Some(1), Some(2)], &[10, 20]);
+    let b = table(vec![Some(1), None], &[30, 40]);
+    let schema = Schema::union(&[&a, &b]).unwrap();
+    let files = || [Input::batch(a.clone()), Input::batch(b.clone())];
+    let pairs = &[("id", "id")];
+    let options = JoinOptions::new(NamedJoin::Left).max_output_rows(4);
+    let index = JoinIndex::new(dim(), pairs, options).unwrap();
+    let join = Scan::new().join_index(index);
+    let plan = join.clone().limit(4).select(&["v_right"]);
+    let mut first = Cursor::new(parquet::write_file(&[a.clone()]).unwrap());
+    let mut second = Cursor::new(arrow::write_file(&[b.clone()]).unwrap());
+    let output = plan.collect_files(&schema, [Input::parquet(&mut first), Input::arrow_file(&mut second),
+        Input::parquet_path(std::path::Path::new("unopened"))]).unwrap();
+    assert_eq!(output[0].int64("v_right").unwrap(), &[Some(7), Some(9), None]);
+    assert_eq!(output[1].int64("v_right").unwrap(), &[Some(7)]);
+    assert_eq!(plan.collect_files(&schema, files()).unwrap(), output);
+    match join.collect_files(&schema, files()) {
+        Err(ScanError::File { index: 1, error }) => assert_eq!(*error, ScanError::Join(JoinError::OutputLimit(4))),
+        _ => panic!("expected a global output cap on file two"),
+    }
+    println!("ok ordered expansion, mid-key limit, hard cap and plan reuse");
+
+    let mut file = Cursor::new(parquet::write_file(&[a.clone(), b.clone()]).unwrap());
+    let info = plan.explain_parquet(&mut file).unwrap();
+    assert_eq!(info.read_columns, vec!["id", "v"]);
+    assert_eq!(info.output_columns, vec!["v_right"]);
+    assert_eq!(plan.collect_parquet(&mut file).unwrap(), output);
+    let narrow = Scan::new().select(&["id"]).join_on(dim(), &["id"], NamedJoin::Inner).unwrap();
+    assert_eq!(narrow.explain_parquet(&mut file).unwrap().read_columns, vec!["id"]);
+    let report = narrow.group_by(&["id"], &[Agg::sum("v", "total")]).unwrap();
+    assert_eq!(report.collect_files(&schema, files()).unwrap().int64("total").unwrap(), &[Some(32)]);
+    println!("ok suffixes, projection and grouped aggregation on a joined column");
+
+    let nulls = JoinOptions::new(NamedJoin::Semi).nulls_equal(true);
+    let both = Scan::new().join_with(dim(), pairs, nulls).unwrap()
+        .join_on(dim(), &["id"], NamedJoin::Anti).unwrap();
+    let output = both.collect_files(&schema, files()).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].int64("v").unwrap(), &[Some(40)]);
+    assert!(matches!(Scan::new().join_on(dim(), &["id"], NamedJoin::Full),
+        Err(JoinError::UnsupportedKind(NamedJoin::Full))));
+    let invalid = Scan::new().join_with(dim(), &[("absent", "id")], JoinOptions::new(NamedJoin::Left)).unwrap();
+    assert_eq!(invalid.limit(0).collect_files(&schema, Vec::new()),
+        Err(ScanError::Join(JoinError::MissingLeft("absent".into()))));
+    println!("ok chained membership, null policy and typed empty-input validation");
+}

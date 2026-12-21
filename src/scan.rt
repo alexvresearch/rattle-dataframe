@@ -3,6 +3,7 @@
 mod sources;
 mod grouped;
 mod files;
+mod joins;
 pub use files::Input;
 pub use grouped::GroupedScan;
 
@@ -16,6 +17,7 @@ use std::lang::rust::native::BTreeSet;
 #[derive(Debug, PartialEq)]
 pub enum ScanError {
     Schema(crate::SchemaError),
+    Join(crate::JoinError),
     AsOf(crate::GroupAsOfError),
     File { index: usize, error: Box<ScanError> },
     Open { path: std::path::PathBuf, kind: std::io::ErrorKind },
@@ -57,6 +59,7 @@ impl fmt::Display for ScanPlan {
 #[derive(Clone, Debug)]
 enum Operation {
     Filter(Expr),
+    Join(std::sync::Arc<crate::JoinIndex>),
     AsOf(crate::GroupAsOf),
     Select(Vec<String>),
     SelectBy(Selector),
@@ -79,6 +82,7 @@ struct State {
     remaining: Vec<usize>,
     selections: Vec<Vec<String>>,
     asofs: Vec<crate::GroupAsOf>,
+    join_remaining: Vec<usize>,
     windows: Vec<GroupWindow>,
     time_windows: Vec<TimeWindow>,
 }
@@ -146,7 +150,11 @@ impl Scan {
             Operation::Limit(n) => Some(*n),
             _ => None,
         }).collect();
-        State { remaining, asofs: Vec::new(), selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
+        let join_remaining = self.operations.iter().filter_map(|op| match op {
+            Operation::Join(index) => Some(index.max_output_rows()),
+            _ => None,
+        }).collect();
+        State { remaining, join_remaining, asofs: Vec::new(), selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
     }
 
     fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
@@ -155,8 +163,25 @@ impl Scan {
         let mut window = 0;
         let mut timed = 0;
         let mut asof = 0;
-        for op in &self.operations {
+        let mut budgets = state.join_remaining.iter_mut();
+        let mut ops = self.operations.iter().peekable();
+        while let Some(op) = ops.next() {
             match op {
+                Operation::Join(index) => {
+                    let budget = budgets.next().unwrap();
+                    // Only an adjacent limit can stop inside a duplicate run.
+                    // A filter or an intervening transform may need more rows.
+                    let limit = if matches!(ops.peek(), Some(Operation::Limit(_))) {
+                        limits.as_slice().first().copied()
+                    } else { None };
+                    batch = index.probe_limit(batch, *budget, limit).map_err(|error| {
+                        ScanError::Join(match error {
+                            crate::JoinError::OutputLimit(_) => crate::JoinError::OutputLimit(index.max_output_rows()),
+                            error => error,
+                        })
+                    })?;
+                    *budget -= batch.len();
+                }
                 Operation::AsOf(index) => {
                     if asof == state.asofs.len() { state.asofs.push(index.clone()); }
                     batch = state.asofs[asof].update(batch).map_err(ScanError::AsOf)?;
@@ -259,7 +284,7 @@ impl Scan {
                 }
                 // Suffixes depend on every name in the left schema. An earlier
                 // explicit projection still narrows the physical read above.
-                Operation::AsOf(_) => break,
+                Operation::AsOf(_) | Operation::Join(_) => break,
                 Operation::Limit(_) => {}
             }
         }
