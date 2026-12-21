@@ -54,10 +54,41 @@ fn append_label(dst: &mut Column, src: &Column, row: usize) -> Result<(), Report
     Ok(())
 }
 
+// A small direct index for one or two nearby integer codes. Its footprint
+// never depends on either the observed range or the number of combinations.
+const SIDE: usize = 128;
+const CELLS: usize = SIDE * SIDE;
+
+#[derive(Debug, Default)]
+struct Nearby {
+    base: (i64, i64),
+    slots: Vec<usize>,
+}
+
+impl Nearby {
+    fn slot(&mut self, a: Option<i64>, b: Option<i64>, pair: bool) -> Option<&mut usize> {
+        let (x, y) = (a?, b?);
+        let width = if pair { SIDE } else { CELLS };
+        if self.slots.is_empty() {
+            self.base = (x.wrapping_sub((width / 2) as i64), y.wrapping_sub((SIDE / 2) as i64));
+            self.slots.resize(CELLS, usize::MAX);
+        }
+        // Wrapping subtraction is one-to-one across the entire i64 domain.
+        let i = x.wrapping_sub(self.base.0) as u64;
+        let j = y.wrapping_sub(self.base.1) as u64;
+        if i >= width as u64 || j >= SIDE as u64 { return None; }
+        let offset = if pair { i as usize * SIDE + j as usize } else { i as usize };
+        Some(&mut self.slots[offset])
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct KeyIndex {
     output: Vec<Column>,
     dictionaries: Vec<Dictionary>,
+    groups: usize,
+    nearby: Nearby,
+    sparse: HashMap<(Option<i64>, Option<i64>), usize>,
     index: HashMap<Vec<Option<i64>>, usize>,
     probe: Vec<Option<i64>>,
 }
@@ -79,7 +110,10 @@ impl KeyIndex {
                 _ => key.data_type().empty(),
             });
         }
-        Ok(Self { output, dictionaries, index: HashMap::new(), probe: Vec::with_capacity(keys.len()) })
+        Ok(Self {
+            output, dictionaries, groups: 0, nearby: Nearby::default(), sparse: HashMap::new(),
+            index: HashMap::new(), probe: Vec::with_capacity(keys.len()),
+        })
     }
 
     pub(super) fn finish(self) -> Result<Vec<Column>, ReportError> {
@@ -112,18 +146,32 @@ impl KeyIndex {
 
     // Windows need partition IDs only. Reports also materialize labels.
     pub(crate) fn group_id(&mut self, keys: &[&Column], row: usize) -> Result<usize, ReportError> {
+        if keys.len() == 1 || keys.len() == 2 {
+            let a = self.dictionaries[0].code(keys[0], row)?;
+            let b = if keys.len() == 2 { self.dictionaries[1].code(keys[1], row)? } else { Some(0) };
+            let id = match self.nearby.slot(a, b, keys.len() == 2) {
+                Some(slot) => slot,
+                None => self.sparse.entry((a, b)).or_insert(usize::MAX),
+            };
+            if *id == usize::MAX {
+                *id = self.groups;
+                self.groups += 1;
+            }
+            return Ok(*id);
+        }
         self.probe.clear();
         for (i, key) in keys.iter().enumerate() {
             self.probe.push(self.dictionaries[i].code(key, row)?);
         }
         if let Some(id) = self.index.get(&self.probe) { return Ok(*id); }
-        let id = self.index.len();
+        let id = self.groups;
+        self.groups += 1;
         self.index.insert(self.probe.clone(), id);
         Ok(id)
     }
 
     pub(super) fn find(&mut self, keys: &[&Column], row: usize) -> Result<usize, ReportError> {
-        let next = self.index.len();
+        let next = self.groups;
         let id = self.group_id(keys, row)?;
         if id == next {
             for (i, key) in keys.iter().enumerate() {

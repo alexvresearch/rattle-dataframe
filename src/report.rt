@@ -6,7 +6,7 @@ mod measure;
 use crate::{BatchError, Column, RecordBatch};
 pub(crate) use keys::KeyIndex;
 use measure::Measure;
-use std::lang::rust::native::BTreeSet;
+use std::lang::rust::native::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq)]
 pub enum ReportError {
@@ -56,6 +56,27 @@ impl Agg {
 struct Bound {
     groups: KeyIndex,
     measures: Vec<Measure>,
+    sources: Vec<usize>,
+}
+
+// A preceding sum or mean already tracks both the total and valid count.
+// Only reuse earlier states so checked sums and floating errors stay ordered.
+fn sources(aggs: &[Agg]) -> Vec<usize> {
+    let mut totals = BTreeMap::new();
+    let mut result = Vec::new();
+    for (i, agg) in aggs.iter().enumerate() {
+        if matches!(agg.op, Op::Mean | Op::Count) {
+            if let Some(source) = totals.get(&agg.input) {
+                result.push(*source);
+                continue;
+            }
+        }
+        if matches!(agg.op, Op::Sum | Op::Mean) {
+            totals.insert(&agg.input, i);
+        }
+        result.push(i);
+    }
+    result
 }
 
 /// One pass over successive batches. Groups retain first appearance order.
@@ -143,7 +164,7 @@ impl GroupReport {
             for (i, agg) in self.aggs.iter().enumerate() {
                 measures.push(Measure::new(agg, values[i])?);
             }
-            self.bound = Some(Bound { groups, measures });
+            self.bound = Some(Bound { groups, measures, sources: sources(&self.aggs) });
         }
         let state = self.bound.as_mut().ok_or(ReportError::Failed)?;
         state.groups.check(&self.keys, &keys)?;
@@ -156,7 +177,13 @@ impl GroupReport {
         for row in 0..batch.len() {
             let group = state.groups.find(&keys, row)?;
             for (i, agg) in self.aggs.iter().enumerate() {
-                state.measures[i].push(agg, values[i], group, row, self.rows + row)?;
+                let source = state.sources[i];
+                if source == i {
+                    state.measures[i].push(agg, values[i], group, row, self.rows + row)?;
+                } else if end > i64::MAX as usize && agg.op == Op::Count &&
+                    state.measures[source].valid(group) > i64::MAX as usize {
+                    return Err(ReportError::Overflow { name: agg.output.clone(), row: self.rows + row });
+                }
             }
         }
         self.rows = end;
@@ -171,8 +198,8 @@ impl GroupReport {
         for (key, labels) in self.keys.into_iter().zip(state.groups.finish()?) {
             columns.push((key, labels));
         }
-        for (agg, measure) in self.aggs.into_iter().zip(state.measures) {
-            columns.push((agg.output, measure.finish(agg.op)));
+        for (agg, source) in self.aggs.into_iter().zip(state.sources) {
+            columns.push((agg.output, state.measures[source].finish(agg.op)));
         }
         RecordBatch::new(columns).map_err(ReportError::Batch)
     }

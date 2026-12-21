@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, GroupReport, GroupWindow, RecordBatch, ReportError, Window};
+
+// Reverse every partition after the first pass. Lookups must return the
+// same IDs for both nearby and distant values, with null distinct from zero.
+fn partitions(pair: bool) {
+    let keys = if pair { vec!["a", "b"] } else { vec!["a"] };
+    let mut a = vec![None, Some(0), Some(i64::MAX), Some(i64::MIN), Some(-1)];
+    let mut b = vec![None, Some(0), Some(i32::MIN), Some(i32::MAX), None];
+    for i in 0..20000 {
+        a.push(Some(if pair { 1 + i / 4 } else { 1 + i }));
+        b.push(if i % 4 == 3 { None } else { Some((i % 4) as i32 - 1) });
+    }
+    let n = a.len();
+    let input = RecordBatch::new(vec![
+        ("a".to_string(), Column::Int64(a)),
+        ("b".to_string(), Column::Int32(b)),
+        ("x".to_string(), Column::Int64((0..n).map(|i| Some(i as i64)).collect())),
+    ]).unwrap();
+    let reversed = input.take(&(0..n).rev().collect::<Vec<usize>>()).unwrap();
+    let mut groups = GroupReport::new(&keys, &[
+        Agg::sum("x", "s"), Agg::count("x", "n"), Agg::mean("x", "m")
+    ]).unwrap();
+    let mut windows = GroupWindow::new(&keys, &[Window::lag("x", 1, "prev")]).unwrap();
+    for batch in [input.slice(0, 0), input.slice(0, 2), input.slice(2, n)] {
+        groups.update(&batch).unwrap();
+        let seen = windows.update(batch).unwrap();
+        assert_eq!(seen.column("prev").unwrap().null_count(), seen.len());
+    }
+    groups.update(&reversed).unwrap();
+    let second = windows.update(reversed).unwrap();
+    assert_eq!(second.int64("prev").unwrap(), second.int64("x").unwrap());
+    let result = groups.finish().unwrap();
+    assert_eq!(result.project(&keys).unwrap(), input.project(&keys).unwrap());
+    let counts = result.int64("n").unwrap();
+    let sums = result.int64("s").unwrap();
+    let means = result.float64("m").unwrap();
+    for i in 0..n {
+        assert_eq!(counts[i], Some(2));
+        assert_eq!(sums[i], Some(2 * i as i64));
+        assert_eq!(means[i], Some(i as f64));
+    }
+}
+
+fn aliases() {
+    let input = RecordBatch::new(vec![
+        ("a".to_string(), Column::Int64(vec![Some(0), Some(0), None, Some(0)])),
+        ("b".to_string(), Column::Int64(vec![Some(0), None, Some(0), Some(0)])),
+        ("x".to_string(), Column::Int64(vec![Some(i64::MAX), None, Some(0), Some(1)])),
+        ("y".to_string(), Column::Float64(vec![Some(1.0), None, None, Some(f64::INFINITY)])),
+    ]).unwrap();
+    let mut report = GroupReport::new(&["a", "b"], &[
+        Agg::mean("x", "m"), Agg::count("x", "n"), Agg::mean("y", "f"), Agg::sum("x", "s"),
+    ]).unwrap();
+    assert_eq!(report.update(&input), Err(ReportError::NonFinite { name: "f".to_string(), row: 3 }));
+    let mut safe = GroupReport::new(&["a", "b"], &[
+        Agg::count("x", "n"), Agg::mean("x", "m"), Agg::mean("x", "again"),
+    ]).unwrap();
+    safe.update(&input).unwrap();
+    let result = safe.finish().unwrap();
+    assert_eq!(result.int64("n").unwrap(), &[Some(2), Some(0), Some(1)]);
+    assert_eq!(result.float64("m").unwrap(), &[Some((i64::MAX as f64) / 2.0), None, Some(0.0)]);
+    assert_eq!(result.float64("m").unwrap(), result.float64("again").unwrap());
+}
+
+fn shared_state() {
+    let batch = RecordBatch::new(vec![
+        ("k".to_string(), Column::Int64(vec![Some(3), None, Some(3), Some(3), Some(3)])),
+        ("x".to_string(), Column::Float64(vec![Some(1.0e16), None, Some(1.0), None, Some(-1.0e16)])),
+        ("y".to_string(), Column::Int32(vec![Some(-5), None, None, Some(1), None])),
+    ]).unwrap();
+    let ops = [
+        Agg::sum("x", "sx"), Agg::mean("y", "my"), Agg::mean("x", "mx"),
+        Agg::count("x", "nx"), Agg::sum("y", "sy"), Agg::mean("y", "avg"),
+        Agg::count("y", "ny"), Agg::sum("x", "again"), Agg::size("size"),
+    ];
+    let mut report = GroupReport::new(&["k"], &ops).unwrap();
+    report.update(&batch.slice(0, 2)).unwrap();
+    report.update(&batch.slice(2, 3)).unwrap();
+    let output = report.finish().unwrap();
+    assert_eq!(output.float64("sx").unwrap(), &[Some(1.0), None]);
+    assert_eq!(output.float64("mx").unwrap(), &[Some(1.0 / 3.0), None]);
+    assert_eq!(output.float64("again").unwrap(), output.float64("sx").unwrap());
+    assert_eq!(output.float64("my").unwrap(), &[Some(-2.0), None]);
+    assert_eq!(output.float64("avg").unwrap(), output.float64("my").unwrap());
+    assert_eq!(output.int64("sy").unwrap(), &[Some(-4), None]);
+    assert_eq!(output.int64("nx").unwrap(), &[Some(3), Some(0)]);
+    assert_eq!(output.int64("ny").unwrap(), &[Some(2), Some(0)]);
+    assert_eq!(output.int64("size").unwrap(), &[Some(4), Some(1)]);
+}
+
+fn main() {
+    shared_state();
+    partitions(false);
+    partitions(true);
+    aliases();
+    println!("ok stable dense and sparse report/window partitions, nulls and error order");
+}
