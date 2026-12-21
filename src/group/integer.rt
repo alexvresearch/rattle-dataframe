@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+use crate::{DataFrame, SumOverflow};
+use std::lang::rust::native::BTreeMap;
+
+impl<T> DataFrame<T> {
+    /// Sum by signed integer key, returning sorted totals or the first overflow.
+    pub fn group_sum_i64<K: Fn(&T) -> i64, V: Fn(&T) -> i64>(
+        &self, key: K, value: V,
+    ) -> Result<DataFrame<(i64, i64)>, SumOverflow<i64>> {
+        // Consecutive keys have distinct low bits even across zero. A slot keeps
+        // its first key, so every later collision goes to the same fallback map.
+        let size = self.len().min(16384).next_power_of_two();
+        let mut slots = vec![None; size];
+        let mut collisions: BTreeMap<i64, i64> = BTreeMap::new();
+        for row in self.rows() {
+            let group = key(row);
+            let slot = &mut slots[(group as usize) & (size - 1)];
+            let (stored, sum) = slot.get_or_insert((group, 0i64));
+            let total = if *stored == group { sum } else { collisions.entry(group).or_default() };
+            *total = total.checked_add(value(row)).ok_or(SumOverflow(group))?;
+        }
+        let mut rows = Vec::new();
+        for pair in slots.into_iter().flatten() {
+            rows.push(pair);
+        }
+        for pair in collisions {
+            rows.push(pair);
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        Ok(DataFrame::new(rows))
+    }
+}
