@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+
+use crate::DataFrame;
+use std::lang::rust::native::{BTreeMap, Ord};
+
+/// Groups borrow rows in input order. Aggregations return one row per key in key order.
+pub struct GroupBy<'a, K: Ord, T> {
+    groups: BTreeMap<K, Vec<&'a T>>,
+}
+
+/// Statistics for a nonempty sequence of i64 values. Only the mean is approximate.
+#[derive(Debug, PartialEq)]
+pub struct Summary {
+    pub count: usize,
+    pub sum: i128,
+    pub min: i64,
+    pub max: i64,
+    pub mean: f64,
+}
+
+fn summarize<T, F: Fn(&T) -> i64>(rows: &[T], value: F) -> Option<Summary> {
+    let (first, rest) = rows.split_first()?;
+    let count = rows.len();
+    let mut min = value(first);
+    let mut max = min;
+    let mut sum = min as i128;
+    for row in rest {
+        let n = value(row);
+        sum += n as i128;
+        min = min.min(n);
+        max = max.max(n);
+    }
+    Some(Summary { count, sum, min, max, mean: (sum as f64) / (count as f64) })
+}
+
+impl<T> DataFrame<T> {
+    pub fn group_by<'a, K: Ord, F: Fn(&T) -> K>(&'a self, key: F) -> GroupBy<'a, K, T> {
+        let mut groups: BTreeMap<K, Vec<&'a T>> = BTreeMap::new();
+        for row in self.rows() {
+            groups.entry(key(row)).or_default().push(row);
+        }
+        GroupBy { groups }
+    }
+
+    /// Compute statistics over an integer column. Empty tables return None.
+    pub fn describe<F: Fn(&T) -> i64>(&self, value: F) -> Option<Summary> {
+        summarize(self.rows(), value)
+    }
+}
+
+impl<'a, K: Ord + Clone, T> GroupBy<'a, K, T> {
+    /// Apply a reduction to each nonempty group. Only the keys are cloned.
+    pub fn agg<U, F: Fn(&[&'a T]) -> U>(&self, reduce: F) -> DataFrame<(K, U)> {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, group) in &self.groups {
+            output.push((key.clone(), reduce(group.as_slice())));
+        }
+        DataFrame::new(output)
+    }
+
+    pub fn count(&self) -> DataFrame<(K, usize)> {
+        self.agg(|rows| rows.len())
+    }
+
+    pub fn describe<F: Fn(&T) -> i64>(&self, value: F) -> DataFrame<(K, Summary)> {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, rows) in &self.groups {
+            if let Some(stats) = summarize(rows.as_slice(), |row| value(*row)) {
+                output.push((key.clone(), stats));
+            }
+        }
+        DataFrame::new(output)
+    }
+}
