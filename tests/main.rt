@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+use dataframe::{DataFrame, DuplicateKey, SumOverflow};
+
+fn duplicate_key() {
+    let sales = DataFrame::new(vec![(7, 10), (7, 20)]);
+    let customers = DataFrame::new(vec![(7, "West"), (7, "East")]);
+    assert!(matches!(
+        sales.left_join(&customers, |s| s.0, |c| c.0),
+        Err(DuplicateKey(7))
+    ));
+    println!("ok duplicate lookup key");
+}
+
+fn left_join() {
+    let sales = DataFrame::new(vec![(7, 10), (8, 20), (7, 10), (0, -2)]);
+    let customers = DataFrame::new(vec![(0, "West"), (7, "East"), (5, "North")]);
+    let joined = sales.left_join(&customers, |s| s.0, |c| c.0).unwrap();
+    let pairs = joined.select(|pair| (*pair.0, pair.1.copied()));
+    assert_eq!(pairs.rows(), &[
+        ((7, 10), Some((7, "East"))),
+        ((8, 20), None),
+        ((7, 10), Some((7, "East"))),
+        ((0, -2), Some((0, "West"))),
+    ]);
+    assert_eq!(sales.len(), 4);
+    assert_eq!(customers.len(), 3);
+    println!("ok matched, missing and repeated left rows in order");
+}
+
+fn totals() {
+    let sales = DataFrame::new(vec![(7, 10i64), (8, -5), (7, 20), (9, 0)]);
+    let totals = sales.group_sum(|s| s.0, |s| s.1).unwrap();
+    assert_eq!(totals.rows(), &[(7, 30), (8, -5), (9, 0)]);
+    let too_big = DataFrame::new(vec![i64::MAX, 1]);
+    assert_eq!(too_big.group_sum(|_| 7, |x| *x).unwrap_err(), SumOverflow(7));
+    let too_small = DataFrame::new(vec![i64::MIN, -1, 2]);
+    assert_eq!(too_small.group_sum(|_| 3, |x| *x).unwrap_err(), SumOverflow(3));
+    let empty = DataFrame::new(Vec::<i64>::new());
+    assert!(empty.group_sum(|_| 1, |n| *n).unwrap().is_empty());
+    println!("ok grouped signed sums and overflow");
+}
+
+fn pipeline() {
+    let sales = DataFrame::new(vec![("b", 30), ("a", 10), ("b", -4), ("b", 20)]);
+    let paid = sales.filter(|s| s.1 > 0).sort_by_key(|s| s.0);
+    assert_eq!(paid.select(|s| s.1).rows(), &[10, 30, 20]);
+    assert_eq!(sales.len(), 4);
+    assert!(sales.filter(|_| false).is_empty());
+    println!("ok filter, stable sort and projection");
+}
+
+fn different_schemas() {
+    let sales = DataFrame::new(vec![(10i64, "c"), (-3, "a"), (7, "c"), (0, "x")]);
+    let regions = DataFrame::new(vec![("a", 2), ("c", 1), ("b", 1)]);
+    let linked = sales.left_join(&regions, |s| s.1, |r| r.0).unwrap();
+    let totals = linked.group_sum(|r| r.1.map(|p| p.1), |r| r.0.0).unwrap();
+    assert_eq!(totals.rows(), &[(None, 0), (Some(1), 17), (Some(2), -3)]);
+    println!("ok different schemas and an unmatched group");
+}
+
+// Decode base-six digits as two groups and three possible signed amounts.
+// A pair of independent counters is enough to check every total.
+fn exhaustive_sums() {
+    for input in 0..9331 {
+        let mut code = input;
+        let mut rows = Vec::new();
+        let mut expected = [None, None];
+        while code > 0 {
+            code -= 1;
+            let key = code % 2;
+            let delta = [-7i64, 0, 11][(code / 2) % 3];
+            rows.push((key, delta));
+            expected[key] = Some(expected[key].unwrap_or(0) + delta);
+            code /= 6;
+        }
+        let totals = DataFrame::new(rows).group_sum(|r| r.0, |r| r.1).unwrap();
+        let mut oracle = Vec::new();
+        for key in 0..2 {
+            if let Some(total) = expected[key] {
+                oracle.push((key, total));
+            }
+        }
+        assert_eq!(totals.rows(), oracle.as_slice());
+    }
+    println!("ok 9331 grouped sums against separate counters");
+}
+
+// A value of zero ends the sequence. Codes 0..121 enumerate every sequence
+// of zero to four keys from {0, 1, 2}. Tag rows with their original position.
+fn table(mut code: usize) -> DataFrame<(usize, usize)> {
+    let mut rows = Vec::new();
+    while code > 0 {
+        code -= 1;
+        rows.push((code % 3, rows.len()));
+        code /= 3;
+    }
+    DataFrame::new(rows)
+}
+
+// The oracle scans the input rows directly and never builds an index.
+fn exhaustive_joins() {
+    for right_code in 0..121 {
+        let right = table(right_code);
+        let mut duplicate = None;
+        for i in 0..right.len() {
+            let key = right.rows()[i].0;
+            if right.rows()[..i].iter().any(|row| row.0 == key) {
+                duplicate = Some(key);
+                break;
+            }
+        }
+        for left_code in 0..121 {
+            let left = table(left_code);
+            let result = left.left_join(&right, |r| r.0, |r| r.0);
+            match duplicate {
+                Some(key) => assert_eq!(result.unwrap_err(), DuplicateKey(key)),
+                None => {
+                    let joined = result.unwrap();
+                    assert_eq!(joined.len(), left.len());
+                    for (row, pair) in left.rows().iter().zip(joined.rows()) {
+                        assert_eq!(row, pair.0);
+                        assert_eq!(pair.1, right.rows().iter().find(|r| r.0 == row.0));
+                    }
+                }
+            }
+        }
+    }
+    println!("ok 14641 joins against a linear scan");
+}
+
+fn main() {
+    duplicate_key();
+    left_join();
+    totals();
+    pipeline();
+    exhaustive_joins();
+    different_schemas();
+    exhaustive_sums();
+}

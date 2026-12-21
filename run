@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+# rattle-tools 0.2.0-full, built from anthropics/rattle@3237c1496.
+image=ghcr.io/rattle-tools/rattle@sha256:63a26ab8cb51849f2247d9e47f4b2af3a6fcb786e558e908f761bcdba9cdddc8
+cd "$(dirname "$0")"
+
+container() {
+    docker run --rm --platform linux/amd64 --network none --cap-drop ALL \
+        -v "$PWD/src:/src/src:ro" "$@"
+}
+
+case "${1:-example}" in
+    prove)
+        container -v "$PWD/specs:/src/specs:ro" -v "$PWD/proofs:/src/proofs:ro" \
+            -v "$PWD/BUILD.bazel:/src/BUILD.bazel:ro" -v "$PWD/MODULE.bazel:/src/MODULE.bazel:ro" \
+            "$image" sh -ec '
+                # Bazel writes outputs next to its inputs. Give it a disposable
+                # copy and the bundled lockfile to resolve dependencies offline.
+                work=$(mktemp -d)
+                cp -R /src/* "$work/"
+                cp "$RATTLE_HOME/cache/MODULE.bazel.lock" "$work/"
+                cd "$work"
+                exec bazel --batch build --override_module=rattle="$RATTLE_HOME/rattle" //:dataframe
+            '
+        exit
+        ;;
+    test) app=tests/main.rt ;;
+    example) app=examples/sales.rt ;;
+    *.rt) app=$1 ;;
+    *) echo "usage: ./run [example|test|prove|path/to/program.rt]" >&2; exit 2 ;;
+esac
+
+case "$app" in /*) ;; *) app=$PWD/$app ;; esac
+[ -f "$app" ] || { echo "Missing program: $app" >&2; exit 1; }
+
+# Compile the application and library as separate crates. These are runtime
+# checks only. The prove command above checks the library through Bazel.
+container -v "$app:/src/main.rt:ro" "$image" sh -ec '
+    set -- build --unproved --crate-name app --output /tmp/app \
+        --library-crates core,os,access,heap,global,alloc,std
+    for dep in core os access heap global alloc std; do
+        set -- "$@" "$dep=$RATTLE_HOME/lib/std/$dep/$dep.rti"
+    done
+    rattle "$@" "dataframe=/src/src/lib.rt,core,os,std" "app=/src/main.rt,core,os,std,dataframe"
+    exec /tmp/app
+'

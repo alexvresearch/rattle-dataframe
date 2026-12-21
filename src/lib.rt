@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{BTreeMap, Ord};
+
+ghost { from std.List use map };
+
+/// A table whose row type defines its schema.
+#[derive(Debug)]
+pub struct DataFrame<T> {
+    rows: Vec<T>,
+}
+
+/// The first key repeated in the right table, in input order.
+#[derive(Debug, PartialEq)]
+pub struct DuplicateKey<K>(pub K);
+
+/// The group whose running total would leave the range of an i64.
+#[derive(Debug, PartialEq)]
+pub struct SumOverflow<K>(pub K);
+
+impl<T> DataFrame<T> {
+    pub fn new(rows: Vec<T>) -> Self
+        ensures { result.rows ≡ rows }
+    {
+        Self { rows }
+    }
+
+    pub fn rows(&self) -> &[T]
+        ensures { result.now ≡ self.now.rows }
+    {
+        &self.rows
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.rows }
+    {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Select or compute columns without changing row order.
+    pub fn select<U, F: Fn(&T) -> U>(&self, project: F) -> DataFrame<U> {
+        DataFrame::new(self.rows.iter().map(project).collect())
+    }
+
+    pub fn filter<F: Fn(&T) -> bool>(&self, keep: F) -> Self
+    where
+        T: Clone,
+    {
+        Self::new(self.rows.iter().filter(|row| keep(row)).cloned().collect())
+    }
+
+    /// Stable sort. Consumes the table so it can reuse the row buffer.
+    pub fn sort_by_key<K: Ord, F: Fn(&T) -> K>(mut self, key: F) -> Self {
+        self.rows.sort_by_key(key);
+        self
+    }
+
+    /// Match each left row once, keeping unmatched rows with a missing right side.
+    pub fn left_join<'a, 'b, R, K: Ord, L: Fn<0>(&T) -> K, F: Fn<0>(&R) -> K>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F,
+    ) -> Result<DataFrame<(&'a T, Option<&'b R>)>, DuplicateKey<K>>
+        ensures count { elim result [ Ok table ↦ length table.rows ≡ length self.now.rows | Err _ ↦ ⊤ ] }
+        ensures preserve { elim result [ Ok table ↦ map (λ pair. pair.0.now) table.rows ≡ self.now.rows | Err _ ↦ ⊤ ] }
+        ensures matches {
+            elim result [
+              Err duplicate ↦ specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Err duplicate.field-0)
+            | Ok table ↦ (index : _) ×
+                specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Ok index) ×
+                specs.Join K-Ord.cmp (L-Fn.post left_key) index self.now.rows [] table.rows
+            ]
+        }
+    {
+        let mut index = BTreeMap::new();
+        for row in &right.rows {
+            let key = right_key(row);
+            if index.contains_key(&key) {
+                return Err(DuplicateKey(key));
+            }
+            index.insert(key, row);
+        }
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let other = index.get(&left_key(row)).copied();
+            rows.push((row, other));
+        }
+        Ok(DataFrame { rows })
+    }
+
+    /// Sum in input order, then return one row per group in key order.
+    pub fn group_sum<K: Ord, F: Fn<0>(&T) -> K, V: Fn<0>(&T) -> i64>(
+        &self, key: F, value: V,
+    ) -> Result<DataFrame<(K, i64)>, SumOverflow<K>>
+        ensures totals {
+            specs.Sums K-Ord.cmp (F-Fn.post key) (V-Fn.post value) self.now.rows []
+              (elim result [ Ok table ↦ Ok table.rows | Err overflow ↦ Err overflow.field-0 ])
+        }
+    {
+        let mut sums: BTreeMap<K, i64> = BTreeMap::new();
+        for row in &self.rows {
+            let group = key(row);
+            let old = sums.get(&group).copied().unwrap_or(0);
+            match old.checked_add(value(row)) {
+                Some(total) => { sums.insert(group, total); }
+                None => return Err(SumOverflow(group)),
+            }
+        }
+        let mut rows = Vec::with_capacity(sums.len());
+        for entry in sums {
+            rows.push(entry);
+        }
+        Ok(DataFrame::new(rows))
+    }
+}
