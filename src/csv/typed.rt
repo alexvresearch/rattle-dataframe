@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use super::{CsvError, check_width, read_record, validate_header};
+use crate::DataFrame;
+
+#[derive(Debug, PartialEq)]
+pub enum ReadError<E> {
+    Csv(CsvError),
+    Conversion { record: usize, error: E },
+}
+
+/// Convert each data record once after checking its width. The header is record 1.
+pub fn parse_with<T, E, F: FnMut(&[&str]) -> Result<T, E>>(
+    input: &str, mut convert: F,
+) -> Result<DataFrame<T>, ReadError<E>> {
+    let (_, rows) = read(input, |record, fields| {
+        convert(fields).map_err(|error| ReadError::Conversion { record, error })
+    }, ReadError::Csv)?;
+    Ok(rows)
+}
+
+pub(super) fn read<T, E, F: FnMut(usize, &[&str]) -> Result<T, E>, C: Fn(CsvError) -> E>(
+    input: &str, mut convert: F, syntax: C,
+) -> Result<(Vec<String>, DataFrame<T>), E> {
+    let (columns, body) = read_record(input, 1).map_err(&syntax)?;
+    validate_header(&columns).map_err(&syntax)?;
+    let width = columns.len();
+    let bytes = body.as_bytes();
+    let mut fields = Vec::with_capacity(width);
+    let mut rows = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        fields.clear();
+        let record = rows.len() + 2;
+        let start = pos;
+        loop {
+            let field = pos;
+            // ASCII delimiters always occur at UTF-8 character boundaries.
+            while pos < bytes.len() && !matches!(bytes[pos], b',' | b'\r' | b'\n' | b'"') {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'"' {
+                let (row, rest) = read_record(&body[start..], record).map_err(&syntax)?;
+                check_width(record, width, row.len()).map_err(&syntax)?;
+                let refs = row.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+                rows.push(convert(record, &refs)?);
+                pos = body.len() - rest.len();
+                break;
+            }
+            fields.push(&body[field..pos]);
+            if pos < bytes.len() {
+                let delimiter = bytes[pos];
+                pos += 1;
+                if delimiter == b',' {
+                    continue;
+                }
+                if delimiter == b'\r' && pos < bytes.len() && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+            }
+            check_width(record, width, fields.len()).map_err(&syntax)?;
+            rows.push(convert(record, &fields)?);
+            break;
+        }
+    }
+    Ok((columns, DataFrame::new(rows)))
+}

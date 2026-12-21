@@ -1,5 +1,8 @@
 #![dialect(Rust)]
 
+mod typed;
+pub use typed::{parse_with, ReadError};
+
 use crate::DataFrame;
 use std::lang::rust::native::BTreeSet;
 
@@ -42,63 +45,55 @@ enum State { Start, Plain, Quoted, Closed }
 
 /// Read comma-separated UTF-8 text. Preserve whitespace and quoted line breaks.
 pub fn parse(input: &str) -> Result<CsvTable, CsvError> {
-    let mut chars = input.chars().peekable();
-    let mut columns = Vec::new();
-    let mut rows = Vec::new();
-    let mut record = 1;
-    while chars.peek().is_some() {
-        let mut row = Vec::new();
-        let mut field = String::new();
-        let mut state = State::Start;
-        loop {
-            match (state, chars.next()) {
-                (State::Start, Some('"')) => state = State::Quoted,
-                (State::Quoted, Some('"')) => state = State::Closed,
-                (State::Closed, Some('"')) => {
-                    field.push('"');
-                    state = State::Quoted;
+    let (columns, rows) = typed::read(input, |_, fields| {
+        Ok(fields.iter().map(|s| String::from(*s)).collect())
+    }, |error| error)?;
+    Ok(CsvTable { columns, rows })
+}
+
+// Header and quoted records use the full CSV state machine.
+fn read_record(input: &str, record: usize) -> Result<(Vec<String>, &str), CsvError> {
+    let mut chars = input.chars();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut state = State::Start;
+    loop {
+        match (state, chars.next()) {
+            (State::Start, Some('"')) => state = State::Quoted,
+            (State::Quoted, Some('"')) => state = State::Closed,
+            (State::Closed, Some('"')) => {
+                field.push('"');
+                state = State::Quoted;
+            }
+            (State::Quoted, Some(c)) => {
+                field.push(c);
+                state = State::Quoted;
+            }
+            (State::Quoted, None) | (State::Plain, Some('"')) => {
+                return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
+            }
+            (_, Some(',')) => {
+                row.push(field);
+                field = String::new();
+                state = State::Start;
+            }
+            (_, end @ (None | Some('\n') | Some('\r'))) => {
+                if end == Some('\r') && chars.as_str().starts_with('\n') {
+                    chars.next();
                 }
-                (State::Quoted, Some(c)) => {
-                    field.push(c);
-                    state = State::Quoted;
-                }
-                (State::Quoted, None) | (State::Plain, Some('"')) => {
-                    return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
-                }
-                (_, Some(',')) => {
-                    row.push(field);
-                    field = String::new();
-                    state = State::Start;
-                }
-                (_, end @ (None | Some('\n') | Some('\r'))) => {
-                    if end == Some('\r') && chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    row.push(field);
-                    break;
-                }
-                (State::Closed, _) => {
-                    return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
-                }
-                (_, Some(c)) => {
-                    field.push(c);
-                    state = State::Plain;
-                }
+                row.push(field);
+                break;
+            }
+            (State::Closed, _) => {
+                return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
+            }
+            (_, Some(c)) => {
+                field.push(c);
+                state = State::Plain;
             }
         }
-        if record == 1 {
-            validate_header(&row)?;
-            columns = row;
-        } else {
-            check_width(record, columns.len(), row.len())?;
-            rows.push(row);
-        }
-        record += 1;
     }
-    if columns.is_empty() {
-        return Err(CsvError::MissingHeader);
-    }
-    Ok(CsvTable { columns, rows: DataFrame::new(rows) })
+    Ok((row, chars.as_str()))
 }
 
 impl CsvTable {
