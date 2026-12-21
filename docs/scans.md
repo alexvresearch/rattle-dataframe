@@ -1,0 +1,95 @@
+# Lazy file queries
+
+[User guide](README.md) · [Scan API](../API.md#lazy-file-queries) · [Grouped reports](reports.md)
+
+Use `Scan` to run named expressions on Parquet, Arrow IPC or CSV. A plan
+owns its operations. You can reuse it on another reader with compatible
+columns. Each execution starts with fresh limits.
+
+## Inspect a Parquet query
+
+Find the first two readings from station IDs 20 through 29. The file has
+two row groups and three columns. Only the second group can contain a
+match. The query needs `id` to test the range, even though the result
+contains just `temp`.
+
+```rust
+use dataframe::{Column, RecordBatch, Scan, col, parquet};
+use dataframe::expr::lit_i64;
+use std::io::Cursor;
+
+let readings = RecordBatch::new(vec![
+    ("id".into(), Column::Int64(vec![Some(10), Some(12), Some(20), Some(24), Some(32)])),
+    ("temp".into(), Column::Int32(vec![Some(9), Some(8), Some(3), Some(5), Some(7)])),
+    ("note".into(), Column::Utf8(vec![None; 5])),
+]).unwrap();
+let groups = [readings.slice(0, 2), readings.slice(2, 3)];
+let mut file = Cursor::new(parquet::write_file(&groups).unwrap());
+
+let query = Scan::new()
+    .filter(col("id").ge(lit_i64(20)))
+    .filter(col("id").lt(lit_i64(30)))
+    .select(&["temp"])
+    .limit(2);
+let plan = query.explain_parquet(&mut file).unwrap();
+println!("{}", plan);
+assert_eq!(plan.candidate_groups, vec![1]);
+
+let batches = query.collect_parquet(&mut file).unwrap();
+assert_eq!(batches[0].int32("temp").unwrap(), &[Some(3), Some(5)]);
+```
+
+```text
+Parquet read ["id", "temp"]
+  range id 20..=29
+  candidate groups [1]
+  limits [2]
+  output ["temp"]
+```
+
+`explain_parquet` reads the footer. Group numbers start at zero. Missing
+statistics can leave extra groups in the plan. Every candidate still goes
+through the row filters. A limit can stop the reader before it visits the
+last candidate.
+
+Leading comparisons between one `Int32` or `Int64` column and matching
+integer literals can prune groups. The planner intersects consecutive
+bounds on the same column. A calculation, projection, different predicate
+or limit ends that search. For example, pushing a later filter ahead of
+a division could hide a zero divisor.
+
+## Process results as they arrive
+
+Here the CSV reader converts two input rows at a time. A missing temperature
+fails the filter. The limit counts **matching rows across all batches**.
+Moving `limit(2)` before the filter would return just one reading.
+
+```rust
+use dataframe::{Scan, col};
+use dataframe::csv::CsvType;
+use dataframe::expr::lit_i32;
+
+let schema = [("site", CsvType::Utf8), ("temp", CsvType::Int32)];
+let mut data = &b"site,temp\nPier,\nHill,7\nBay,9\nPark,12\n"[..];
+let mut collected = Vec::new();
+let count = Scan::new()
+    .filter(col("temp").gt(lit_i32(5)))
+    .limit(2)
+    .select(&["site"])
+    .visit_csv(&mut data, &schema, 2, |batch| {
+        collected.extend_from_slice(batch.utf8("site").unwrap());
+        true
+    }).unwrap();
+assert_eq!(count, 2);
+assert_eq!(collected, vec![Some("Hill".to_string()), Some("Bay".to_string())]);
+```
+
+Use `visit_arrow_stream` for an IPC stream, `visit_arrow_file` for a
+seekable IPC file or `visit_parquet` for Parquet. Return `false` to stop.
+A visitor receives only nonempty results. A collect call retains all
+output batches. For a single summary, [group the scan](reports.md) instead.
+
+Arrow and CSV decode whole batches before applying operations. Parquet
+can skip columns and entire row groups, but still decodes selected chunks
+of the final group. An unread tail can contain errors. Use a complete
+[reader pass](reading.md) when validating a file.

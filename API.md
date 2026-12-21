@@ -392,7 +392,7 @@ assert_eq!(rows.rows(), &[(Some(7), Some(1.5)), (Some(9), None)]);
 assert_eq!(kept.describe_f64("x").unwrap().unwrap().count, 1);
 ```
 
-Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice of nullable values. Lookup errors distinguish an unknown column from a type mismatch.
+Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical column exposes its dictionary and nullable codes. Lookup errors distinguish an unknown column from a type mismatch.
 
 | Column | Value type | Accessor | Parquet representation |
 | --- | --- | --- | --- |
@@ -403,6 +403,7 @@ Each column stores a `Vec<Option<T>>`. A typed accessor returns a borrowed slice
 | `Boolean` | `bool` | `boolean(name)` | BOOLEAN |
 | `Binary` | `Vec<u8>` | `binary(name)` | BYTE_ARRAY without a logical type |
 | `Utf8` | `String` | `utf8(name)` | BYTE_ARRAY with a string annotation |
+| `Categorical` | `Categorical` | `categorical(name)` | Logical strings, read as `Utf8` |
 | `Date32` | `i32` epoch day | `date32(name)` | INT32 with DATE |
 | `Timestamp` | `i64` ticks | `timestamp(name)` also returns unit and zone | INT64 with TIMESTAMP |
 
@@ -442,7 +443,7 @@ multiple batches. See the [station report](docs/expressions.md).
 | `lit_i32`, `lit_i64`, `lit_f32`, `lit_f64`, `lit_bool`, `lit_utf8` | Broadcast a scalar to the batch length. |
 | `lit_date32(days)`, `lit_timestamp(unit, zone, ticks)` | Broadcast a date or timestamp with an explicit type. |
 | `add`, `sub`, `mul`, `div` | Combine equal numeric types. Integer division truncates toward zero. |
-| `eq`, `ne` | Compare equal types. Null on either side gives null. |
+| `eq`, `ne` | Compare equal types or compare `Utf8` and `Categorical` by label. Null on either side gives null. |
 | `lt`, `le`, `gt`, `ge` | Compare numbers of the same type, two dates or timestamps of identical unit and zone. |
 | `cast(target)` | Convert to `NumericType::Int32`, `Int64`, `Float32` or `Float64`. |
 | `bucket(period)` | Convert a date or timestamp to the first epoch day of its calendar period as `Int64`. |
@@ -457,6 +458,33 @@ Evaluation returns `Result<_, ExprError>`. Errors include `UnknownColumn(name)`,
 `Overflow`, `DivisionByZero`, `NonFinite` and `CastOutOfRange`.
 Both signs of floating-point zero count as zero divisors.
 
+### Text and categories
+
+[Text examples](docs/text.md) cover nulls, repeated labels and Unicode.
+
+| Expression on `Utf8` or `Categorical` | Result |
+| --- | --- |
+| `starts_with(s)`, `contains(s)`, `ends_with(s)` | Nullable Boolean. Literal, case-sensitive matches. An empty pattern matches any present string. |
+| `trim()`, `lowercase()`, `uppercase()` | Unicode whitespace trimming or locale-independent case conversion. |
+| `strip_prefix(s)`, `strip_suffix(s)` | Remove one match at the specified end. Leave other strings unchanged. |
+| `replace(from, to)` | Replace all non-overlapping literal matches. An empty pattern matches at each character boundary, including both ends. |
+| `len_chars()`, `len_bytes()` | `Int64` count of Unicode scalar values or UTF-8 bytes. |
+| `categorize()`, `to_utf8()` | Encode labels as a `Categorical` or expand them to `Utf8`. |
+
+String transformations preserve the input type. On categories, they
+transform the dictionary and merge labels that become equal. Nulls
+propagate. Comparisons do not normalize Unicode.
+
+`batch.categorize(name)` consumes the batch and encodes a text column.
+`Categorical::try_encode(&values)` assigns `u32` codes in first-seen order.
+It returns `BatchError::TooManyCategories` above 2³² labels. The convenience
+constructor `Categorical::encode(&values)` panics at that bound.
+`Categorical::from_codes(labels, codes)` takes owned strings and nullable
+codes, merges duplicate labels and rejects out-of-range indices with
+`BatchError::IndexOutOfBounds`. Borrow `labels()` or `codes()`, use
+`len()` and `is_empty()` for rows, or call `decode()` for owned strings.
+`get(row)` borrows a label and returns `None` for null or out of range.
+
 ### Named group reductions
 
 `batch.group_sum(key, value)` and `batch.group_mean(key, value)` take two
@@ -469,6 +497,36 @@ Integer sums produce `Int64` and report `SumOverflow { name, row }` at the
 first prefix outside the signed 64-bit range. Integer means use a wider
 `i128` total. Floating-point sums and all means produce `Float64`.
 Floating inputs use compensated summation and can return `BatchError::Float`.
+
+## Grouped reports
+
+[GroupReport](docs/reports.md) accepts successive record batches. Construct
+one with `GroupReport::new(keys, aggs)`, call `update(&batch)` for each
+input and consume it with `finish()`. Keys and aggregate output names
+must be nonempty and unique in the output. Supply at least one key and
+one aggregate. Keys may have any non-floating type, including categories.
+The first update binds referenced columns by name and type. Other columns
+and input order may differ between batches.
+
+| Aggregate | Inputs | Output |
+| --- | --- | --- |
+| `Agg::size(alias)` | All rows | `Int64` row count |
+| `Agg::count(name, alias)` | Any column | `Int64` count of present values |
+| `Agg::sum(name, alias)`, `min`, `max` | Integers or floats | `Int64` for integers, `Float64` for floats |
+| `Agg::mean(name, alias)` | Integers or floats | `Float64`, using the total and valid count across batches |
+
+The result lists key columns first and aliases in declaration order.
+Groups follow first appearance. Null keys at corresponding positions
+match. Numeric reductions skip nulls and return null for a group with
+no present values. Integer sums check every prefix for `i64` overflow.
+Integer means use `i128` totals. Floating sums use compensation.
+
+`ReportError` distinguishes invalid names, missing inputs, type errors,
+schema changes, count overflow and batch errors. `Overflow` and `NonFinite`
+include the aggregate alias and zero-based row across updates. An update
+error invalidates the report. Later calls return `Failed`. Without an
+update, `finish` returns `NoBatches`. One typed empty batch suffices for
+a typed empty result.
 
 ## Dates and timestamps
 
@@ -492,6 +550,40 @@ The following functions are in `dataframe::temporal`.
 are rejected. Excess fractional digits must be zero. The parsers return
 `Result` with `TemporalError` variants `InvalidDate`, `InvalidTime`, `InvalidOffset`,
 `ZoneMismatch`, `PrecisionLoss` and `Overflow`. See [calendar examples and format support](docs/dates.md).
+
+## Lazy file queries
+
+Build a reusable [query](docs/scans.md) with `Scan::new()`. Each method
+consumes the plan and returns the next one. `filter(expr)` keeps true
+rows, `with_expr(name, expr)` appends or replaces a column, `select(names)`
+projects in order and `limit(n)` counts rows at that point across batches.
+Cloning a plan lets you create independent branches.
+
+| Input | Visit or collect | Reader |
+| --- | --- | --- |
+| Parquet | `visit_parquet`, `collect_parquet` | `Read + Seek` |
+| Arrow IPC file | `visit_arrow_file`, `collect_arrow_file` | `Read + Seek` |
+| Arrow IPC stream | `visit_arrow_stream`, `collect_arrow_stream` | `Read` |
+| CSV | `visit_csv`, `collect_csv` | `Read`, then schema and batch size as in `csv::visit_batches` |
+
+Pass a mutable reader first. A visit takes a final `FnMut(RecordBatch) -> bool`
+and returns the number of nonempty batches delivered, including the one
+that returned `false`. Collect returns a `Vec<RecordBatch>`. Empty inputs
+with a schema and zero limits still validate referenced columns.
+`ScanError` wraps `Expr`, `Batch`, `Parquet`, `Arrow`, `Csv` and `Report` errors.
+
+`explain_parquet(&mut reader)` returns a printable `ScanPlan` with
+`read_columns`, `output_columns`, zero-based `candidate_groups`, `limits`
+and an optional inclusive `range`. Parquet can project columns, prune
+groups for leading `eq`, `gt`, `ge`, `lt` and `le` comparisons on one
+integer column and stop at group boundaries. Arrow and CSV apply the
+operations after decoding each batch.
+
+`group_by(keys, aggs)` returns `Result<GroupedScan, ReportError>`.
+The grouped plan exposes the same collect methods. Each consumes the
+plan and yields a single [report](#grouped-reports), even when no rows
+match. Its Parquet explanation shows the input to the aggregation.
+Collection automatically requests the key and measure inputs.
 
 ## Bounded reads
 
@@ -535,7 +627,7 @@ assert_eq!(arrow::read_stream(&stream).unwrap(), records);
 
 The writer needs at least one batch, which may have zero rows. All batches must agree on names, order and types. Fields are written as nullable. A schema with no batches decodes to an empty vector.
 
-Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the nine flat [column types](#typed-columns). The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
+Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the nine flat [column types](#typed-columns) on disk. Categorical inputs are written as `Utf8`. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
 
 `write_file` and `write_stream` default to uncompressed buffers. For LZ4 frames, pass `arrow::Compression::Lz4` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
 
@@ -579,7 +671,7 @@ For these slice functions the input is a complete file in memory. Use [bounded r
 
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. With `write_file_with_options`, choose the data page version and set `checksum: true` to add CRC32 checksums to data and dictionary pages.
 
-- **Types** include the nine [column types](#typed-columns), required or optional. Timestamps support milliseconds, microseconds and nanoseconds. Second precision returns `UnsupportedType`. Nested fields are unsupported.
+- **Types** include the nine flat [column types](#typed-columns), required or optional. Categorical inputs are written as `Utf8`. Timestamps support milliseconds, microseconds and nanoseconds. Second precision returns `UnsupportedType`. Nested fields are unsupported.
 - **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Date32, Timestamp, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
 - **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
 - **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
@@ -587,6 +679,20 @@ Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_f
 Files are limited to 4,096 columns and 16,384 column chunks. Slice reads and writes allow 8,388,608 cells. The slice reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
 
 ## CSV
+
+### Typed CSV batches
+
+`csv::visit_batches(&mut reader, &schema, batch_rows, visit)` returns
+`Result<usize, csv::BatchReadError>`. The schema is an ordered slice of
+`(&str, csv::CsvType)` matching the header exactly. Choose `Int32`,
+`Int64`, `Float32`, `Float64`, `Boolean`, `Utf8`, `Date32` or
+`Timestamp(unit, zone)`. Empty text stays empty. Empty cells in other
+columns become null. Floats must be finite. Booleans use `true` or `false`.
+Dates and timestamps use the [ISO parsers](#dates-and-timestamps).
+
+Return `false` from the callback to stop. The same [record limits](#bounded-reads)
+apply. Header and conversion errors identify one-based field positions.
+Record 1 is the header. See the [CSV query example](docs/scans.md#process-results-as-they-arrive).
 
 ### Typed rows
 

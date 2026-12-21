@@ -1,0 +1,75 @@
+# Grouped reports across batches
+
+[User guide](README.md) · [Report API](../API.md#grouped-reports) · [File queries](scans.md)
+
+## Group a file by two columns
+
+Report the number of rows, number of measurements and mean reading for
+each station and channel. Station spelling varies, so the query trims
+and lowercases it before grouping.
+
+```rust
+use dataframe::{Agg, Scan, col};
+use dataframe::csv::CsvType;
+
+let schema = [("site", CsvType::Utf8), ("channel", CsvType::Int32), ("value", CsvType::Int64)];
+let mut input = &b"site,channel,value\nPier,1,4\nHill,2,\n PIER,1,7\nPier,1,10\nPier,2,3\n"[..];
+let report = Scan::new()
+    .with_expr("site", col("site").trim().lowercase().categorize())
+    .group_by(&["site", "channel"], &[
+        Agg::size("rows"),
+        Agg::count("value", "valid"),
+        Agg::mean("value", "mean"),
+    ]).unwrap()
+    .collect_csv(&mut input, &schema, 2).unwrap();
+
+assert_eq!(report.int64("rows").unwrap(), &[Some(3), Some(1), Some(1)]);
+assert_eq!(report.int64("valid").unwrap(), &[Some(3), Some(0), Some(1)]);
+assert_eq!(report.float64("mean").unwrap(), &[Some(7.0), None, Some(3.0)]);
+```
+
+| site | channel | rows | valid | mean |
+| --- | ---: | ---: | ---: | ---: |
+| pier | 1 | 3 | 3 | 7 |
+| hill | 2 | 1 | 0 | null |
+| pier | 2 | 1 | 1 | 3 |
+
+The first two input batches contain one and two readings for Pier on
+channel 1. The mean is `(4 + 7 + 10) / 3`. Averaging the batch means
+would give `6.25`. Hill still appears because its row has a key, even
+though its only measurement is missing.
+
+## Add batches directly
+
+Use `GroupReport` when another part of your program supplies batches.
+Groups appear in the order their full keys first occur. Nulls at the
+same key positions compare equal.
+
+```rust
+use dataframe::{Agg, Column, GroupReport, RecordBatch};
+
+let data = RecordBatch::new(vec![
+    ("sensor".into(), Column::Int32(vec![None, Some(9), None])),
+    ("value".into(), Column::Int32(vec![Some(2), None, Some(5)])),
+]).unwrap();
+let mut groups = GroupReport::new(&["sensor"], &[
+    Agg::sum("value", "total"),
+    Agg::min("value", "low"),
+    Agg::max("value", "high"),
+]).unwrap();
+groups.update(&data.slice(0, 2)).unwrap();
+groups.update(&data.slice(2, 1)).unwrap();
+let out = groups.finish().unwrap();
+assert_eq!(out.int32("sensor").unwrap(), &[None, Some(9)]);
+assert_eq!(out.int64("total").unwrap(), &[Some(7), None]);
+```
+
+The report keeps distinct keys and aggregate state. Memory grows with
+group cardinality. Grouping by a unique identifier can require as many
+groups as rows. For [categorical keys](text.md), the same label joins
+the same group even when its local code changes.
+
+An update error invalidates the report. For a checked integer sum, the
+error identifies the output name and the zero-based input row across
+updates. A scan counts the rows reaching the report after its filters
+and limits.
