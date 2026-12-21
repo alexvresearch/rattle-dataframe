@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+
+use dataframe::{BatchError, Column, RecordBatch, Scan, ScanError, Selector, col, parquet};
+use dataframe::expr::{lit_i64, lit_utf8};
+use std::io::Cursor;
+
+fn main() {
+    let group = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(1), Some(2)])),
+        ("temp".into(), Column::Int64(vec![Some(4), Some(9)])),
+        ("spare".into(), Column::Int64(vec![Some(11), Some(12)])),
+        ("comment".into(), Column::Utf8(vec![None; 2])),
+    ]).unwrap();
+    let mut file = Cursor::new(parquet::write_file(&[group.clone(), group]).unwrap());
+    let plan = Scan::new().filter(col("id").ge(lit_i64(2)))
+        .with_expr("temp", lit_utf8("indoor"))
+        .with_expr("copy", col("spare"))
+        .select_by(Selector::integer().exclude(Selector::named("id")));
+    let info = plan.explain_parquet(&mut file).unwrap();
+    assert_eq!(info.read_columns, vec!["id", "spare"]);
+    assert_eq!(info.output_columns, vec!["spare", "copy"]);
+    let result = plan.collect_parquet(&mut file).unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[1].int64("copy").unwrap(), &[Some(12)]);
+    let selected = Scan::new().select_by(Selector::all().exclude(Selector::named("comment")))
+        .select_by(Selector::starts_with("t").or(Selector::named("temp")));
+    assert_eq!(selected.collect_parquet(&mut file).unwrap()[0].columns().len(), 1);
+    let empty = Scan::new().limit(0).select_by(Selector::starts_with("missing"));
+    assert_eq!(empty.collect_parquet(&mut file), Err(ScanError::Batch(BatchError::NoColumns)));
+    let hidden = Scan::new().select_by(Selector::numeric().exclude(Selector::named("id")));
+    assert_eq!(hidden.explain_parquet(&mut file).unwrap().read_columns, vec!["temp", "spare"]);
+    assert_eq!(hidden.collect_parquet(&mut file).unwrap()[0].columns().len(), 2);
+    println!("ok Parquet selectors bind before column pruning and after computed columns");
+}
