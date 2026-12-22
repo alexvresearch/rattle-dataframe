@@ -26,7 +26,9 @@ and build a [report](docs/reports.md) across [files with different schemas](docs
 ## Installation
 
 [Add the library to a Rattle project](docs/getting-started.md#add-the-library-to-a-rattle-project)
-or try the example with Docker. The container requires Linux x86-64 with AVX2.
+or try the example with Docker. The supported build uses the pinned Linux
+x86-64 toolchain with AVX2. On Apple silicon it runs under translation.
+The community macOS port is outside the tested configuration.
 
 ```sh
 git clone https://github.com/alexvresearch/rattle-dataframe.git
@@ -84,8 +86,9 @@ a city directory. Run it with `./run examples/stations.rt`.
 
 ## Documentation
 
-Start with the [user guide](docs/README.md) or go straight to
-[column selectors](docs/selectors.md), [reading in batches](docs/reading.md),
+Try [two end-to-end reports](examples/fieldwork/) on Palmer penguin
+measurements and NYC green taxi trips. See the [user guide](docs/README.md)
+for [column selectors](docs/selectors.md), [reading in batches](docs/reading.md),
 [compact nullable columns](docs/compact.md), [grouped as-of joins](docs/asof.md)
 or [grouped windows](docs/windows.md).
 

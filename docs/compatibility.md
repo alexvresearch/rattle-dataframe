@@ -36,7 +36,8 @@ check these choices against a small known answer.
 - **Identity and order.** Make row identifiers explicit columns. A grouped
   report emits keys in first-observed order. Compare reports by key when
   another engine emits a different order.
-- **Missing data.** Typed CSV batches use empty fields for nulls.
+- **Missing data.** In typed CSV batches, an empty `Utf8` field stays an
+  empty string. Empty fields of other types become null.
   Decide whether a marker like `NA` is a missing measurement or a real
   label before conversion. `Agg::size` counts rows and `Agg::count`
   counts present values. Null group keys form a group.

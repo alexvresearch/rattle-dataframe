@@ -2,7 +2,7 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benchmarks/README.md) · [Project history](docs/history.md)
 
-## Available on main
+## Available in 0.1
 
 The [station example](examples/stations.rt) combines CSV and JSON Lines,
 calculates a five-minute mean across the file boundary and joins the
@@ -44,13 +44,32 @@ The [file and calendar benchmarks](benchmarks/scan.md) report peak memory, bytes
 The [workflow benchmarks](benchmarks/workflows.md) compare stable top-100
 selection and reading two of eight Parquet columns with pandas and Polars.
 
-## Next
+## Release priorities
+
+For the 0.1 series, the first priority is correctness on supported inputs.
+Report an incorrect result with a minimal table, the query and the expected
+output. The [compatibility policy](docs/compatibility.md) describes patch
+releases and toolchain changes.
+
+The [public data examples](examples/fieldwork/) expose two practical gaps.
+The taxi files need a separate conversion from Zstandard. Native support
+needs independent decoding tests, including malformed frames and output
+limits. The penguin example handles a dataset-specific null marker in
+application code. A CSV reader option should keep that policy local to
+each field so a real label such as `N/A` survives in another column.
+
+For performance, track elapsed time and retained allocations separately.
+Measure copies of [aligned joins and nullable buffers](benchmarks/indices.md)
+alongside the borrowed and reusable paths. Check the same programs on
+native x86-64 before generalizing from translated Docker measurements.
+
+## Planned features
 
 1. **Sort and rank named columns.** Sort on multiple nullable keys with per-key directions, explicit null placement and stable ties. Return dense, minimum and average ranks within groups. Measure long runs, random keys and duplicate-heavy partitions.
 2. **Pivot and unpivot named columns.** Reshape record batches, aggregate duplicate cells and preserve missing combinations. Bound the number of output columns before allocation. Test sparse and wide results against small reference tables.
 3. **Compound scan filters.** Combine predicates with three-valued Boolean logic. Use Parquet statistics only when excluding a row group cannot change the result. Check output parity and bytes read on selective and unselective files.
 
-These milestones describe the intended implementation order. Release dates depend on compatibility tests and measurements.
+These features are candidates for a future minor release. Each needs a documented null policy, reference results and measurements on different input distributions.
 
 ## Comparison with pandas and Polars
 
