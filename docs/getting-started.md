@@ -1,15 +1,18 @@
 # Getting started
 
-[DataFrames for Rattle](README.md) · [API reference](../API.md#rows)
+[DataFrames for Rattle](../README.md) · [Documentation](README.md) · [API reference](../API.md#rows)
 
 ## Run the first query
 
-Start Docker with support for Linux x86-64 and AVX2. The [runner](../run)
-downloads a pinned [Rattle toolchain](https://github.com/rattle-tools/rattle-toolchain)
-on first use. It compiles and runs the program inside a container.
+Start Docker with support for Linux x86-64 and AVX2. On Apple silicon, the
+supported Docker build runs under translation. The untested community macOS port
+is outside the supported configuration. The [runner](../run) downloads a pinned
+[Rattle toolchain](https://github.com/rattle-tools/rattle-toolchain) on first use.
+It compiles the program with `--unproved` and runs it inside a container.
+Use `./run prove` for the [contract checks](verification.md).
 
 ```sh
-git clone https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.1.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```

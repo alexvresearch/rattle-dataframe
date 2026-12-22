@@ -31,10 +31,13 @@ x86-64 toolchain with AVX2. On Apple silicon it runs under translation.
 The community macOS port is outside the tested configuration.
 
 ```sh
-git clone https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.1.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```
+
+`./run` compiles examples with `--unproved`. Use `./run prove` to check
+the library's [AnTT contracts](docs/verification.md).
 
 ## Quick start
 
@@ -92,8 +95,9 @@ for [column selectors](docs/selectors.md), [reading in batches](docs/reading.md)
 [compact nullable columns](docs/compact.md), [grouped as-of joins](docs/asof.md)
 or [grouped windows](docs/windows.md).
 
-See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations
-and the [pandas and Polars benchmarks](benchmarks/README.md) for timings and workloads.
+See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations,
+the [changelog](CHANGELOG.md) for the `0.1.0` release summary, and the
+[pandas and Polars benchmarks](benchmarks/README.md) for timings and workloads.
 
 ## Contributing
 
