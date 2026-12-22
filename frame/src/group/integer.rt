@@ -1,0 +1,162 @@
+use crate::{DataFrame, SumOverflow};
+
+const PAGE_BITS: u32 = 7;
+const PAGE_SIZE: usize = 128;
+
+type Page = Option<Box<[Option<i64>; PAGE_SIZE]>>;
+
+// Distant keys share a linearly probed table. The first key always has a
+// dense page, so it can mark empty slots without excluding any input value.
+#[derive(Drop)]
+struct SparseTotals {
+    slots: Vec<(i64, i64)>,
+    bits: u32,
+    used: usize,
+    empty: i64,
+    ghost size: { length slots ≡ 2 ^ bits },
+    ghost some: { 1 ≤ bits },
+    ghost few: { bits ≤ 62 },
+}
+
+impl SparseTotals {
+    fn new(rows: usize, empty: i64) -> Self {
+        // Start at the size of the input, up to 16,384 slots.
+        let mut bits = 1u32;
+        while bits < 14 && power(bits) < rows {
+            bits += 1;
+        }
+        Self { slots: vec![(empty, 0); power(bits)], bits, used: 0, empty }
+    }
+
+    fn grow(&mut self) {
+        // The next allocation would exceed the address space.
+        assert!(self.bits < 62);
+        let bits = self.bits + 1;
+        let mut slots = vec![(self.empty, 0i64); power(bits)];
+        for &entry in &self.slots {
+            if entry.0 != self.empty {
+                let i = position(&slots, bits, entry.0, self.empty);
+                slots[i] = entry;
+            }
+        }
+        *self = Self { slots, bits, used: self.used, empty: self.empty };
+    }
+
+    #[inline(always)]
+    fn add(&mut self, group: i64, amount: i64) -> Result<(), SumOverflow<i64>> {
+        let mut i = position(&self.slots, self.bits, group, self.empty);
+        let (found, sum) = self.slots[i];
+        if found == group {
+            let Some(sum) = sum.checked_add(amount) else {
+                return Err(SumOverflow(group));
+            };
+            self.slots[i] = (group, sum);
+        } else {
+            if self.used >= self.slots.len() / 2 {
+                self.grow();
+                i = position(&self.slots, self.bits, group, self.empty);
+            }
+            self.slots[i] = (group, amount);
+            self.used = self.used.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn power(n: u32) -> usize
+    requires fits { n < 64 }
+    ensures { result ≡ 2 ^ n }
+{
+    1 << n
+}
+
+// Use the high bits of a multiplicative hash so large strides also spread out.
+#[inline(always)]
+fn position(slots: &[(i64, i64)], bits: u32, group: i64, empty: i64) -> usize
+    requires size { length slots.now ≡ 2 ^ bits }
+    requires some { 1 ≤ bits }
+    requires few { bits ≤ 62 }
+    ensures inside { result < length slots.now }
+{
+    let hash = group.cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut i = (hash >> (64 - bits)) as usize;
+    // At most half the slots are occupied, so a search always terminates.
+    while slots[i].0 != empty && slots[i].0 != group {
+        i += 1;
+        if i == slots.len() { i = 0; }
+    }
+    i
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Sum by signed integer key, returning sorted totals or the first overflow.
+    pub fn group_sum_i64<K: Drop + Fn(&T) -> i64, V: Drop + Fn(&T) -> i64>(
+        &self, key: K, value: V,
+    ) -> Result<DataFrame<(i64, i64)>, SumOverflow<i64>>
+        requires key_fits { (arguments : _) → K-Fn.pre key arguments }
+        requires value_fits { (arguments : _) → V-Fn.pre value arguments }
+    {
+        // Bound the directory to 4,097 pages and allocate only pages we touch.
+        let radius = (self.len() / (2 * PAGE_SIZE)).min(2048);
+        let mut pages: Vec<Page> = Vec::with_capacity(radius * 2 + 1);
+        while pages.len() < radius * 2 + 1 {
+            pages.push(None);
+        }
+        let mut center = None;
+        let mut sparse: Option<SparseTotals> = None;
+        for row in &self.rows {
+            let group = key(row);
+            let amount = value(row);
+            let first = match center {
+                Some(first) => first,
+                None => {
+                    center = Some(group);
+                    group
+                }
+            };
+            // Shift before subtraction to avoid overflow across the signed range.
+            let offset = (group >> PAGE_BITS) - (first >> PAGE_BITS) + radius as i64;
+            // A negative offset turns into one past every page.
+            if let Some(page) = pages.get_mut(offset.cast_unsigned() as usize) {
+                let page = page.get_or_insert_with(|| Box::new([None; PAGE_SIZE]));
+                let slot = group.cast_unsigned() as usize % PAGE_SIZE;
+                let Some(sum) = page[slot].unwrap_or(0).checked_add(amount) else {
+                    return Err(SumOverflow(group));
+                };
+                page[slot] = Some(sum);
+            } else {
+                let table = sparse.get_or_insert_with(|| SparseTotals::new(self.len(), first));
+                table.add(group, amount)?;
+            }
+        }
+
+        let mut rows = Vec::new();
+        if let Some(first) = center {
+            let mut start = ((first >> PAGE_BITS) - radius as i64) << PAGE_BITS;
+            for page in pages {
+                if let Some(page) = page {
+                    let mut i = 0usize;
+                    while i < PAGE_SIZE {
+                        if let Some(sum) = page[i] {
+                            rows.push((start.wrapping_add(i as i64), sum));
+                        }
+                        i += 1;
+                    }
+                }
+                start = start.wrapping_add(PAGE_SIZE as i64);
+            }
+        }
+        // The pages alone already yield increasing keys.
+        if let Some(table) = sparse {
+            rows.reserve(table.used);
+            for entry in table.slots {
+                if entry.0 != table.empty {
+                    rows.push(entry);
+                }
+            }
+            rows.sort_unstable_by_key(|r| r.0);
+        }
+        Ok(DataFrame::new(rows))
+    }
+}

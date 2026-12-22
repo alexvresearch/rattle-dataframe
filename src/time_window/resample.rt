@@ -1,11 +1,10 @@
-#![dialect(Rust)]
-
 use super::{Agg, Column, DataType, Plan, RecordBatch, ReportError, TimeWindowError};
+use crate::batch::cell;
 use crate::report::Measure;
 
 /// Nonempty, left-closed intervals in first-appearance order.
 /// The emitted timestamp is the left boundary in the source unit and zone.
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct Resample {
     plan: Plan,
     offset: i64,
@@ -54,10 +53,11 @@ impl Resample {
 
     fn append(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError> {
         let input = self.plan.bind(batch, false)?;
+        let end = self.plan.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
         let state = self.plan.bound.as_mut().ok_or(ReportError::Failed)?;
         if self.measures.is_empty() {
-            for (i, agg) in self.plan.aggs.iter().enumerate() {
-                self.measures.push(Measure::new(agg, input.values[i])?);
+            for (agg, value) in self.plan.aggs.iter().zip(&input.values) {
+                self.measures.push(Measure::new(agg, *value)?);
             }
         }
         let width = self.plan.width as i128;
@@ -66,21 +66,22 @@ impl Resample {
             let (id, now, _) = state.position(&input, row, global, true)?;
             // Sorted input permits one active bin per key, with no hash of
             // (key, timestamp) and no scan over empty intervals.
-            let first = id == self.current.len();
-            if first || now as i128 >= self.starts[self.current[id]].unwrap_or_default() as i128 + width {
+            let active = self.current.get(id).copied();
+            let start = active.and_then(|bin| cell(&self.starts, bin)).unwrap_or_default();
+            let mut bin = active.unwrap_or_default();
+            if active.is_none() || now as i128 >= start as i128 + width {
                 let delta = (now as i128 - self.offset as i128).rem_euclid(width);
                 let start = i64::try_from(now as i128 - delta).map_err(|_| TimeWindowError::BucketOverflow(global))?;
-                let bin = self.starts.len();
-                if first { self.current.push(bin); } else { self.current[id] = bin; }
+                bin = self.starts.len();
+                if let Some(last) = self.current.get_mut(id) { *last = bin; } else { self.current.push(bin); }
                 self.starts.push(Some(start));
                 self.groups.push(id);
             }
-            let bin = self.current[id];
-            for (i, agg) in self.plan.aggs.iter().enumerate() {
-                self.measures[i].push(agg, input.values[i], bin, row, global)?;
+            for ((agg, value), measure) in self.plan.aggs.iter().zip(&input.values).zip(&mut self.measures) {
+                measure.push(agg, *value, bin, row, global)?;
             }
         }
-        self.plan.rows += batch.len();
+        self.plan.rows = end;
         Ok(())
     }
 

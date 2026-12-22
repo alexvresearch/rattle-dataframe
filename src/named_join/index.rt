@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 mod integer;
 mod pair;
 mod lookup;
@@ -8,11 +6,13 @@ pub use lookup::JoinIndex;
 use integer::Integers;
 
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
+use crate::batch::cell;
 use std::collections::HashMap;
+use std::marker::Unconditional;
 
 // Build from back to front. Each slot points to the first matching right
 // row and duplicates link forward in input order, without a Vec per key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 struct Links {
     next: Vec<usize>,
     rows: usize,
@@ -23,17 +23,17 @@ impl Links {
     fn add(&mut self, row: usize, previous: usize) {
         if previous != MISSING && !self.membership {
             if self.next.is_empty() { self.next.resize(self.rows, MISSING); }
-            self.next[row] = previous;
+            if let Some(next) = self.next.get_mut(row) { *next = previous; }
         }
     }
 
-    fn probe<F: FnMut(usize) -> usize>(
+    fn probe<F: Drop + FnMut(usize) -> usize + Unconditional>(
         &self, left_rows: usize, options: &JoinOptions, first: F,
     ) -> Result<Pairs, JoinError> {
         self.probe_limit(left_rows, options.kind, options.max_rows, usize::MAX, first)
     }
 
-    fn probe_limit<F: FnMut(usize) -> usize>(
+    fn probe_limit<F: Drop + FnMut(usize) -> usize + Unconditional>(
         &self, left_rows: usize, kind: NamedJoin, max: usize, limit: usize, mut first: F,
     ) -> Result<Pairs, JoinError> {
         let keep_left = matches!(kind, NamedJoin::Left | NamedJoin::Full);
@@ -58,9 +58,9 @@ impl Links {
                 left.push(i);
                 right.push(j);
                 if j == MISSING { break; }
-                if keep_right { used[j] = true; }
+                if keep_right && let Some(seen) = used.get_mut(j) { *seen = true; }
                 if self.next.is_empty() || left.len() == limit { break; }
-                j = self.next[j];
+                j = self.next.get(j).copied().unwrap_or(MISSING);
                 if j == MISSING { break; }
             }
         }
@@ -77,7 +77,7 @@ impl Links {
     }
 }
 
-fn integers<L: Fn(usize) -> Option<i64>, R: Fn(usize) -> Option<i64>>(
+fn integers<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usize) -> Option<i64> + Unconditional>(
     len: usize, mut links: Links, options: &JoinOptions, left: L, right: R,
 ) -> Result<Pairs, JoinError> {
     let table = Integers::build(&mut links, options.nulls_equal, right);
@@ -86,24 +86,24 @@ fn integers<L: Fn(usize) -> Option<i64>, R: Fn(usize) -> Option<i64>>(
 
 // Key positions have compatible types. Byte slices compare by length and
 // contents, so composite keys never need delimiters or temporary strings.
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq, Drop)]
 enum Part<'a> { Null, Bits(u64), Bytes(&'a [u8]) }
 
 fn part(column: &Column, row: usize) -> Option<Part<'_>> {
     let value = match column {
-        Column::Int32(v) | Column::Date32(v) => v[row].map(|x| Part::Bits(x as u64)),
-        Column::Int64(v) | Column::Timestamp(_, _, v) => v[row].map(|x| Part::Bits(x as u64)),
-        Column::Boolean(v) => v[row].map(|x| Part::Bits(x as u64)),
-        Column::Float32(v) => match v[row] {
+        Column::Int32(v) | Column::Date32(v) => cell(v, row).map(|x| Part::Bits((x as i64).cast_unsigned())),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => cell(v, row).map(|x| Part::Bits(x.cast_unsigned())),
+        Column::Boolean(v) => cell(v, row).map(|x| Part::Bits(x as u64)),
+        Column::Float32(v) => match cell(v, row) {
             Some(x) if x.is_nan() => return None,
             x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() as u64 })),
         },
-        Column::Float64(v) => match v[row] {
+        Column::Float64(v) => match cell(v, row) {
             Some(x) if x.is_nan() => return None,
             x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() })),
         },
-        Column::Binary(v) => v[row].as_ref().map(|x| Part::Bytes(x.as_slice())),
-        Column::Utf8(v) => v[row].as_ref().map(|x| Part::Bytes(x.as_bytes())),
+        Column::Binary(v) => match v.get(row) { Some(Some(x)) => Some(Part::Bytes(x.as_slice())), _ => None },
+        Column::Utf8(v) => match v.get(row) { Some(Some(x)) => Some(Part::Bytes(x.as_bytes())), _ => None },
         Column::Categorical(v) => v.get(row).map(|x| Part::Bytes(x.as_bytes())),
     };
     Some(value.unwrap_or(Part::Null))
@@ -125,24 +125,25 @@ fn key<'a>(
 }
 
 pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Result<Pairs, JoinError> {
-    let len = columns[0].0.len();
+    let Some(&(left, right)) = columns.first() else { return Err(JoinError::NoKeys); };
+    let len = left.len();
     let mut links = Links {
-        rows: columns[0].1.len(), next: Vec::new(),
+        rows: right.len(), next: Vec::new(),
         membership: matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti),
     };
     if columns.len() == 1 {
-        match columns[0] {
+        match (left, right) {
             (Column::Int64(l), Column::Int64(r)) |
             (Column::Timestamp(_, _, l), Column::Timestamp(_, _, r)) =>
-                return integers(len, links, options, |i| l[i], |j| r[j]),
+                return integers(len, links, options, |i| cell(l, i), |j| cell(r, j)),
             (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
                 return integers(len, links, options,
-                    |i| l[i].map(|x| x as i64), |j| r[j].map(|x| x as i64)),
+                    |i| cell(l, i).map(|x| x as i64), |j| cell(r, j).map(|x| x as i64)),
             _ => {}
         }
     }
-    if columns.len() == 2 {
-        if let (Some(a), Some(b)) = (pair::integer(columns[0]), pair::integer(columns[1])) {
+    if let [first, second] = columns {
+        if let (Some(a), Some(b)) = (pair::integer(*first), pair::integer(*second)) {
             return pair::join(a, b, links, options);
         }
     }

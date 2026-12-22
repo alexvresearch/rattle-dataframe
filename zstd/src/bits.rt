@@ -1,0 +1,128 @@
+//! Both bit directions use little-endian fields. Only the cursor moves
+//! differently.
+
+ghost { from Prim.Native.Nat use ◌%◌, ◌^◌, ◌*◌, ◌≤◌, ◌<◌ };
+ghost { from RattleGenerated.Prelude use Some };
+ghost { from native.List use drop, length, take };
+ghost { from std.Path use ◌≡◌ };
+
+#[inline(always)]
+pub(crate) fn power(n: usize) -> usize
+    requires fits { n < 64 }
+    ensures { result ≡ 2 ^ n }
+{ 1 << n }
+
+/// The lowest `width` bits.
+#[inline(always)]
+pub(crate) fn low(word: usize, width: usize) -> usize
+    requires fits { width < 64 }
+    ensures { result ≡ word % 2 ^ width }
+{ word & (power(width) - 1) }
+
+/// The logarithm to base two, rounded down.
+#[inline(always)]
+pub(crate) fn log2(n: usize) -> usize
+    requires some { 0 < n }
+    ensures { (2 ^ result ≤ n) × (n < 2 ^ result * 2) × (result < 64) }
+{ n.ilog2() as usize }
+
+/// Up to eight bytes as a number, lowest byte first.
+#[inline(always)]
+pub(crate) fn number(bytes: &[u8]) -> usize
+    requires few { length bytes.now ≤ 8 }
+    ensures small { result < 2 ^ (8 * length bytes.now) }
+{
+    let mut word = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        word |= (bytes[i] as usize) << (8 * i);
+        i += 1;
+    }
+    word
+}
+
+/// The `width` bits from bit `start`, or None past the end or over 40 bits.
+#[inline]
+pub(crate) fn field(input: &[u8], start: usize, width: usize) -> Option<usize>
+    ensures small { (it : _) → result ≡ Some it → (width ≤ 40) × (it < 2 ^ width) }
+{
+    if width == 0 { return Some(0); }
+    if width > 40 { return None; }
+    let offset = start % 8;
+    let first = start / 8;
+    let count = (offset + width + 7) / 8;
+    Some(low(number(input.get(first..first + count)?) >> offset, width))
+}
+
+/// Fields from the front of the input.
+#[derive(Drop)]
+pub(crate) struct Fields<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Fields<'a> {
+    pub(crate) fn new(input: &'a [u8]) -> Self { Self { input, pos: 0 } }
+
+    pub(crate) fn read(&mut self, width: usize) -> Option<usize>
+        ensures small { (it : _) → result ≡ Some it → (width ≤ 40) × (it < 2 ^ width) }
+    {
+        let value = field(self.input, self.pos, width)?;
+        self.pos = self.pos.checked_add(width)?;
+        Some(value)
+    }
+
+    /// Whole bytes that the fields so far take up.
+    pub(crate) fn used(&self) -> usize {
+        self.pos / 8 + (self.pos % 8 != 0) as usize
+    }
+}
+
+/// Fields from the back of the input.
+#[derive(Drop)]
+pub(crate) struct Bits<'a> {
+    input: &'a [u8],
+    end: usize,
+}
+
+impl<'a> Bits<'a> {
+    pub(crate) fn new(input: &'a [u8]) -> Option<Self> {
+        let last = *input.last()?;
+        if last == 0 { return None; }
+        // The most significant set bit marks the end and carries no data.
+        let end = (input.len() - 1).checked_mul(8)?.checked_add(log2(last as usize))?;
+        Some(Self { input, end })
+    }
+
+    #[inline(always)]
+    pub(crate) fn remaining(&self) -> usize
+        ensures { result ≡ self.now.end }
+    { self.end }
+
+    #[inline]
+    pub(crate) fn read(&mut self, width: usize) -> Option<usize>
+        ensures small { (it : _) → result ≡ Some it → (width ≤ 40) × (it < 2 ^ width) }
+    {
+        let start = self.end.checked_sub(width)?;
+        let value = field(self.input, start, width)?;
+        self.end = start;
+        Some(value)
+    }
+
+    /// The next `width` bits without passing them. Zeros follow the last one.
+    #[inline]
+    pub(crate) fn peek(&self, width: usize) -> Option<usize>
+        requires short { width ≤ 11 }
+        ensures small { (it : _) → result ≡ Some it → it < 2 ^ width }
+    {
+        let available = self.end.min(width);
+        let value = field(self.input, self.end - available, available)?;
+        Some(low(value << (width - available), width))
+    }
+
+    #[inline]
+    pub(crate) fn skip(&mut self, width: usize) -> Option<()> {
+        self.end = self.end.checked_sub(width)?;
+        Some(())
+    }
+}

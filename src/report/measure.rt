@@ -1,15 +1,16 @@
-#![dialect(Rust)]
-
 use super::{Agg, Column, Op, ReportError};
+use crate::batch::{cell, has};
+use std::num::casts::FloatCast;
+use floats::{count as float_count, float, plain, wide};
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 enum States {
     Count(Vec<i64>),
     Integer(Vec<(i128, usize)>),
     Float(Vec<(f64, f64, usize)>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub(crate) struct Measure {
     schema: Option<Column>,
     states: States,
@@ -17,16 +18,18 @@ pub(crate) struct Measure {
 
 pub(crate) fn present(source: &Column, row: usize) -> bool {
     match source {
-        Column::Int32(v) | Column::Date32(v) => v[row].is_some(),
-        Column::Int64(v) | Column::Timestamp(_, _, v) => v[row].is_some(),
-        Column::Float32(v) => v[row].is_some(),
-        Column::Float64(v) => v[row].is_some(),
-        Column::Utf8(v) => v[row].is_some(),
-        Column::Categorical(v) => v.codes()[row].is_some(),
-        Column::Binary(v) => v[row].is_some(),
-        Column::Boolean(v) => v[row].is_some(),
+        Column::Int32(v) | Column::Date32(v) => has(v, row),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => has(v, row),
+        Column::Float32(v) => has(v, row),
+        Column::Float64(v) => has(v, row),
+        Column::Utf8(v) => has(v, row),
+        Column::Categorical(v) => has(v.codes(), row),
+        Column::Binary(v) => has(v, row),
+        Column::Boolean(v) => has(v, row),
     }
 }
+
+fn signed(n: usize) -> i64 { (n as u64).cast_signed() }
 
 impl Measure {
     pub(crate) fn new(agg: &Agg, value: Option<&Column>) -> Result<Self, ReportError> {
@@ -53,60 +56,63 @@ impl Measure {
         match &mut self.states {
             States::Count(v) => {
                 if v.len() == id { v.push(0); }
+                let Some(count) = v.get_mut(id) else { return Err(ReportError::Failed); };
                 if value.is_none() || value.is_some_and(|col| present(col, row)) {
-                    v[id] = v[id].checked_add(1).ok_or_else(overflow)?;
+                    *count = count.checked_add(1).ok_or_else(overflow)?;
                 }
             }
             States::Integer(v) => {
                 if v.len() == id { v.push((0, 0)); }
                 let x = match value {
-                    Some(Column::Int32(data)) => data[row].map(|n| n as i128),
-                    Some(Column::Int64(data)) => data[row].map(|n| n as i128),
+                    Some(Column::Int32(data)) => cell(data, row).map(|n| n as i128),
+                    Some(Column::Int64(data)) => cell(data, row).map(|n| n as i128),
                     _ => return Err(ReportError::Failed),
                 };
                 let Some(n) = x else { return Ok(()); };
-                let (total, count) = &mut v[id];
+                let Some((total, count)) = v.get_mut(id) else { return Err(ReportError::Failed); };
                 match agg.op {
                     Op::Min => if *count == 0 || n < *total { *total = n; },
                     Op::Max => if *count == 0 || n > *total { *total = n; },
                     _ => {
                         // A widened sum can hold up to usize::MAX signed 64-bit inputs.
-                        *total += n;
+                        *total = total.wrapping_add(n);
                         if agg.op == Op::Sum && (*total < i64::MIN as i128 || *total > i64::MAX as i128) {
                             return Err(overflow());
                         }
                     }
                 }
-                *count += 1;
+                *count = count.saturating_add(1);
             }
             States::Float(v) => {
                 if v.len() == id { v.push((0.0, 0.0, 0)); }
                 let x = match value {
-                    Some(Column::Float32(data)) => data[row].map(|n| n as f64),
-                    Some(Column::Float64(data)) => data[row],
+                    Some(Column::Float32(data)) => cell(data, row).map(|n| FloatCast::cast(n)),
+                    Some(Column::Float64(data)) => cell(data, row),
                     _ => return Err(ReportError::Failed),
                 };
                 let Some(n) = x else { return Ok(()); };
                 if !n.is_finite() {
                     return Err(ReportError::NonFinite { name: agg.output.clone(), row: global });
                 }
-                let (sum, correction, count) = &mut v[id];
+                let Some((sum, correction, count)) = v.get_mut(id) else { return Err(ReportError::Failed); };
                 match agg.op {
                     Op::Min => if *count == 0 || n < *sum { *sum = n; },
                     Op::Max => if *count == 0 || n > *sum { *sum = n; },
                     _ => {
                         // Keep Neumaier compensation alive across batch boundaries.
-                        let next = *sum + n;
-                        *correction += if sum.abs() >= n.abs() {
-                            (*sum - next) + n
+                        let (old, new) = (float(*sum), float(n));
+                        let next = old + new;
+                        let kept = float(*correction) + if sum.abs() >= n.abs() {
+                            (old - next) + new
                         } else {
-                            (n - next) + *sum
+                            (new - next) + old
                         };
-                        if !(next + *correction).is_finite() { return Err(overflow()); }
-                        *sum = next;
+                        *correction = plain(kept);
+                        if !plain(next + kept).is_finite() { return Err(overflow()); }
+                        *sum = plain(next);
                     }
                 }
-                *count += 1;
+                *count = count.saturating_add(1);
             }
         }
         Ok(())
@@ -114,9 +120,9 @@ impl Measure {
 
     pub(super) fn valid(&self, id: usize) -> usize {
         match &self.states {
-            States::Integer(v) => v[id].1,
-            States::Float(v) => v[id].2,
-            States::Count(v) => v[id] as usize,
+            States::Integer(v) => v.get(id).map_or(0, |x| x.1),
+            States::Float(v) => v.get(id).map_or(0, |x| x.2),
+            States::Count(v) => v.get(id).map_or(0, |n| n.cast_unsigned() as usize),
         }
     }
 
@@ -124,22 +130,22 @@ impl Measure {
         match &self.states {
             States::Count(v) => Column::Int64(v.iter().copied().map(Some).collect()),
             States::Integer(v) if op == Op::Count =>
-                Column::Int64(v.iter().map(|x| Some(x.1 as i64)).collect()),
+                Column::Int64(v.iter().map(|x| Some(signed(x.1))).collect()),
             States::Float(v) if op == Op::Count =>
-                Column::Int64(v.iter().map(|x| Some(x.2 as i64)).collect()),
+                Column::Int64(v.iter().map(|x| Some(signed(x.2))).collect()),
             States::Integer(v) => if op == Op::Mean {
                 Column::Float64(v.iter().copied().map(|(sum, n)| {
-                    if n == 0 { None } else { Some(sum as f64 / n as f64) }
+                    if n == 0 { None } else { Some(plain(wide(sum) / float_count(n))) }
                 }).collect())
             } else {
                 Column::Int64(v.iter().copied().map(|(sum, n)| {
-                    if n == 0 { None } else { Some(sum as i64) }
+                    if n == 0 { None } else { i64::try_from(sum).ok() }
                 }).collect())
             },
             States::Float(v) => Column::Float64(v.iter().copied().map(|(sum, correction, n)| {
                 if n == 0 { None }
-                else if op == Op::Mean { Some((sum + correction) / n as f64) }
-                else { Some(sum + correction) }
+                else if op == Op::Mean { Some(plain((float(sum) + float(correction)) / float_count(n))) }
+                else { Some(plain(float(sum) + float(correction))) }
             }).collect()),
         }
     }

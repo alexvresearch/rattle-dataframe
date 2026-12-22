@@ -1,0 +1,205 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Filtering ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.alloc.specs.Vec use Retains
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, drop_next, has_some, take_next
+from Rattle.dataframe.crate.closures use batch-retain_rows-closure-1-FnMut-call_mut-post
+from Rattle.dataframe.crate.needs use batch-compact_rows-loop-source-preserved-goal
+from Rattle.dataframe.crate.needs use batch-compact_rows-returns-goal
+from Rattle.dataframe.crate.needs use batch-impl-RecordBatch-2-into_filter-returns-then-kept-len-clause-rows-goal
+from Rattle.dataframe.crate.needs use batch-retain_rows-returns-goal
+from Rattle.dataframe.crate.proofs.Batches use table-agrees
+from Rattle.dataframe.specs use Table, height, masked, on_cells, on_rows, trues
+from Rattle.dataframe.types use batch-Column
+from RattleLanguage.Target use address_space
+from RattleOwnership.References use RefValue
+from native.List use drop, drop-set_of_lt, drop_of_length-le, get_elem?, length, length-set, set, take, take-set_of_le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Whether the next flag keeps its row.
+abbrev leads : List (Option Bool) → Bool
+leads [] = false
+leads (none ∷ _) = false
+leads (some flag ∷ _) = flag
+
+mod _ {A : Type 0} where
+  -- A mask that is as long as the rows can lose the rest.
+  masked-cut : (mask : List (Option Bool)) (rows : List A) (len : ℕ) → len ≡ length rows
+    → masked (take len mask) rows ≡ masked mask rows
+  masked-cut [] _ zero _ = refl
+  masked-cut [] _ (suc _) _ = refl
+  masked-cut (_ ∷ _) [] zero _ = refl
+  masked-cut (_ ∷ _) [] (suc _) is = absurd (omega is)
+  masked-cut (_ ∷ _) (_ ∷ _) zero is = absurd (omega is)
+  masked-cut (none ∷ mask) (_ ∷ rows) (suc len) is = masked-cut mask rows len (omega is)
+  masked-cut (some false ∷ mask) (_ ∷ rows) (suc len) is = masked-cut mask rows len (omega is)
+  masked-cut (some true ∷ mask) (row ∷ rows) (suc len) is = ap (λ it. row ∷ it) (masked-cut mask rows len (omega is))
+
+  masked-short : (mask : List (Option Bool)) (rows : List A) (len : ℕ) → len ≡ min (length rows) (length mask)
+    → masked (take len mask) rows ≡ masked mask rows
+  masked-short [] _ zero _ = refl
+  masked-short [] _ (suc _) _ = refl
+  masked-short (_ ∷ _) [] zero _ = refl
+  masked-short (_ ∷ _) [] (suc _) is = absurd (omega is)
+  masked-short (_ ∷ _) (_ ∷ _) zero is = absurd (omega is)
+  masked-short (none ∷ mask) (_ ∷ rows) (suc len) is = masked-short mask rows len (omega is)
+  masked-short (some false ∷ mask) (_ ∷ rows) (suc len) is = masked-short mask rows len (omega is)
+  masked-short (some true ∷ mask) (row ∷ rows) (suc len) is = ap (λ it. row ∷ it) (masked-short mask rows len (omega is))
+
+  masked-none : (mask : List (Option Bool)) → masked {A = A} mask [] ≡ []
+  masked-none [] = refl
+  masked-none (_ ∷ _) = refl
+
+  masked-one : (mask : List (Option Bool)) (row : A) (rows : List A)
+    → masked mask (row ∷ rows) ≡ cond (leads mask) (row ∷ masked (drop 1 mask) rows) (masked (drop 1 mask) rows)
+  masked-one [] _ _ = refl
+  masked-one (none ∷ _) _ _ = refl
+  masked-one (some false ∷ _) _ _ = refl
+  masked-one (some true ∷ _) _ _ = refl
+
+  -- One step of the compaction.
+  packed : (rows after : List A) (mask : List (Option Bool)) (dest source : ℕ) (row : A) (flag : Option Bool)
+    → dest ≤ source → get_elem? rows source ≡ some row → get_elem? mask source ≡ some flag → dest < length rows
+    → after ≡ cond (leads [ flag ]) (set rows dest row) rows
+    → take (cond (leads [ flag ]) (dest + 1) dest) after ++ masked (drop (source + 1) mask) (drop (source + 1) after)
+      ≡ take dest rows ++ masked (drop source mask) (drop source rows)
+  packed rows after mask dest source row none behind at-row at-flag inside is =
+    grind (auto, is, drop_next rows source at-row, drop_next mask source at-flag)
+  packed rows after mask dest source row (some false) behind at-row at-flag inside is =
+    grind (auto, is, drop_next rows source at-row, drop_next mask source at-flag)
+  packed rows after mask dest source row (some true) behind at-row at-flag inside is =
+    let written = set rows dest row in
+    let front : take (dest + 1) written ≡ take dest rows ++ [ row ] =
+      take_next written dest (at_set_same rows dest row inside)
+        ∙ ap (λ it. it ++ [ row ]) (take-set_of_le dest rows dest row omega) in
+    let back : drop (source + 1) written ≡ drop (source + 1) rows = drop-set_of_lt (source + 1) rows dest row (omega behind) in
+    let rest = masked (drop (source + 1) mask) (drop (source + 1) rows) in
+    ap (λ it. take (dest + 1) it ++ masked (drop (source + 1) mask) (drop (source + 1) it)) is
+      ∙ (λ i. front i ++ masked (drop (source + 1) mask) (back i))
+      ∙ append_assoc (take dest rows) [ row ] rest
+      ∙ ap (λ it. take dest rows ++ it)
+          (sym (λ i. masked (drop_next mask source at-flag i) (drop_next rows source at-row i)))
+
+  trues-most : (mask : List (Option Bool)) → trues mask ≤ length mask
+  trues-most [] = omega
+  trues-most (none ∷ mask) = omega (trues-most mask)
+  trues-most (some false ∷ mask) = omega (trues-most mask)
+  trues-most (some true ∷ mask) = omega (trues-most mask)
+
+  all-kept : (mask : List (Option Bool)) (rows : List A) → trues mask ≡ length mask → length rows ≡ length mask
+    → masked mask rows ≡ rows
+  all-kept [] [] _ _ = refl
+  all-kept [] (_ ∷ _) _ long = absurd (omega long)
+  all-kept (_ ∷ _) [] _ long = absurd (omega long)
+  all-kept (none ∷ mask) (_ ∷ _) full _ = absurd (omega (full, trues-most mask))
+  all-kept (some false ∷ mask) (_ ∷ _) full _ = absurd (omega (full, trues-most mask))
+  all-kept (some true ∷ mask) (row ∷ rows) full long = ap (λ it. row ∷ it) (all-kept mask rows (omega full) (omega long))
+
+  mod _ {𝓁} {State : Type 0} (gives : State → RefValue A → Bool → State → Type 𝓁) (left : State → List (Option Bool))
+      (step : (before : State) (row : RefValue A) (keep : Bool) (after : State) → gives before row keep after
+        → (keep ≡ leads (left before)) × (left after ≡ drop 1 (left before))) where
+    retains-masked : (state : State) (rows answer : List A) → Retains gives state rows answer → answer ≡ masked (left state) rows
+    retains-masked state [] answer kept = kept.lower ∙ sym (masked-none (left state))
+    retains-masked state (row ∷ rest) answer (keep, next, later, gave, more, is) =
+      let (told, moved) = step state (record { now = row }) keep next gave in
+      is ∙ (λ i. cond (told i) (row ∷ later) later)
+        ∙ ap (λ it. cond (leads (left state)) (row ∷ it) it)
+            (retains-masked next rest later more ∙ ap (λ mask. masked mask rest) moved)
+        ∙ sym (masked-one (left state) row rest)
+
+pub batch-compact_rows-loop-source-preserved {𝓁} : batch-compact_rows-loop-source-preserved-goal {𝓁}
+batch-compact_rows-loop-source-preserved generics known =
+  let (behind, inside, long, packed-so) = known.loop-source.invariant in
+  let rows = known.loop-source.values in
+  let mask = known.index-mask.result.now in
+  let dest = known.loop-source.dest in
+  let source = known.loop-source.source in
+  let flag = known.element-mask.value in
+  let within : source < length rows = grind (auto, long, known.loop-source-test.is) in
+  let next : (source + 1) % address_space known.target ≡ source + 1 = grind (auto, inside) in
+  let after = known.after-match-flag.values in
+  let to = known.after-match-flag.dest in
+  let moved : (to ≤ source + 1) × (length after ≡ length rows)
+      × (take to after ++ masked (drop (source + 1) mask) (drop (source + 1) after)
+        ≡ take dest rows ++ masked (drop source mask) (drop source rows)) =
+    elim known.after-match-flag.branch [
+      inl way ↦
+        let row = way.element-value.value in
+        let kept : flag ≡ some true = grind (auto, way.in-Some.is, way.if-flag-eq.is) in
+        let stored : after ≡ set rows dest row = grind (auto, way.values-is) in
+        let place : to ≡ dest + 1 = grind (auto, way.dest-is, inside, behind) in
+        (omega (place, behind), ap length stored ∙ length-set rows dest row
+        , ap (λ n. take n after ++ masked (drop (source + 1) mask) (drop (source + 1) after)) place
+          ∙ packed rows after mask dest source row (some true) behind (grind auto) (known.element-mask.is ∙ ap some kept)
+              (omega (behind, within)) stored)
+    | inr way ↦
+        let (row, at) = has_some rows source within in
+        let kept : leads [ flag ] ≡ false = elim way.not-in-Some.branch [
+            inl none-is ↦ ap (λ it. leads [ it ]) none-is.in-None.is
+          | inr other ↦ ap (λ it. leads [ it ]) other.in-Some.is ∙ grind (auto, other.if-flag-eq.is)
+          ] in
+        (omega (way.dest-is, behind), ap length way.values-is
+        , ap (λ n. take n after ++ masked (drop (source + 1) mask) (drop (source + 1) after))
+            (way.dest-is ∙ ap (λ it. cond it (dest + 1) dest) (sym kept))
+          ∙ packed rows after mask dest source row flag behind at known.element-mask.is
+              (omega (behind, within))
+              (way.values-is ∙ ap (λ it. cond it (set rows dest row) rows) (sym kept)))
+    ] in
+  (omega (moved.0, next), omega (next, known.loop-source-test.is), moved.1 ∙ long
+  , ap (λ n. take to after ++ masked (drop n mask) (drop n after)) next ∙ moved.2 ∙ packed-so)
+
+pub batch-compact_rows-returns {𝓁} : batch-compact_rows-returns-goal {𝓁}
+batch-compact_rows-returns generics known =
+  let (behind, inside, long, packed-so) = known.loop-source.invariant in
+  let rows = known.loop-source.values in
+  let mask = known.index-mask.result.now in
+  let len = known.min-values_len.result in
+  let least : len ≡ min (length known.args.values.old) (length known.args.mask.now) = grind auto in
+  let sliced : mask ≡ take len known.args.mask.now = grind auto in
+  let at-end : drop known.loop-source.source mask ≡ [] =
+    drop_of_length-le mask (grind (auto, sliced, least, known.loop-source-test.is)) in
+  let kept : known.args.values.new ≡ take known.loop-source.dest rows = grind auto in
+  kept ∙ sym (append-nil (take known.loop-source.dest rows))
+    ∙ sym (ap (λ it. take known.loop-source.dest rows ++ masked it (drop known.loop-source.source rows)) at-end)
+    ∙ packed-so ∙ ap (λ it. masked it known.args.values.old) sliced
+    ∙ masked-short known.args.mask.now known.args.values.old len least
+
+pub batch-retain_rows-returns {𝓁} : batch-retain_rows-returns-goal {𝓁}
+batch-retain_rows-returns generics known =
+  let gives = batch-retain_rows-closure-1-FnMut-call_mut-post generics.T.Value generics.T-Drop record {} in
+  retains-masked gives (λ it. it.keep.old) (λ before row keep after gave. (grind auto, grind auto))
+    _ known.args.values.old known.args.values.new known.retain.ensures.value
+    ∙ ap (λ mask. masked mask known.args.values.old) known.iter-keep.ensures.value
+
+on-cells-itself : (column : batch-Column) → on_cells (λ _ rows. rows) column ≡ column
+on-cells-itself (batch-Column.Int32 _) = refl
+on-cells-itself (batch-Column.Int64 _) = refl
+on-cells-itself (batch-Column.Date32 _) = refl
+on-cells-itself (batch-Column.Timestamp _ _ _) = refl
+on-cells-itself (batch-Column.Float32 _) = refl
+on-cells-itself (batch-Column.Float64 _) = refl
+on-cells-itself (batch-Column.Boolean _) = refl
+on-cells-itself (batch-Column.Binary _) = refl
+on-cells-itself (batch-Column.Utf8 _) = refl
+on-cells-itself (batch-Column.Categorical _) = refl
+
+on-rows-itself : (columns : Table) → on_rows (λ _ rows. rows) columns ≡ columns
+on-rows-itself [] = refl
+on-rows-itself (first ∷ rest) = λ i. (first.0, on-cells-itself first.1 i) ∷ on-rows-itself rest i
+
+pub batch-impl-RecordBatch-2-into_filter-returns-then-kept-len-clause-rows {𝓁} : batch-impl-RecordBatch-2-into_filter-returns-then-kept-len-clause-rows-goal {𝓁}
+batch-impl-RecordBatch-2-into_filter-returns-then-kept-len-clause-rows known = λ level.
+  let mask = known.args.mask.now in
+  let columns = known.args.self.columns in
+  let long : length mask ≡ height columns = grind auto in
+  let full : trues mask ≡ length mask = grind auto in
+  let same : on_rows (λ _. masked mask) columns ≡ columns =
+    table-agrees (λ _. masked mask) (λ _ rows. rows) (height columns)
+      (λ _ rows size. all-kept mask rows full (size ∙ sym long)) columns level ∙ on-rows-itself columns in
+  grind (auto, long, same)

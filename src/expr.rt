@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 mod arithmetic;
 mod cast;
 mod comparison;
@@ -9,14 +7,14 @@ mod plan;
 mod text;
 
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
-use crate::temporal::{CalendarUnit, buckets, epoch_day};
+use calendar::{CalendarUnit, date_buckets, timestamp_buckets};
 use std::borrow::Cow;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum NumericType { Int32, Int64, Float32, Float64 }
 
 /// Arithmetic and conversion errors identify the zero-based row.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum ExprError {
     UnknownColumn(String),
     TypeMismatch,
@@ -27,13 +25,13 @@ pub enum ExprError {
     Batch(BatchError),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Drop)]
 enum Arithmetic { Add, Sub, Mul, Div }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Drop)]
 enum Comparison { Eq, Ne, Lt, Le, Gt, Ge }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Step {
     Name(String),
     Literal(Column),
@@ -49,7 +47,7 @@ enum Step {
 }
 
 /// Reusable postfix instructions. Even long chains evaluate without recursion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Expr {
     steps: Vec<Step>,
 }
@@ -105,9 +103,9 @@ impl Expr {
 }
 
 // Only literals have one element independent of the batch length.
-fn broadcast<T: Clone>(values: &mut Vec<T>, n: usize) {
-    if values.len() != n {
-        let value = values[0].clone();
+fn broadcast<T: Drop + Clone>(values: &mut Vec<T>, n: usize) {
+    if values.len() != n && let Some(first) = values.first() {
+        let value = first.clone();
         values.resize(n, value);
     }
 }
@@ -137,8 +135,8 @@ impl RecordBatch {
                     }
                 }
             }
-            let step = &steps[0];
-            steps = &steps[1..];
+            let Some((step, rest)) = steps.split_first() else { break };
+            steps = rest;
             let result = match step {
                 Step::Name(name) => {
                     let column = self.column(name).ok_or_else(|| ExprError::UnknownColumn(name.clone()))?;
@@ -171,8 +169,8 @@ impl RecordBatch {
                 Step::Bucket(period) => {
                     let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
                     let keys = match &*input {
-                        Column::Date32(v) => buckets(v, *period, |d| d as i64),
-                        Column::Timestamp(unit, _, v) => buckets(v, *period, |t| epoch_day(t, *unit)),
+                        Column::Date32(v) => date_buckets(v, *period),
+                        Column::Timestamp(unit, _, v) => timestamp_buckets(v, *unit, *period),
                         _ => return Err(ExprError::TypeMismatch),
                     };
                     Cow::Owned(Column::Int64(keys))
@@ -213,7 +211,10 @@ impl RecordBatch {
                 Column::Float64(v) => broadcast(v, self.len()),
                 Column::Boolean(v) => broadcast(v, self.len()),
                 Column::Utf8(v) => broadcast(v, self.len()),
-                Column::Categorical(v) => *v = v.with_codes(vec![v.codes()[0]; self.len()]),
+                Column::Categorical(v) => {
+                    let first = v.codes().first().copied().flatten();
+                    *v = v.with_codes(vec![first; self.len()]);
+                },
                 _ => return Err(ExprError::TypeMismatch),
             }
         }

@@ -1,12 +1,12 @@
-#![dialect(Rust)]
-
 use crate::Column;
 use super::{Compression, gzip, snappy};
 use crate::batch::DataType;
 use super::{PLAIN, RLE, MAX_CELLS, Error};
 use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature};
 use super::compact::{Cursor, Value};
+use crate::compact::ones;
 use std::borrow::Cow;
+use std::marker::Unconditional;
 
 mod packed;
 pub(super) use packed::decode_compact;
@@ -17,7 +17,7 @@ fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
     if width > 32 || count > MAX_CELLS { return Err(InvalidPage); }
     let mut source = Cursor { rest: input };
     let mut values = Vec::new();
-    let mask = (1u64 << width) - 1;
+    let mask = !(u64::MAX << width);
     while values.len() < count {
         let header = source.varint()?;
         if header < 2 || header > u32::MAX as u64 { return Err(InvalidPage); }
@@ -30,7 +30,8 @@ fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
                 v |= (source.byte()? as u64) << (i * 8);
             }
             if v > mask { return Err(InvalidPage); }
-            values.resize(values.len() + n, v as u32);
+            let value = u32::try_from(v).map_err(|_| InvalidPage)?;
+            values.resize(values.len().saturating_add(n), value);
         } else {
             if n > (left + 7) / 8 { return Err(InvalidPage); }
             let mut bits = 0u64;
@@ -40,7 +41,7 @@ fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
                     bits |= (source.byte()? as u64) << available;
                     available += 8;
                 }
-                if values.len() < count { values.push((bits & mask) as u32); }
+                if values.len() < count { values.push((bits & mask & 0xffff_ffff) as u32); }
                 bits >>= width;
                 available -= width;
             }
@@ -69,6 +70,7 @@ fn reserve_numeric(column: &mut Column, count: usize) {
 
 // Keep complete RLE and packed runs compact. Mixed runs use the shared
 // hybrid decoder, including its checks for trailing bytes and padding.
+#[derive(Drop)]
 enum Levels<'a> {
     Present(usize),
     Missing(usize),
@@ -114,8 +116,8 @@ impl<'a> Levels<'a> {
         match self {
             Self::Present(_) => true,
             Self::Missing(_) => false,
-            Self::Packed(_, bytes) => bytes[i / 8] & (1 << (i % 8)) != 0,
-            Self::Flags(flags) => flags[i] == 1,
+            Self::Packed(_, bytes) => bytes.get(i / 8).is_some_and(|byte| *byte & (1u8 << (i % 8)) != 0),
+            Self::Flags(flags) => flags.get(i) == Some(&1),
         }
     }
 
@@ -123,21 +125,13 @@ impl<'a> Levels<'a> {
         match self {
             Self::Present(_) => 0,
             Self::Missing(n) => *n,
-            Self::Packed(n, bytes) => {
-                let full = *n / 8;
-                let mut count: usize = bytes[..full].iter().map(|b| b.count_ones() as usize).sum();
-                if *n % 8 != 0 {
-                    let mask = (1u8 << (*n % 8)) - 1;
-                    count += (bytes[full] & mask).count_ones() as usize;
-                }
-                *n - count
-            }
+            Self::Packed(n, bytes) => n.saturating_sub(ones(bytes, *n)),
             _ => (0..self.len()).filter(|i| !self.present(*i)).count(),
         }
     }
 }
 
-fn numeric<T, const N: usize, F: Fn([u8; N]) -> T>(
+fn numeric<T: Drop, const N: usize, F: Drop + Fn([u8; N]) -> T + Unconditional>(
     out: &mut Vec<Option<T>>, input: &[u8], levels: &Levels<'_>, decode: F,
 ) -> Result<(), Error> {
     let mut chunks = input.chunks_exact(N);
@@ -148,8 +142,8 @@ fn numeric<T, const N: usize, F: Fn([u8; N]) -> T>(
     };
     match levels {
         Levels::Present(n) => {
-            if input.len() < *n * N { return Err(Error::Truncated); }
-            if input.len() != *n * N { return Err(InvalidPage); }
+            if input.len() < n.saturating_mul(N) { return Err(Error::Truncated); }
+            if input.len() != n.saturating_mul(N) { return Err(InvalidPage); }
             out.extend(chunks.map(read));
         }
         _ => {
@@ -181,8 +175,8 @@ fn plain(column: &mut Column, input: &[u8], levels: &Levels<'_>, budget: &mut us
             Column::Boolean(v) => {
                 if present {
                     if bit == 0 { bits = source.byte()?; }
-                    v.push(Some((bits >> bit) & 1 != 0));
-                    bit = (bit + 1) % 8;
+                    v.push(Some((bits >> (bit % 8)) & 1 != 0));
+                    bit = bit.wrapping_add(1) % 8;
                 } else { v.push(None); }
             }
             Column::Binary(v) => {
@@ -202,7 +196,7 @@ fn plain(column: &mut Column, input: &[u8], levels: &Levels<'_>, budget: &mut us
     Ok(())
 }
 
-fn lookup<T: Clone, F: FnMut(&T) -> Result<(), Error>>(
+fn lookup<T: Drop + Clone, F: Drop + FnMut(&T) -> Result<(), Error> + Unconditional>(
     out: &mut Vec<Option<T>>, dictionary: &[Option<T>], indices: &[u32],
     levels: &Levels<'_>, mut check: F,
 ) -> Result<(), Error> {
@@ -229,7 +223,7 @@ fn dictionary_ids(source: &mut Cursor<'_>, count: usize) -> Result<Vec<u32>, Err
 fn indexed(
     out: &mut Column, dictionary: &Column, source: &mut Cursor<'_>, levels: &Levels<'_>, budget: &mut usize,
 ) -> Result<(), Error> {
-    let count = levels.len() - levels.null_count();
+    let count = levels.len().saturating_sub(levels.null_count());
     let ids = dictionary_ids(source, count)?;
     match (out, dictionary) {
         (Column::Date32(v), Column::Date32(d)) => lookup(v, d, &ids, levels, |_| Ok(())),
@@ -260,7 +254,7 @@ fn boolean_values(source: &mut Cursor<'_>, count: usize) -> Result<Vec<u32>, Err
 
 fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &Levels<'_>) -> Result<(), Error> {
     let Column::Boolean(out) = column else { return Err(UnsupportedEncoding); };
-    let count = levels.len() - levels.null_count();
+    let count = levels.len().saturating_sub(levels.null_count());
     let values = boolean_values(source, count)?;
     let mut bits = values.iter();
     for i in 0..levels.len() {
@@ -275,6 +269,7 @@ fn boolean_rle(column: &mut Column, source: &mut Cursor<'_>, levels: &Levels<'_>
 
 // V1 and dictionary pages compress the entire body. V2 levels are outside
 // the compressed values section. A V2 page can independently opt out.
+#[derive(Drop)]
 struct PageBody<'a> {
     levels: &'a [u8],
     values: Cow<'a, [u8]>,
@@ -285,7 +280,7 @@ fn page_body<'a>(
 ) -> Result<PageBody<'a>, Error> {
     if let Some(crc) = header.get(4) {
         match crc {
-            Value::Num(5, n) if *n as u32 == gzip::crc32(data) => {}
+            Value::Num(5, n) if n.cast_unsigned() & 0xffff_ffff == gzip::crc32(data) as u64 => {}
             _ => return Err(InvalidPage),
         }
     }
@@ -311,8 +306,8 @@ fn page_body<'a>(
             if source.rest.len() != size { return Err(InvalidPage); }
             Cow::Borrowed(source.rest)
         }
-        Compression::Lz4Raw => Cow::Owned(crate::lz4::decode_block(source.rest, size).ok_or(InvalidPage)?),
-        Compression::Zstd => Cow::Owned(crate::zstd::decode(source.rest, size).ok_or(InvalidPage)?),
+        Compression::Lz4Raw => Cow::Owned(::lz4::decode_block(source.rest, size).ok_or(InvalidPage)?),
+        Compression::Zstd => Cow::Owned(::zstd::decode(source.rest, size).ok_or(InvalidPage)?),
         Compression::Gzip => Cow::Owned(gzip::decode(source.rest, size).ok_or(InvalidPage)?),
         Compression::Snappy => Cow::Owned(snappy::decode(source.rest, size).ok_or(InvalidPage)?),
     };
@@ -348,22 +343,23 @@ fn data_levels<'a>(
     Ok((encoding, levels))
 }
 
+#[derive(Drop)]
 enum Page { Dictionary, Data(usize) }
 
 // Both output formats validate identical framing, levels, checksums and page sizes.
-fn walk<F: FnMut(Page, &Levels<'_>, &[u8]) -> Result<(), Error>>(
+fn walk<F: Drop + FnMut(Page, &Levels<'_>, &[u8]) -> Result<(), Error> + Unconditional>(
     input: &[u8], optional: bool, count: usize, data_offset: usize,
     compression: Compression, mut uncompressed: usize, mut accept: F,
 ) -> Result<(), Error> {
     let mut pages = Cursor { rest: input };
     let mut first_data = true;
-    let mut rows = 0;
+    let mut rows = 0usize;
     while !pages.rest.is_empty() {
-        let offset = input.len() - pages.rest.len();
+        let offset = input.len().saturating_sub(pages.rest.len());
         let header = pages.object(512)?;
         let size = header.small(3)?;
         let raw_len = header.small(2)?;
-        let header_len = input.len() - pages.rest.len() - offset;
+        let header_len = input.len().saturating_sub(pages.rest.len()).saturating_sub(offset);
         uncompressed = uncompressed.checked_sub(header_len)
             .and_then(|n| n.checked_sub(raw_len)).ok_or(InvalidPage)?;
         let data = pages.take(size)?;
@@ -382,9 +378,9 @@ fn walk<F: FnMut(Page, &Levels<'_>, &[u8]) -> Result<(), Error>>(
                 if first_data && offset != data_offset { return Err(InvalidPage); }
                 first_data = false;
                 let (encoding, levels) = data_levels(
-                    &header, body.levels, &mut source, optional, count - rows,
+                    &header, body.levels, &mut source, optional, count.saturating_sub(rows),
                 )?;
-                rows += levels.len();
+                rows = rows.saturating_add(levels.len());
                 accept(Page::Data(encoding), &levels, source.rest)?;
             }
             _ => return Err(UnsupportedFeature),

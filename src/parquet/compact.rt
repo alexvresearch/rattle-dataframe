@@ -1,9 +1,8 @@
-#![dialect(Rust)]
-
 // Apache Thrift Compact Protocol, limited to the types used by parquet.thrift.
 use super::Error;
 use super::Error::{InvalidMetadata, Limit, Truncated, UnsupportedFeature};
 
+#[derive(Drop)]
 pub(super) struct Cursor<'a> {
     pub rest: &'a [u8],
 }
@@ -84,12 +83,15 @@ impl<'a> Cursor<'a> {
         *budget -= 1;
         match kind {
             1 | 2 => Ok(Value::Num(kind, (kind == 1) as i64)),
-            3 => Ok(Value::Num(kind, self.byte()? as i8 as i64)),
+            3 => Ok(Value::Num(kind, self.byte()?.cast_signed() as i64)),
             4 | 5 | 6 => {
                 let n = self.integer()?;
-                if (kind == 4 && n != n as i16 as i64) || (kind == 5 && n != n as i32 as i64) {
-                    return Err(InvalidMetadata);
-                }
+                let fits = match kind {
+                    4 => i16::try_from(n).is_ok(),
+                    5 => i32::try_from(n).is_ok(),
+                    _ => true,
+                };
+                if !fits { return Err(InvalidMetadata); }
                 Ok(Value::Num(kind, n))
             }
             7 => { self.take(8)?; Ok(Value::Double) }
@@ -119,7 +121,7 @@ impl<'a> Cursor<'a> {
                     let tag = self.byte()?;
                     if tag == 0 { break; }
                     let delta = (tag >> 4) as i64;
-                    id = if delta == 0 { self.integer()? } else { id + delta };
+                    id = if delta == 0 { self.integer()? } else { id.saturating_add(delta) };
                     if id <= 0 || id > i16::MAX as i64 || fields.len() >= 128 {
                         return Err(InvalidMetadata);
                     }
@@ -133,6 +135,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
+#[derive(Drop)]
 pub(super) enum Value<'a> {
     Num(u8, i64),
     Double,

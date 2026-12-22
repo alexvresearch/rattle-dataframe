@@ -1,15 +1,21 @@
-#![dialect(Rust)]
-
 use super::{CompactColumn, DataType, ExprError, build, valid};
 use super::super::{arithmetic, comparison, Arithmetic, Comparison};
 use crate::compact::{bit, bitmap_len, set_bit};
-use std::lang::rust::native::PartialOrd;
+use std::marker::Unconditional;
 
 // A single-row literal stays scalar until a kernel reads it.
 fn byte(bits: &[u8], len: usize, i: usize) -> u8 {
     if bits.is_empty() { return 255; }
     if len == 1 { return if bit(bits, 0) { 255 } else { 0 }; }
-    bits[i]
+    bits.get(i).copied().unwrap_or(0)
+}
+
+/// A scalar's one word stands for every row.
+fn word<const W: usize>(words: &[[u8; W]], i: usize) -> [u8; W] {
+    match words.get(if words.len() == 1 { 0 } else { i }) {
+        Some(found) => *found,
+        None => [0u8; W],
+    }
 }
 
 fn present(c: &CompactColumn, i: usize) -> u8 { byte(c.validity(), c.len(), i) }
@@ -20,13 +26,13 @@ fn intersection(x: &CompactColumn, y: &CompactColumn, n: usize) -> Vec<u8> {
     (0..bitmap_len(n)).map(|i| present(x, i) & present(y, i)).collect()
 }
 
-fn zip<const W: usize, F: Fn([u8; W], [u8; W], usize) -> Result<[u8; W], ExprError>>(
+fn zip<const W: usize, F: Drop + Fn([u8; W], [u8; W], usize) -> Result<[u8; W], ExprError> + Unconditional>(
     x: &CompactColumn, y: &CompactColumn, n: usize, f: F,
 ) -> Result<CompactColumn, ExprError> {
     let mask = intersection(x, y, n);
     let xs = x.values().as_chunks::<W>().0;
     let ys = y.values().as_chunks::<W>().0;
-    let mut values = Vec::with_capacity(n * W);
+    let mut values = Vec::with_capacity(n.saturating_mul(W));
     // Two columns need no per-row scalar broadcast or indexed bounds checks.
     if xs.len() == n && ys.len() == n {
         for (i, (&a, &b)) in xs.iter().zip(ys.iter()).enumerate() {
@@ -37,9 +43,7 @@ fn zip<const W: usize, F: Fn([u8; W], [u8; W], usize) -> Result<[u8; W], ExprErr
     }
     for i in 0..n {
         let bytes = if valid(&mask, i) {
-            let a = xs[if xs.len() == 1 { 0 } else { i }];
-            let b = ys[if ys.len() == 1 { 0 } else { i }];
-            f(a, b, i)?
+            f(word(xs, i), word(ys, i), i)?
         } else { [0; W] };
         values.extend_from_slice(&bytes);
     }
@@ -67,15 +71,15 @@ pub(super) fn calculate(
     }
 }
 
-fn mask<T: PartialOrd, const W: usize, F: Fn([u8; W]) -> T>(
+fn mask<T: Drop + PartialOrd, const W: usize, F: Drop + Fn([u8; W]) -> T + Unconditional>(
     x: &CompactColumn, y: &CompactColumn, n: usize, op: Comparison, decode: F,
 ) -> Vec<u8> {
     let xs = x.values().as_chunks::<W>().0;
     let ys = y.values().as_chunks::<W>().0;
-    let mut out = vec![0; bitmap_len(n)];
+    let mut out = vec![0u8; bitmap_len(n)];
     for i in 0..n {
-        let a = decode(xs[if xs.len() == 1 { 0 } else { i }]);
-        let b = decode(ys[if ys.len() == 1 { 0 } else { i }]);
+        let a = decode(word(xs, i));
+        let b = decode(word(ys, i));
         if comparison::test(&a, &b, op) { set_bit(&mut out, i); }
     }
     out
@@ -105,14 +109,14 @@ fn choose<const W: usize>(
 ) -> Vec<u8> {
     let xs = x.values().as_chunks::<W>().0;
     let ys = y.values().as_chunks::<W>().0;
-    let mut out = Vec::with_capacity(n * W);
+    let mut out = Vec::with_capacity(n.saturating_mul(W));
     for i in 0..n {
         if !valid(validity, i) {
             out.extend_from_slice(&[0; W]);
             continue;
         }
         let source = if bit(pick, i) { xs } else { ys };
-        out.extend_from_slice(&source[if source.len() == 1 { 0 } else { i }]);
+        out.extend_from_slice(&word(source, i));
     }
     out
 }

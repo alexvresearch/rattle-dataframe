@@ -1,4 +1,3 @@
-#![dialect(Rust)]
 
 mod edit;
 mod missing;
@@ -8,9 +7,14 @@ mod schema;
 pub use schema::{Schema, SchemaError};
 
 use crate::{Categorical, DataFrame, FloatError, FloatSummary, Summary, TimeUnit, TimeZone};
-use std::lang::rust::native::BTreeSet;
+use std::collections::BTreeSet;
+use std::num::casts::FloatCast;
 
-#[derive(Clone, Debug, PartialEq)]
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from native.List use drop, take };
+ghost { from std.Logic use ◌≢◌ };
+
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub enum Column {
     Int32(Vec<Option<i32>>),
     Int64(Vec<Option<i64>>),
@@ -27,7 +31,7 @@ pub enum Column {
 }
 
 // Keep widths and logical types distinct even when a file format shares wire tags.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum DataType {
     Int32, Int64, Date32, Timestamp(TimeUnit, TimeZone), Float32, Float64, Boolean, Binary, Utf8, Categorical,
 }
@@ -49,7 +53,7 @@ impl DataType {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum BatchError {
     NoColumns,
     EmptyName(usize),
@@ -65,13 +69,21 @@ pub enum BatchError {
     LengthMismatch { name: String, expected: usize, actual: usize },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct RecordBatch {
     columns: Vec<(String, Column)>,
 }
 
-fn count_nulls<T>(values: &[Option<T>]) -> usize {
-    values.iter().filter(|v| v.is_none()).count()
+fn count_nulls<T: Drop>(values: &[Option<T>]) -> usize
+    ensures { result ≡ specs.nulls values.now }
+{
+    let most = values.len();
+    let mut count = 0usize;
+    for value in values {
+        // It never wraps, and an overflow check would stop vectorization.
+        count = count.wrapping_add(value.is_none() as usize);
+    }
+    count
 }
 
 impl Column {
@@ -83,7 +95,9 @@ impl Column {
         }
     }
 
-    pub fn data_type(&self) -> DataType {
+    pub fn data_type(&self) -> DataType
+        ensures { result ≡ specs.type_of self.now }
+    {
         match self {
             Self::Int32(_) => DataType::Int32,
             Self::Int64(_) => DataType::Int64,
@@ -98,7 +112,9 @@ impl Column {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.cells self.now }
+    {
         match self {
             Self::Int32(v) | Self::Date32(v) => v.len(),
             Self::Int64(v) | Self::Timestamp(_, _, v) => v.len(),
@@ -113,7 +129,9 @@ impl Column {
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 
-    pub fn null_count(&self) -> usize {
+    pub fn null_count(&self) -> usize
+        ensures { result ≡ specs.of_cells (λ _. specs.nulls) self.now }
+    {
         match self {
             Self::Int32(v) | Self::Date32(v) => count_nulls(v),
             Self::Int64(v) | Self::Timestamp(_, _, v) => count_nulls(v),
@@ -128,7 +146,17 @@ impl Column {
 }
 
 impl RecordBatch {
-    pub fn new(columns: Vec<(String, Column)>) -> Result<Self, BatchError> {
+    pub fn new(columns: Vec<(String, Column)>) -> Result<Self, BatchError>
+        ensures level {
+            elim result [
+              Ok batch ↦ (batch.columns ≡ columns) × specs.Level (specs.height columns) columns
+            | Err _ ↦ ⊤
+            ]
+        }
+        ensures exactly {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.checked columns
+        }
+    {
         let Some((_, first)) = columns.first() else {
             return Err(BatchError::NoColumns);
         };
@@ -150,21 +178,129 @@ impl RecordBatch {
         Ok(Self { columns })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.height self.now.columns }
+    {
         self.columns.first().map(|(_, column)| column.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 
-    pub fn columns(&self) -> &[(String, Column)] { &self.columns }
+    pub fn columns(&self) -> &[(String, Column)]
+        ensures { result.now ≡ self.now.columns }
+    { &self.columns }
 
-    pub fn column(&self, name: &str) -> Option<&Column> {
-        self.columns.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    pub fn column(&self, name: &str) -> Option<&Column>
+        ensures named {
+            elim result [ None ↦ None | Some column ↦ Some column.now ] ≡ specs.column_of name.now self.now.columns
+        }
+    {
+        for (key, column) in &self.columns {
+            if same_name(key, name) { return Some(column); }
+        }
+        None
     }
 
-    pub fn into_columns(self) -> Vec<(String, Column)> { self.columns }
+    pub fn into_columns(self) -> Vec<(String, Column)>
+        ensures { result ≡ self.columns }
+    { self.columns }
 }
 
+/// A row's value. Null and a row past the end both give None.
+#[inline(always)]
+pub(crate) fn cell<T: Drop + Copy>(values: &[Option<T>], row: usize) -> Option<T> {
+    match values.get(row) { Some(value) => *value, None => None }
+}
+
+#[inline(always)]
+pub(crate) fn has<T: Drop>(values: &[Option<T>], row: usize) -> bool {
+    matches!(values.get(row), Some(Some(_)))
+}
+
+// The dialect's `==` on text promises nothing, so this calls the lawful one.
+pub(crate) fn same_name(left: &str, right: &str) -> bool
+    ensures { result ≡ specs.same_name left.now right.now }
+{
+    PartialEq::eq(&left, &right)
+}
+
+fn gathered<T: Drop + Clone>(values: &[T], indices: &[usize]) -> Vec<T>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.gathered indices.now values.now }
+{
+    let mut rows = Vec::with_capacity(indices.len());
+    for &index in indices {
+        if let Some(row) = values.get(index) { rows.push(row.clone()); }
+    }
+    rows
+}
+
+fn masked<T: Drop + Clone>(values: &[T], mask: &[Option<bool>], kept: usize) -> Vec<T>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.masked mask.now values.now }
+{
+    let mut output = Vec::with_capacity(kept);
+    for (v, keep) in values.iter().zip(mask.iter()) {
+        if let Some(true) = keep { output.push(v.clone()); }
+    }
+    output
+}
+
+fn count_true(mask: &[Option<bool>]) -> usize
+    ensures { result ≡ specs.trues mask.now }
+{
+    let most = mask.len();
+    let mut count = 0usize;
+    for flag in mask {
+        let kept = if let Some(true) = flag { 1usize } else { 0 };
+        // It never wraps, and an overflow check would stop vectorization.
+        count = count.wrapping_add(kept);
+    }
+    count
+}
+
+fn compact_rows<T: Drop + Copy>(values: &mut Vec<T>, mask: &[Option<bool>])
+    ensures { values.new ≡ specs.masked mask.now values.old }
+{
+    let values_len = values.len().min(mask.len());
+    let mask = &mask[..values_len];
+    let mut dest = 0;
+    for source in 0..values_len {
+        let flag = &mask[source];
+        // The write cursor never passes the row being read.
+        if let Some(true) = flag {
+            values[dest] = values[source];
+            dest += 1;
+        }
+    }
+    values.truncate(dest);
+}
+
+pub(crate) fn retain_rows<T: Drop>(values: &mut Vec<T>, mask: &[Option<bool>])
+    ensures { values.new ≡ specs.masked mask.now values.old }
+{
+    let mut keep = mask.iter();
+    values.retain(|_| if let Some(Some(true)) = keep.next() { true } else { false });
+}
+
+impl Column {
+    fn retain(&mut self, mask: &[Option<bool>])
+        ensures { self.new ≡ specs.on_cells (λ _. specs.masked mask.now) self.old }
+    {
+        match self {
+            Self::Int32(v) | Self::Date32(v) => compact_rows(v, mask),
+            Self::Int64(v) | Self::Timestamp(_, _, v) => compact_rows(v, mask),
+            Self::Float32(v) => compact_rows(v, mask),
+            Self::Float64(v) => compact_rows(v, mask),
+            Self::Boolean(v) => compact_rows(v, mask),
+            Self::Utf8(v) => retain_rows(v, mask),
+            Self::Binary(v) => retain_rows(v, mask),
+            Self::Categorical(v) => v.retain(mask),
+        }
+    }
+}
+
+#[derive(Drop)]
 enum Selection<'a> {
     Slice(usize, usize),
     Indices(&'a [usize]),
@@ -172,24 +308,33 @@ enum Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
-    fn apply<T: Clone>(&self, values: &[T]) -> Vec<T> {
+    fn apply<T: Drop + Clone>(&self, values: &[T]) -> Vec<T>
+        requires { IsEquality T-Clone.is_clone }
+        ensures { result ≡ specs.chosen self.now values.now }
+    {
         match self {
-            Self::Slice(start, end) => values[*start..*end].to_vec(),
-            Self::Indices(indices) => indices.iter().map(|&i| values[i].clone()).collect(),
-            Self::Mask(mask, kept) => {
-                let mut output = Vec::with_capacity(*kept);
-                for (v, keep) in values.iter().zip(mask.iter()) {
-                    if *keep == Some(true) { output.push(v.clone()); }
-                }
-                output
+            Self::Slice(start, end) => {
+                let end = (*end).min(values.len());
+                let start = (*start).min(end);
+                values[start..end].to_vec()
             }
+            Self::Indices(indices) => gathered(values, indices),
+            Self::Mask(mask, kept) => masked(values, mask, *kept),
         }
     }
 }
 
 impl RecordBatch {
     /// Copy only the named columns, in the requested order.
-    pub fn project(&self, names: &[&str]) -> Result<Self, BatchError> {
+    pub fn project(&self, names: &[&str]) -> Result<Self, BatchError>
+        ensures projected {
+            elim result [ Ok batch ↦ specs.Projects self.now.columns names.now batch.columns | Err _ ↦ ⊤ ]
+        }
+        ensures exactly {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.projection names.now self.now.columns
+        }
+    {
         let mut columns = Vec::new();
         let mut seen = BTreeSet::new();
         for &name in names {
@@ -205,7 +350,9 @@ impl RecordBatch {
         Ok(Self { columns })
     }
 
-    fn select_rows(&self, selection: Selection<'_>) -> Self {
+    fn select_rows(&self, selection: Selection<'_>) -> Self
+        ensures { result.columns ≡ specs.on_rows (λ _. specs.chosen selection) self.now.columns }
+    {
         let mut columns = Vec::with_capacity(self.columns.len());
         for (name, column) in &self.columns {
             let selected = match column {
@@ -226,7 +373,12 @@ impl RecordBatch {
     }
 
     /// Return at most len rows, starting at a zero-based offset.
-    pub fn slice(&self, start: usize, len: usize) -> Self {
+    pub fn slice(&self, start: usize, len: usize) -> Self
+        ensures rows {
+            specs.Level (specs.height self.now.columns) self.now.columns →
+              result.columns ≡ specs.on_rows (λ _ rows. take len (drop start rows)) self.now.columns
+        }
+    {
         let start = start.min(self.len());
         let end = start.saturating_add(len).min(self.len());
         self.select_rows(Selection::Slice(start, end))
@@ -234,72 +386,85 @@ impl RecordBatch {
 
     // A scan owns the input. Dense masks can keep its allocations, including
     // the strings and byte buffers behind variable-width columns.
-    pub(crate) fn into_filter(mut self, mask: &[Option<bool>]) -> Result<Self, BatchError> {
+    pub(crate) fn into_filter(mut self, mask: &[Option<bool>]) -> Result<Self, BatchError>
+        ensures rows {
+            specs.Level (specs.height self.columns) self.columns →
+              elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.filtering mask.now self.columns
+        }
+    {
         if mask.len() != self.len() {
             return Err(BatchError::MaskLength { expected: self.len(), actual: mask.len() });
         }
-        let kept = mask.iter().filter(|v| **v == Some(true)).count();
+        let kept = count_true(mask);
         if kept == mask.len() { return Ok(self); }
         // Avoid keeping a large input allocation alive for a small result.
-        if kept < mask.len() - kept {
+        if kept < mask.len().saturating_sub(kept) {
             return Ok(self.select_rows(Selection::Mask(mask, kept)));
         }
-        fn compact<T: Copy>(values: &mut Vec<T>, mask: &[Option<bool>]) {
-            let values_len = values.len();
-            let mask = &mask[..values_len];
-            let mut dest = 0;
-            for source in 0..values_len {
-                let flag = &mask[source];
-                // The write cursor never passes the row being read.
-                if *flag == Some(true) {
-                    values[dest] = values[source];
-                    dest += 1;
-                }
-            }
-            values.truncate(dest);
-        }
-        fn retain<T>(values: &mut Vec<T>, mask: &[Option<bool>]) {
-            let mut keep = mask.iter();
-            values.retain(|_| keep.next() == Some(&Some(true)));
-        }
         for (_, column) in &mut self.columns {
-            match column {
-                Column::Int32(v) | Column::Date32(v) => compact(v, mask),
-                Column::Int64(v) | Column::Timestamp(_, _, v) => compact(v, mask),
-                Column::Float32(v) => compact(v, mask),
-                Column::Float64(v) => compact(v, mask),
-                Column::Boolean(v) => compact(v, mask),
-                Column::Utf8(v) => retain(v, mask),
-                Column::Binary(v) => retain(v, mask),
-                Column::Categorical(v) => v.retain(mask),
-            }
+            column.retain(mask);
         }
         Ok(self)
     }
 
     /// Keep rows whose mask entry is Some(true). False and null both exclude a row.
-    pub fn filter(&self, mask: &[Option<bool>]) -> Result<Self, BatchError> {
+    pub fn filter(&self, mask: &[Option<bool>]) -> Result<Self, BatchError>
+        ensures rows {
+            elim result [
+              Ok kept ↦ (length mask.now ≡ specs.height self.now.columns) ×
+                (kept.columns ≡ specs.on_rows (λ _. specs.masked mask.now) self.now.columns)
+            | Err _ ↦ length mask.now ≢ specs.height self.now.columns
+            ]
+        }
+        ensures exactly {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.filtering mask.now self.now.columns
+        }
+    {
         if mask.len() != self.len() {
             return Err(BatchError::MaskLength { expected: self.len(), actual: mask.len() });
         }
-        let kept = mask.iter().filter(|v| **v == Some(true)).count();
+        let kept = count_true(mask);
         Ok(self.select_rows(Selection::Mask(mask, kept)))
     }
 }
 
 impl RecordBatch {
-    fn require(&self, name: &str) -> Result<&Column, BatchError> {
-        self.column(name).ok_or_else(|| BatchError::UnknownColumn(name.to_string()))
+    fn require(&self, name: &str) -> Result<&Column, BatchError>
+        ensures {
+            elim result [
+              Ok column ↦ specs.column_of name.now self.now.columns ≡ Some column.now
+            | Err error ↦ (specs.column_of name.now self.now.columns ≡ None) × (error ≡ types.batch-BatchError.UnknownColumn name.now)
+            ]
+        }
+    {
+        match self.column(name) {
+            Some(column) => Ok(column),
+            None => Err(BatchError::UnknownColumn(name.to_string())),
+        }
     }
 
-    pub fn int32(&self, name: &str) -> Result<&[Option<i32>], BatchError> {
+    pub fn int32(&self, name: &str) -> Result<&[Option<i32>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Int32 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_int32 specs.int32_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Int32(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Int32" }),
         }
     }
 
-    pub fn int64(&self, name: &str) -> Result<&[Option<i64>], BatchError> {
+    pub fn int64(&self, name: &str) -> Result<&[Option<i64>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Int64 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_int64 specs.int64_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Int64(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Int64" }),
@@ -307,7 +472,14 @@ impl RecordBatch {
     }
 
     /// Borrow signed days since 1970-01-01.
-    pub fn date32(&self, name: &str) -> Result<&[Option<i32>], BatchError> {
+    pub fn date32(&self, name: &str) -> Result<&[Option<i32>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Date32 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_date32 specs.date32_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Date32(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Date32" }),
@@ -315,42 +487,87 @@ impl RecordBatch {
     }
 
     /// Return the unit and zone alongside the borrowed tick counts.
-    pub fn timestamp(&self, name: &str) -> Result<(TimeUnit, TimeZone, &[Option<i64>]), BatchError> {
+    pub fn timestamp(&self, name: &str) -> Result<(TimeUnit, TimeZone, &[Option<i64>]), BatchError>
+        ensures named {
+            elim result [
+              Ok it ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Timestamp it.0 it.1 it.2.now)
+            | Err _ ↦ ⊤
+            ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_timestamp specs.timestamp_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Timestamp(unit, zone, v) => Ok((*unit, *zone, v)),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Timestamp" }),
         }
     }
 
-    pub fn float32(&self, name: &str) -> Result<&[Option<f32>], BatchError> {
+    pub fn float32(&self, name: &str) -> Result<&[Option<f32>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Float32 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_float32 specs.float32_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Float32(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Float32" }),
         }
     }
 
-    pub fn float64(&self, name: &str) -> Result<&[Option<f64>], BatchError> {
+    pub fn float64(&self, name: &str) -> Result<&[Option<f64>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Float64 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_float64 specs.float64_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Float64(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Float64" }),
         }
     }
 
-    pub fn boolean(&self, name: &str) -> Result<&[Option<bool>], BatchError> {
+    pub fn boolean(&self, name: &str) -> Result<&[Option<bool>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Boolean rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_boolean specs.boolean_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Boolean(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Boolean" }),
         }
     }
 
-    pub fn binary(&self, name: &str) -> Result<&[Option<Vec<u8>>], BatchError> {
+    pub fn binary(&self, name: &str) -> Result<&[Option<Vec<u8>>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Binary rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_binary specs.binary_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Binary(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Binary" }),
         }
     }
 
-    pub fn categorical(&self, name: &str) -> Result<&Categorical, BatchError> {
+    pub fn categorical(&self, name: &str) -> Result<&Categorical, BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Categorical rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_categorical specs.categorical_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Categorical(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Categorical" }),
@@ -371,7 +588,14 @@ impl RecordBatch {
         Err(BatchError::UnknownColumn(name.to_string()))
     }
 
-    pub fn utf8(&self, name: &str) -> Result<&[Option<String>], BatchError> {
+    pub fn utf8(&self, name: &str) -> Result<&[Option<String>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now self.now.columns ≡ Some (types.batch-Column.Utf8 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_utf8 specs.utf8_label name.now self.now.columns error ]
+        }
+    {
         match self.require(name)? {
             Column::Utf8(v) => Ok(v),
             _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Utf8" }),
@@ -379,8 +603,12 @@ impl RecordBatch {
     }
 
     /// Build typed rows from borrowed columns. The callback receives a valid row index.
-    pub fn to_frame<T, F: Fn(usize) -> T>(&self, row: F) -> DataFrame<T> {
-        DataFrame::new((0..self.len()).map(row).collect())
+    pub fn to_frame<T: Drop, F: Drop + Fn(usize) -> T>(&self, row: F) -> DataFrame<T>
+        requires row_fits { (arguments : _) → F-Fn.pre row arguments }
+    {
+        let mut rows = Vec::with_capacity(self.len());
+        for i in 0..self.len() { rows.push(row(i)); }
+        DataFrame::new(rows)
     }
 
     pub fn describe_i32(&self, name: &str) -> Result<Option<Summary>, BatchError> {
@@ -395,7 +623,7 @@ impl RecordBatch {
 
     pub fn describe_f32(&self, name: &str) -> Result<Option<FloatSummary>, BatchError> {
         let values = DataFrame::new(self.float32(name)?.iter().filter_map(|v| *v).collect());
-        values.describe_f64(|x| *x as f64).map_err(BatchError::Float)
+        values.describe_f64(|x| FloatCast::cast(*x)).map_err(BatchError::Float)
     }
 
     pub fn describe_f64(&self, name: &str) -> Result<Option<FloatSummary>, BatchError> {

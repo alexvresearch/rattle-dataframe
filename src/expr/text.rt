@@ -1,16 +1,15 @@
-#![dialect(Rust)]
-
 use super::{Column, Expr, ExprError, Step};
 use crate::Categorical;
 use std::borrow::Cow;
+use std::marker::Unconditional;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub(super) struct Op {
     edits: Vec<Transform>,
     output: Output,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Output {
     Text,
     Categorize,
@@ -22,7 +21,7 @@ enum Output {
     LenBytes,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Transform {
     Trim,
     Lowercase,
@@ -92,7 +91,7 @@ impl Expr {
 }
 
 // Slicing an input string is free. A shorter view of an edited string needs its own owner.
-fn narrow<'a, F: Fn(&str) -> &str>(s: Cow<'a, str>, f: F) -> Cow<'a, str> {
+fn narrow<'a, F: Drop + Fn(&str) -> &str + Unconditional>(s: Cow<'a, str>, f: F) -> Cow<'a, str> {
     match s {
         Cow::Borrowed(v) => Cow::Borrowed(f(v)),
         Cow::Owned(v) => {
@@ -130,18 +129,20 @@ fn edit<'a>(input: &'a str, edits: &[Transform], scratch: &mut String) -> Cow<'a
     s
 }
 
-fn map<T: Clone, F: FnMut(&str) -> T>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
+fn map<T: Drop + Clone, F: Drop + FnMut(&str) -> T + Unconditional>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
     match input {
         Column::Categorical(v) => {
             let evaluated: Vec<T> = v.labels().iter().map(|s| f(s)).collect();
-            Ok(v.codes().iter().map(|code| code.map(|k| evaluated[k as usize].clone())).collect())
+            Ok(v.codes().iter().map(|code| code.and_then(|k| evaluated.get(k as usize).cloned())).collect())
         }
         Column::Utf8(v) => Ok(v.iter().map(|x| x.as_deref().map(|s| f(s))).collect()),
         _ => Err(ExprError::TypeMismatch),
     }
 }
 
-fn measure<T: Clone, F: Fn(&str) -> T>(
+fn count(n: usize) -> i64 { (n as u64).cast_signed() }
+
+fn measure<T: Drop + Clone, F: Drop + Fn(&str) -> T + Unconditional>(
     input: &Column, edits: &[Transform], f: F,
 ) -> Result<Vec<Option<T>>, ExprError> {
     if edits.is_empty() { return map(input, f); }
@@ -186,8 +187,8 @@ fn affix(input: &Column, edits: &[Transform], pattern: &str, prefix: bool)
 
 pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
     Ok(match &op.output {
-        Output::LenChars => Column::Int64(measure(input, &op.edits, |s| s.chars().count() as i64)?),
-        Output::LenBytes => Column::Int64(measure(input, &op.edits, |s| s.len() as i64)?),
+        Output::LenChars => Column::Int64(measure(input, &op.edits, |s| count(s.chars().count()))?),
+        Output::LenBytes => Column::Int64(measure(input, &op.edits, |s| count(s.len()))?),
         Output::StartsWith(p) => Column::Boolean(affix(input, &op.edits, p, true)?),
         Output::Contains(p) => Column::Boolean(measure(input, &op.edits, |s| s.contains(p.as_str()))?),
         Output::EndsWith(p) => Column::Boolean(affix(input, &op.edits, p, false)?),

@@ -31,6 +31,6 @@ For documentation changes, run `sh tests/docs.sh`. It checks the README program 
 
 For Arrow or Parquet changes, run `sh tests/interop/run.sh`. It exchanges files with PyArrow and compares schemas and values. Add fixtures in [tests/interop](tests/interop/) when extending the supported formats.
 
-For verified operations, check the contracts in `src/`, the [specifications](specs/Lib.antt) and the [loop invariants](proofs/Invariants.antt). Keep the guarantees in [Proofs](API.md#proofs) aligned with what AnTT checks.
+For verified operations, check the contracts in the source, the specifications in each `specs` folder and the loop invariants in each `proofs` folder. [crates.sh](crates.sh) lists the crates. Keep the guarantees in [Proofs](API.md#proofs) aligned with what AnTT checks.
 
 For performance changes, compare the same inputs on the same machine before and after your change. Include the command, software versions and raw results. See [Benchmarks](benches/README.md#reproduce-locally).

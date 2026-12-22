@@ -1,12 +1,11 @@
-#![dialect(Rust)]
-
 use super::{Error, MAX_LINE_BYTES};
+use crate::batch::cell;
 use crate::{Column, RecordBatch, TimeUnit, TimeZone, temporal};
 use std::io::Write;
 
 /// Encode rows in column order. Categories use their labels. A failed conversion
 /// leaves earlier lines written and never sends a partial object to the writer.
-pub fn write_batch<W: Write>(writer: &mut W, batch: &RecordBatch) -> Result<(), Error> {
+pub fn write_batch<W: Drop + Write>(writer: &mut W, batch: &RecordBatch) -> Result<(), Error> {
     for (name, column) in batch.columns() {
         if matches!(column, Column::Binary(_)) {
             return Err(Error::UnsupportedType { field: name.clone() });
@@ -24,27 +23,27 @@ pub fn write_batch<W: Write>(writer: &mut W, batch: &RecordBatch) -> Result<(), 
             let start = out.len();
             let invalid = || Error::Conversion { line, field: name.clone() };
             match column {
-                Column::Int32(v) => if let Some(x) = v[row] { out.push_str(&x.to_string()); },
-                Column::Int64(v) => if let Some(x) = v[row] { out.push_str(&x.to_string()); },
-                Column::Float32(v) => if let Some(x) = v[row] {
+                Column::Int32(v) => if let Some(x) = cell(v, row) { out.push_str(&x.to_string()); },
+                Column::Int64(v) => if let Some(x) = cell(v, row) { out.push_str(&x.to_string()); },
+                Column::Float32(v) => if let Some(x) = cell(v, row) {
                     if !x.is_finite() { return Err(invalid()); }
                     out.push_str(&format!("{x:?}"));
                 },
-                Column::Float64(v) => if let Some(x) = v[row] {
+                Column::Float64(v) => if let Some(x) = cell(v, row) {
                     if !x.is_finite() { return Err(invalid()); }
                     out.push_str(&format!("{x:?}"));
                 },
-                Column::Boolean(v) => if let Some(x) = v[row] {
+                Column::Boolean(v) => if let Some(x) = cell(v, row) {
                     out.push_str(if x { "true" } else { "false" });
                 },
-                Column::Utf8(v) => if let Some(s) = &v[row] { quote(&mut out, s, line)?; },
+                Column::Utf8(v) => if let Some(Some(s)) = v.get(row) { quote(&mut out, s, line)?; },
                 Column::Categorical(v) => if let Some(s) = v.get(row) { quote(&mut out, s, line)?; },
-                Column::Date32(v) => if let Some(x) = v[row] {
+                Column::Date32(v) => if let Some(x) = cell(v, row) {
                     let (year, month, day) = temporal::date_parts(x);
                     if year < 0 || year > 9999 { return Err(invalid()); }
                     out.push_str(&format!("\"{year:04}-{month:02}-{day:02}\""));
                 },
-                Column::Timestamp(unit, zone, v) => if let Some(x) = v[row] {
+                Column::Timestamp(unit, zone, v) => if let Some(x) = cell(v, row) {
                     timestamp(&mut out, x, *unit, *zone).ok_or_else(invalid)?;
                 },
                 Column::Binary(_) => return Err(Error::UnsupportedType { field: name.clone() }),

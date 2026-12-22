@@ -1,0 +1,225 @@
+//! Tables of typed rows, with joins, groups, windows and statistics.
+
+#![targets("x86_64-linux")]
+
+mod asof;
+mod frequency;
+mod group;
+mod join;
+mod lazy;
+mod offset;
+mod pivot;
+mod rows;
+mod selection;
+mod top;
+mod window;
+
+pub use asof::{AsOfError, AsOfStrategy};
+pub use group::{FloatError, FloatSummary, GroupBy, QuantileError, Summary, TimeBucket, TimeError, UnsignedSummary};
+pub use join::JoinKind;
+pub use lazy::LazyFrame;
+pub use pivot::{DuplicateCell, PivotTable};
+pub use window::ZeroWindow;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use std::slice::Sort;
+
+ghost { from std.List use map, Perm };
+
+/// A table whose row type defines its schema.
+#[derive(Debug, Drop)]
+pub struct DataFrame<T> {
+    rows: Vec<T>,
+}
+
+/// Stable semi-join and anti-join results. Both borrow only the left input.
+#[derive(Debug, Drop)]
+pub struct KeyPartition<'a, T> {
+    pub matched: DataFrame<&'a T>,
+    pub unmatched: DataFrame<&'a T>,
+}
+
+/// The first key repeated in the right table, in input order.
+#[derive(Debug, PartialEq, Drop)]
+pub struct DuplicateKey<K>(pub K);
+
+/// The group whose running total would leave the range of an i64.
+#[derive(Debug, PartialEq, Drop)]
+pub struct SumOverflow<K>(pub K);
+
+impl<T: Drop> DataFrame<T> {
+    pub fn new(rows: Vec<T>) -> Self
+        ensures { result.rows ≡ rows }
+    {
+        Self { rows }
+    }
+
+    pub fn rows(&self) -> &[T]
+        ensures { result.now ≡ self.now.rows }
+    {
+        &self.rows
+    }
+
+    pub fn into_rows(self) -> Vec<T>
+        ensures { result ≡ self.rows }
+    {
+        self.rows
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.rows }
+    {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.rows) 0 }
+    {
+        self.rows.is_empty()
+    }
+
+    /// Select or compute columns without changing row order.
+    pub fn select<U: Drop, F: Drop + Fn(&T) -> U>(&self, project: F) -> DataFrame<U>
+        requires project_fits { (arguments : _) → F-Fn.pre project arguments }
+        ensures count { length result.rows ≡ length self.now.rows }
+        ensures values { specs.Project (F-Fn.post project) self.now.rows [] result.rows }
+    {
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            rows.push(project(row));
+        }
+        DataFrame::new(rows)
+    }
+
+    pub fn filter<F: Drop + Fn(&T) -> bool>(&self, keep: F) -> Self
+    where
+        T: Drop + Clone,
+        requires keep_fits { (arguments : _) → F-Fn.pre keep arguments }
+        ensures count { length result.rows ≤ length self.now.rows }
+        ensures matched { specs.StableFilter (F-Fn.post keep) T-Clone.is_clone self.now.rows [] result.rows }
+    {
+        let mut rows = Vec::new();
+        for row in &self.rows {
+            if keep(row) {
+                rows.push(row.clone());
+            }
+        }
+        Self::new(rows)
+    }
+
+    /// Stable sort. Consumes the table so it can reuse the row buffer.
+    pub fn sort_by_key<K: Drop + Ord, F: Drop + Fn(&T) -> K>(mut self, key: F) -> Self
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures same_rows { Perm self.rows result.rows }
+        ensures ordered {
+            (part : T → K) → specs.KeyIs (F-Fn.post key) part →
+              specs.StableSort (λ x y. K-Ord.cmp (part x) (part y)) self.rows result.rows
+        }
+    {
+        // The lawful sort. Method syntax picks the dialect's, which promises nothing.
+        Sort::sort_by_key(&mut self.rows[..], key);
+        self
+    }
+
+    /// Match each left row once, keeping unmatched rows with a missing right side.
+    pub fn left_join<'a, 'b, R: Drop, K: Drop + Ord, L: Drop + Fn<0>(&T) -> K, F: Drop + Fn<0>(&R) -> K>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F,
+    ) -> Result<DataFrame<(&'a T, Option<&'b R>)>, DuplicateKey<K>>
+        requires left_key_fits { (arguments : _) → L-Fn.pre left_key arguments }
+        requires right_key_fits { (arguments : _) → F-Fn.pre right_key arguments }
+        ensures count { elim result [ Ok table ↦ length table.rows ≡ length self.now.rows | Err _ ↦ ⊤ ] }
+        ensures preserve { elim result [ Ok table ↦ map (λ pair. pair.0.now) table.rows ≡ self.now.rows | Err _ ↦ ⊤ ] }
+        ensures matches {
+            elim result [
+              Err duplicate ↦ specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Err duplicate.field-0)
+            | Ok table ↦ (index : _) ×
+                specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Ok index) ×
+                specs.Join K-Ord.cmp (L-Fn.post left_key) index self.now.rows [] table.rows
+            ]
+        }
+    {
+        let mut index = BTreeMap::new();
+        for row in &right.rows {
+            let key = right_key(row);
+            if index.contains_key(&key) {
+                return Err(DuplicateKey(key));
+            }
+            index.insert(key, row);
+        }
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let other = index.get(&left_key(row)).copied();
+            rows.push((row, other));
+        }
+        Ok(DataFrame { rows })
+    }
+
+    /// Classify every left row once. Only membership matters, so repeated
+    /// right keys are allowed and no right row is retained.
+    pub fn partition_by_key<'a, R: Drop, K: Drop + Ord, L: Drop + Fn<0>(&T) -> K, F: Drop + Fn<0>(&R) -> K>(
+        &'a self, right: &DataFrame<R>, left_key: L, right_key: F,
+    ) -> KeyPartition<'a, T>
+        requires left_key_fits { (arguments : _) → L-Fn.pre left_key arguments }
+        requires right_key_fits { (arguments : _) → F-Fn.pre right_key arguments }
+        ensures count {
+            length result.matched.rows + length result.unmatched.rows ≡ length self.now.rows
+        }
+        ensures membership {
+            (keys : _) × specs.Keys K-Ord.cmp (F-Fn.post right_key) right.now.rows [] keys ×
+            specs.Split K-Ord.cmp (L-Fn.post left_key) keys self.now.rows [] []
+              result.matched.rows result.unmatched.rows
+        }
+    {
+        let mut keys = BTreeSet::new();
+        for row in &right.rows {
+            keys.insert(right_key(row));
+        }
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for row in &self.rows {
+            if keys.contains(&left_key(row)) {
+                matched.push(row);
+            } else {
+                unmatched.push(row);
+            }
+        }
+        KeyPartition {
+            matched: DataFrame::new(matched),
+            unmatched: DataFrame::new(unmatched),
+        }
+    }
+
+    /// Sum in input order, then return one row per group in key order.
+    pub fn group_sum<K: Drop + Ord, F: Drop + Fn<0>(&T) -> K, V: Drop + Fn<0>(&T) -> i64>(
+        &self, key: F, value: V,
+    ) -> Result<DataFrame<(K, i64)>, SumOverflow<K>>
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        requires value_fits { (arguments : _) → V-Fn.pre value arguments }
+        ensures totals {
+            specs.Sums K-Ord.cmp (F-Fn.post key) (V-Fn.post value) self.now.rows []
+              (elim result [ Ok table ↦ Ok table.rows | Err overflow ↦ Err overflow.field-0 ])
+        }
+    {
+        let mut sums: BTreeMap<K, i64> = BTreeMap::new();
+        for row in &self.rows {
+            let group = key(row);
+            match sums.get_mut(&group) {
+                Some(old) => match old.checked_add(value(row)) {
+                    Some(total) => { *old = total; }
+                    None => return Err(SumOverflow(group)),
+                },
+                // Match the zero-initialized addition in the Sums specification.
+                None => match 0i64.checked_add(value(row)) {
+                    Some(total) => { sums.insert(group, total); }
+                    None => return Err(SumOverflow(group)),
+                },
+            }
+        }
+        let mut rows = Vec::with_capacity(sums.len());
+        for entry in sums {
+            rows.push(entry);
+        }
+        Ok(DataFrame::new(rows))
+    }
+}

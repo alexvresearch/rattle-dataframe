@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 mod history;
 mod total;
 pub(crate) use total::FloatTotal;
@@ -8,9 +6,9 @@ mod lag;
 use crate::{BatchError, Categorical, Column, RecordBatch, ReportError};
 use crate::report::KeyIndex;
 use history::History;
-use std::lang::rust::native::BTreeSet;
+use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum WindowError {
     NoKeys,
     NoWindows,
@@ -27,11 +25,11 @@ pub enum WindowError {
     Batch(BatchError),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Drop)]
 enum Op { Lag(usize), CumulativeSum, RollingMean(usize) }
 
 /// A named calculation in the input order of each group.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Window {
     pub(crate) input: String,
     pub(crate) output: String,
@@ -59,14 +57,14 @@ impl Window {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Bound {
     index: KeyIndex,
     histories: Vec<History>,
 }
 
 /// Stateful grouped windows. Results align with each batch in input order.
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct GroupWindow {
     keys: Vec<String>,
     windows: Vec<Window>,
@@ -135,26 +133,27 @@ impl GroupWindow {
         if self.bound.is_none() {
             let index = KeyIndex::new(&self.keys, &keys).map_err(key_error)?;
             let mut histories = Vec::new();
-            for (i, window) in self.windows.iter().enumerate() {
-                histories.push(History::new(window, inputs[i])?);
+            for (window, input) in self.windows.iter().zip(&inputs) {
+                histories.push(History::new(window, input)?);
             }
             self.bound = Some(Bound { index, histories });
         }
         let state = self.bound.as_mut().ok_or(WindowError::Failed)?;
         state.index.check(&self.keys, &keys).map_err(key_error)?;
         let mut outputs = Vec::new();
-        for (i, window) in self.windows.iter().enumerate() {
-            outputs.push(state.histories[i].output(window, inputs[i])?);
+        for ((window, input), history) in self.windows.iter().zip(&inputs).zip(&state.histories) {
+            outputs.push(history.output(window, input)?);
         }
         for row in 0..batch.len() {
             let id = state.index.group_id(&keys, row).map_err(key_error)?;
-            for (i, window) in self.windows.iter().enumerate() {
-                state.histories[i].push(window, inputs[i], &mut outputs[i], id, row, self.rows + row)?;
+            for (((window, input), history), output) in
+                self.windows.iter().zip(&inputs).zip(&mut state.histories).zip(&mut outputs)
+            {
+                history.push(window, input, output, id, row, self.rows + row)?;
             }
         }
-        for (i, output) in outputs.into_iter().enumerate() {
-            let window = &self.windows[i];
-            let output = state.histories[i].finish(output)?;
+        for ((window, history), output) in self.windows.iter().zip(&state.histories).zip(outputs) {
+            let output = history.finish(output)?;
             batch = batch.with_column(window.output.clone(), output).map_err(WindowError::Batch)?;
         }
         self.rows = end;

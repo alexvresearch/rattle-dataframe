@@ -1,233 +1,46 @@
-#![dialect(Rust)]
+//! Tables with typed or named columns, and readers and writers for common file formats.
+
+#![targets("x86_64-linux")]
 
 pub mod arrow;
-mod asof;
 mod batch;
 mod category;
 mod compact;
 pub mod csv;
 pub mod expr;
-mod frequency;
-mod group;
 mod grouped_window;
-mod join;
 pub mod jsonl;
-mod lazy;
-mod lz4;
 mod named_join;
-mod offset;
 pub mod parquet;
-mod pivot;
 mod report;
-mod rows;
 mod scan;
-mod selection;
 mod selector;
-pub mod temporal;
+/// Dates and timestamps in the proleptic Gregorian calendar.
+pub mod temporal {
+    pub use calendar::{
+        date_bucket, date_parts, parse_date, parse_timestamp, timestamp_bucket, timestamp_parts,
+        CalendarUnit, TemporalError, TimeUnit, TimeZone,
+    };
+}
 mod time_window;
-mod top;
-mod window;
-pub mod zstd;
+/// Zstandard frames without external dictionaries.
+pub mod zstd {
+    pub use ::zstd::{decode, encode};
+}
 
-pub use asof::{AsOfError, AsOfStrategy};
 pub use batch::{BatchError, Column, DataType, RecordBatch, Schema, SchemaError};
 pub use selector::Selector;
 pub use category::Categorical;
 pub use compact::{CompactBatch, CompactColumn, CompactError, Value};
 pub use expr::{col, Expr, ExprError, NumericType};
-pub use group::{FloatError, FloatSummary, GroupBy, QuantileError, Summary, TimeBucket, TimeError, UnsignedSummary};
+pub use frame::{
+    AsOfError, AsOfStrategy, DataFrame, DuplicateCell, DuplicateKey, FloatError, FloatSummary, GroupBy, JoinKind,
+    KeyPartition, LazyFrame, PivotTable, QuantileError, SumOverflow, Summary, TimeBucket, TimeError, UnsignedSummary,
+    ZeroWindow,
+};
 pub use grouped_window::{GroupWindow, Window, WindowError};
-pub use join::JoinKind;
 pub use named_join::{GroupAsOf, GroupAsOfError, JoinError, JoinIndex, JoinOptions, JoinView, NamedJoin};
-pub use lazy::LazyFrame;
-pub use pivot::{DuplicateCell, PivotTable};
 pub use report::{Agg, GroupReport, ReportError};
 pub use scan::{GroupedScan, Input, Scan, ScanError, ScanPlan};
 pub use temporal::{TimeUnit, TimeZone};
 pub use time_window::{Closed, Resample, TimeWindow, TimeWindowError};
-pub use window::ZeroWindow;
-
-use std::lang::rust::native::{BTreeMap, BTreeSet, Ord};
-
-ghost { from std.List use map };
-
-/// A table whose row type defines its schema.
-#[derive(Debug)]
-pub struct DataFrame<T> {
-    rows: Vec<T>,
-}
-
-/// Stable semi-join and anti-join results. Both borrow only the left input.
-#[derive(Debug)]
-pub struct KeyPartition<'a, T> {
-    pub matched: DataFrame<&'a T>,
-    pub unmatched: DataFrame<&'a T>,
-}
-
-/// The first key repeated in the right table, in input order.
-#[derive(Debug, PartialEq)]
-pub struct DuplicateKey<K>(pub K);
-
-/// The group whose running total would leave the range of an i64.
-#[derive(Debug, PartialEq)]
-pub struct SumOverflow<K>(pub K);
-
-impl<T> DataFrame<T> {
-    pub fn new(rows: Vec<T>) -> Self
-        ensures { result.rows ≡ rows }
-    {
-        Self { rows }
-    }
-
-    pub fn rows(&self) -> &[T]
-        ensures { result.now ≡ self.now.rows }
-    {
-        &self.rows
-    }
-
-    pub fn into_rows(self) -> Vec<T>
-        ensures { result ≡ self.rows }
-    {
-        self.rows
-    }
-
-    pub fn len(&self) -> usize
-        ensures { result ≡ length self.now.rows }
-    {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool
-        ensures { result ≡ eqb (length self.now.rows) 0 }
-    {
-        self.rows.is_empty()
-    }
-
-    /// Select or compute columns without changing row order.
-    pub fn select<U, F: Fn(&T) -> U>(&self, project: F) -> DataFrame<U>
-        ensures count { length result.rows ≡ length self.now.rows }
-        ensures values { specs.Project (F-Fn.post project) self.now.rows [] result.rows }
-    {
-        let mut rows = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            rows.push(project(row));
-        }
-        DataFrame::new(rows)
-    }
-
-    pub fn filter<F: Fn(&T) -> bool>(&self, keep: F) -> Self
-    where
-        T: Clone,
-        ensures count { length result.rows ≤ length self.now.rows }
-        ensures matched { specs.StableFilter (F-Fn.post keep) T-Clone.is_clone self.now.rows [] result.rows }
-    {
-        let mut rows = Vec::new();
-        for row in &self.rows {
-            if keep(row) {
-                rows.push(row.clone());
-            }
-        }
-        Self::new(rows)
-    }
-
-    /// Stable sort. Consumes the table so it can reuse the row buffer.
-    pub fn sort_by_key<K: Ord, F: Fn(&T) -> K>(mut self, key: F) -> Self {
-        self.rows.sort_by_key(key);
-        self
-    }
-
-    /// Match each left row once, keeping unmatched rows with a missing right side.
-    pub fn left_join<'a, 'b, R, K: Ord, L: Fn<0>(&T) -> K, F: Fn<0>(&R) -> K>(
-        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F,
-    ) -> Result<DataFrame<(&'a T, Option<&'b R>)>, DuplicateKey<K>>
-        ensures count { elim result [ Ok table ↦ length table.rows ≡ length self.now.rows | Err _ ↦ ⊤ ] }
-        ensures preserve { elim result [ Ok table ↦ map (λ pair. pair.0.now) table.rows ≡ self.now.rows | Err _ ↦ ⊤ ] }
-        ensures matches {
-            elim result [
-              Err duplicate ↦ specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Err duplicate.field-0)
-            | Ok table ↦ (index : _) ×
-                specs.Index K-Ord.cmp (F-Fn.post right_key) right.now.rows [] (Ok index) ×
-                specs.Join K-Ord.cmp (L-Fn.post left_key) index self.now.rows [] table.rows
-            ]
-        }
-    {
-        let mut index = BTreeMap::new();
-        for row in &right.rows {
-            let key = right_key(row);
-            if index.contains_key(&key) {
-                return Err(DuplicateKey(key));
-            }
-            index.insert(key, row);
-        }
-        let mut rows = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            let other = index.get(&left_key(row)).copied();
-            rows.push((row, other));
-        }
-        Ok(DataFrame { rows })
-    }
-
-    /// Classify every left row once. Only membership matters, so repeated
-    /// right keys are allowed and no right row is retained.
-    pub fn partition_by_key<'a, R, K: Ord, L: Fn<0>(&T) -> K, F: Fn<0>(&R) -> K>(
-        &'a self, right: &DataFrame<R>, left_key: L, right_key: F,
-    ) -> KeyPartition<'a, T>
-        ensures count {
-            length result.matched.rows + length result.unmatched.rows ≡ length self.now.rows
-        }
-        ensures membership {
-            (keys : _) × specs.Keys K-Ord.cmp (F-Fn.post right_key) right.now.rows [] keys ×
-            specs.Split K-Ord.cmp (L-Fn.post left_key) keys self.now.rows [] []
-              result.matched.rows result.unmatched.rows
-        }
-    {
-        let mut keys = BTreeSet::new();
-        for row in &right.rows {
-            keys.insert(right_key(row));
-        }
-        let mut matched = Vec::new();
-        let mut unmatched = Vec::new();
-        for row in &self.rows {
-            if keys.contains(&left_key(row)) {
-                matched.push(row);
-            } else {
-                unmatched.push(row);
-            }
-        }
-        KeyPartition {
-            matched: DataFrame::new(matched),
-            unmatched: DataFrame::new(unmatched),
-        }
-    }
-
-    /// Sum in input order, then return one row per group in key order.
-    pub fn group_sum<K: Ord, F: Fn<0>(&T) -> K, V: Fn<0>(&T) -> i64>(
-        &self, key: F, value: V,
-    ) -> Result<DataFrame<(K, i64)>, SumOverflow<K>>
-        ensures totals {
-            specs.Sums K-Ord.cmp (F-Fn.post key) (V-Fn.post value) self.now.rows []
-              (elim result [ Ok table ↦ Ok table.rows | Err overflow ↦ Err overflow.field-0 ])
-        }
-    {
-        let mut sums: BTreeMap<K, i64> = BTreeMap::new();
-        for row in &self.rows {
-            let group = key(row);
-            match sums.get_mut(&group) {
-                Some(old) => match old.checked_add(value(row)) {
-                    Some(total) => { *old = total; }
-                    None => return Err(SumOverflow(group)),
-                },
-                // Match the zero-initialized addition in the Sums specification.
-                None => match 0i64.checked_add(value(row)) {
-                    Some(total) => { sums.insert(group, total); }
-                    None => return Err(SumOverflow(group)),
-                },
-            }
-        }
-        let mut rows = Vec::with_capacity(sums.len());
-        for entry in sums {
-            rows.push(entry);
-        }
-        Ok(DataFrame::new(rows))
-    }
-}

@@ -5,7 +5,7 @@
 ## Pin a release
 
 Use a release tag and keep the compiler image pinned alongside it. For
-`0.1.1` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
+`0.2.0` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
 x86-64 image. The host must support AVX2 directly or through translation.
 The public Bazel target is `@rattle_dataframe//:dataframe`. The Rattle
 import is `dataframe`.
@@ -48,8 +48,7 @@ check these choices against a small known answer.
   timestamps. Named time zones and daylight-saving rules are outside
   this release.
 - **Files.** [Arrow IPC and Parquet](columnar.md) support a flat subset.
-  The development branch adds [Zstandard](columnar.md#zstandard-compression)
-  to both formats. Nested columns still need preprocessing.
+  Both read and write [Zstandard](columnar.md#zstandard-compression). Nested columns still need preprocessing.
   [JSON Lines](jsonl.md) accepts flat objects. The [multi-file schema](files.md)
   rejects unexpected columns and fills absent fields with typed nulls.
 - **Memory.** A visitor can discard each batch after use. Collecting

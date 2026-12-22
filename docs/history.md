@@ -2,7 +2,11 @@
 
 [DataFrames for Rattle](README.md) · [Roadmap](../ROADMAP.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
 
-## After 0.1.1
+## 0.2 release
+
+Every file moved from the Rust dialect to plain Rattle, and the source was
+split into [proved crates](../API.md#proofs) for typed rows, dates and the
+LZ4 and Zstandard codecs.
 
 The [native Zstandard codec](https://github.com/alexvresearch/rattle-dataframe/commit/94251310cb9fe063d324c291909ca5e3c65eb19c)
 supports [Arrow IPC and Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/be5414b7410eca3f7e9b23ce7daa342cc96ec298).

@@ -1,0 +1,117 @@
+use crate::{MAGIC, MAX_BLOCK};
+use crate::bits::{number, power};
+use crate::checksum::checksum;
+use crate::sequences::History;
+
+ghost { from Prim.Native.Nat use ◌*◌, ◌<◌, ◌≤◌, ◌^◌ };
+ghost { from RattleGenerated.Prelude use Some };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Drop)]
+pub(crate) struct Cursor<'a> {
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]>
+        ensures size { (it : _) → result ≡ Some it → length it.now ≡ n }
+    {
+        if n > self.rest.len() { return None; }
+        let (bytes, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        Some(bytes)
+    }
+
+    pub(crate) fn byte(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
+
+    pub(crate) fn number(&mut self, n: usize) -> Option<usize>
+        requires few { n ≤ 8 }
+        ensures small { (it : _) → result ≡ Some it → it < 2 ^ (8 * n) }
+    {
+        Some(number(self.take(n)?))
+    }
+}
+
+fn frame(source: &mut Cursor<'_>, out: &mut Vec<u8>, expected: usize) -> Option<()>
+    requires room { length out.old ≤ expected }
+    ensures grown { result ≡ Some tt → length out.new ≤ expected }
+{
+    let start = out.len();
+    let flags = source.byte()? as usize;
+    if flags / 8 % 2 != 0 { return None; }
+    let single = flags / 32 % 2 != 0;
+    let mut window = 0usize;
+    if !single {
+        let descriptor = source.byte()? as usize;
+        window = power(7 + descriptor / 8) * (8 + descriptor % 8);
+        if window > MAX_BYTES { return None; }
+    }
+    let id_bytes = match flags % 4 { 0 => 0, 1 => 1, 2 => 2, _ => 4 };
+    if source.number(id_bytes)? != 0 { return None; }
+    let size_bytes = match flags / 64 { 0 => single as usize, 1 => 2, 2 => 4, _ => 8 };
+    let end = if size_bytes == 0 { expected } else {
+        let mut n = source.number(size_bytes)?;
+        if size_bytes == 2 { n += 256; }
+        if n > expected - start { return None; }
+        if single { window = n; }
+        start + n
+    };
+    let max_block = window.min(MAX_BLOCK);
+    let mut history = History::new();
+    loop {
+        let header = source.number(3)?;
+        let n = header / 8;
+        if n > max_block { return None; }
+        match header / 2 % 4 {
+            0 if n <= end - out.len() => {
+                let raw = source.take(n)?;
+                out.try_reserve(n).ok()?;
+                out.extend_from_slice(raw);
+            }
+            1 if n <= end - out.len() => {
+                let value = source.byte()?;
+                out.try_reserve(n).ok()?;
+                out.resize(out.len() + n, value);
+            }
+            2 => {
+                let limit = out.len() + max_block.min(end - out.len());
+                history.block(source.take(n)?, out, start, window, limit)?;
+            }
+            _ => return None,
+        }
+        if header % 2 == 1 { break; }
+    }
+    if size_bytes != 0 && out.len() != end { return None; }
+    if flags / 4 % 2 != 0 && source.number(4)? != checksum(&out[start..]) as usize {
+        return None;
+    }
+    Some(())
+}
+
+/// Decode complete frames of known combined size, up to 512 MiB.
+/// An external dictionary, malformed frame or length mismatch returns None.
+pub fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>>
+    ensures size { (it : _) → result ≡ Some it → length it ≡ expected }
+{
+    if expected > MAX_BYTES { return None; }
+    let mut source = Cursor { rest: input };
+    let mut out = Vec::new();
+    let mut found = false;
+    while !source.rest.is_empty() {
+        let magic = source.number(4)?;
+        if magic == MAGIC {
+            frame(&mut source, &mut out, expected)?;
+            found = true;
+        } else if magic / 16 == 0x184d2a5 {
+            let n = source.number(4)?;
+            source.take(n)?;
+        } else {
+            return None;
+        }
+    }
+    if found && out.len() == expected { Some(out) } else { None }
+}

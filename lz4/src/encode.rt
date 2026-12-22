@@ -1,0 +1,82 @@
+use crate::{word, MAGIC, STORED};
+use crate::checksum::checksum;
+
+/// What a length adds beyond the 15 that fit in its token.
+fn extra(out: &mut Vec<u8>, len: usize) {
+    if len < 15 { return; }
+    let mut n = len - 15;
+    while n >= 255 {
+        out.push(255);
+        n -= 255;
+    }
+    out.push(n as u8);
+}
+
+fn sequence(out: &mut Vec<u8>, literals: &[u8], offset: u16, match_extra: usize) {
+    out.push((literals.len().min(15) * 16 + match_extra.min(15)) as u8);
+    extra(out, literals.len());
+    out.extend_from_slice(literals);
+    if offset != 0 {
+        out.extend_from_slice(&offset.to_le_bytes());
+        extra(out, match_extra);
+    }
+}
+
+pub fn encode_block(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut anchor = 0;
+    if input.len() >= 13 {
+        // One past the last position with each hash, or zero.
+        let mut recent = vec![0usize; 4096];
+        let mut pos = 0;
+        // Leave at least five trailing literals and twelve bytes from
+        // the beginning of the final match to the end of the block.
+        while pos <= input.len() - 12 {
+            let key = word(input, pos);
+            let slot = (key.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+            let seen = recent[slot];
+            recent[slot] = pos + 1;
+            if seen == 0 || pos + 1 - seen > 65535 || word(input, seen - 1) != key {
+                pos += 1;
+                continue;
+            }
+            let prev = seen - 1;
+            let mut len = 4;
+            while pos + len < input.len() - 5 && input[prev + len] == input[pos + len] {
+                len += 1;
+            }
+            sequence(&mut out, &input[anchor..pos], (pos - prev) as u16, len - 4);
+            pos += len;
+            anchor = pos;
+        }
+    }
+    sequence(&mut out, &input[anchor..], 0, 0);
+    out
+}
+
+pub fn encode_frame(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    // Independent 64 KiB blocks, declared content size and content checksum.
+    let mut described = vec![0x6c, 0x40];
+    described.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    out.extend_from_slice(&described);
+    out.push(checksum(&described).to_le_bytes()[1]);
+    let mut pos = 0;
+    while pos < input.len() {
+        let end = pos + (input.len() - pos).min(65536);
+        let block = &input[pos..end];
+        let packed = encode_block(block);
+        if packed.len() < block.len() {
+            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&packed);
+        } else {
+            out.extend_from_slice(&(STORED | block.len() as u32).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        pos = end;
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&checksum(input).to_le_bytes());
+    out
+}

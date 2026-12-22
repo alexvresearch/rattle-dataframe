@@ -16,7 +16,7 @@ program docs/getting-started.md > "$work/query.rt"
 
 # Give each shorter example its own scope, as in the getting started guide.
 awk '
-    BEGIN { print "#![dialect(Rust)]\nuse dataframe::DataFrame;\nfn main() {" }
+    BEGIN { print "use dataframe::DataFrame;\nfn main() {" }
     /^```rust$/ { body = 1; print "{"; next }
     /^```$/ && body { body = 0; print "}"; count++; next }
     body { print }

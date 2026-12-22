@@ -1,13 +1,12 @@
-#![dialect(Rust)]
-
 use super::{CsvError, State, check_width, read_record, validate_header};
 use crate::DataFrame;
 use std::io::{ErrorKind, Read};
+use std::marker::Unconditional;
 
 /// Maximum encoded size of a logical record, excluding the terminating CR, LF or CRLF.
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum VisitError<E> {
     ZeroBatchSize,
     Io,
@@ -20,22 +19,23 @@ pub enum VisitError<E> {
 /// Convert checked CSV records into batches. Return false to stop after a batch.
 /// The count includes the stopping batch. The reader can advance up to 8 KiB
 /// beyond it. An error discards the unfinished batch but leaves prior visits intact.
-pub fn visit_with<R: Read, T, E, F: FnMut(&[&str]) -> Result<T, E>, V: FnMut(DataFrame<T>) -> bool>(
+pub fn visit_with<R: Drop + Read, T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E> + Unconditional,
+    V: Drop + FnMut(DataFrame<T>) -> bool + Unconditional>(
     reader: &mut R, batch_rows: usize, mut convert: F, mut visit: V,
 ) -> Result<usize, VisitError<E>> {
     if batch_rows == 0 {
         return Err(VisitError::ZeroBatchSize);
     }
-    let mut delivered = 0;
+    let mut delivered = 0usize;
     let mut rows = Vec::new();
     records(reader, |_| Ok(true), |_, fields| {
         rows.push(convert(fields)?);
         if rows.len() < batch_rows { return Ok(true); }
-        delivered += 1;
+        delivered = delivered.saturating_add(1);
         Ok(visit(DataFrame::new(std::mem::take(&mut rows))))
     })?;
     if !rows.is_empty() {
-        delivered += 1;
+        delivered = delivered.saturating_add(1);
         visit(DataFrame::new(rows));
     }
     Ok(delivered)
@@ -43,8 +43,8 @@ pub fn visit_with<R: Read, T, E, F: FnMut(&[&str]) -> Result<T, E>, V: FnMut(Dat
 
 // Both row and column visitors see the same checked, borrowed fields.
 // Returning false from the header check skips the body entirely.
-pub(super) fn records<R: Read, E, H: FnOnce(&[String]) -> Result<bool, E>,
-    F: FnMut(usize, &[&str]) -> Result<bool, E>>(
+pub(super) fn records<R: Drop + Read, E: Drop, H: Drop + FnOnce(&[String]) -> Result<bool, E> + Unconditional,
+    F: Drop + FnMut(usize, &[&str]) -> Result<bool, E> + Unconditional>(
     reader: &mut R, header_check: H, mut push: F,
 ) -> Result<(), VisitError<E>> {
     let mut input = Input { bytes: [0; 8192], pos: 0, end: 0, skip_lf: false, done: false };
@@ -57,12 +57,12 @@ pub(super) fn records<R: Read, E, H: FnOnce(&[String]) -> Result<bool, E>,
         return Ok(());
     }
     let width = columns.len();
-    let mut record = 2;
+    let mut record = 2usize;
     loop {
         let current = record;
         let mut emit = |index: usize, fields: &[&str]| {
             check_width(index, width, fields.len()).map_err(VisitError::Csv)?;
-            record = index + 1;
+            record = index.saturating_add(1);
             push(index, fields).map_err(|error| VisitError::Conversion { record: index, error })
         };
         if let Some(body) = input.plain_records() {
@@ -73,11 +73,14 @@ pub(super) fn records<R: Read, E, H: FnOnce(&[String]) -> Result<bool, E>,
             let bytes = body.as_bytes();
             for (i, &b) in bytes.iter().enumerate() {
                 if i < start || !matches!(b, b',' | b'\r' | b'\n') { continue; }
-                fields.push(&body[start..i]);
-                start = i + 1;
+                let Some(field) = body.get(start..i) else {
+                    return Err(VisitError::InvalidUtf8 { record: index });
+                };
+                fields.push(field);
+                start = i.saturating_add(1);
                 if b == b',' { continue; }
                 if !emit(index, &fields)? { return Ok(()); }
-                index += 1;
+                index = index.saturating_add(1);
                 fields.clear();
                 if b == b'\r' && bytes.get(start) == Some(&b'\n') { start += 1; }
             }
@@ -97,6 +100,7 @@ pub(super) fn records<R: Read, E, H: FnOnce(&[String]) -> Result<bool, E>,
     Ok(())
 }
 
+#[derive(Drop)]
 struct Input {
     bytes: [u8; 8192],
     pos: usize,
@@ -107,12 +111,14 @@ struct Input {
 
 impl Input {
     // Read into the buffer after the first kept bytes. Zero bytes mark the end.
-    fn fill<R: Read, E>(&mut self, reader: &mut R, kept: usize) -> Result<(), VisitError<E>> {
+    fn fill<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, kept: usize) -> Result<(), VisitError<E>> {
         loop {
-            match reader.read(&mut self.bytes[kept..]) {
-                Ok(n) if n <= self.bytes.len() - kept => {
+            let Some(space) = self.bytes.get_mut(kept..) else { return Err(VisitError::Io); };
+            let room = space.len();
+            match reader.read(space) {
+                Ok(n) if n <= room => {
                     self.done = n == 0;
-                    self.end = kept + n;
+                    self.end = kept.saturating_add(n);
                     return Ok(());
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
@@ -122,12 +128,12 @@ impl Input {
     }
 
     // Skip one leading UTF-8 byte order mark, even if reads split its bytes.
-    fn skip_mark<R: Read, E>(&mut self, reader: &mut R) -> Result<(), VisitError<E>> {
+    fn skip_mark<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>> {
         let mark = [0xefu8, 0xbb, 0xbf];
-        while !self.done && self.end < mark.len() && mark.starts_with(&self.bytes[..self.end]) {
+        while !self.done && self.end < mark.len() && self.bytes.get(..self.end).is_some_and(|read| mark.starts_with(read)) {
             self.fill(reader, self.end)?;
         }
-        if self.bytes[..self.end].starts_with(&mark) { self.pos = mark.len(); }
+        if self.bytes.get(..self.end).is_some_and(|read| read.starts_with(&mark)) { self.pos = mark.len(); }
         Ok(())
     }
 
@@ -138,25 +144,25 @@ impl Input {
         if self.pos == self.end { return None; }
         if self.skip_lf {
             self.skip_lf = false;
-            if self.bytes[self.pos] == b'\n' { self.pos += 1; }
+            if self.bytes.get(self.pos) == Some(&b'\n') { self.pos = self.pos.saturating_add(1); }
         }
-        let bytes = &self.bytes[self.pos..self.end];
+        let bytes = self.bytes.get(self.pos..self.end)?;
         let limit = bytes.iter().position(|b| *b == b'"').unwrap_or(bytes.len());
         let n = bytes[..limit].iter().rposition(|b| *b == b'\n' || *b == b'\r')? + 1;
         let text = std::str::from_utf8(&bytes[..n]).ok()?;
         self.skip_lf = bytes[n - 1] == b'\r';
-        self.pos += n;
+        self.pos = self.pos.saturating_add(n);
         Some(text)
     }
 
     // Frame one logical record before validating UTF-8. A CR ends it immediately,
     // so even a CR at a buffer boundary never forces a read after a stopping visit.
-    fn next<'a, R: Read, E>(
+    fn next<'a, R: Drop + Read, E: Drop>(
         &'a mut self, reader: &mut R, record: usize, raw: &'a mut Vec<u8>,
     ) -> Result<Option<&'a str>, VisitError<E>> {
         raw.clear();
         let mut state = State::Start;
-        let mut field = 1;
+        let mut field = 1usize;
         let bytes = loop {
             if self.pos == self.end {
                 if !self.done {
@@ -172,20 +178,26 @@ impl Input {
             }
             if self.skip_lf {
                 self.skip_lf = false;
-                if self.bytes[self.pos] == b'\n' {
-                    self.pos += 1;
+                if self.bytes.get(self.pos) == Some(&b'\n') {
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
             }
             let start = self.pos;
-            while self.pos < self.end {
-                state = match (state, self.bytes[self.pos]) {
+            let chunk = self.bytes.get(start..self.end).unwrap_or(&[]);
+            let room = MAX_RECORD_BYTES.saturating_sub(raw.len());
+            let mut stop = None;
+            for (i, &b) in chunk.iter().enumerate() {
+                state = match (state, b) {
                     (State::Start | State::Closed, b'"') => State::Quoted,
                     (State::Quoted, b'"') => State::Closed,
                     (State::Quoted, _) => State::Quoted,
-                    (_, b'\r' | b'\n') => break,
+                    (_, b'\r' | b'\n') => {
+                        stop = Some((i, b == b'\r'));
+                        break;
+                    }
                     (_, b',') => {
-                        field += 1;
+                        field = field.saturating_add(1);
                         State::Start
                     }
                     (State::Closed, _) | (State::Plain, b'"') => {
@@ -193,23 +205,21 @@ impl Input {
                     }
                     _ => State::Plain,
                 };
-                if self.pos - start == MAX_RECORD_BYTES - raw.len() {
-                    return Err(VisitError::RecordTooLarge { record });
-                }
-                self.pos += 1;
+                if i >= room { return Err(VisitError::RecordTooLarge { record }); }
             }
+            let Some((len, cr)) = stop else {
+                raw.extend_from_slice(chunk);
+                self.pos = self.end;
+                continue;
+            };
             // Only records crossing a read boundary need a separate byte buffer.
-            if self.pos < self.end {
-                let end = self.pos;
-                self.skip_lf = self.bytes[end] == b'\r';
-                self.pos += 1;
-                if raw.is_empty() {
-                    break &self.bytes[start..end];
-                }
-                raw.extend_from_slice(&self.bytes[start..end]);
-                break raw.as_slice();
-            }
-            raw.extend_from_slice(&self.bytes[start..self.pos]);
+            let end = start.saturating_add(len);
+            self.skip_lf = cr;
+            self.pos = end.saturating_add(1);
+            let part = self.bytes.get(start..end).unwrap_or(&[]);
+            if raw.is_empty() { break part; }
+            raw.extend_from_slice(part);
+            break raw.as_slice();
         };
         std::str::from_utf8(bytes).map(Some).map_err(|_| VisitError::InvalidUtf8 { record })
     }

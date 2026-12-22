@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 use super::{Compression, Cursor, DataType, Error, InvalidPage, PLAIN, RLE, Page, UnsupportedEncoding};
 use super::{walk, boolean_values, dictionary_ids, Levels};
 use crate::CompactColumn;
@@ -16,20 +14,32 @@ fn check_plain(data: &[u8], ty: DataType, count: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn clear(validity: &mut [u8], row: usize) {
+    if let Some(byte) = validity.get_mut(row / 8) { *byte &= !(1u8 << (row % 8)); }
+}
+
+// Copy one value of four or eight bytes.
+fn place(values: &mut [u8], row: usize, source: &[u8], index: usize, width: usize) -> Option<()> {
+    let to = values.get_mut(row.saturating_mul(width)..)?;
+    let from = source.get(index.saturating_mul(width)..)?;
+    if width == 8 { *to.first_chunk_mut::<8>()? = *from.first_chunk::<8>()?; }
+    else { *to.first_chunk_mut::<4>()? = *from.first_chunk::<4>()?; }
+    Some(())
+}
+
 // PLAIN stores only non-null words. Specialize their width outside the
 // loop and write the output in order, without a zero-fill pass.
 fn expand<const W: usize>(
     values: &mut Vec<u8>, validity: &mut [u8], offset: usize, levels: &Levels<'_>, bytes: &[u8],
 ) {
-    let words = bytes.as_chunks::<W>().0;
-    let mut next = 0;
+    let mut words = bytes.as_chunks::<W>().0.iter();
     for i in 0..levels.len() {
         if levels.present(i) {
-            values.extend_from_slice(&words[next]);
-            next += 1;
+            // The caller checked that there is one word per present value.
+            let Some(word) = words.next() else { return; };
+            values.extend_from_slice(word);
         } else {
-            let row = offset + i;
-            validity[row / 8] &= !(1 << (row % 8));
+            clear(validity, offset.saturating_add(i));
             values.extend_from_slice(&[0u8; W]);
         }
     }
@@ -44,7 +54,7 @@ pub(crate) fn decode_compact(
     let mut values = Vec::with_capacity(size(ty, count)?);
     let mut validity = Vec::new();
     let mut dictionary = None;
-    let mut offset = 0;
+    let mut offset = 0usize;
     walk(input, optional, count, data_offset, compression, uncompressed, |page, levels, bytes| {
         let n = levels.len();
         let encoding = match page {
@@ -55,7 +65,7 @@ pub(crate) fn decode_compact(
             }
             Page::Data(encoding) => encoding,
         };
-        let present = n - levels.null_count();
+        let present = n.saturating_sub(levels.null_count());
         let mut source = Cursor { rest: bytes };
         let mut ids = None;
         let mut bits = None;
@@ -72,7 +82,7 @@ pub(crate) fn decode_compact(
                         if width == 8 { expand::<8>(&mut values, &mut validity, offset, &levels, bytes); }
                         else { expand::<4>(&mut values, &mut validity, offset, &levels, bytes); }
                     }
-                    offset += n;
+                    offset = offset.saturating_add(n);
                     return Ok(());
                 }
             }
@@ -90,29 +100,28 @@ pub(crate) fn decode_compact(
         // A null consumes a position in Arrow but no encoded Parquet value.
         // Initialize earlier rows as valid if the first null appears on a later page.
         if present != n && validity.is_empty() { validity = vec![255u8; bitmap_len(count)]; }
-        values.resize(size(ty, offset + n)?, 0);
-        let mut next = 0;
+        values.resize(size(ty, offset.saturating_add(n))?, 0);
+        let mut next = 0usize;
         for i in 0..n {
-            let row = offset + i;
+            let row = offset.saturating_add(i);
             if !levels.present(i) {
-                validity[row / 8] &= !(1 << (row % 8));
+                clear(&mut validity, row);
                 continue;
             }
-            let index = match &ids { Some(v) => v[next] as usize, None => next };
+            let index = match &ids { Some(v) => *v.get(next).ok_or(InvalidPage)? as usize, None => next };
             if bits_only {
-                let value = match &bits { Some(v) => v[index] == 1, None => bit(payload, index) };
+                let value = match &bits { Some(v) => v.get(index) == Some(&1), None => bit(payload, index) };
                 if value { set_bit(&mut values, row); }
             } else {
-                values[row * width..(row + 1) * width]
-                    .copy_from_slice(&payload[index * width..(index + 1) * width]);
+                place(&mut values, row, payload, index, width).ok_or(InvalidPage)?;
             }
-            next += 1;
+            next = next.saturating_add(1);
         }
-        offset += n;
+        offset = offset.saturating_add(n);
         Ok(())
     })?;
-    if !validity.is_empty() && count % 8 != 0 {
-        validity[count / 8] &= (1 << (count % 8)) - 1;
+    if count % 8 != 0 && let Some(last) = validity.get_mut(count / 8) {
+        *last &= !(255u8 << (count % 8));
     }
     CompactColumn::from_buffers(ty, count, validity, values).map_err(|_| InvalidPage)
 }

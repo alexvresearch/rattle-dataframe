@@ -1,0 +1,139 @@
+//! Finite state entropy tables, RFC 8878 section 4.1.
+//! <https://www.rfc-editor.org/rfc/rfc8878.html#section-4.1>
+
+use crate::bits::{log2, low, power, Bits, Fields};
+
+ghost { from Prim.Native.Nat use ◌^◌, ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Some };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Drop)]
+pub(crate) struct State {
+    pub(crate) symbol: u8,
+    pub(crate) width: u8,
+    base: u16,
+}
+
+#[derive(Drop)]
+pub(crate) struct Fse {
+    log: usize,
+    states: Vec<State>,
+}
+
+impl Fse {
+    pub(crate) fn rle(symbol: u8) -> Self {
+        Self { log: 0, states: vec![State { symbol, width: 0, base: 0 }] }
+    }
+
+    pub(crate) fn new(counts: &[i16], log: usize) -> Option<Self> {
+        if log < 5 || log > 9 || counts.len() > 256 { return None; }
+        let size = power(log);
+        let mut symbols = vec![0usize; size];
+        let mut rank = Vec::with_capacity(counts.len());
+        let mut limit = size;
+        let mut total = 0usize;
+        let mut present = 0usize;
+        let mut symbol = 0usize;
+        while symbol < counts.len() {
+            let count = counts[symbol];
+            if count < -1 { return None; }
+            let n = if count == -1 { 1 } else { count as usize };
+            total += n;
+            if total > size { return None; }
+            if n != 0 { present += 1; }
+            rank.push(n);
+            // Low-probability symbols occupy the last slots in reverse order.
+            if count == -1 {
+                limit -= 1;
+                symbols[limit] = symbol;
+            }
+            symbol += 1;
+        }
+        if total != size || present < 2 { return None; }
+        let step = size / 2 + size / 8 + 3;
+        let mut pos = 0usize;
+        let mut symbol = 0usize;
+        while symbol < counts.len() {
+            let mut left = counts[symbol].max(0) as usize;
+            while left > 0 {
+                symbols[pos] = symbol;
+                loop {
+                    pos = low(pos + step, log);
+                    if pos < limit { break; }
+                }
+                left -= 1;
+            }
+            symbol += 1;
+        }
+        let mut states = Vec::with_capacity(size);
+        let mut i = 0usize;
+        while i < symbols.len() {
+            let symbol = symbols[i];
+            // Between the symbol's count and twice that, so within two sizes.
+            let r = *rank.get(symbol)?;
+            if r == 0 || r >= 2 * size { return None; }
+            let width = log - log2(r);
+            states.push(State { symbol: symbol as u8, width: width as u8, base: (r * power(width) - size) as u16 });
+            rank[symbol] = r + 1;
+            i += 1;
+        }
+        Some(Self { log, states })
+    }
+
+    /// Read the counts from the front of the input. Also return its length.
+    pub(crate) fn parse(input: &[u8], max_symbol: usize, max_log: usize) -> Option<(Self, usize)> {
+        let mut fields = Fields::new(input);
+        let log = fields.read(4)? + 5;
+        if log > max_log || log > 9 || max_symbol > 255 { return None; }
+        let mut left = power(log);
+        let mut counts = Vec::new();
+        while left > 0 {
+            if counts.len() > max_symbol { return None; }
+            // Normalized values -1 through left use a truncated binary code.
+            let width = log2(left + 1);
+            let half = power(width);
+            let short = 2 * half - (left + 2);
+            let mut code = fields.read(width)?;
+            if code >= short && fields.read(1)? == 1 {
+                code += half - short;
+            }
+            counts.push(code as i16 - 1);
+            if code == 1 {
+                loop {
+                    let repeat = fields.read(2)?;
+                    if counts.len() + repeat > max_symbol { return None; }
+                    let mut zeros = repeat;
+                    while zeros > 0 {
+                        counts.push(0);
+                        zeros -= 1;
+                    }
+                    if repeat != 3 { break; }
+                }
+            } else {
+                left = left.checked_sub(if code == 0 { 1 } else { code - 1 })?;
+            }
+        }
+        Some((Self::new(&counts, log)?, fields.used()))
+    }
+
+    pub(crate) fn start(&self, bits: &mut Bits<'_>) -> Option<usize> {
+        bits.read(self.log)
+    }
+
+    #[inline]
+    pub(crate) fn state(&self, state: usize) -> Option<&State> {
+        self.states.get(state)
+    }
+
+    #[inline]
+    pub(crate) fn symbol(&self, state: usize) -> Option<usize> {
+        Some(self.states.get(state)?.symbol as usize)
+    }
+
+    #[inline]
+    pub(crate) fn next(&self, state: usize, bits: &mut Bits<'_>) -> Option<usize> {
+        let current = self.states.get(state)?;
+        Some(current.base as usize + bits.read(current.width as usize)?)
+    }
+}

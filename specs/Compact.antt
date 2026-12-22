@@ -1,0 +1,125 @@
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.core.specs.Numbers.Bits use of_little_endian, to_f32
+from Rattle.core.specs.Numbers.F64 use from_bits
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Traits.Cmp use float_eq
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.dataframe.types use batch-DataType, compact-Value
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Fixed-width columns: a bitmap of the present rows, and the values' bytes.
+
+abbrev pub bitmap_len : ℕ → ℕ
+bitmap_len rows = cond (eqb (rows % 8) 0) (rows / 8) (rows / 8 + 1)
+
+-- The lowest bit is the first row's.
+abbrev pub flag : List ℕ → ℕ → Bool
+flag bytes row = not (eqb (bit_and (get_or bytes (row / 8) 0) (2 ^ (row % 8))) 0)
+
+abbrev pub word : (width : ℕ) → List ℕ → ℕ → List ℕ
+word width bytes row = take width (drop (row * width) bytes)
+
+-- This many bytes hold the values of this many rows.
+abbrev pub Fills : batch-DataType → (rows bytes : ℕ) → Type 0
+Fills batch-DataType.Int32 rows bytes = bytes ≡ rows * 4
+Fills batch-DataType.Float32 rows bytes = bytes ≡ rows * 4
+Fills batch-DataType.Date32 rows bytes = bytes ≡ rows * 4
+Fills batch-DataType.Int64 rows bytes = bytes ≡ rows * 8
+Fills batch-DataType.Float64 rows bytes = bytes ≡ rows * 8
+Fills (batch-DataType.Timestamp _ _) rows bytes = bytes ≡ rows * 8
+Fills batch-DataType.Boolean rows bytes = bytes ≡ bitmap_len rows
+Fills batch-DataType.Binary _ _ = ⊥
+Fills batch-DataType.Utf8 _ _ = ⊥
+Fills batch-DataType.Categorical _ _ = ⊥
+
+-- The bitmap may be left out if every row is present.
+abbrev pub Sized : batch-DataType → ℕ → (validity values : List ℕ) → Type 0
+Sized type rows validity values =
+  Fills type rows (length values) × ((length validity ≡ 0) ⊎ (length validity ≡ bitmap_len rows))
+
+-- What a column being built has after this many rows. A width of 0 is for bits.
+abbrev pub Grown : (sparse : Bool) → (width rows : ℕ) → (validity values : List ℕ) → Type 0
+Grown sparse width rows validity values =
+  (length validity ≡ cond sparse (bitmap_len rows) 0)
+    × (length values ≡ cond (eqb width 0) (bitmap_len rows) (rows * width))
+
+-- A byte of a mask that ends after this many more rows.
+abbrev pub Within : (byte left : ℕ) → Type 0
+Within byte left = left < 8 → byte < 2 ^ left
+
+abbrev pub present : (validity : List ℕ) → ℕ → Bool
+present validity row = cond (eqb (length validity) 0) true (flag validity row)
+
+-- A row's value, or none if the bitmap says that it's absent.
+abbrev pub value_at : batch-DataType → List ℕ → ℕ → Option compact-Value
+value_at batch-DataType.Int32 values row = some (compact-Value.Int32 (signed 32 (of_little_endian (word 4 values row))))
+value_at batch-DataType.Int64 values row = some (compact-Value.Int64 (signed 64 (of_little_endian (word 8 values row))))
+value_at batch-DataType.Date32 values row = some (compact-Value.Date32 (signed 32 (of_little_endian (word 4 values row))))
+value_at (batch-DataType.Timestamp unit zone) values row =
+  some (compact-Value.Timestamp unit zone (signed 64 (of_little_endian (word 8 values row))))
+value_at batch-DataType.Float32 values row = some (compact-Value.Float32 (to_f32 (of_little_endian (word 4 values row))))
+value_at batch-DataType.Float64 values row = some (compact-Value.Float64 (from_bits (of_little_endian (word 8 values row))))
+value_at batch-DataType.Boolean values row = some (compact-Value.Boolean (flag values row))
+value_at batch-DataType.Binary _ _ = none
+value_at batch-DataType.Utf8 _ _ = none
+value_at batch-DataType.Categorical _ _ = none
+
+abbrev pub cell_at : batch-DataType → (validity values : List ℕ) → ℕ → Option compact-Value
+cell_at type validity values row = cond (present validity row) (value_at type values row) none
+
+abbrev pub unit_code : TimeUnit → ℕ
+unit_code TimeUnit.Second = 10
+unit_code TimeUnit.Millisecond = 20
+unit_code TimeUnit.Microsecond = 30
+unit_code TimeUnit.Nanosecond = 40
+
+abbrev pub zone_code : TimeZone → ℕ
+zone_code TimeZone.Naive = 0
+zone_code TimeZone.Utc = 1
+
+abbrev pub type_code : batch-DataType → ℕ
+type_code batch-DataType.Int32 = 0
+type_code batch-DataType.Int64 = 1
+type_code batch-DataType.Date32 = 2
+type_code batch-DataType.Float32 = 3
+type_code batch-DataType.Float64 = 4
+type_code batch-DataType.Boolean = 5
+type_code batch-DataType.Binary = 6
+type_code batch-DataType.Utf8 = 7
+type_code batch-DataType.Categorical = 8
+type_code (batch-DataType.Timestamp unit zone) = unit_code unit + zone_code zone
+
+abbrev pub code_width : ℕ → ℕ
+code_width code =
+  cond (eqb code 5) 0 (cond (eqb code 1 || eqb code 4 || leb 10 code) 8 (cond (ltb code 4) 4 1))
+
+abbrev pub width : batch-DataType → ℕ
+width type = code_width (type_code type)
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq true it = it
+bool_eq false it = not it
+
+-- For two values of one type. Units and zones are part of the type.
+abbrev pub value_eq : compact-Value → compact-Value → Bool
+value_eq (compact-Value.Int32 x) (compact-Value.Int32 y) = eqb_ℤ x y
+value_eq (compact-Value.Int64 x) (compact-Value.Int64 y) = eqb_ℤ x y
+value_eq (compact-Value.Date32 x) (compact-Value.Date32 y) = eqb_ℤ x y
+value_eq (compact-Value.Timestamp _ _ x) (compact-Value.Timestamp _ _ y) = eqb_ℤ x y
+value_eq (compact-Value.Float32 x) (compact-Value.Float32 y) = float_eq x y
+value_eq (compact-Value.Float64 x) (compact-Value.Float64 y) = float_eq x y
+value_eq (compact-Value.Boolean x) (compact-Value.Boolean y) = bool_eq x y
+value_eq _ _ = false
+
+abbrev pub same_value : Option compact-Value → Option compact-Value → Bool
+same_value none none = true
+same_value none (some _) = false
+same_value (some _) none = false
+same_value (some x) (some y) = value_eq x y

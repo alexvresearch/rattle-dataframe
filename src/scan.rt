@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 mod sources;
 mod grouped;
 mod files;
@@ -8,13 +6,14 @@ pub use files::Input;
 pub use grouped::GroupedScan;
 
 use crate::{Agg, Closed, TimeWindow};
-use crate::{BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
+use crate::{ReportError, BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
 use crate::batch::DataType;
 use std::fmt;
 use std::io::{Read, Seek};
-use std::lang::rust::native::BTreeSet;
+use std::marker::Unconditional;
+use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum ScanError {
     Schema(crate::SchemaError),
     Join(crate::JoinError),
@@ -33,7 +32,7 @@ pub enum ScanError {
 }
 
 /// The groups are zero-based candidates. Row filters and limits run during execution.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub struct ScanPlan {
     pub read_columns: Vec<String>,
     pub output_columns: Vec<String>,
@@ -56,7 +55,7 @@ impl fmt::Display for ScanPlan {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Operation {
     Filter(Expr),
     Join(std::sync::Arc<crate::JoinIndex>),
@@ -70,7 +69,7 @@ enum Operation {
 }
 
 /// Ordered operations shared by the batch sources. Scans can be reused.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 pub struct Scan {
     operations: Vec<Operation>,
     // Grouped queries bind types before any data, including a fully pruned scan.
@@ -78,6 +77,7 @@ pub struct Scan {
 }
 
 // Each execution binds selectors once against the unpruned logical schema.
+#[derive(Drop)]
 struct State {
     remaining: Vec<usize>,
     selections: Vec<Vec<String>>,
@@ -159,16 +159,18 @@ impl Scan {
 
     fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
         let mut limits = state.remaining.iter_mut();
-        let mut selected = 0;
-        let mut window = 0;
-        let mut timed = 0;
-        let mut asof = 0;
+        let mut selected = 0usize;
+        let mut window = 0usize;
+        let mut timed = 0usize;
+        let mut asof = 0usize;
+        // Each stateful step owns one entry in the state, so a missing one cannot occur.
+        let missing = || ScanError::Report(ReportError::Failed);
         let mut budgets = state.join_remaining.iter_mut();
         let mut ops = self.operations.iter().peekable();
         while let Some(op) = ops.next() {
             match op {
                 Operation::Join(index) => {
-                    let budget = budgets.next().unwrap();
+                    let budget = budgets.next().ok_or_else(missing)?;
                     // Only an adjacent limit can stop inside a duplicate run.
                     // A filter or an intervening transform may need more rows.
                     let limit = if matches!(ops.peek(), Some(Operation::Limit(_))) {
@@ -180,12 +182,12 @@ impl Scan {
                             error => error,
                         })
                     })?;
-                    *budget -= batch.len();
+                    *budget = budget.saturating_sub(batch.len());
                 }
                 Operation::AsOf(index) => {
                     if asof == state.asofs.len() { state.asofs.push(index.clone()); }
-                    batch = state.asofs[asof].update(batch).map_err(ScanError::AsOf)?;
-                    asof += 1;
+                    batch = state.asofs.get_mut(asof).ok_or_else(missing)?.update(batch).map_err(ScanError::AsOf)?;
+                    asof = asof.saturating_add(1);
                 }
                 Operation::Filter(expr) => {
                     batch = batch.into_filter_expr(expr).map_err(ScanError::Expr)?;
@@ -199,17 +201,17 @@ impl Scan {
                         let names = selector.names(&batch).map_err(ScanError::Batch)?;
                         state.selections.push(names.iter().map(|s| s.to_string()).collect());
                     }
-                    let keys: Vec<&str> = state.selections[selected].iter().map(|s| s.as_str()).collect();
+                    let keys: Vec<&str> = state.selections.get(selected).ok_or_else(missing)?.iter().map(|s| s.as_str()).collect();
                     batch = batch.into_project(&keys).map_err(ScanError::Batch)?;
-                    selected += 1;
+                    selected = selected.saturating_add(1);
                 }
                 Operation::Window(keys, specs) => {
                     if window == state.windows.len() {
                         let names: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
                         state.windows.push(GroupWindow::new(&names, specs).map_err(ScanError::Window)?);
                     }
-                    batch = state.windows[window].update(batch).map_err(ScanError::Window)?;
-                    window += 1;
+                    batch = state.windows.get_mut(window).ok_or_else(missing)?.update(batch).map_err(ScanError::Window)?;
+                    window = window.saturating_add(1);
                 }
                 Operation::TimeWindow(keys, time, width, aggs, closed) => {
                     if timed == state.time_windows.len() {
@@ -217,23 +219,23 @@ impl Scan {
                         let plan = TimeWindow::new(&names, time, *width, aggs).map_err(ScanError::TimeWindow)?;
                         state.time_windows.push(plan.closed(*closed));
                     }
-                    batch = state.time_windows[timed].update(batch).map_err(ScanError::TimeWindow)?;
-                    timed += 1;
+                    batch = state.time_windows.get_mut(timed).ok_or_else(missing)?.update(batch).map_err(ScanError::TimeWindow)?;
+                    timed = timed.saturating_add(1);
                 }
                 Operation::WithExpr(name, expr) => {
                     batch = batch.with_expr(name.clone(), expr).map_err(ScanError::Expr)?;
                 }
                 Operation::Limit(_) => {
-                    let left = limits.next().unwrap();
+                    let left = limits.next().ok_or_else(missing)?;
                     if batch.len() > *left { batch = batch.slice(0, *left); }
-                    *left -= batch.len();
+                    *left = left.saturating_sub(batch.len());
                 }
             }
         }
         Ok(batch)
     }
 
-    pub(crate) fn executor<F: FnMut(RecordBatch) -> bool>(&self, visit: F) -> Executor<'_, F> {
+    pub(crate) fn executor<F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(&self, visit: F) -> Executor<'_, F> {
         Executor {
             scan: self, state: self.state(), visit, delivered: 0,
             stopped: false, error: None,
@@ -249,8 +251,8 @@ impl Scan {
             match op {
                 Operation::Select(_) | Operation::SelectBy(_) => {
                     let names = match op {
-                        Operation::Select(names) => names,
-                        _ => &state.selections[0],
+                        Operation::Select(names) => names.as_slice(),
+                        _ => state.selections.first().map(|names| names.as_slice()).unwrap_or(&[]),
                     };
                     for name in names {
                         if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
@@ -260,7 +262,7 @@ impl Scan {
                         if needed.contains(name.as_str()) { inputs.push(name.clone()); }
                     }
                     // A constant-only projection still needs a row count.
-                    if inputs.is_empty() { inputs.push(schema.columns()[0].0.clone()); }
+                    if inputs.is_empty() && let Some((name, _)) = schema.columns().first() { inputs.push(name.clone()); }
                     return inputs;
                 }
                 Operation::Window(keys, specs) => {
@@ -325,13 +327,13 @@ impl Scan {
     }
 
     /// Read the footer and validate the full query without fetching a data page.
-    pub fn explain_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
+    pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
         let (_, plan) = self.prepare(footer.parse().map_err(ScanError::Parquet)?, &mut self.state())?;
         Ok(plan)
     }
 
-    pub fn visit_parquet<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+    pub fn visit_parquet<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
@@ -343,13 +345,14 @@ impl Scan {
         exec.finish()
     }
 
-    pub fn collect_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {
+    pub fn collect_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {
         let mut output = Vec::new();
         self.visit_parquet(reader, |batch| { output.push(batch); true })?;
         Ok(output)
     }
 }
 
+#[derive(Drop)]
 pub(crate) struct Executor<'a, F> {
     scan: &'a Scan,
     state: State,
@@ -359,7 +362,7 @@ pub(crate) struct Executor<'a, F> {
     error: Option<ScanError>,
 }
 
-impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
+impl<'a, F: Drop + FnMut(RecordBatch) -> bool + Unconditional> Executor<'a, F> {
     fn validate(&mut self, schema: &RecordBatch) -> Result<(), ScanError> {
         let empty = self.scan.apply(schema.slice(0, 0), &mut self.state)?;
         if self.scan.emit_schema { self.stopped = !(self.visit)(empty); }
@@ -374,7 +377,7 @@ impl<'a, F: FnMut(RecordBatch) -> bool> Executor<'a, F> {
         if self.done() { return false; }
         match self.scan.apply(batch, &mut self.state) {
             Ok(output) if !output.is_empty() => {
-                self.delivered += 1;
+                self.delivered = self.delivered.saturating_add(1);
                 self.stopped = !(self.visit)(output);
             }
             Ok(_) => {}

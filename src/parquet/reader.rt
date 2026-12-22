@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 use super::compact::{Cursor, Value};
 use crate::batch::DataType;
 use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
@@ -9,14 +7,17 @@ use crate::RecordBatch;
 use super::{DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
 use super::Compression;
 use std::borrow::Cow;
-use std::lang::rust::native::BTreeMap;
+use std::collections::BTreeMap;
+use std::marker::Unconditional;
 
+#[derive(Drop)]
 struct Field<'a> {
     name: &'a str,
     ty: DataType,
     optional: bool,
 }
 
+#[derive(Drop)]
 struct Schema<'a> {
     fields: Vec<Field<'a>>,
     indices: BTreeMap<&'a str, usize>,
@@ -35,8 +36,10 @@ impl<'a> Schema<'a> {
         let mut seen = vec![false; width];
         for &name in names {
             let i = self.index(name)?;
-            if seen[i] { return Err(InvalidSchema); }
-            seen[i] = true;
+            match seen.get_mut(i) {
+                Some(used) if !*used => *used = true,
+                _ => return Err(InvalidSchema),
+            }
             selected.push(i);
         }
         Ok(selected)
@@ -112,6 +115,7 @@ fn schema<'a>(file: &Value<'a>) -> Result<Schema<'a>, Error> {
     Ok(Schema { fields, indices })
 }
 
+#[derive(Drop)]
 struct Chunk {
     compression: Compression,
     uncompressed: usize,
@@ -223,7 +227,7 @@ pub fn read_columns_i64_range(
 fn read(
     bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
 ) -> Result<Vec<RecordBatch>, Error> {
-    let mut fetch = |start: usize, end: usize| Ok(Cow::Borrowed(&bytes[start..end]));
+    let mut fetch = |start: usize, end: usize| bytes.get(start..end).map(Cow::Borrowed).ok_or(Error::Truncated);
     let footer = footer(bytes.len(), Budget::File, &mut fetch)?;
     let plan = footer.parse()?.plan(names, range)?;
     let mut batches = Vec::with_capacity(plan.groups.len());
@@ -233,23 +237,24 @@ fn read(
 
 // Slice and compact reads retain the whole result. Seek readers also bound
 // encoded buffers before allocating. Only visitors reset limits per group.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Drop)]
 pub(super) enum Budget { File, Group, Compact }
 
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_FOOTER: usize = 64 * 1024 * 1024;
 
 // Fields in a parsed footer borrow its bytes for the lifetime of the plan.
+#[derive(Drop)]
 pub(crate) struct Footer<'a> {
     metadata: Cow<'a, [u8]>,
     start: usize,
     scope: Budget,
 }
 
-pub(super) fn footer<'a, Fetch>(
+pub(super) fn footer<'a, Fetch: Drop>(
     len: usize, scope: Budget, fetch: &mut Fetch,
 ) -> Result<Footer<'a>, Error>
-where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
+where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error> + Unconditional,
 {
     if len < 12 { return Err(Error::Truncated); }
     let end = len - 8;
@@ -265,6 +270,7 @@ where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error>,
     Ok(Footer { metadata, start, scope })
 }
 
+#[derive(Drop)]
 pub(crate) struct Metadata<'a> {
     file: Value<'a>,
     schema: Schema<'a>,
@@ -300,53 +306,54 @@ impl<'a> Metadata<'a> {
         let selected = schema.projection(names)?;
         if scope == Budget::Compact {
             for &i in &selected {
-                crate::compact::size(fields[i].ty, 1).map_err(|_| UnsupportedType)?;
+                crate::compact::size(fields.get(i).ok_or(InvalidSchema)?.ty, 1).map_err(|_| UnsupportedType)?;
             }
         }
         let groups = file.field(4)?.items(12)?;
-        if groups.len() > 16384 / fields.len() { return Err(Limit); }
+        if groups.len() > 16384usize.checked_div(fields.len()).unwrap_or(0) { return Err(Limit); }
         let rows = file.large(3)?;
-        let max_rows = MAX_CELLS / fields.len();
+        let max_rows = MAX_CELLS.checked_div(fields.len()).unwrap_or(0);
         if scope != Budget::Group && rows > max_rows { return Err(Limit); }
         let mut filter = None;
         if let Some((name, ty, low, high)) = range {
             let index = schema.index(name)?;
-            if fields[index].ty != ty { return Err(UnsupportedType); }
+            if fields.get(index).ok_or(InvalidSchema)?.ty != ty { return Err(UnsupportedType); }
             if high < low { return Err(InvalidMetadata); }
             let ordered = if let Some(order) = file.get(7) {
                 let orders = order.items(12)?;
                 if orders.len() != fields.len() { return Err(InvalidMetadata); }
-                matches!(orders[index].get(1), Some(Value::Struct(_)))
+                orders.get(index).is_some_and(|order| matches!(order.get(1), Some(Value::Struct(_))))
             } else { false };
-            filter = Some((index, ordered, low, high));
+            filter = Some((index, ty, ordered, low, high));
         }
 
         // Check all sizes and disjoint byte ranges before expanding any pages.
         let mut spans = Vec::with_capacity(groups.len() * fields.len());
         let mut plan = Vec::new();
-        let mut total = 0;
+        let mut total = 0usize;
         let mut remaining = MAX_BYTES;
         for (index, group) in groups.iter().enumerate() {
             let cols = group.field(1)?.items(12)?;
             if cols.len() != fields.len() { return Err(InvalidSchema); }
             let count = group.large(3)?;
-            if count > rows - total { return Err(InvalidMetadata); }
+            if count > rows.saturating_sub(total) { return Err(InvalidMetadata); }
             if count > max_rows { return Err(Limit); }
             if scope == Budget::Group { remaining = MAX_BYTES; }
-            total += count;
+            total = total.saturating_add(count);
             let mut chunks = Vec::with_capacity(fields.len());
             let mut bytes_in_group = 0usize;
             for (field, item) in fields.iter().zip(cols.iter()) {
                 let c = chunk(item, field, count, start)?;
-                if scope != Budget::File && c.end - c.start > MAX_BYTES { return Err(Limit); }
+                if scope != Budget::File && c.end.saturating_sub(c.start) > MAX_BYTES { return Err(Limit); }
                 if c.end > c.start { spans.push((c.start, c.end)); }
                 remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
                 bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
                 chunks.push(c);
             }
             if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
-            if let Some((index, ordered, low, high)) = filter {
-                if count == 0 || !overlaps(cols[index].field(3)?, fields[index].ty, ordered, count, low, high)? {
+            if let Some((index, ty, ordered, low, high)) = filter {
+                let col = cols.get(index).ok_or(InvalidSchema)?;
+                if count == 0 || !overlaps(col.field(3)?, ty, ordered, count, low, high)? {
                     continue;
                 }
             }
@@ -364,6 +371,7 @@ impl<'a> Metadata<'a> {
     }
 }
 
+#[derive(Drop)]
 pub(crate) struct Plan<'a> {
     fields: Vec<Field<'a>>,
     selected: Vec<usize>,
@@ -380,10 +388,10 @@ impl<'a> Plan<'a> {
         self.groups.iter().map(|group| group.0).collect()
     }
 
-    pub(super) fn decode<'b, Fetch, F>(self, fetch: Fetch, mut visit: F) -> Result<usize, Error>
+    pub(super) fn decode<'b, Fetch: Drop, F>(self, fetch: Fetch, mut visit: F) -> Result<usize, Error>
     where
-        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error>,
-        F: FnMut(RecordBatch) -> bool,
+        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error> + Unconditional,
+        F: Drop + FnMut(RecordBatch) -> bool + Unconditional,
     {
         self.decode_columns(fetch, pages::decode, |columns| {
             let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
@@ -391,16 +399,16 @@ impl<'a> Plan<'a> {
         })
     }
 
-    pub(super) fn decode_columns<'b, Fetch, C, Decode, F>(
+    pub(super) fn decode_columns<'b, Fetch: Drop, C: Drop, Decode: Drop, F>(
         self, mut fetch: Fetch, decode: Decode, mut visit: F,
     ) -> Result<usize, Error>
     where
-        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error>,
-        Decode: Fn(&[u8], DataType, bool, usize, usize, Compression, usize, &mut usize) -> Result<C, Error>,
-        F: FnMut(Vec<(String, C)>) -> Result<bool, Error>,
+        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error> + Unconditional,
+        Decode: Fn(&[u8], DataType, bool, usize, usize, Compression, usize, &mut usize) -> Result<C, Error> + Unconditional,
+        F: Drop + FnMut(Vec<(String, C)>) -> Result<bool, Error> + Unconditional,
     {
         let Plan { fields, selected, groups, scope } = self;
-        let mut delivered = 0;
+        let mut delivered = 0usize;
         let mut budget = MAX_TEXT;
         // The decoded column owns its values. A seek reader may reuse the
         // previous chunk allocation, while a slice reader borrows throughout.
@@ -409,8 +417,7 @@ impl<'a> Plan<'a> {
             if scope == Budget::Group { budget = MAX_TEXT; }
             let mut columns = Vec::with_capacity(selected.len());
             for &i in &selected {
-                let field = &fields[i];
-                let c = &chunks[i];
+                let (Some(field), Some(c)) = (fields.get(i), chunks.get(i)) else { return Err(InvalidSchema); };
                 budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
                 let bytes = fetch(c.start, c.end, scratch)?;
                 let col = decode(&bytes, field.ty, field.optional, count,
@@ -421,7 +428,7 @@ impl<'a> Plan<'a> {
                 };
                 columns.push((String::from(field.name), col));
             }
-            delivered += 1;
+            delivered = delivered.saturating_add(1);
             if !visit(columns)? { break; }
         }
         Ok(delivered)

@@ -1,16 +1,15 @@
-#![dialect(Rust)]
-
 mod resample;
 mod rolling;
 use rolling::Rolling;
 pub use resample::Resample;
 
 use crate::{Agg, BatchError, Column, DataType, RecordBatch, ReportError};
+use crate::batch::cell;
 use crate::report::KeyIndex;
-use std::lang::rust::native::BTreeSet;
+use std::collections::BTreeSet;
 
 /// Row numbers are zero-based across every batch passed to the state.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum TimeWindowError {
     InvalidWidth,
     NullTimestamp(usize),
@@ -28,13 +27,14 @@ impl From<BatchError> for TimeWindowError {
     fn from(error: BatchError) -> Self { Self::Report(ReportError::Batch(error)) }
 }
 
+#[derive(Drop)]
 struct Inputs<'a> {
     keys: Vec<&'a Column>,
     ticks: &'a [Option<i64>],
     values: Vec<Option<&'a Column>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Bound {
     index: KeyIndex,
     clock: DataType,
@@ -42,7 +42,7 @@ struct Bound {
     last: Vec<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Plan {
     keys: Vec<String>,
     time: String,
@@ -122,9 +122,9 @@ impl Plan {
             return Err(ReportError::SchemaMismatch(self.time.clone()).into());
         }
         state.index.check(&self.keys, &keys)?;
-        for (i, value) in values.iter().enumerate() {
-            if value.map(|c| c.data_type()) != state.types[i] {
-                return Err(ReportError::SchemaMismatch(self.aggs[i].input.clone().unwrap_or_default()).into());
+        for ((value, kind), agg) in values.iter().zip(&state.types).zip(&self.aggs) {
+            if value.map(|c| c.data_type()) != *kind {
+                return Err(ReportError::SchemaMismatch(agg.input.clone().unwrap_or_default()).into());
             }
         }
         Ok(Inputs { keys, ticks, values })
@@ -135,22 +135,22 @@ impl Bound {
     fn position(&mut self, input: &Inputs, row: usize, global: usize, labels: bool)
         -> Result<(usize, i64, Option<i64>), TimeWindowError>
     {
-        let now = input.ticks[row].ok_or(TimeWindowError::NullTimestamp(global))?;
+        let now = cell(input.ticks, row).ok_or(TimeWindowError::NullTimestamp(global))?;
         let id = if input.keys.is_empty() { 0 }
             else if labels { self.index.find(&input.keys, row)? }
             else { self.index.group_id(&input.keys, row)? };
         let previous = self.last.get(id).copied();
         if previous.is_some_and(|t| t > now) { return Err(TimeWindowError::Unsorted(global)); }
-        if id == self.last.len() { self.last.push(now); } else { self.last[id] = now; }
+        if let Some(last) = self.last.get_mut(id) { *last = now; } else { self.last.push(now); }
         Ok((id, now, previous))
     }
 }
 
 /// Which endpoints belong to the trailing time interval.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum Closed { Right, Left, Both, Neither }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Drop)]
 struct Tick {
     now: i64,
     previous: Option<i64>,
@@ -167,7 +167,7 @@ impl Tick {
 
 /// Append trailing aggregates in input order. Timestamps must be
 /// nondecreasing within each group. Pass no keys for one global stream.
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct TimeWindow {
     plan: Plan,
     closed: Closed,
@@ -195,28 +195,31 @@ impl TimeWindow {
 
     fn apply(&mut self, mut batch: RecordBatch) -> Result<RecordBatch, TimeWindowError> {
         let input = self.plan.bind(&batch, true)?;
+        let end = self.plan.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
         let state = self.plan.bound.as_mut().ok_or(ReportError::Failed)?;
         if self.rolling.is_empty() {
-            for (i, agg) in self.plan.aggs.iter().enumerate() {
-                self.rolling.push(Rolling::new(agg, state.types[i])?);
+            for (agg, kind) in self.plan.aggs.iter().zip(&state.types) {
+                self.rolling.push(Rolling::new(agg, *kind)?);
             }
         }
         let mut output = Vec::new();
-        for (i, agg) in self.plan.aggs.iter().enumerate() {
-            output.push(self.rolling[i].output(agg.op, batch.len()));
+        for (agg, rolling) in self.plan.aggs.iter().zip(&self.rolling) {
+            output.push(rolling.output(agg.op, batch.len()));
         }
         for row in 0..batch.len() {
             let global = self.plan.rows + row;
             let (id, now, previous) = state.position(&input, row, global, false)?;
             let tick = Tick { now, previous, start: now as i128 - self.plan.width as i128, closed: self.closed };
-            for (i, agg) in self.plan.aggs.iter().enumerate() {
-                self.rolling[i].push(agg, input.values[i], &mut output[i], tick, id, row, global)?;
+            for (((agg, value), rolling), output) in
+                self.plan.aggs.iter().zip(&input.values).zip(&mut self.rolling).zip(&mut output)
+            {
+                rolling.push(agg, *value, output, tick, id, row, global)?;
             }
         }
         for (agg, column) in self.plan.aggs.iter().zip(output) {
             batch = batch.with_column(agg.output.clone(), column)?;
         }
-        self.plan.rows += batch.len();
+        self.plan.rows = end;
         Ok(batch)
     }
 }

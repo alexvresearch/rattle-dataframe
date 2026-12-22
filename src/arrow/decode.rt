@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 mod dictionary;
 pub(super) mod packed;
 pub(super) mod integer;
@@ -9,11 +7,13 @@ use super::flat::{size, span, wide, word, Table};
 use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, BOOL, TEXT};
 use crate::{Column, RecordBatch, TimeUnit, TimeZone};
 use crate::batch::DataType;
-use std::lang::rust::native::BTreeSet;
+use crate::compact::{bitmap_len, ones};
+use std::collections::BTreeSet;
+use std::marker::Unconditional;
 
 const DICTIONARY: u8 = 2;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Drop)]
 struct Field<'a> {
     name: &'a str,
     ty: DataType,
@@ -58,7 +58,7 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
     let mut fields = Vec::new();
     for field in table.fields()? {
         let name = field.string(0)?;
-        names_size += name.len();
+        names_size = names_size.saturating_add(name.len());
         if names_size > MAX_SCHEMA_NAMES {
             return Err(Error::LimitExceeded);
         }
@@ -97,10 +97,11 @@ fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
 }
 
 fn bit(bytes: &[u8], i: usize) -> bool {
-    bytes[i / 8] & (1u8 << (i % 8)) != 0
+    bytes.get(i / 8).is_some_and(|byte| *byte & (1u8 << (i % 8)) != 0)
 }
 
 // Plain and -1 buffers borrow the input. Only a compressed buffer owns storage.
+#[derive(Drop)]
 enum Buffer<'a> {
     Raw(&'a [u8]),
     Decoded(Vec<u8>),
@@ -115,6 +116,7 @@ impl<'a> Buffer<'a> {
     }
 }
 
+#[derive(Drop)]
 struct Buffers<'a, 'b> {
     codec: Compression,
     budget: &'b mut Budget,
@@ -127,16 +129,15 @@ struct Buffers<'a, 'b> {
 fn descriptor(descriptors: &mut &[u8], end: &mut usize) -> Result<(usize, usize), Error> {
     let start = size(wide(descriptors, 0)?)?;
     let len = size(wide(descriptors, 8)?)?;
-    *descriptors = &descriptors[16..];
+    *descriptors = descriptors.get(16..).ok_or(Error::InvalidBuffer)?;
     if start < *end || start % 8 != 0 { return Err(Error::InvalidBuffer); }
     *end = start.checked_add(len).ok_or(Error::InvalidMetadata)?;
     Ok((start, len))
 }
 
 fn unpack<'a>(data: &'a [u8], budget: &mut Budget, codec: Compression) -> Result<Buffer<'a>, Error> {
-    if data.len() < 8 { return Err(Error::InvalidBuffer); }
-    let expected = wide(data, 0)?;
-    let payload = &data[8..];
+    let (prefix, payload) = data.split_first_chunk::<8>().ok_or(Error::InvalidBuffer)?;
+    let expected = i64::from_le_bytes(*prefix);
     if expected == -1 {
         budget.take_buffer(payload.len())?;
         return Ok(Buffer::Raw(payload));
@@ -144,8 +145,8 @@ fn unpack<'a>(data: &'a [u8], budget: &mut Budget, codec: Compression) -> Result
     if expected < 0 { return Err(Error::InvalidBuffer); }
     budget.take_buffer(expected as usize)?;
     let decoded = match codec {
-        Compression::Lz4 => crate::lz4::decode_frame(payload, expected as usize),
-        Compression::Zstd => crate::zstd::decode(payload, expected as usize),
+        Compression::Lz4 => ::lz4::decode_frame(payload, expected as usize),
+        Compression::Zstd => ::zstd::decode(payload, expected as usize),
         Compression::None => return Err(Error::InvalidBuffer),
     }.ok_or(Error::InvalidBuffer)?;
     Ok(Buffer::Decoded(decoded))
@@ -162,18 +163,13 @@ impl<'a, 'b> Buffers<'a, 'b> {
     fn validity(&mut self, n: usize, nulls: usize) -> Result<Buffer<'a>, Error> {
         let buffer = self.take()?;
         let validity = buffer.bytes();
-        let bitmap_len = (n + 7) / 8;
+        let needed = bitmap_len(n);
         if !validity.is_empty() || nulls != 0 {
-            if validity.len() < bitmap_len {
+            if validity.len() < needed {
                 return Err(Error::InvalidBuffer);
             }
             // The final bitmap byte can contain arbitrary padding bits.
-            let mut present: usize = validity[..n / 8].iter().map(|b| b.count_ones() as usize).sum();
-            if n % 8 != 0 {
-                let mask = (1u8 << (n % 8)) - 1;
-                present += (validity[n / 8] & mask).count_ones() as usize;
-            }
-            if n - present != nulls {
+            if n.checked_sub(ones(validity, n)) != Some(nulls) {
                 return Err(Error::InvalidBuffer);
             }
             if nulls == 0 { return Ok(Buffer::Raw(&[])); }
@@ -195,7 +191,7 @@ impl<'a, 'b> Buffers<'a, 'b> {
             DataType::Float32 => Column::Float32(fixed(validity, n, data, f32::from_le_bytes)?),
             DataType::Float64 => Column::Float64(fixed(validity, n, data, f64::from_le_bytes)?),
             DataType::Boolean => {
-                if data.len() < (n + 7) / 8 { return Err(Error::InvalidBuffer); }
+                if data.len() < bitmap_len(n) { return Err(Error::InvalidBuffer); }
                 let mut values = Vec::with_capacity(n);
                 for i in 0..n {
                     let present = validity.is_empty() || bit(validity, i);
@@ -214,7 +210,7 @@ impl<'a, 'b> Buffers<'a, 'b> {
 
 // Validate the entire fixed-width buffer once. Arrow may pad it past n rows.
 // An omitted or verified all-present bitmap needs no per-row validity branch.
-fn fixed<T, const N: usize, F: Fn([u8; N]) -> T>(
+fn fixed<T: Drop, const N: usize, F: Drop + Fn([u8; N]) -> T + Unconditional>(
     validity: &[u8], n: usize, data: &[u8], decode: F,
 ) -> Result<Vec<Option<T>>, Error> {
     let (chunks, _) = data.as_chunks::<N>();
@@ -232,16 +228,17 @@ fn fixed<T, const N: usize, F: Fn([u8; N]) -> T>(
     Ok(values)
 }
 
-fn variable<T, F: Fn(&[u8]) -> Result<T, Error>>(
+fn variable<T: Drop, F: Drop + Fn(&[u8]) -> Result<T, Error> + Unconditional>(
     validity: &[u8], n: usize, offsets: &[u8], data: &[u8], convert: F,
 ) -> Result<Vec<Option<T>>, Error> {
     if n == 0 && offsets.is_empty() { return Ok(Vec::new()); }
     let (chunks, _) = offsets.as_chunks::<4>();
-    let offsets = chunks.get(..n + 1).ok_or(Error::InvalidBuffer)?;
-    let mut start = size(i32::from_le_bytes(offsets[0]) as i64)?;
+    let offsets = chunks.get(..n.saturating_add(1)).ok_or(Error::InvalidBuffer)?;
+    let (first, ends) = offsets.split_first().ok_or(Error::InvalidBuffer)?;
+    let mut start = size(i32::from_le_bytes(*first) as i64)?;
     if start > data.len() { return Err(Error::InvalidBuffer); }
     let mut values = Vec::with_capacity(n);
-    for (i, offset) in offsets[1..].iter().enumerate() {
+    for (i, offset) in ends.iter().enumerate() {
         let end = size(i32::from_le_bytes(*offset) as i64)?;
         let raw = data.get(start..end).ok_or(Error::InvalidBuffer)?;
         let present = validity.is_empty() || bit(validity, i);
@@ -273,15 +270,16 @@ fn layout<'a>(meta: Table<'a>, columns: usize, names: usize, budget: &mut Budget
     let n = meta.count(0)?;
     budget.take(n, columns, names)?;
     let nodes = meta.vector(1, 16)?;
-    if nodes.len() != columns * 16 {
+    if nodes.len() != columns.saturating_mul(16) {
         return Err(Error::InvalidMetadata);
     }
     Ok((n, nodes, meta.vector(2, 16)?, codec))
 }
 
 fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
-    let nulls = size(wide(nodes, i * 16 + 8)?)?;
-    if size(wide(nodes, i * 16)?)? != n || nulls > n {
+    let start = i.saturating_mul(16);
+    let nulls = size(wide(nodes, start.saturating_add(8))?)?;
+    if size(wide(nodes, start)?)? != n || nulls > n {
         return Err(Error::InvalidMetadata);
     }
     Ok(nulls)
@@ -323,6 +321,7 @@ fn check_version(table: &Table<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Drop)]
 struct Message<'a> {
     tag: u8,
     header: Table<'a>,
@@ -355,15 +354,15 @@ fn header(bytes: &[u8]) -> Result<(u8, Table<'_>, usize), Error> {
 fn message<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<Message<'a>>, Error> {
     let offset = *cursor;
     let len = metadata_len(span(bytes, offset, 8)?)?;
-    *cursor += 8;
+    *cursor = cursor.saturating_add(8);
     if len == 0 {
         return Ok(None);
     }
     let (tag, header, body_len) = header(span(bytes, *cursor, len)?)?;
-    *cursor += len;
+    *cursor = cursor.saturating_add(len);
     let body = span(bytes, *cursor, body_len)?;
-    *cursor += body_len;
-    let block = Block { offset, metadata: len + 8, body: body_len };
+    *cursor = cursor.saturating_add(body_len);
+    let block = Block { offset, metadata: len.saturating_add(8), body: body_len };
     Ok(Some(Message { tag, header, body, block }))
 }
 
@@ -417,7 +416,7 @@ pub(super) fn read(input: &[u8], file: bool) -> Result<Vec<RecordBatch>, Error> 
     let mut bytes = input;
     if file {
         let (end, root) = footer(input)?;
-        bytes = &input[..end];
+        bytes = input.get(..end).ok_or(Error::Truncated)?;
         cursor = 8;
         index = Some(root);
     }
@@ -484,5 +483,5 @@ fn verify(blocks: &[u8], actual: Block) -> Result<&[u8], Error> {
     if block_at(blocks)? != actual {
         return Err(Error::InvalidMetadata);
     }
-    Ok(&blocks[24..])
+    blocks.get(24..).ok_or(Error::InvalidMetadata)
 }

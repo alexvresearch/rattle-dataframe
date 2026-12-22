@@ -1,10 +1,8 @@
-#![dialect(Rust)]
-
 use super::{Categorical, Column, DataType, RecordBatch};
 use crate::{col, ExprError, NumericType};
-use std::lang::rust::native::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum SchemaError {
     NoFields,
     EmptyName(usize),
@@ -16,7 +14,7 @@ pub enum SchemaError {
 }
 
 /// Ordered target columns for aligning batches with missing or reordered fields.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Drop)]
 pub struct Schema {
     fields: Vec<(String, DataType)>,
     index: BTreeMap<String, usize>,
@@ -49,7 +47,7 @@ fn nulls(kind: DataType, n: usize) -> Column {
 }
 
 impl Schema {
-    fn collect<'a, I: Iterator<Item = (&'a str, DataType)>>(
+    fn collect<'a, I: Drop + Iterator<Item = (&'a str, DataType)>>(
         fields: I, merge: bool,
     ) -> Result<Self, SchemaError> {
         let mut schema = Self { fields: Vec::new(), index: BTreeMap::new(), casts: BTreeSet::new() };
@@ -57,8 +55,7 @@ impl Schema {
             if name.is_empty() { return Err(SchemaError::EmptyName(schema.fields.len())); }
             if let Some(&i) = schema.index.get(name) {
                 if !merge { return Err(SchemaError::DuplicateName(name.to_string())); }
-                let expected = schema.fields[i].1;
-                if expected != actual {
+                if let Some(&(_, expected)) = schema.fields.get(i) && expected != actual {
                     return Err(SchemaError::TypeMismatch { name: name.to_string(), expected, actual });
                 }
             } else {
@@ -93,9 +90,9 @@ impl Schema {
         let mut fields = Vec::with_capacity(names.len());
         let mut casts = BTreeSet::new();
         for &name in names {
-            let i = self.position(name)?;
+            let (i, kind) = self.position(name)?;
             if self.casts.contains(&i) { casts.insert(fields.len()); }
-            fields.push((name, self.fields[i].1));
+            fields.push((name, kind));
         }
         let mut projected = Self::new(&fields)?;
         projected.casts = casts;
@@ -114,14 +111,18 @@ impl Schema {
         RecordBatch { columns }
     }
 
-    fn position(&self, name: &str) -> Result<usize, SchemaError> {
-        self.index.get(name).copied().ok_or_else(|| SchemaError::UnknownColumn(name.to_string()))
+    // Where a field is, and its type.
+    fn position(&self, name: &str) -> Result<(usize, DataType), SchemaError> {
+        if let Some(&i) = self.index.get(name) && let Some(&(_, kind)) = self.fields.get(i) {
+            return Ok((i, kind));
+        }
+        Err(SchemaError::UnknownColumn(name.to_string()))
     }
 
     /// Permit checked conversion to this field's declared numeric type.
     pub fn allow_numeric_cast(mut self, name: &str) -> Result<Self, SchemaError> {
-        let i = self.position(name)?;
-        if numeric(self.fields[i].1).is_none() { return Err(SchemaError::NotNumeric(name.to_string())); }
+        let (i, kind) = self.position(name)?;
+        if numeric(kind).is_none() { return Err(SchemaError::NotNumeric(name.to_string())); }
         self.casts.insert(i);
         Ok(self)
     }
@@ -129,8 +130,7 @@ impl Schema {
     fn resolve(
         &self, name: &str, actual: DataType,
     ) -> Result<(usize, Option<NumericType>), SchemaError> {
-        let i = self.position(name)?;
-        let expected = self.fields[i].1;
+        let (i, expected) = self.position(name)?;
         if expected == actual { return Ok((i, None)); }
         if self.casts.contains(&i) && numeric(actual).is_some() {
             return Ok((i, numeric(expected)));
@@ -157,17 +157,16 @@ impl Schema {
             layout.push(self.resolve(name, column.data_type())?);
         }
         for (source, &(_, cast)) in layout.iter().enumerate() {
-            if let Some(kind) = cast {
-                let name = &batch.columns[source].0;
+            if let Some(kind) = cast && let Some((name, _)) = batch.columns.get(source) {
                 let converted = batch.eval(&col(name).cast(kind))
                     .map_err(|error| SchemaError::Cast { name: name.clone(), error })?;
-                batch.columns[source].1 = converted;
+                if let Some(entry) = batch.columns.get_mut(source) { entry.1 = converted; }
             }
         }
         let n = batch.len();
         let mut slots = vec![None; self.fields.len()];
         for ((i, _), column) in layout.into_iter().zip(batch.into_columns()) {
-            slots[i] = Some(column);
+            if let Some(slot) = slots.get_mut(i) { *slot = Some(column); }
         }
         let columns = self.fields.iter().zip(slots).map(|((name, kind), slot)| {
             slot.unwrap_or_else(|| (name.clone(), nulls(*kind, n)))

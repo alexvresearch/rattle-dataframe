@@ -1,24 +1,23 @@
-#![dialect(Rust)]
-
 use super::{Error, reader, pages};
 use crate::{RecordBatch, CompactBatch};
 use crate::batch::DataType;
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, ErrorKind};
+use std::marker::Unconditional;
 
 /// Read all fixed-width columns into one compact batch per row group.
-pub fn read_compact<R: Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
     compact(reader, None)
 }
 
 /// Decode only selected fixed-width columns, in projection order.
-pub fn read_compact_columns<R: Read + Seek>(
+pub fn read_compact_columns<R: Drop + Read + Seek>(
     reader: &mut R, names: &[&str],
 ) -> Result<Vec<CompactBatch>, Error> {
     compact(reader, Some(names))
 }
 
-fn compact<R: Read + Seek>(
+fn compact<R: Drop + Read + Seek>(
     reader: &mut R, names: Option<&[&str]>,
 ) -> Result<Vec<CompactBatch>, Error> {
     let footer = open_with(reader, reader::Budget::Compact)?;
@@ -41,34 +40,34 @@ fn compact<R: Read + Seek>(
 /// The visitor allows 64 MiB of footer data, 512 MiB per compressed chunk,
 /// and 8,388,608 cells, 512 MiB uncompressed and 256 MiB of expanded binary
 /// and text (including column names) per row group.
-pub fn visit_file<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, visit: F,
 ) -> Result<usize, Error> {
     stream(reader, None, None, visit)
 }
 
 /// Read only the requested column chunks, preserving projection order.
-pub fn visit_columns<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+pub fn visit_columns<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, names: &[&str], visit: F,
 ) -> Result<usize, Error> {
     stream(reader, Some(names), None, visit)
 }
 
 /// Visit projected groups whose Int32 statistics may overlap the inclusive range.
-pub fn visit_columns_i32_range<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+pub fn visit_columns_i32_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, names: &[&str], column: &str, low: i32, high: i32, visit: F,
 ) -> Result<usize, Error> {
     stream(reader, Some(names), Some((column, DataType::Int32, low as i64, high as i64)), visit)
 }
 
 /// Visit projected groups whose Int64 statistics may overlap the inclusive range.
-pub fn visit_columns_i64_range<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+pub fn visit_columns_i64_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, names: &[&str], column: &str, low: i64, high: i64, visit: F,
 ) -> Result<usize, Error> {
     stream(reader, Some(names), Some((column, DataType::Int64, low, high)), visit)
 }
 
-fn stream<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+fn stream<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>, visit: F,
 ) -> Result<usize, Error> {
     let footer = open(reader)?;
@@ -76,11 +75,11 @@ fn stream<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
     plan.visit(reader, visit)
 }
 
-fn fetch<R: Read + Seek>(
+fn fetch<R: Drop + Read + Seek>(
     reader: &mut R, start: usize, end: usize, mut buffer: Vec<u8>,
 ) -> Result<Cow<'static, [u8]>, Error> {
     reader.seek(SeekFrom::Start(start as u64)).map_err(|_| Error::Io)?;
-    let len = end - start;
+    let len = end.saturating_sub(start);
     // Avoid copying stale bytes on growth or retaining a large outlier.
     if buffer.capacity() < len || buffer.capacity() / 2 > len {
         buffer = vec![0u8; len];
@@ -93,18 +92,18 @@ fn fetch<R: Read + Seek>(
     Ok(Cow::Owned(buffer))
 }
 
-pub(crate) fn open<R: Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
+pub(crate) fn open<R: Drop + Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
     open_with(reader, reader::Budget::Group)
 }
 
-fn open_with<R: Read + Seek>(reader: &mut R, scope: reader::Budget) -> Result<reader::Footer<'static>, Error> {
+fn open_with<R: Drop + Read + Seek>(reader: &mut R, scope: reader::Budget) -> Result<reader::Footer<'static>, Error> {
     let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
     let len = usize::try_from(len).map_err(|_| Error::Limit)?;
     reader::footer(len, scope, &mut |start, end| fetch(reader, start, end, Vec::new()))
 }
 
 impl<'a> reader::Plan<'a> {
-    pub(crate) fn visit<R: Read + Seek, F: FnMut(RecordBatch) -> bool>(
+    pub(crate) fn visit<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
         self, reader: &mut R, visit: F,
     ) -> Result<usize, Error> {
         self.decode(|start, end, scratch| fetch(reader, start, end, scratch), visit)

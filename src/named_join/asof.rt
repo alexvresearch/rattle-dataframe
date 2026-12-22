@@ -1,14 +1,13 @@
-#![dialect(Rust)]
-
 use super::{BatchError, Column, JoinError, MISSING, RecordBatch, gather};
 use crate::{AsOfStrategy, DataType, ReportError};
+use crate::batch::cell;
 use crate::report::{KeyIndex, present};
-use std::lang::rust::native::BTreeSet;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Ordering and null errors identify zero-based positions on the indicated side.
 /// Left positions span all successful batches and the failing batch.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum GroupAsOfError {
     NullLeft(usize),
     NullRight(usize),
@@ -43,6 +42,7 @@ fn mismatch(name: &str) -> JoinError {
     JoinError::TypeMismatch { left: name.to_string(), right: name.to_string() }
 }
 
+#[derive(Drop)]
 enum Clock<'a> {
     Narrow(&'a [Option<i32>]),
     Wide(&'a [Option<i64>]),
@@ -59,19 +59,19 @@ impl<'a> Clock<'a> {
 
     fn at(&self, row: usize) -> Option<i64> {
         match self {
-            Self::Narrow(v) => v[row].map(|x| x as i64),
-            Self::Wide(v) => v[row],
+            Self::Narrow(v) => cell(v, row).map(|x| x as i64),
+            Self::Wide(v) => cell(v, row),
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Link {
     tick: i64,
     next: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Index {
     keys: Vec<String>,
     types: Vec<DataType>,
@@ -85,7 +85,7 @@ struct Index {
     payload: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 struct Cursor {
     before: usize,
     after: usize,
@@ -96,12 +96,12 @@ impl Cursor {
     fn step(&mut self, index: &Index, tick: i64) -> usize {
         self.last = tick;
         while self.after != MISSING {
-            let link = &index.links[self.after];
+            let Some(link) = index.links.get(self.after) else { break };
             if link.tick > tick || link.tick == tick && index.strategy == AsOfStrategy::Forward { break; }
             self.before = self.after;
             self.after = link.next;
         }
-        let distance = |row: usize| tick.abs_diff(index.links[row].tick);
+        let distance = |row: usize| index.links.get(row).map_or(u64::MAX, |link| tick.abs_diff(link.tick));
         let best = match index.strategy {
             AsOfStrategy::Backward => self.before,
             AsOfStrategy::Forward => self.after,
@@ -115,7 +115,7 @@ impl Cursor {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 struct Stream {
     cursors: Vec<Cursor>,
     // Left-only partitions still need monotonicity checks across batches.
@@ -150,14 +150,14 @@ impl Index {
         for row in 0..right.len() {
             let tick = ticks.at(row).ok_or(GroupAsOfError::NullRight(row))?;
             let id = if fields.is_empty() { 0 } else { groups.group_id(&fields, row)? };
-            if id == heads.len() {
-                heads.push(if fields.iter().all(|v| present(v, row)) { row } else { MISSING });
-                tails.push(row);
-            } else {
-                let tail = &mut links[tails[id]];
+            if let Some(last) = tails.get_mut(id) {
+                let tail = links.get_mut(*last).ok_or(GroupAsOfError::Failed)?;
                 if tick < tail.tick { return Err(GroupAsOfError::UnsortedRight(row)); }
                 tail.next = row;
-                tails[id] = row;
+                *last = row;
+            } else {
+                heads.push(if fields.iter().all(|v| present(v, row)) { row } else { MISSING });
+                tails.push(row);
             }
             links.push(Link { tick, next: MISSING });
         }
@@ -181,9 +181,9 @@ impl Index {
         if clock.data_type() != self.clock { return Err(mismatch(&self.time).into()); }
         let ticks = Clock::new(clock, &self.time)?;
         let mut fields = Vec::new();
-        for (i, key) in self.keys.iter().enumerate() {
+        for (key, kind) in self.keys.iter().zip(&self.types) {
             let column = left.column(key).ok_or_else(|| JoinError::MissingLeft(key.clone()))?;
-            if column.wire_type() != self.types[i] { return Err(mismatch(key).into()); }
+            if column.wire_type() != *kind { return Err(mismatch(key).into()); }
             fields.push(column);
         }
         let outputs = output_names(&left, right, &self.payload)?;
@@ -198,14 +198,15 @@ impl Index {
             let tick = ticks.at(row).ok_or(GroupAsOfError::NullLeft(global))?;
             let id = if fields.is_empty() { Some(0) } else { self.groups.lookup(&fields, row, &mut state.probe) };
             if let Some(id) = id {
-                let cursor = &mut state.cursors[id];
+                let cursor = state.cursors.get_mut(id).ok_or(GroupAsOfError::Failed)?;
                 if tick < cursor.last { return Err(GroupAsOfError::UnsortedLeft(global)); }
                 rows.push(cursor.step(self, tick));
             } else {
                 let id = unmatched.group_id(&fields, row)?;
                 if id == state.last.len() { state.last.push(i64::MIN); }
-                if tick < state.last[id] { return Err(GroupAsOfError::UnsortedLeft(global)); }
-                state.last[id] = tick;
+                let last = state.last.get_mut(id).ok_or(GroupAsOfError::Failed)?;
+                if tick < *last { return Err(GroupAsOfError::UnsortedLeft(global)); }
+                *last = tick;
                 rows.push(MISSING);
             }
         }
@@ -214,7 +215,7 @@ impl Index {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Source {
     index: Index,
     right: RecordBatch,
@@ -222,7 +223,7 @@ struct Source {
 
 /// Sorted per-key as-of join. Clones share the immutable right input and
 /// index, with independent cursors for subsequent left batches.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct GroupAsOf {
     source: Arc<Source>,
     stream: Stream,
@@ -249,7 +250,7 @@ fn output_names(left: &RecordBatch, right: &RecordBatch, payload: &[usize]) -> R
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
     for &i in payload {
-        let name = &right.columns()[i].0;
+        let Some((name, _)) = right.columns().get(i) else { return Err(GroupAsOfError::Failed); };
         let out = if left.column(name).is_some() { format!("{}_right", name) } else { name.clone() };
         if left.column(&out).is_some() || !names.insert(out.clone()) {
             return Err(JoinError::NameCollision(out).into());
@@ -264,7 +265,8 @@ fn materialize(left: RecordBatch, right: &RecordBatch, payload: &[usize], output
 {
     let mut columns = left.into_columns();
     for (name, &i) in outputs.into_iter().zip(payload) {
-        columns.push((name, gather::gather(&right.columns()[i].1, rows)));
+        let Some((_, column)) = right.columns().get(i) else { return Err(GroupAsOfError::Failed); };
+        columns.push((name, gather::gather(column, rows)));
     }
     Ok(RecordBatch::new(columns)?)
 }
@@ -272,7 +274,7 @@ fn materialize(left: RecordBatch, right: &RecordBatch, payload: &[usize], output
 // A globally ordered backward join needs only the latest right row
 // for each nearby key. On sparse keys or any ordering failure, restart
 // on the per-key index, which also produces precise validation errors.
-fn sweep<K: Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i64>],
+fn sweep<K: Drop + Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i64>],
                               rt: &[Option<i64>], tolerance: u64) -> Option<Vec<usize>> {
     let size = rk.len().clamp(256, 65536);
     let mut last = vec![MISSING; size];
@@ -281,30 +283,30 @@ fn sweep<K: Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i
     let mut rows = Vec::with_capacity(lt.len());
     let mut prev = i64::MIN;
     let mut right_prev = i64::MIN;
-    let mut j = 0;
-    for i in 0..lt.len() {
-        let t = lt[i]?;
+    let mut j = 0usize;
+    for (i, t) in lt.iter().enumerate() {
+        let t = (*t)?;
         if t < prev { return None; }
         prev = t;
         while j < rt.len() {
-            let r = rt[j]?;
+            let r = cell(rt, j)?;
             if r > t { break; }
             if r < right_prev { return None; }
             right_prev = r;
-            if let Some(k) = rk[j] {
-                *last.get_mut(k.into().wrapping_sub(base) as usize)? = j;
+            if let Some(k) = cell(rk, j) {
+                *last.get_mut(k.into().wrapping_sub(base).cast_unsigned() as usize)? = j;
             }
             j += 1;
         }
         let mut hit = MISSING;
-        if let Some(k) = lk[i] {
-            if let Some(&idx) = last.get(k.into().wrapping_sub(base) as usize) {
-                if idx != MISSING && (tolerance == u64::MAX || t.abs_diff(rt[idx]?) <= tolerance) { hit = idx; }
+        if let Some(k) = cell(lk, i) {
+            if let Some(&idx) = last.get(k.into().wrapping_sub(base).cast_unsigned() as usize) {
+                if idx != MISSING && (tolerance == u64::MAX || t.abs_diff(cell(rt, idx)?) <= tolerance) { hit = idx; }
             }
         }
         rows.push(hit);
     }
-    for &tick in &rt[j..] {
+    for &tick in rt.get(j..).unwrap_or(&[]) {
         let r = tick?;
         if r < right_prev { return None; }
         right_prev = r;
@@ -314,21 +316,23 @@ fn sweep<K: Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i
 
 fn ordered(left: &RecordBatch, right: &RecordBatch, keys: &[&str], time: &str,
            strategy: AsOfStrategy, tolerance: Option<u64>) -> Option<(Vec<usize>, Vec<usize>)> {
-    if strategy != AsOfStrategy::Backward || keys.len() != 1 || keys[0] == time { return None; }
+    if strategy != AsOfStrategy::Backward || keys.len() != 1 { return None; }
+    let key = *keys.first()?;
+    if key == time { return None; }
     let a = left.column(time)?;
     let b = right.column(time)?;
     if a.data_type() != b.data_type() { return None; }
     let Clock::Wide(lt) = Clock::new(a, time).ok()? else { return None; };
     let Clock::Wide(rt) = Clock::new(b, time).ok()? else { return None; };
     let limit = tolerance.unwrap_or(u64::MAX);
-    let rows = match (left.column(keys[0])?, right.column(keys[0])?) {
+    let rows = match (left.column(key)?, right.column(key)?) {
         (Column::Int64(x), Column::Int64(y)) => sweep(x, y, lt, rt, limit)?,
         (Column::Int32(x), Column::Int32(y)) => sweep(x, y, lt, rt, limit)?,
         _ => return None,
     };
     let mut payload = Vec::new();
     for (i, (name, _)) in right.columns().iter().enumerate() {
-        if name != time && name != keys[0] { payload.push(i); }
+        if name != time && name != key { payload.push(i); }
     }
     Some((rows, payload))
 }

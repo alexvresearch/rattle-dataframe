@@ -1,19 +1,18 @@
-#![dialect(Rust)]
-
 use super::Column;
+use crate::batch::cell;
 use std::cmp::Ordering;
 use std::cmp::Ordering::Equal;
 
 // A strict direction proves uniqueness. Refuse nulls even in null-equal
 // mode so that all null and NaN policy stays in the general index.
-fn scalar<T: Copy + PartialOrd>(left: &[Option<T>], right: &[Option<T>]) -> bool {
-    let Some(mut previous) = left[0] else { return false; };
-    if right[0] != Some(previous) { return false; }
+fn scalar<T: Drop + Copy + PartialOrd>(left: &[Option<T>], right: &[Option<T>]) -> bool {
+    let Some(mut previous) = cell(left, 0) else { return false; };
+    if cell(right, 0) != Some(previous) { return false; }
     if left.len() == 1 { return true; }
-    let ascending = left[0] < left[1];
-    for i in 1..left.len() {
-        let Some(value) = left[i] else { return false; };
-        if right[i] != Some(value) { return false; }
+    let ascending = cell(left, 0) < cell(left, 1);
+    for (a, b) in left.iter().zip(right).skip(1) {
+        let Some(value) = *a else { return false; };
+        if *b != Some(value) { return false; }
         if ascending {
             if previous >= value { return false; }
         } else if previous <= value { return false; }
@@ -24,16 +23,16 @@ fn scalar<T: Copy + PartialOrd>(left: &[Option<T>], right: &[Option<T>]) -> bool
 
 fn text(column: &Column, i: usize) -> Option<&str> {
     match column {
-        Column::Utf8(v) => v[i].as_deref(),
+        Column::Utf8(v) => match v.get(i) { Some(Some(text)) => Some(text.as_str()), _ => None },
         Column::Categorical(v) => v.get(i),
         _ => None,
     }
 }
 
-fn step<T: PartialOrd>(a: &[Option<T>], b: &[Option<T>], i: usize) -> Option<Ordering> {
-    let value = a[i].as_ref()?;
-    if b[i].as_ref() != Some(value) { return None; }
-    if i == 0 { Some(Equal) } else { a[i - 1].as_ref()?.partial_cmp(value) }
+fn step<T: Drop + PartialOrd>(a: &[Option<T>], b: &[Option<T>], i: usize) -> Option<Ordering> {
+    let value = a.get(i)?.as_ref()?;
+    if b.get(i)?.as_ref() != Some(value) { return None; }
+    if i == 0 { Some(Equal) } else { a.get(i - 1)?.as_ref()?.partial_cmp(value) }
 }
 
 fn compare(a: &Column, b: &Column, i: usize) -> Option<Ordering> {
@@ -55,11 +54,12 @@ fn compare(a: &Column, b: &Column, i: usize) -> Option<Ordering> {
 }
 
 pub(super) fn unique(columns: &[(&Column, &Column)]) -> bool {
-    let n = columns[0].0.len();
-    if n != columns[0].1.len() { return false; }
+    let Some(&(left, right)) = columns.first() else { return false; };
+    let n = left.len();
+    if n != right.len() { return false; }
     if n == 0 { return true; }
     if columns.len() == 1 {
-        match columns[0] {
+        match (left, right) {
             (Column::Int64(x), Column::Int64(y)) |
             (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => return scalar(x, y),
             (Column::Int32(x), Column::Int32(y)) |

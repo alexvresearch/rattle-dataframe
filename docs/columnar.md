@@ -179,7 +179,7 @@ Nested columns are unsupported.
 
 ## Zstandard compression
 
-Available on `main` after v0.1.1. If you match every variant of
+Available from 0.2.0. If you match every variant of
 `arrow::Compression` or `parquet::Compression`, add a `Zstd` arm.
 
 The native readers detect Zstandard in Arrow IPC files, streams and

@@ -1,0 +1,192 @@
+
+use crate::{DataFrame, FloatError, GroupBy};
+use floats::{count, float, plain, Float};
+
+// Welford updates on deviations from the first sample retain small spreads
+// even when the unshifted mean cannot be represented. Power-of-two units
+// bound the partial sums without rounding normal values during rescaling.
+#[derive(Drop)]
+struct Axis {
+    scale: f64,
+    origin: Float,
+    mean: Float,
+    squares: Float,
+}
+
+impl Axis {
+    fn new() -> Self {
+        Self { scale: f64::MIN_POSITIVE, origin: float(0.0), mean: float(0.0), squares: float(0.0) }
+    }
+
+    /// Add sample n, which counts from 1.
+    fn push(&mut self, value: f64, n: usize) -> Result<(Float, Float), FloatError> {
+        if !value.is_finite() { return Err(FloatError::NonFinite); }
+        // Keep the exponent alone. Subnormals use MIN_POSITIVE as the base.
+        let unit = f64::from_bits(value.to_bits() & 0x7ff0_0000_0000_0000);
+        let mut ratio = float(1.0);
+        if unit > self.scale {
+            ratio = float(self.scale) / float(unit);
+            self.scale = unit;
+            self.origin = self.origin * ratio;
+            self.mean = self.mean * ratio;
+            self.squares = self.squares * ratio * ratio;
+        }
+        let scaled = float(value) / float(self.scale);
+        if n == 1 { self.origin = scaled; }
+        let delta = (scaled - self.origin) - self.mean;
+        self.mean = self.mean + delta / count(n);
+        self.squares = self.squares + delta * delta * weight(n);
+        Ok((delta, ratio))
+    }
+}
+
+/// (n - 1) / n in floats.
+fn weight(n: usize) -> Float {
+    let n = count(n);
+    (n - float(1.0)) / n
+}
+
+fn finite(x: Float) -> Result<Option<f64>, FloatError> {
+    let x = plain(x);
+    if x.is_finite() { Ok(Some(x)) } else { Err(FloatError::Overflow) }
+}
+
+fn dispersion<T: Drop, F: Drop + Fn(&T) -> f64>(
+    rows: &[T], ddof: usize, value: F, std: bool,
+) -> Result<Option<f64>, FloatError>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+{
+    let mut axis = Axis::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        axis.push(value(&rows[i]), i + 1)?;
+        i += 1;
+    }
+    if rows.len() <= ddof { return Ok(None); }
+    let variance = axis.squares / count(rows.len() - ddof);
+    if std { finite(variance.sqrt() * float(axis.scale)) }
+    else { finite(variance * float(axis.scale) * float(axis.scale)) }
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Divide the centered sum of squares by n - ddof, or return None when n <= ddof.
+    pub fn variance_f64<F: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, value: F,
+    ) -> Result<Option<f64>, FloatError>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        dispersion(self.rows(), ddof, value, false)
+    }
+
+    /// Compute standard deviation without squaring values in their original units.
+    pub fn std_f64<F: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, value: F,
+    ) -> Result<Option<f64>, FloatError>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        dispersion(self.rows(), ddof, value, true)
+    }
+}
+
+fn relationship<T: Drop, X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+    rows: &[T], ddof: usize, x: X, y: Y, pearson: bool,
+) -> Result<Option<f64>, FloatError>
+    requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+    requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+{
+    let mut a = Axis::new();
+    let mut b = Axis::new();
+    let mut cross = float(0.0);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let n = i + 1;
+        let (dx, rx) = a.push(x(&rows[i]), n)?;
+        let (dy, ry) = b.push(y(&rows[i]), n)?;
+        cross = cross * rx * ry + dx * dy * weight(n);
+        i = n;
+    }
+    if rows.len() <= ddof { return Ok(None); }
+    if pearson {
+        if plain(a.squares) == 0.0 || plain(b.squares) == 0.0 { return Ok(None); }
+        return finite(cross / (a.squares * b.squares).sqrt());
+    }
+    let covariance = cross / count(rows.len() - ddof);
+    // Cancel opposite scale exponents before restoring units. Otherwise
+    // a representable covariance could overflow in the first multiply.
+    if (a.scale < 1.0) != (b.scale < 1.0) {
+        finite(covariance * (float(a.scale) * float(b.scale)))
+    } else {
+        finite(covariance * float(a.scale) * float(b.scale))
+    }
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Use ddof = 0 for population covariance or 1 for sample covariance.
+    pub fn covariance_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, x: X, y: Y,
+    ) -> Result<Option<f64>, FloatError>
+        requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+        requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    {
+        relationship(self.rows(), ddof, x, y, false)
+    }
+
+    /// Pearson correlation is undefined for an empty or constant column.
+    pub fn corr_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+        &self, x: X, y: Y,
+    ) -> Result<Option<f64>, FloatError>
+        requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+        requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    {
+        relationship(self.rows(), 0, x, y, true)
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    fn by_moment<F: Drop + Fn(&[&'a T]) -> Result<Option<f64>, FloatError>>(
+        &self, reduce: F,
+    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
+        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, rows) in &self.groups {
+            let result = reduce(rows.as_slice()).map_err(|error| (key.clone(), error))?;
+            output.push((key.clone(), result));
+        }
+        Ok(DataFrame::new(output))
+    }
+
+    pub fn variance_f64<F: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, value: F,
+    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        self.by_moment(|rows| dispersion(rows, ddof, |r| value(*r), false))
+    }
+
+    pub fn std_f64<F: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, value: F,
+    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        self.by_moment(|rows| dispersion(rows, ddof, |r| value(*r), true))
+    }
+
+    pub fn covariance_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+        &self, ddof: usize, x: X, y: Y,
+    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
+        requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+        requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    {
+        self.by_moment(|rows| relationship(rows, ddof, |r| x(*r), |r| y(*r), false))
+    }
+
+    pub fn corr_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+        &self, x: X, y: Y,
+    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
+        requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+        requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    {
+        self.by_moment(|rows| relationship(rows, 0, |r| x(*r), |r| y(*r), true))
+    }
+}

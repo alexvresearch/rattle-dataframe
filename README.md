@@ -31,25 +31,20 @@ x86-64 toolchain with AVX2. On Apple silicon it runs under translation.
 The community macOS port is outside the tested configuration.
 
 ```sh
-git clone --branch v0.1.1 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.2.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```
 
-To read Zstandard-compressed Parquet files directly, omit `--branch v0.1.1`
-to clone `main`. In v0.1.1, the [taxi report](examples/fieldwork/) uses
-a preparation step to convert the files to Snappy.
-
-`./run` compiles examples with `--unproved`. Use `./run prove` to check
-the library's [AnTT contracts](docs/verification.md).
+The library is written in plain Rattle and proved. `./run` compiles
+examples with `--unproved`. Use `./run prove` to check the library's
+[AnTT contracts](docs/verification.md).
 
 ## Quick start
 
 The [example](examples/quickstart.rt) computes the minimum, maximum and mean temperature for each city.
 
 ```rust
-#![dialect(Rust)]
-
 use dataframe::DataFrame;
 
 fn main() {
@@ -119,7 +114,7 @@ pipeline. The fused `filter_select` had the lowest median for the same
 result. For grouping, `group_sum_i64` specializes in integer keys and
 values. The generic method accepts any ordered key.
 
-We measured [revision 41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8)
+These numbers are from before the move to plain Rattle. We measured [revision 41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8)
 on one Linux x86-64 Docker CPU under Rosetta on an Apple M4 Pro.
 Translation can affect the engines differently. See the [raw samples](benches/paths-41cd03d-rows.json),
 [method, ranges and slower paths](benches/paths.md) and [CSV and Parquet reports](benches/fieldwork.md).

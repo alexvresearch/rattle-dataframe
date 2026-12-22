@@ -1,0 +1,359 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌
+from Rattle.std.specs.Collections.BTree use altered, has, is_some
+from native.Bool use eqb
+from native.List use drop, get_elem?, replicate, take
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, batch-Selection, category-Categorical
+from Rattle.core.specs.Traits.Cmp use Ordering, text_cmp, text_eq
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use map, reverse, ◌++◌
+from std.Logic use ◌⊎◌
+
+-- Columns of named cells. A clause sees a null as `None`.
+
+-- The same change of rows in whatever type the column holds. Labels, units
+-- and zones stay.
+abbrev pub on_cells : ((A : Type 0) → List A → List A) → batch-Column → batch-Column
+on_cells change (batch-Column.Int32 v) = batch-Column.Int32 (change _ v)
+on_cells change (batch-Column.Int64 v) = batch-Column.Int64 (change _ v)
+on_cells change (batch-Column.Date32 v) = batch-Column.Date32 (change _ v)
+on_cells change (batch-Column.Timestamp unit zone v) = batch-Column.Timestamp unit zone (change _ v)
+on_cells change (batch-Column.Float32 v) = batch-Column.Float32 (change _ v)
+on_cells change (batch-Column.Float64 v) = batch-Column.Float64 (change _ v)
+on_cells change (batch-Column.Boolean v) = batch-Column.Boolean (change _ v)
+on_cells change (batch-Column.Binary v) = batch-Column.Binary (change _ v)
+on_cells change (batch-Column.Utf8 v) = batch-Column.Utf8 (change _ v)
+on_cells change (batch-Column.Categorical v) =
+  batch-Column.Categorical (record { labels = v.labels; codes = change _ v.codes })
+
+-- The same, for a change that tells a null from a value.
+abbrev pub on_nullable : ((A : Type 0) → List (Option A) → List (Option A)) → batch-Column → batch-Column
+on_nullable change (batch-Column.Int32 v) = batch-Column.Int32 (change _ v)
+on_nullable change (batch-Column.Int64 v) = batch-Column.Int64 (change _ v)
+on_nullable change (batch-Column.Date32 v) = batch-Column.Date32 (change _ v)
+on_nullable change (batch-Column.Timestamp unit zone v) = batch-Column.Timestamp unit zone (change _ v)
+on_nullable change (batch-Column.Float32 v) = batch-Column.Float32 (change _ v)
+on_nullable change (batch-Column.Float64 v) = batch-Column.Float64 (change _ v)
+on_nullable change (batch-Column.Boolean v) = batch-Column.Boolean (change _ v)
+on_nullable change (batch-Column.Binary v) = batch-Column.Binary (change _ v)
+on_nullable change (batch-Column.Utf8 v) = batch-Column.Utf8 (change _ v)
+on_nullable change (batch-Column.Categorical v) =
+  batch-Column.Categorical (record { labels = v.labels; codes = change _ v.codes })
+
+abbrev pub cells : batch-Column → ℕ
+cells (batch-Column.Int32 v) = length v
+cells (batch-Column.Int64 v) = length v
+cells (batch-Column.Date32 v) = length v
+cells (batch-Column.Timestamp _ _ v) = length v
+cells (batch-Column.Float32 v) = length v
+cells (batch-Column.Float64 v) = length v
+cells (batch-Column.Boolean v) = length v
+cells (batch-Column.Binary v) = length v
+cells (batch-Column.Utf8 v) = length v
+cells (batch-Column.Categorical v) = length v.codes
+
+abbrev pub type_of : batch-Column → batch-DataType
+type_of (batch-Column.Int32 _) = batch-DataType.Int32
+type_of (batch-Column.Int64 _) = batch-DataType.Int64
+type_of (batch-Column.Date32 _) = batch-DataType.Date32
+type_of (batch-Column.Float32 _) = batch-DataType.Float32
+type_of (batch-Column.Float64 _) = batch-DataType.Float64
+type_of (batch-Column.Boolean _) = batch-DataType.Boolean
+type_of (batch-Column.Binary _) = batch-DataType.Binary
+type_of (batch-Column.Utf8 _) = batch-DataType.Utf8
+type_of (batch-Column.Categorical _) = batch-DataType.Categorical
+type_of (batch-Column.Timestamp unit zone _) = batch-DataType.Timestamp unit zone
+
+mod _ {N : Type 0} where
+  -- The same change of rows in every column. Names and their order stay.
+  abbrev pub on_rows : ((A : Type 0) → List A → List A) → List (N × batch-Column) → List (N × batch-Column)
+  on_rows change columns = map (λ it. (it.0, on_cells change it.1)) columns
+
+  abbrev pub height : List (N × batch-Column) → ℕ
+  height [] = 0
+  height (first ∷ _) = cells first.1
+
+  -- Every column has this many rows.
+  abbrev pub Level : ℕ → List (N × batch-Column) → Type 0
+  Level _ [] = Unit
+  Level rows (first ∷ rest) = (cells first.1 ≡ rows) × Level rows rest
+
+-- The rows at these indices, in the order of the indices.
+abbrev pub gathered : {A : Type 0} → List ℕ → List A → List A
+gathered [] _ = []
+gathered (index ∷ rest) rows =
+  elim (get_elem? rows index) [ None ↦ gathered rest rows | Some row ↦ row ∷ gathered rest rows ]
+
+-- The rows whose entry in the mask is true, in order. A null drops its row.
+abbrev pub masked : {A : Type 0} → List (Option Bool) → List A → List A
+masked [] _ = []
+masked (_ ∷ _) [] = []
+masked (None ∷ mask) (_ ∷ rows) = masked mask rows
+masked (Some false ∷ mask) (_ ∷ rows) = masked mask rows
+masked (Some true ∷ mask) (row ∷ rows) = row ∷ masked mask rows
+
+abbrev pub chosen : batch-Selection → {A : Type 0} → List A → List A
+chosen (batch-Selection.Slice start end) rows = take (end - start) (drop start rows)
+chosen (batch-Selection.Indices indices) rows = gathered indices.now rows
+chosen (batch-Selection.Mask mask _) rows = masked mask.now rows
+
+abbrev pub AllBelow : ℕ → List ℕ → Type 0
+AllBelow _ [] = Unit
+AllBelow limit (index ∷ rest) = index < limit × AllBelow limit rest
+
+abbrev pub Among : ℕ → List ℕ → Type 0
+Among _ [] = ⊥
+Among index (first ∷ rest) = (index ≡ first) ⊎ Among index rest
+
+-- Each null takes the last value before it, or `last` if there is none.
+abbrev pub carried : {A : Type 0} → Option A → List (Option A) → List (Option A)
+carried _ [] = []
+carried last (None ∷ rest) = last ∷ carried last rest
+carried _ (Some value ∷ rest) = Some value ∷ carried (Some value) rest
+
+abbrev pub filled_cells : (from_next : Bool) → {A : Type 0} → List (Option A) → List (Option A)
+filled_cells true rows = reverse (carried None (reverse rows))
+filled_cells false rows = carried None rows
+
+-- Names are text, compared byte by byte.
+abbrev pub same_name : List ℕ → List ℕ → Bool
+same_name = text_eq
+
+abbrev pub Table : Type 0
+Table = List (List ℕ × batch-Column)
+
+-- The first column with this name.
+abbrev pub column_of : List ℕ → Table → Option batch-Column
+column_of _ [] = None
+column_of name (first ∷ rest) = cond (same_name first.0 name) (Some first.1) (column_of name rest)
+
+abbrev pub position_of : ℕ → List ℕ → Table → Option ℕ
+position_of _ _ [] = None
+position_of at name (first ∷ rest) = cond (same_name first.0 name) (Some at) (position_of (at + 1) name rest)
+
+-- One column per requested name, in that order, as the batch has it.
+abbrev pub Projects : Table → List (RefValue (List ℕ)) → Table → Type 0
+Projects _ [] [] = Unit
+Projects _ [] (_ ∷ _) = ⊥
+Projects _ (_ ∷ _) [] = ⊥
+Projects columns (name ∷ names) (made ∷ rest) =
+  (made.0 ≡ name.now) × (column_of name.now columns ≡ Some made.1) × Projects columns names rest
+
+-- The first column with the old name gets the new one. Nothing else changes.
+abbrev pub renamed : (old new : List ℕ) → Table → Table
+renamed _ _ [] = []
+renamed old new (first ∷ rest) =
+  cond (same_name first.0 old) ((new, first.1) ∷ rest) (first ∷ renamed old new rest)
+
+-- The column replaces the first one with its name, or goes last.
+abbrev pub placed : List ℕ → batch-Column → Table → Table
+placed name column [] = [ (name, column) ]
+placed name column (first ∷ rest) =
+  cond (same_name first.0 name) ((first.0, column) ∷ rest) (first ∷ placed name column rest)
+
+-- ---- Nulls
+
+-- What a function makes of the cells, whatever type the column holds.
+abbrev pub of_cells : {B : Type 0} → ((A : Type 0) → List (Option A) → B) → batch-Column → B
+of_cells read (batch-Column.Int32 v) = read _ v
+of_cells read (batch-Column.Int64 v) = read _ v
+of_cells read (batch-Column.Date32 v) = read _ v
+of_cells read (batch-Column.Timestamp _ _ v) = read _ v
+of_cells read (batch-Column.Float32 v) = read _ v
+of_cells read (batch-Column.Float64 v) = read _ v
+of_cells read (batch-Column.Boolean v) = read _ v
+of_cells read (batch-Column.Binary v) = read _ v
+of_cells read (batch-Column.Utf8 v) = read _ v
+of_cells read (batch-Column.Categorical v) = read _ v.codes
+
+abbrev pub absent : {A : Type 0} → Option A → Bool
+absent None = true
+absent (Some _) = false
+
+abbrev pub nulls : {A : Type 0} → List (Option A) → ℕ
+nulls [] = 0
+nulls (None ∷ rest) = nulls rest + 1
+nulls (Some _ ∷ rest) = nulls rest
+
+abbrev pub named_counts : List (RefValue (List ℕ) × ℕ) → List (List ℕ × ℕ)
+named_counts [] = []
+named_counts (first ∷ rest) = (first.0.now, first.1) ∷ named_counts rest
+
+-- The number of nulls in each column, beside its name.
+abbrev pub null_table : List (List ℕ × batch-Column) → List (List ℕ × ℕ)
+null_table [] = []
+null_table (first ∷ rest) = (first.0, of_cells (λ _. nulls) first.1) ∷ null_table rest
+
+-- The mask, but with `mark` at each null.
+abbrev pub noted : (mark : Bool) → {A : Type 0} → List (Option A) → List (Option Bool) → List (Option Bool)
+noted _ _ [] = []
+noted _ [] (flag ∷ mask) = flag ∷ mask
+noted mark (None ∷ rows) (_ ∷ mask) = Some mark ∷ noted mark rows mask
+noted mark (Some _ ∷ rows) (flag ∷ mask) = flag ∷ noted mark rows mask
+
+-- ---- When an operation is refused, and with which error
+
+abbrev pub Names : Type 0
+Names = List (RefValue (List ℕ) × Unit {0})
+
+abbrev pub by_text : RefValue (List ℕ) → RefValue (List ℕ) → Ordering
+by_text x y = text_cmp x.now y.now
+
+abbrev pub is_used : List ℕ → Names → Bool
+is_used name used = has (by_text (record { now = name })) used
+
+abbrev pub using : List ℕ → Names → Names
+using name used =
+  let ref : RefValue (List ℕ) = record { now = name } in
+  altered (by_text ref) (Some (ref, tt)) (Some tt) used
+
+abbrev pub is_blank : List ℕ → Bool
+is_blank name = eqb (length name) 0
+
+-- The first fault among the columns: an empty name, a repeated one, or
+-- another number of rows.
+abbrev pub fault : (at rows : ℕ) → Names → Table → Option batch-BatchError
+fault _ _ _ [] = None
+fault at rows used (first ∷ rest) =
+  cond (is_blank first.0) (Some (batch-BatchError.EmptyName at))
+    (cond (is_used first.0 used) (Some (batch-BatchError.DuplicateName first.0))
+      (cond (eqb (cells first.1) rows) (fault (at + 1) rows (using first.0 used) rest)
+        (Some (batch-BatchError.LengthMismatch first.0 rows (cells first.1)))))
+
+abbrev pub checked : Table → Result Table batch-BatchError
+checked [] = Err batch-BatchError.NoColumns
+checked (first ∷ rest) = elim (fault 0 (cells first.1) [] (first ∷ rest)) [
+    None ↦ Ok (first ∷ rest)
+  | Some error ↦ Err error
+  ]
+
+-- Collect the named columns after `acc`. Stop at the first repeated or unknown name.
+abbrev pub requested : Table → Names → List (RefValue (List ℕ)) → (acc : Table) → Result Table batch-BatchError
+requested _ _ [] acc = Ok acc
+requested columns used (name ∷ names) acc =
+  cond (is_used name.now used) (Err (batch-BatchError.DuplicateName name.now))
+    (elim (column_of name.now columns) [
+      None ↦ Err (batch-BatchError.UnknownColumn name.now)
+    | Some column ↦ requested columns (using name.now used) names (acc ++ [ (name.now, column) ])
+    ])
+
+abbrev pub projection : List (RefValue (List ℕ)) → Table → Result Table batch-BatchError
+projection [] _ = Err batch-BatchError.NoColumns
+projection (name ∷ names) columns = requested columns [] (name ∷ names) []
+
+-- The mask, but false where any of these columns has a null.
+abbrev pub struck : Table → List (Option Bool) → List (Option Bool)
+struck [] mask = mask
+struck (first ∷ rest) mask = struck rest (of_cells (λ _ rows. noted false rows mask) first.1)
+
+-- The rows that have a value in every named column, or in every column if none is named.
+abbrev pub without_nulls : List (RefValue (List ℕ)) → Table → Result Table batch-BatchError
+without_nulls names columns =
+  elim (cond (eqb (length names) 0) (Ok columns) (requested columns [] names [])) [
+    Err error ↦ Err error
+  | Ok wanted ↦ Ok (on_rows (λ _. masked (struck wanted (replicate (height columns) (Some true)))) columns)
+  ]
+
+abbrev pub placement : List ℕ → batch-Column → Table → Result Table batch-BatchError
+placement name column columns =
+  cond (is_blank name) (Err (batch-BatchError.EmptyName (length columns)))
+    (cond (eqb (cells column) (height columns)) (Ok (placed name column columns))
+      (Err (batch-BatchError.LengthMismatch name (height columns) (cells column))))
+
+abbrev pub renaming : (old new : List ℕ) → Table → Result Table batch-BatchError
+renaming old new columns = elim (position_of 0 old columns) [
+    None ↦ Err (batch-BatchError.UnknownColumn old)
+  | Some at ↦ cond (is_blank new) (Err (batch-BatchError.EmptyName at))
+      (cond (not (same_name new old) && is_some (position_of 0 new columns))
+        (Err (batch-BatchError.DuplicateName new)) (Ok (renamed old new columns)))
+  ]
+
+-- The column is missing, or it holds another type than the one with this label.
+abbrev pub Refused : (batch-Column → Bool) → (label : List ℕ) → List ℕ → Table → batch-BatchError → Type 0
+Refused fits label name columns error = elim (column_of name columns) [
+    None ↦ error ≡ batch-BatchError.UnknownColumn name
+  | Some column ↦ (fits column ≡ false) × (error ≡ batch-BatchError.TypeMismatch name (record { now = label }))
+  ]
+
+abbrev pub is_int32 : batch-Column → Bool
+is_int32 (batch-Column.Int32 _) = true
+is_int32 _ = false
+
+abbrev pub is_int64 : batch-Column → Bool
+is_int64 (batch-Column.Int64 _) = true
+is_int64 _ = false
+
+abbrev pub is_date32 : batch-Column → Bool
+is_date32 (batch-Column.Date32 _) = true
+is_date32 _ = false
+
+abbrev pub is_timestamp : batch-Column → Bool
+is_timestamp (batch-Column.Timestamp _ _ _) = true
+is_timestamp _ = false
+
+abbrev pub is_float32 : batch-Column → Bool
+is_float32 (batch-Column.Float32 _) = true
+is_float32 _ = false
+
+abbrev pub is_float64 : batch-Column → Bool
+is_float64 (batch-Column.Float64 _) = true
+is_float64 _ = false
+
+abbrev pub is_boolean : batch-Column → Bool
+is_boolean (batch-Column.Boolean _) = true
+is_boolean _ = false
+
+abbrev pub is_binary : batch-Column → Bool
+is_binary (batch-Column.Binary _) = true
+is_binary _ = false
+
+abbrev pub is_utf8 : batch-Column → Bool
+is_utf8 (batch-Column.Utf8 _) = true
+is_utf8 _ = false
+
+abbrev pub is_categorical : batch-Column → Bool
+is_categorical (batch-Column.Categorical _) = true
+is_categorical _ = false
+
+-- The bytes of the type names in error messages.
+abbrev pub int32_label : List ℕ
+int32_label = [ 73, 110, 116, 51, 50 ]  -- Int32
+
+abbrev pub int64_label : List ℕ
+int64_label = [ 73, 110, 116, 54, 52 ]  -- Int64
+
+abbrev pub date32_label : List ℕ
+date32_label = [ 68, 97, 116, 101, 51, 50 ]  -- Date32
+
+abbrev pub timestamp_label : List ℕ
+timestamp_label = [ 84, 105, 109, 101, 115, 116, 97, 109, 112 ]  -- Timestamp
+
+abbrev pub float32_label : List ℕ
+float32_label = [ 70, 108, 111, 97, 116, 51, 50 ]  -- Float32
+
+abbrev pub float64_label : List ℕ
+float64_label = [ 70, 108, 111, 97, 116, 54, 52 ]  -- Float64
+
+abbrev pub boolean_label : List ℕ
+boolean_label = [ 66, 111, 111, 108, 101, 97, 110 ]  -- Boolean
+
+abbrev pub binary_label : List ℕ
+binary_label = [ 66, 105, 110, 97, 114, 121 ]  -- Binary
+
+abbrev pub categorical_label : List ℕ
+categorical_label = [ 67, 97, 116, 101, 103, 111, 114, 105, 99, 97, 108 ]  -- Categorical
+
+abbrev pub utf8_label : List ℕ
+utf8_label = [ 85, 116, 102, 56 ]  -- Utf8
+
+abbrev pub trues : List (Option Bool) → ℕ
+trues [] = 0
+trues (Some true ∷ rest) = trues rest + 1
+trues (Some false ∷ rest) = trues rest
+trues (None ∷ rest) = trues rest
+
+abbrev pub filtering : List (Option Bool) → Table → Result Table batch-BatchError
+filtering mask columns =
+  cond (eqb (length mask) (height columns)) (Ok (on_rows (λ _. masked mask) columns))
+    (Err (batch-BatchError.MaskLength (height columns) (length mask)))

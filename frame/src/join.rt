@@ -1,0 +1,84 @@
+
+use crate::DataFrame;
+use std::collections::BTreeMap;
+
+ghost { from std.List use map };
+
+#[derive(Debug, PartialEq, Clone, Copy, Drop)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Emit every matching pair. Inner, left and full joins follow left order,
+    /// then right order within each match. A full join appends unused right rows.
+    /// A right join follows right order, then left order within each match.
+    pub fn join<'a, 'b, R: Drop, K: Drop + Ord, L: Drop + Fn<0>(&'a T) -> K, F: Drop + Fn<0>(&'b R) -> K>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F, kind: JoinKind,
+    ) -> DataFrame<(Option<&'a T>, Option<&'b R>)>
+        requires left_key_fits { (arguments : _) → L-Fn.pre left_key arguments }
+        requires right_key_fits { (arguments : _) → F-Fn.pre right_key arguments }
+        ensures joined {
+            specs.JoinsAs K-Ord.cmp kind (L-Fn.post left_key) (F-Fn.post right_key)
+              self.now.rows right.now.rows result.rows
+        }
+    {
+        match kind {
+            JoinKind::Right => right.join_rows(self, right_key, left_key, true, false, |r, l| -> (_, _) ensures { result ≡ (l, r) } { (l, r) }),
+            JoinKind::Inner => self.join_rows(right, left_key, right_key, false, false, |l, r| -> (_, _) ensures { result ≡ (l, r) } { (l, r) }),
+            JoinKind::Left => self.join_rows(right, left_key, right_key, true, false, |l, r| -> (_, _) ensures { result ≡ (l, r) } { (l, r) }),
+            JoinKind::Full => self.join_rows(right, left_key, right_key, true, true, |l, r| -> (_, _) ensures { result ≡ (l, r) } { (l, r) }),
+        }
+    }
+
+    fn join_rows<'a, 'b, R: Drop, K: Drop + Ord, L: Drop + Fn<0>(&'a T) -> K, F: Drop + Fn<0>(&'b R) -> K,
+                 U: Drop, Pair: Drop + Fn<0>(Option<&'a T>, Option<&'b R>) -> U>(
+        &'a self, right: &'b DataFrame<R>, left_key: L, right_key: F,
+        keeps_left: bool, keeps_right: bool, pair: Pair,
+    ) -> DataFrame<U>
+        requires left_key_fits { (arguments : _) → L-Fn.pre left_key arguments }
+        requires right_key_fits { (arguments : _) → F-Fn.pre right_key arguments }
+        requires pair_fits { (arguments : _) → Pair-Fn.pre pair arguments }
+        ensures joined {
+            (made : _ → U) → ((it : _) (out : U) → Pair-Fn.post pair it out → out ≡ made it) →
+              (pairs : _) × (result.rows ≡ map made pairs) × specs.Pairs K-Ord.cmp keeps_left keeps_right (L-Fn.post left_key) (F-Fn.post right_key)
+                self.now.rows right.now.rows pairs
+        }
+    {
+        let mut positions: BTreeMap<K, Vec<usize>> = BTreeMap::new();
+        let mut next = 0usize;
+        for row in right.rows() {
+            positions.entry(right_key(row)).or_default().push(next);
+            next += 1;
+        }
+        let mut matched = if keeps_right {
+            vec![false; right.len()]
+        } else {
+            Vec::new()
+        };
+        let mut rows = Vec::new();
+        for row in self.rows() {
+            if let Some(indices) = positions.get(&left_key(row)) {
+                for &i in indices {
+                    if keeps_right {
+                        matched[i] = true;
+                    }
+                    rows.push(pair(Some(row), Some(&right.rows()[i])));
+                }
+            } else if keeps_left {
+                rows.push(pair(Some(row), None));
+            }
+        }
+        let mut at = 0usize;
+        for seen in matched {
+            if !seen {
+                rows.push(pair(None, Some(&right.rows()[at])));
+            }
+            at += 1;
+        }
+        DataFrame::new(rows)
+    }
+}

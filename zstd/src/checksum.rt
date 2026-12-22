@@ -1,0 +1,66 @@
+//! Low 32 bits of seed-zero XXH64, as required by RFC 8878.
+//! <https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md>
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from native.List use length };
+
+const P1: u64 = 0x9e3779b185ebca87;
+const P2: u64 = 0xc2b2ae3d27d4eb4f;
+const P3: u64 = 0x165667b19e3779f9;
+const P4: u64 = 0x85ebca77c2b2ae63;
+const P5: u64 = 0x27d4eb2f165667c5;
+
+#[inline(always)]
+fn mix(state: u64, word: u64) -> u64 {
+    state.wrapping_add(word.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1)
+}
+
+#[inline(always)]
+fn join(sum: u64, lane: u64) -> u64 {
+    (sum ^ mix(0, lane)).wrapping_mul(P1).wrapping_add(P4)
+}
+
+#[inline(always)]
+fn word(bytes: &[u8], start: usize) -> u64
+    requires room { start + 8 ≤ length bytes.now }
+{
+    u64::from_le_bytes([
+        bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+        bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
+    ])
+}
+
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+    let mut pos = 0usize;
+    let mut sum = P5;
+    if bytes.len() >= 32 {
+        let (mut a, mut b, mut c, mut d) = (P1.wrapping_add(P2), P2, 0u64, 0u64.wrapping_sub(P1));
+        while bytes.len() - pos >= 32 {
+            a = mix(a, word(bytes, pos));
+            b = mix(b, word(bytes, pos + 8));
+            c = mix(c, word(bytes, pos + 16));
+            d = mix(d, word(bytes, pos + 24));
+            pos += 32;
+        }
+        sum = a.rotate_left(1).wrapping_add(b.rotate_left(7))
+            .wrapping_add(c.rotate_left(12)).wrapping_add(d.rotate_left(18));
+        sum = join(join(join(join(sum, a), b), c), d);
+    }
+    sum = sum.wrapping_add(bytes.len() as u64);
+    while bytes.len() - pos >= 8 {
+        sum = (sum ^ mix(0, word(bytes, pos))).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        pos += 8;
+    }
+    if bytes.len() - pos >= 4 {
+        let four = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        sum = (sum ^ (four as u64).wrapping_mul(P1)).rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        pos += 4;
+    }
+    while pos < bytes.len() {
+        sum = (sum ^ (bytes[pos] as u64).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+        pos += 1;
+    }
+    sum = (sum ^ (sum >> 33)).wrapping_mul(P2);
+    sum = (sum ^ (sum >> 29)).wrapping_mul(P3);
+    ((sum ^ (sum >> 32)) % (1 << 32)) as u32
+}

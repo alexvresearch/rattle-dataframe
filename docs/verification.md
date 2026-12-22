@@ -21,13 +21,13 @@ assert_eq!(joined.select(|pair| *pair.0).rows(), observations.rows());
 assert_eq!(joined.rows()[1].1, None);
 ```
 
-In [`DataFrame::left_join`](../src/lib.rt), the `count` postcondition
+In [`DataFrame::left_join`](../frame/src/lib.rt), the `count` postcondition
 relates the two lengths. The `preserve` postcondition projects the joined
 rows back to their left side and requires that sequence to equal the
 input. Checking only the lengths would miss a result that shuffled the rows.
 
-The `matches` postcondition uses the [join specification](../specs/Lib.antt).
-The [loop invariant](../proofs/Invariants.antt) relates the rows already
+The `matches` postcondition uses the [join specification](../frame/specs/Lib.antt).
+The [loop invariant](../frame/proofs/Invariants.antt) relates the rows already
 produced to the rows still to be processed. The matching result depends on
 the supplied key functions and comparator. The caller still chooses which
 fields identify a station.
@@ -52,7 +52,8 @@ Use the [coverage table](../API.md#proofs) to check a specific method.
 For instance, `group_sum` has a contract for checked integer addition.
 The specialized `group_sum_i64` uses separate code and [runtime tests](../tests/integer.rt).
 
-The Arrow, Parquet and LZ4 proofs cover byte reads. Whole-file compatibility
+For Arrow, Parquet, LZ4 and Zstandard, the proofs cover byte reads, sizes
+and staying in bounds on damaged input. Whole-file compatibility
 is tested with [independent fixtures](../tests/interop/fixtures.py).
 The [mixed-source test](../tests/interop/series.py) writes Parquet and
 Arrow inputs with different field orders and integer widths. PyArrow

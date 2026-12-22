@@ -1,23 +1,22 @@
-#![dialect(Rust)]
-
 mod decode;
 mod encode;
 pub use encode::write_batch;
 
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
 use std::io::{ErrorKind, Read};
-use std::lang::rust::native::BTreeMap;
+use std::collections::BTreeMap;
+use std::marker::Unconditional;
 
 /// Maximum encoded bytes in one JSON object line, excluding LF or CRLF.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum JsonType {
     Int32, Int64, Float32, Float64, Boolean, Utf8, Date32, Timestamp(TimeUnit, TimeZone),
 }
 
 /// Line numbers and byte columns start at 1.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum Error {
     ZeroBatchSize,
     Io,
@@ -54,7 +53,7 @@ pub(crate) fn empty_batch(schema: &[(&str, JsonType)]) -> Result<RecordBatch, Er
 /// Parse one flat object per line. Missing fields and null become null.
 /// A false visit counts the stopping batch and prevents any further reads.
 /// The reader can already have buffered up to 8 KiB beyond the last line.
-pub fn visit_batches<R: Read, F: FnMut(RecordBatch) -> bool>(
+pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
     reader: &mut R, schema: &[(&str, JsonType)], batch_rows: usize, mut visit: F,
 ) -> Result<usize, Error> {
     if batch_rows == 0 { return Err(Error::ZeroBatchSize); }
@@ -63,27 +62,27 @@ pub fn visit_batches<R: Read, F: FnMut(RecordBatch) -> bool>(
     for (i, &(name, _)) in schema.iter().enumerate() {
         names.insert(name, i);
     }
-    let mut delivered = 0;
-    let mut count = 0;
+    let mut delivered = 0usize;
+    let mut count = 0usize;
     lines(reader, |line, bytes| {
         let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8 { line })?;
         if columns.is_empty() { columns = new_columns(schema); }
         decode::object(text, line, &names, &mut columns, count)?;
-        count += 1;
+        count = count.saturating_add(1);
         if count < batch_rows { return Ok(true); }
         count = 0;
-        delivered += 1;
+        delivered = delivered.saturating_add(1);
         Ok(visit(RecordBatch::new(std::mem::take(&mut columns)).map_err(Error::Schema)?))
     })?;
     if count != 0 {
-        delivered += 1;
+        delivered = delivered.saturating_add(1);
         visit(RecordBatch::new(columns).map_err(Error::Schema)?);
     }
     Ok(delivered)
 }
 
 // Borrow lines contained in a read. Only a split line needs a carry buffer.
-fn lines<R: Read, F: FnMut(usize, &[u8]) -> Result<bool, Error>>(
+fn lines<R: Drop + Read, F: Drop + FnMut(usize, &[u8]) -> Result<bool, Error> + Unconditional>(
     reader: &mut R, mut push: F,
 ) -> Result<(), Error> {
     let mut buf = [0u8; 8192];
@@ -99,7 +98,7 @@ fn lines<R: Read, F: FnMut(usize, &[u8]) -> Result<bool, Error>>(
         let mut start = 0;
         for (i, &b) in buf[..n].iter().enumerate() {
             if b != b'\n' { continue; }
-            let part = &buf[start..i];
+            let Some(part) = buf.get(start..i) else { return Err(Error::Io); };
             let bytes = if carry.is_empty() {
                 part
             } else {
@@ -113,10 +112,10 @@ fn lines<R: Read, F: FnMut(usize, &[u8]) -> Result<bool, Error>>(
             if body.len() > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
             if !push(line, body)? { return Ok(()); }
             carry.clear();
-            start = i + 1;
-            line += 1;
+            start = i.saturating_add(1);
+            line = line.saturating_add(1);
         }
-        let tail = &buf[start..n];
+        let Some(tail) = buf.get(start..n) else { return Err(Error::Io); };
         let len = carry.len() + tail.len();
         if len > MAX_LINE_BYTES && !(len == MAX_LINE_BYTES + 1 && tail.last() == Some(&b'\r')) {
             return Err(Error::LineTooLarge { line });

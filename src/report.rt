@@ -1,14 +1,12 @@
-#![dialect(Rust)]
-
 mod keys;
 mod measure;
 
 use crate::{BatchError, Column, RecordBatch};
 pub(crate) use keys::KeyIndex;
 pub(crate) use measure::{Measure, present};
-use std::lang::rust::native::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum ReportError {
     NoKeys,
     NoAggregates,
@@ -25,11 +23,11 @@ pub enum ReportError {
     Batch(BatchError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub(crate) enum Op { Sum, Mean, Count, Size, Min, Max }
 
 /// A named reduction. Count ignores nulls, size counts every row.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct Agg {
     pub(crate) op: Op,
     pub(crate) input: Option<String>,
@@ -52,7 +50,7 @@ impl Agg {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Bound {
     groups: KeyIndex,
     measures: Vec<Measure>,
@@ -81,7 +79,7 @@ fn sources(aggs: &[Agg]) -> Vec<usize> {
 
 /// One pass over successive batches. Groups retain first appearance order.
 /// Referenced columns bind by name and type on the first update, even if empty.
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct GroupReport {
     keys: Vec<String>,
     aggs: Vec<Agg>,
@@ -161,27 +159,27 @@ impl GroupReport {
         if self.bound.is_none() {
             let groups = KeyIndex::new(&self.keys, &keys)?;
             let mut measures = Vec::new();
-            for (i, agg) in self.aggs.iter().enumerate() {
-                measures.push(Measure::new(agg, values[i])?);
+            for (agg, value) in self.aggs.iter().zip(&values) {
+                measures.push(Measure::new(agg, *value)?);
             }
             self.bound = Some(Bound { groups, measures, sources: sources(&self.aggs) });
         }
         let state = self.bound.as_mut().ok_or(ReportError::Failed)?;
         state.groups.check(&self.keys, &keys)?;
-        for (i, agg) in self.aggs.iter().enumerate() {
-            state.measures[i].check(agg, values[i])?;
+        for ((agg, value), measure) in self.aggs.iter().zip(&values).zip(&state.measures) {
+            measure.check(agg, *value)?;
         }
 
         // Check every prefix in input order. A batch subtotal could both
         // hide a transient overflow and falsely overflow after an offset.
         for row in 0..batch.len() {
             let group = state.groups.find(&keys, row)?;
-            for (i, agg) in self.aggs.iter().enumerate() {
-                let source = state.sources[i];
+            for (i, ((agg, value), &source)) in self.aggs.iter().zip(&values).zip(&state.sources).enumerate() {
                 if source == i {
-                    state.measures[i].push(agg, values[i], group, row, self.rows + row)?;
+                    let measure = state.measures.get_mut(i).ok_or(ReportError::Failed)?;
+                    measure.push(agg, *value, group, row, self.rows + row)?;
                 } else if end > i64::MAX as usize && agg.op == Op::Count &&
-                    state.measures[source].valid(group) > i64::MAX as usize {
+                    state.measures.get(source).is_some_and(|m| m.valid(group) > i64::MAX as usize) {
                     return Err(ReportError::Overflow { name: agg.output.clone(), row: self.rows + row });
                 }
             }
@@ -199,7 +197,8 @@ impl GroupReport {
             columns.push((key, labels));
         }
         for (agg, source) in self.aggs.into_iter().zip(state.sources) {
-            columns.push((agg.output, state.measures[source].finish(agg.op)));
+            let measure = state.measures.get(source).ok_or(ReportError::Failed)?;
+            columns.push((agg.output, measure.finish(agg.op)));
         }
         RecordBatch::new(columns).map_err(ReportError::Batch)
     }

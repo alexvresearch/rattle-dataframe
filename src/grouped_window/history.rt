@@ -1,17 +1,19 @@
-#![dialect(Rust)]
-
 use super::{Column, FloatTotal, Op, Window, WindowError};
 use super::lag::{Lag, delay};
+use crate::batch::cell;
+use floats::{count, float, plain, wide};
 use std::collections::VecDeque;
+use std::num::casts::FloatCast;
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 struct Integer {
+    // Wide enough for the sum of every row that fits in memory.
     sum: i128,
     count: usize,
     tail: VecDeque<Option<i64>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Drop)]
 struct Floating {
     sum: FloatTotal,
     count: usize,
@@ -21,7 +23,7 @@ struct Floating {
 impl Floating {
     fn rolling(&mut self, n: usize, value: Option<f64>) -> Result<Option<f64>, ()> {
         let old = delay(&mut self.tail, n, value);
-        if old.is_some() { self.count -= 1; }
+        if old.is_some() { self.count = self.count.saturating_sub(1); }
         if self.count == 0 {
             // No previous values remain. Drop any rounding residual too.
             self.sum.clear();
@@ -36,19 +38,19 @@ impl Floating {
                 return Err(());
             }
         }
-        if value.is_some() { self.count += 1; }
-        Ok(if self.count == 0 { None } else { Some(self.sum.total() / self.count as f64) })
+        if value.is_some() { self.count = self.count.saturating_add(1); }
+        Ok(if self.count == 0 { None } else { Some(plain(float(self.sum.total()) / count(self.count))) })
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 enum State {
     Lag(Lag),
     Integer(Vec<Integer>),
     Float(Vec<Floating>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub(super) struct History {
     schema: Column,
     state: State,
@@ -91,39 +93,39 @@ impl History {
         match &mut self.state {
             State::Integer(groups) => {
                 if id == groups.len() { groups.push(Integer { sum: 0, count: 0, tail: VecDeque::new() }); }
-                let g = &mut groups[id];
+                let Some(g) = groups.get_mut(id) else { return Err(WindowError::Failed); };
                 let value = match input {
-                    Column::Int32(v) => v[row].map(|x| x as i64),
-                    Column::Int64(v) => v[row],
+                    Column::Int32(v) => cell(v, row).map(|x| x as i64),
+                    Column::Int64(v) => cell(v, row),
                     _ => return Err(WindowError::Failed),
                 };
                 match (window.op, output) {
                     (Op::CumulativeSum, Column::Int64(out)) => {
                         if let Some(x) = value {
-                            g.sum += x as i128;
+                            g.sum = g.sum.wrapping_add(x as i128);
                             out.push(Some(i64::try_from(g.sum).map_err(|_| overflow())?));
                         } else { out.push(None); }
                     }
                     (Op::RollingMean(n), Column::Float64(out)) => {
                         if let Some(old) = delay(&mut g.tail, n, value) {
-                            g.sum -= old as i128;
-                            g.count -= 1;
+                            g.sum = g.sum.wrapping_sub(old as i128);
+                            g.count = g.count.saturating_sub(1);
                         }
                         if let Some(x) = value {
-                            g.sum += x as i128;
-                            g.count += 1;
+                            g.sum = g.sum.wrapping_add(x as i128);
+                            g.count = g.count.saturating_add(1);
                         }
-                        out.push(if g.count == 0 { None } else { Some(g.sum as f64 / g.count as f64) });
+                        out.push(if g.count == 0 { None } else { Some(plain(wide(g.sum) / count(g.count))) });
                     }
                     _ => return Err(WindowError::Failed),
                 }
             }
             State::Float(groups) => {
                 if id == groups.len() { groups.push(Floating::default()); }
-                let g = &mut groups[id];
+                let Some(g) = groups.get_mut(id) else { return Err(WindowError::Failed); };
                 let value = match input {
-                    Column::Float32(v) => v[row].map(|x| x as f64),
-                    Column::Float64(v) => v[row],
+                    Column::Float32(v) => cell(v, row).map(|x| FloatCast::cast(x)),
+                    Column::Float64(v) => cell(v, row),
                     _ => return Err(WindowError::Failed),
                 };
                 let Column::Float64(out) = output else { return Err(WindowError::Failed); };

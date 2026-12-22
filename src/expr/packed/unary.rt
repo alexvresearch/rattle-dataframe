@@ -1,10 +1,11 @@
-#![dialect(Rust)]
-
 use super::{CompactColumn, DataType, ExprError, build, valid};
 use super::super::{NumericType, cast as convert};
 use crate::compact::bitmap_len;
 use crate::temporal::{CalendarUnit, date_bucket, timestamp_bucket};
+use floats::{double, single};
 use std::borrow::Cow;
+use std::marker::Unconditional;
+use std::num::casts::FloatCast;
 
 // Check named operands when pushed, before any operation can mask a bad value.
 pub(super) fn check_finite(c: &CompactColumn) -> Result<(), ExprError> {
@@ -29,10 +30,13 @@ pub(super) fn nulls(c: &CompactColumn, invert: bool) -> Result<CompactColumn, Ex
     build(DataType::Boolean, c.len(), Vec::new(), values)
 }
 
-fn map<const W: usize, const V: usize, F: Fn([u8; W]) -> Option<[u8; V]>>(
+fn widen(x: f32) -> f64 { FloatCast::cast(x) }
+fn narrow(x: f64) -> f32 { FloatCast::cast(x) }
+
+fn map<const W: usize, const V: usize, F: Drop + Fn([u8; W]) -> Option<[u8; V]> + Unconditional>(
     c: &CompactColumn, ty: DataType, f: F,
 ) -> Result<CompactColumn, ExprError> {
-    let mut out = Vec::with_capacity(c.len() * V);
+    let mut out = Vec::with_capacity(c.len().saturating_mul(V));
     for (i, &word) in c.values().as_chunks::<W>().0.iter().enumerate() {
         let bytes = if valid(c.validity(), i) {
             f(word).ok_or(ExprError::CastOutOfRange(i))?
@@ -65,18 +69,18 @@ pub(super) fn cast<'a>(
     if c.data_type() == ty { return Ok(c); }
     Ok(Cow::Owned(match (c.data_type(), ty) {
         (Int32, Int64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as i64).to_le_bytes()))?,
-        (Int32, Float32) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as f32).to_le_bytes()))?,
+        (Int32, Float32) => map(&c, ty, |v| Some(single(i32::from_le_bytes(v) as i64).to_le_bytes()))?,
         (Int32, Float64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as f64).to_le_bytes()))?,
         (Int64, Int32) => map(&c, ty, |v| Some(i32::try_from(i64::from_le_bytes(v)).ok()?.to_le_bytes()))?,
-        (Int64, Float32) => map(&c, ty, |v| Some((i64::from_le_bytes(v) as f32).to_le_bytes()))?,
-        (Int64, Float64) => map(&c, ty, |v| Some((i64::from_le_bytes(v) as f64).to_le_bytes()))?,
-        (Float32, Int32) => map(&c, ty, |v| Some(convert::int32(f32::from_le_bytes(v) as f64)?.to_le_bytes()))?,
-        (Float32, Int64) => map(&c, ty, |v| Some(convert::int64(f32::from_le_bytes(v) as f64)?.to_le_bytes()))?,
-        (Float32, Float64) => map(&c, ty, |v| Some((f32::from_le_bytes(v) as f64).to_le_bytes()))?,
+        (Int64, Float32) => map(&c, ty, |v| Some(single(i64::from_le_bytes(v)).to_le_bytes()))?,
+        (Int64, Float64) => map(&c, ty, |v| Some(double(i64::from_le_bytes(v)).to_le_bytes()))?,
+        (Float32, Int32) => map(&c, ty, |v| Some(convert::int32(widen(f32::from_le_bytes(v)))?.to_le_bytes()))?,
+        (Float32, Int64) => map(&c, ty, |v| Some(convert::int64(widen(f32::from_le_bytes(v)))?.to_le_bytes()))?,
+        (Float32, Float64) => map(&c, ty, |v| Some((widen(f32::from_le_bytes(v))).to_le_bytes()))?,
         (Float64, Int32) => map(&c, ty, |v| Some(convert::int32(f64::from_le_bytes(v))?.to_le_bytes()))?,
         (Float64, Int64) => map(&c, ty, |v| Some(convert::int64(f64::from_le_bytes(v))?.to_le_bytes()))?,
         (Float64, Float32) => map(&c, ty, |v| {
-            let x = f64::from_le_bytes(v) as f32;
+            let x = narrow(f64::from_le_bytes(v));
             if x.is_finite() { Some(x.to_le_bytes()) } else { None }
         })?,
         _ => return Err(ExprError::TypeMismatch),

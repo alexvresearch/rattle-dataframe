@@ -41,6 +41,12 @@ if [ "$binary" = shapes ]; then
         git archive "$baseline" src > "$old/source.tar"
         tar -xf "$old/source.tar" -C "$old"
         cp run "$old/"
+        # That revision was a single crate.
+        cat > "$old/crates.sh" <<'EOF'
+names=
+all=
+links() { echo "dataframe=$PWD/src/lib.rt,core,os,std"; }
+EOF
         mkdir "$old/benches"
         cp benches/shapes.rt "$old/benches/"
         "$old/run" build-shapes

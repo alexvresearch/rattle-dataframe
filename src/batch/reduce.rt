@@ -1,8 +1,9 @@
-#![dialect(Rust)]
 
 use super::{BatchError, Column, RecordBatch};
 use crate::FloatError;
-use std::lang::rust::native::{BTreeMap, Ord};
+use floats::{count, float, plain, Float};
+use std::collections::BTreeMap;
+use std::num::casts::FloatCast;
 
 impl RecordBatch {
     /// Sum non-null values for each key in first-seen order.
@@ -37,9 +38,11 @@ impl RecordBatch {
 }
 
 // Borrow keys for lookups and clone each distinct key only into the result.
-fn accumulate<K: Ord + Clone, S: Copy, F: Fn(&mut S, usize) -> Result<(), BatchError>>(
+fn accumulate<K: Drop + Ord + Clone, S: Drop + Copy, F: Drop + Fn(&mut S, usize) -> Result<(), BatchError>>(
     keys: &[Option<K>], empty: S, update: F,
-) -> Result<(Vec<Option<K>>, Vec<S>), BatchError> {
+) -> Result<(Vec<Option<K>>, Vec<S>), BatchError>
+    requires update_fits { (arguments : _) → F-Fn.pre update arguments }
+{
     let mut groups = BTreeMap::new();
     let mut labels = Vec::new();
     let mut states = Vec::new();
@@ -56,82 +59,108 @@ fn accumulate<K: Ord + Clone, S: Copy, F: Fn(&mut S, usize) -> Result<(), BatchE
         loop {
             update(state, row)?;
             row += 1;
-            if row == keys.len() || &keys[row] != key { break; }
+            match keys.get(row) {
+                Some(next) if next == key => {}
+                _ => break,
+            }
         }
     }
     Ok((labels, states))
 }
 
+#[derive(Drop)]
 struct Reduction<'a> {
     values: &'a Column,
     name: &'a str,
     mean: bool,
 }
 
+fn at<T: Drop + Copy>(values: &[Option<T>], row: usize) -> Option<T> {
+    match values.get(row) {
+        Some(cell) => *cell,
+        None => None,
+    }
+}
+
 impl<'a> Reduction<'a> {
-    fn by<K: Ord + Clone, C: Fn(Vec<Option<K>>) -> Column>(
+    fn by<K: Drop + Ord + Clone, C: Drop + Fn(Vec<Option<K>>) -> Column>(
         &self, keys: &[Option<K>], build: C,
-    ) -> Result<(Column, Column), BatchError> {
+    ) -> Result<(Column, Column), BatchError>
+        requires build_fits { (arguments : _) → C-Fn.pre build arguments }
+    {
         let (labels, values) = match self.values {
-            Column::Int32(v) => self.integer(keys, |i| v[i].map(|x| x as i64)),
-            Column::Int64(v) => self.integer(keys, |i| v[i]),
-            Column::Float32(v) => self.floating(keys, |i| v[i].map(|x| x as f64)),
-            Column::Float64(v) => self.floating(keys, |i| v[i]),
+            Column::Int32(v) => self.integer(keys, |i| match at(v, i) { Some(x) => Some(x as i64), None => None }),
+            Column::Int64(v) => self.integer(keys, |i| at(v, i)),
+            Column::Float32(v) => self.floating(keys, |i| match at(v, i) {
+                Some(x) => Some(FloatCast::cast(x)),
+                None => None,
+            }),
+            Column::Float64(v) => self.floating(keys, |i| at(v, i)),
             _ => Err(BatchError::TypeMismatch { name: self.name.to_string(), expected: "numeric value" }),
         }?;
         Ok((build(labels), values))
     }
 
-    fn integer<K: Ord + Clone, F: Fn(usize) -> Option<i64>>(
+    fn integer<K: Drop + Ord + Clone, F: Drop + Fn(usize) -> Option<i64>>(
         &self, keys: &[Option<K>], value: F,
-    ) -> Result<(Vec<Option<K>>, Column), BatchError> {
+    ) -> Result<(Vec<Option<K>>, Column), BatchError>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
         let (labels, states) = accumulate(keys, (0i128, 0usize), |state, row| {
             if let Some(n) = value(row) {
-                state.0 += n as i128;
-                if !self.mean && (state.0 < i64::MIN as i128 || state.0 > i64::MAX as i128) {
-                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
-                }
-                state.1 += 1;
+                // Neither the total nor the count can leave its type before memory runs out.
+                let overflow = || BatchError::SumOverflow { name: self.name.to_string(), row };
+                let sum = state.0.checked_add(n as i128).ok_or_else(overflow)?;
+                if !self.mean && i64::try_from(sum).is_err() { return Err(overflow()); }
+                state.1 = state.1.checked_add(1).ok_or_else(overflow)?;
+                state.0 = sum;
             }
             Ok(())
         })?;
-        let results = if self.mean {
-            Column::Float64(states.into_iter().map(|(sum, n)| {
-                if n == 0 { None } else { Some(sum as f64 / n as f64) }
-            }).collect())
-        } else {
-            Column::Int64(states.into_iter().map(|(sum, n)| {
-                if n == 0 { None } else { Some(sum as i64) }
-            }).collect())
-        };
-        Ok((labels, results))
+        if self.mean {
+            let mut results = Vec::with_capacity(states.len());
+            for (sum, n) in states {
+                let sum: Float = FloatCast::cast(sum);
+                results.push(if n == 0 { None } else { Some(plain(sum / count(n))) });
+            }
+            return Ok((labels, Column::Float64(results)));
+        }
+        let mut results = Vec::with_capacity(states.len());
+        for (sum, n) in states {
+            // Every sum was checked when it grew.
+            results.push(if n == 0 { None } else { i64::try_from(sum).ok() });
+        }
+        Ok((labels, Column::Int64(results)))
     }
 
-    fn floating<K: Ord + Clone, F: Fn(usize) -> Option<f64>>(
+    fn floating<K: Drop + Ord + Clone, F: Drop + Fn(usize) -> Option<f64>>(
         &self, keys: &[Option<K>], value: F,
-    ) -> Result<(Vec<Option<K>>, Column), BatchError> {
-        let (labels, states) = accumulate(keys, (0.0f64, 0.0f64, 0usize), |state, row| {
+    ) -> Result<(Vec<Option<K>>, Column), BatchError>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        let (labels, states) = accumulate(keys, (float(0.0), float(0.0), 0usize), |state, row| {
             let Some(n) = value(row) else { return Ok(()); };
-            let (sum, correction, count) = state;
-            let next = *sum + n;
+            let item = float(n);
+            let (sum, correction, seen) = *state;
+            let next = sum + item;
             // Neumaier compensation preserves small terms across cancellation.
-            *correction += if sum.abs() >= n.abs() {
-                (*sum - next) + n
+            let correction = correction + if plain(sum).abs() >= n.abs() {
+                (sum - next) + item
             } else {
-                (n - next) + *sum
+                (item - next) + sum
             };
-            if !(next + *correction).is_finite() {
+            if !plain(next + correction).is_finite() {
                 let error = if n.is_finite() { FloatError::Overflow } else { FloatError::NonFinite };
                 return Err(BatchError::Float(error));
             }
-            *sum = next;
-            *count += 1;
+            *state = (next, correction, seen.saturating_add(1));
             Ok(())
         })?;
-        let results = states.into_iter().map(|(sum, correction, n)| {
+        let mut results = Vec::with_capacity(states.len());
+        for (sum, correction, n) in states {
             let total = sum + correction;
-            if n == 0 { None } else if self.mean { Some(total / n as f64) } else { Some(total) }
-        }).collect();
+            results.push(if n == 0 { None } else if self.mean { Some(plain(total / count(n))) } else { Some(plain(total)) });
+        }
         Ok((labels, Column::Float64(results)))
     }
 }

@@ -43,7 +43,7 @@ let batch = RecordBatch::new(vec![
 ]).unwrap().categorize("line").unwrap();
 let clean = batch.with_expr("line".into(), &col("line").trim().lowercase()).unwrap();
 let line = clean.categorical("line").unwrap();
-assert_eq!(line.labels(), &["east", "west"]);
+assert_eq!(line.labels().join(" "), "east west");
 assert_eq!(line.codes(), &[Some(0), Some(0), None, Some(1)]);
 assert_eq!(line.get(3), Some("west"));
 ```

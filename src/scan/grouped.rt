@@ -1,17 +1,15 @@
-#![dialect(Rust)]
-
 use super::{Scan, ScanError, ScanPlan};
 use crate::{Agg, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
 use std::io::{Read, Seek};
 
 /// A terminal aggregation over a scan. Collection consumes the report state.
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 pub struct GroupedScan {
     scan: Scan,
     report: Reduction,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Drop)]
 enum Reduction {
     Groups(GroupReport),
     Time(Resample),
@@ -57,9 +55,32 @@ impl Scan {
     }
 }
 
+// Feeds each batch to the report and stops at the first error.
+#[derive(Drop)]
+struct Fold {
+    report: Reduction,
+    failure: Option<ScanError>,
+}
+
+impl Fold {
+    fn add(&mut self, batch: &RecordBatch) -> bool {
+        match self.report.update(batch) {
+            Ok(()) => true,
+            Err(error) => { self.failure = Some(error); false }
+        }
+    }
+
+    fn finish(self) -> Result<RecordBatch, ScanError> {
+        match self.failure {
+            Some(error) => Err(error),
+            None => self.report.finish(),
+        }
+    }
+}
+
 impl GroupedScan {
     /// Explain the physical input to the aggregation.
-    pub fn explain_parquet<R: Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
+    pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
         let plan = self.scan.explain_parquet(reader)?;
         match &self.report {
             Reduction::Groups(r) => r.validate_schema(&plan.output_schema).map_err(ScanError::Report)?,
@@ -68,44 +89,45 @@ impl GroupedScan {
         Ok(plan)
     }
 
-    fn run<F>(mut self, read: F) -> Result<RecordBatch, ScanError>
-    where F: FnOnce(&Scan, &mut dyn FnMut(RecordBatch) -> bool) -> Result<usize, ScanError> {
-        let mut failure = None;
-        let report = &mut self.report;
-        read(&self.scan, &mut |batch| match report.update(&batch) {
-            Ok(()) => true,
-            Err(error) => { failure = Some(error); false }
-        })?;
-        if let Some(error) = failure { return Err(error); }
-        self.report.finish()
-    }
-
+    #[unconfined]
     pub fn collect_files<'a, I>(self, schema: &crate::Schema, files: I) -> Result<RecordBatch, ScanError>
-    where I: IntoIterator<Item = super::Input<'a>> {
-        self.run(|scan, visit| scan.visit_files(schema, files, visit))
+    where I: Drop + IntoIterator<Item = super::Input<'a>>, I::IntoIter: Drop {
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_files(schema, files, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 
-    pub fn collect_parquet<R: Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        self.run(|scan, visit| scan.visit_parquet(reader, visit))
+    pub fn collect_parquet<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_parquet(reader, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 
-    pub fn collect_jsonl<R: Read>(
+    pub fn collect_jsonl<R: Drop + Read>(
         self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize,
     ) -> Result<RecordBatch, ScanError> {
-        self.run(|scan, visit| scan.visit_jsonl(reader, schema, batch_rows, visit))
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_jsonl(reader, schema, batch_rows, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 
-    pub fn collect_csv<R: Read>(
+    pub fn collect_csv<R: Drop + Read>(
         self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize,
     ) -> Result<RecordBatch, ScanError> {
-        self.run(|scan, visit| scan.visit_csv(reader, schema, batch_rows, visit))
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_csv(reader, schema, batch_rows, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 
-    pub fn collect_arrow_file<R: Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        self.run(|scan, visit| scan.visit_arrow_file(reader, visit))
+    pub fn collect_arrow_file<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_arrow_file(reader, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 
-    pub fn collect_arrow_stream<R: Read>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        self.run(|scan, visit| scan.visit_arrow_stream(reader, visit))
+    pub fn collect_arrow_stream<R: Drop + Read>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
+        let mut fold = Fold { report: self.report, failure: None };
+        self.scan.visit_arrow_stream(reader, |batch| fold.add(&batch))?;
+        fold.finish()
     }
 }

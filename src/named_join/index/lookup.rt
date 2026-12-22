@@ -1,12 +1,11 @@
-#![dialect(Rust)]
-
 use super::{part, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, Part, MISSING};
+use crate::batch::cell;
 use crate::named_join::{gather, validate_names, Input, RecordBatch};
 use std::collections::HashMap;
 
 /// A right-hand table indexed once for independent left batches. Right and
 /// full joins require end-of-input tracking and are rejected on construction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub struct JoinIndex {
     right: RecordBatch,
     pairs: Vec<(String, String)>,
@@ -15,7 +14,7 @@ pub struct JoinIndex {
     slots: Slots,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Slots {
     Integer(Integers),
     Composite(HashMap<Vec<u8>, usize>),
@@ -39,9 +38,9 @@ impl JoinIndex {
         };
         let slots = match columns.as_slice() {
             [Column::Int64(v)] | [Column::Timestamp(_, _, v)] =>
-                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| v[i])),
+                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| cell(v, i))),
             [Column::Int32(v)] | [Column::Date32(v)] =>
-                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| v[i].map(i64::from))),
+                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| cell(v, i).map(|x| x as i64))),
             _ => Slots::Composite(composite(&mut links, &columns, options.nulls_equal)),
         };
         let pairs = pairs.iter().map(|&(a, b)| (a.to_string(), b.to_string())).collect();
@@ -83,12 +82,12 @@ impl JoinIndex {
         let (mut plan, columns) = left.join_layout(&self.right, &self.pairs(), options)?;
         let kind = options.kind;
         plan.pairs = Some(match &self.slots {
-            Slots::Integer(table) => match columns[0].0 {
-                Column::Int64(v) | Column::Timestamp(_, _, v) =>
-                    table.probe(&self.links, left.len(), kind, max, limit, |i| v[i]),
-                Column::Int32(v) | Column::Date32(v) =>
-                    table.probe(&self.links, left.len(), kind, max, limit, |i| v[i].map(i64::from)),
-                _ => unreachable!(),
+            Slots::Integer(table) => match columns.first().map(|(a, _)| *a) {
+                Some(Column::Int64(v) | Column::Timestamp(_, _, v)) =>
+                    table.probe(&self.links, left.len(), kind, max, limit, |i| cell(v, i)),
+                Some(Column::Int32(v) | Column::Date32(v)) =>
+                    table.probe(&self.links, left.len(), kind, max, limit, |i| cell(v, i).map(|x| x as i64)),
+                _ => Err(JoinError::NoKeys),
             },
             Slots::Composite(slots) => {
                 let keys: Vec<_> = columns.iter().map(|&(a, _)| a).collect();

@@ -1,0 +1,142 @@
+
+use crate::{DataFrame, GroupBy};
+use floats::{count, float, plain};
+use std::num::casts::FloatCast;
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum QuantileError<K> {
+    /// Zero-based position of the first invalid probability.
+    InvalidProbability(usize),
+    /// First failing group in key order, or () for an ungrouped table.
+    NonFinite(K),
+}
+
+fn validate<K: Drop>(qs: &[f64]) -> Result<(), QuantileError<K>> {
+    for (i, &q) in qs.iter().enumerate() {
+        if !(0.0 <= q && q <= 1.0) {
+            return Err(QuantileError::InvalidProbability(i));
+        }
+    }
+    Ok(())
+}
+
+fn ordered<T: Drop, K: Drop + Clone, F: Drop + Fn(&T) -> f64>(
+    rows: &[T], value: F, key: &K, scratch: &mut Vec<f64>,
+) -> Result<(), QuantileError<K>>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures count { result ≡ Ok tt → length scratch.new ≡ length rows.now }
+{
+    scratch.clear();
+    scratch.reserve(rows.len());
+    for row in rows {
+        let x = value(row);
+        if !x.is_finite() {
+            return Err(QuantileError::NonFinite(key.clone()));
+        }
+        scratch.push(x);
+    }
+    scratch.sort_unstable_by(|a, b| a.total_cmp(b));
+    Ok(())
+}
+
+// Hyndman–Fan type 7, using zero-based ranks in a nonempty sorted sample.
+fn linear(sorted: &[f64], q: f64) -> f64
+    requires some { 0 < length sorted.now }
+{
+    let last = sorted.len() - 1;
+    let rank = float(q) * count(last);
+    let i: usize = FloatCast::cast(plain(rank));
+    if i >= last { return sorted[last]; }
+    let t = rank - count(i);
+    let rest = float(1.0) - t;
+    let a = sorted[i];
+    let b = sorted[i + 1];
+    let part = plain(t);
+    if part == 0.0 || a == b { return a; }
+    if part == 0.5 { return a.midpoint(b); }
+    if a < 0.0 && b > 0.0 {
+        // The difference between opposite extremes can exceed f64::MAX.
+        return plain(rest * float(a) + t * float(b));
+    }
+    let gap = float(b) - float(a);
+    plain(if part <= 0.5 { float(a) + t * gap } else { float(b) - rest * gap })
+}
+
+fn quantiles(sorted: &[f64], qs: &[f64]) -> Vec<f64>
+    requires some { 0 < length sorted.now }
+    ensures count { length result ≡ length qs.now }
+{
+    let mut out = Vec::with_capacity(qs.len());
+    let mut i = 0usize;
+    while i < qs.len() {
+        out.push(linear(sorted, qs[i]));
+        i += 1;
+    }
+    out
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Return linear quantiles in request order, or None for an empty table.
+    pub fn quantiles_f64<F: Drop + Fn(&T) -> f64>(
+        &self, qs: &[f64], value: F,
+    ) -> Result<Option<Vec<f64>>, QuantileError<()>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        validate(qs)?;
+        if self.is_empty() { return Ok(None); }
+        let mut sorted = Vec::new();
+        ordered(self.rows(), value, &(), &mut sorted)?;
+        Ok(Some(quantiles(&sorted, qs)))
+    }
+
+    /// The middle value or the midpoint of the two middle values.
+    pub fn median_f64<F: Drop + Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<Option<f64>, QuantileError<()>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        if self.is_empty() { return Ok(None); }
+        let mut sorted = Vec::new();
+        ordered(self.rows(), value, &(), &mut sorted)?;
+        Ok(Some(linear(&sorted, 0.5)))
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    fn ordered_by_group<R: Drop, F: Drop + Fn(&T) -> f64, G: Drop + Fn(&[f64]) -> R>(
+        &self, value: F, reduce: G,
+    ) -> Result<DataFrame<(K, R)>, QuantileError<K>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        requires reduce_fits { (sorted : _) → 0 < length sorted.now → G-Fn.pre reduce sorted }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        let mut sorted = Vec::new();
+        for (key, rows) in &self.groups {
+            ordered(rows.as_slice(), |row| value(*row), key, &mut sorted)?;
+            // Every group has at least one row.
+            if sorted.is_empty() {
+                continue;
+            }
+            output.push((key.clone(), reduce(&sorted)));
+        }
+        Ok(DataFrame::new(output))
+    }
+
+    /// Sort each group's projected values once for all requested quantiles.
+    pub fn quantiles_f64<F: Drop + Fn(&T) -> f64>(
+        &self, qs: &[f64], value: F,
+    ) -> Result<DataFrame<(K, Vec<f64>)>, QuantileError<K>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        validate(qs)?;
+        self.ordered_by_group(value, |sorted| quantiles(sorted, qs))
+    }
+
+    pub fn median_f64<F: Drop + Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<DataFrame<(K, f64)>, QuantileError<K>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    {
+        self.ordered_by_group(value, |sorted| linear(sorted, 0.5))
+    }
+}

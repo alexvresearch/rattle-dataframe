@@ -1,16 +1,15 @@
-#![dialect(Rust)]
-
 use super::{CsvError, check_width, read_record, validate_header};
 use crate::DataFrame;
+use std::marker::Unconditional;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Drop)]
 pub enum ReadError<E> {
     Csv(CsvError),
     Conversion { record: usize, error: E },
 }
 
 /// Convert each data record once after checking its width. The header is record 1.
-pub fn parse_with<T, E, F: FnMut(&[&str]) -> Result<T, E>>(
+pub fn parse_with<T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E> + Unconditional>(
     input: &str, mut convert: F,
 ) -> Result<DataFrame<T>, ReadError<E>> {
     let (_, rows) = read(input, |record, fields| {
@@ -19,7 +18,8 @@ pub fn parse_with<T, E, F: FnMut(&[&str]) -> Result<T, E>>(
     Ok(rows)
 }
 
-pub(super) fn read<T, E, F: FnMut(usize, &[&str]) -> Result<T, E>, C: Fn(CsvError) -> E>(
+pub(super) fn read<T: Drop, E: Drop, F: Drop + FnMut(usize, &[&str]) -> Result<T, E> + Unconditional,
+    C: Drop + Fn(CsvError) -> E + Unconditional>(
     input: &str, mut convert: F, syntax: C,
 ) -> Result<(Vec<String>, DataFrame<T>), E> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -49,26 +49,28 @@ pub(super) fn read<T, E, F: FnMut(usize, &[&str]) -> Result<T, E>, C: Fn(CsvErro
                 while pos < bytes.len() && bytes[pos] != b'"' {
                     pos += 1;
                 }
-                if pos == bytes.len() {
+                if pos >= bytes.len() {
                     return Err(invalid());
                 }
                 let end = pos;
                 pos += 1;
                 if pos < bytes.len() && bytes[pos] == b'"' {
                     // Only a doubled quote needs decoding into owned storage.
-                    let (row, rest) = read_record(&body[start..], record).map_err(&syntax)?;
+                    let (row, rest) = read_record(body.get(start..).unwrap_or(""), record).map_err(&syntax)?;
                     check_width(record, width, row.len()).map_err(&syntax)?;
                     let refs = row.iter().map(|s| s.as_str()).collect::<Vec<_>>();
                     rows.push(convert(record, &refs)?);
-                    pos = body.len() - rest.len();
+                    pos = body.len().saturating_sub(rest.len());
                     break;
                 }
                 if pos < bytes.len() && !matches!(bytes[pos], b',' | b'\r' | b'\n') {
                     return Err(invalid());
                 }
-                fields.push(&body[field + 1..end]);
+                let Some(text) = body.get(field + 1..end) else { return Err(invalid()); };
+                fields.push(text);
             } else {
-                fields.push(&body[field..pos]);
+                // A delimiter is ASCII, so the cut is never inside a character.
+                fields.push(body.get(field..pos).unwrap_or(""));
             }
             if pos < bytes.len() {
                 let delimiter = bytes[pos];

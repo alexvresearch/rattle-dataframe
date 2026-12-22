@@ -1,11 +1,10 @@
-#![dialect(Rust)]
-
 use super::{bit, payload, Field, Table};
 use crate::arrow::{Budget, Error};
 use crate::Column;
-use std::lang::rust::native::BTreeMap;
+use std::collections::BTreeMap;
+use std::marker::Unconditional;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Drop)]
 pub(super) struct Encoding {
     id: i64,
     width: usize,
@@ -35,15 +34,21 @@ impl Encoding {
     }
 
     fn index(&self, bytes: &[u8]) -> Result<usize, Error> {
-        if self.signed && bytes[self.width - 1] & 128 != 0 {
+        // A negative index has its top bit set.
+        if self.signed && bytes.last().is_some_and(|byte| *byte & 128 != 0) {
             return Err(Error::InvalidBuffer);
         }
-        let mut value = [0u8; 8];
-        value[..self.width].copy_from_slice(bytes);
-        Ok(u64::from_le_bytes(value) as usize)
+        match *bytes {
+            [a] => Ok(a as usize),
+            [a, b] => Ok(u16::from_le_bytes([a, b]) as usize),
+            [a, b, c, d] => Ok(u32::from_le_bytes([a, b, c, d]) as usize),
+            [a, b, c, d, e, f, g, h] => Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize),
+            _ => Err(Error::InvalidBuffer),
+        }
     }
 }
 
+#[derive(Drop)]
 struct Entry {
     defined: bool,
     values: Column,
@@ -51,6 +56,7 @@ struct Entry {
 
 const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Drop)]
 pub(super) struct Dictionaries {
     entries: BTreeMap<i64, Entry>,
     bytes_left: usize,
@@ -133,6 +139,7 @@ impl Dictionaries {
     }
 }
 
+#[derive(Drop)]
 struct Keys<'a> {
     encoding: &'a Encoding,
     data: &'a [u8],
@@ -140,10 +147,10 @@ struct Keys<'a> {
 }
 
 impl<'a> Keys<'a> {
-    fn gather<T: Clone, F: FnMut(&T) -> Result<(), Error>>(&self, dictionary: &[Option<T>],
+    fn gather<T: Drop + Clone, F: Drop + FnMut(&T) -> Result<(), Error> + Unconditional>(&self, dictionary: &[Option<T>],
         mut charge: F) -> Result<Vec<Option<T>>, Error> {
         let mut result = Vec::new();
-        for (i, bytes) in self.data.chunks_exact(self.encoding.width).enumerate() {
+        for (i, bytes) in self.data.chunks_exact(self.encoding.width.max(1)).enumerate() {
             // Masked indices may contain arbitrary bytes and may precede the dictionary.
             if !self.validity.is_empty() && !bit(self.validity, i) {
                 result.push(None);

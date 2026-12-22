@@ -2,7 +2,10 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
-## On main
+## New in 0.2
+
+The library is [plain Rattle](docs/verification.md) and every crate is
+proved. Contracts now cover more of the row and column operations.
 
 [Native Zstandard compression](docs/columnar.md#zstandard-compression)
 works with Arrow IPC files and streams and both Parquet data page versions.
@@ -99,5 +102,5 @@ columns. A method with a similar name can have different ordering, type and erro
 
 - **Query planning.** Reuse common subexpressions across projections, filters and aggregations. Track peak memory for intermediate results.
 - **Interoperability.** Add nested data with independent round-trip fixtures. Keep unsupported logical types explicit.
-- **Verification.** Extend [AnTT coverage](API.md#proofs) from rolling window alignment to the integer totals themselves. Add contracts for stable top-k selection and row-aligned grouping.
+- **Verification.** Extend [AnTT coverage](API.md#proofs) from rolling window alignment to the integer totals themselves. Add contracts for stable top-k selection, row-aligned grouping, column expressions, named joins and file round trips.
 - **Scale.** Track peak memory and elapsed time on compact and sparse keys, wide files and large joins. Establish a single-thread baseline before evaluating parallel execution.

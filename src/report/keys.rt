@@ -1,12 +1,11 @@
-#![dialect(Rust)]
-
 use super::{Column, ReportError};
+use crate::batch::cell;
 use std::collections::HashMap;
-use std::lang::rust::native::{BTreeMap, Ord};
+use std::collections::BTreeMap;
 
 // Each position has a fixed type. Numeric keys keep their exact bits,
 // variable-length keys get stable codes, and null never collides with zero.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 enum Dictionary {
     Plain,
     Text(BTreeMap<String, i64>),
@@ -14,7 +13,7 @@ enum Dictionary {
     Bytes(BTreeMap<Vec<u8>, i64>),
 }
 
-fn intern<K: Ord + Clone>(dict: &mut BTreeMap<K, i64>, v: &K) -> i64 {
+fn intern<K: Drop + Ord + Clone>(dict: &mut BTreeMap<K, i64>, v: &K) -> i64 {
     if let Some(code) = dict.get(v) { return *code; }
     let code = dict.len() as i64;
     dict.insert(v.clone(), code);
@@ -25,33 +24,39 @@ impl Dictionary {
     // A missing dictionary entry differs from a null in an indexed row.
     fn lookup(&self, source: &Column, row: usize) -> Option<Option<i64>> {
         Some(match (self, source) {
-            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => v[row].map(|x| x as i64),
-            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => v[row],
-            (Self::Plain, Column::Boolean(v)) => v[row].map(|x| x as i64),
+            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => cell(v, row).map(|x| x as i64),
+            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => cell(v, row),
+            (Self::Plain, Column::Boolean(v)) => cell(v, row).map(|x| x as i64),
             (Self::Text(map), Column::Utf8(v)) | (Self::Category { labels: map, .. }, Column::Utf8(v)) =>
-                match &v[row] { Some(s) => Some(*map.get(s)?), None => None },
+                match v.get(row) { Some(Some(s)) => Some(*map.get(s)?), _ => None },
             (Self::Text(map), Column::Categorical(v)) | (Self::Category { labels: map, .. }, Column::Categorical(v)) =>
-                match v.codes()[row] { Some(k) => Some(*map.get(&v.labels()[k as usize])?), None => None },
+                match cell(v.codes(), row) { Some(k) => Some(*map.get(v.labels().get(k as usize)?)?), None => None },
             (Self::Bytes(map), Column::Binary(v)) =>
-                match &v[row] { Some(b) => Some(*map.get(b)?), None => None },
+                match v.get(row) { Some(Some(b)) => Some(*map.get(b)?), _ => None },
             _ => return None,
         })
     }
 
     fn code(&mut self, source: &Column, row: usize) -> Result<Option<i64>, ReportError> {
         Ok(match (self, source) {
-            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => v[row].map(|x| x as i64),
-            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => v[row],
-            (Self::Plain, Column::Boolean(v)) => v[row].map(|x| x as i64),
-            (Self::Text(map), Column::Utf8(v)) => v[row].as_ref().map(|x| intern(map, x)),
+            (Self::Plain, Column::Int32(v)) | (Self::Plain, Column::Date32(v)) => cell(v, row).map(|x| x as i64),
+            (Self::Plain, Column::Int64(v)) | (Self::Plain, Column::Timestamp(_, _, v)) => cell(v, row),
+            (Self::Plain, Column::Boolean(v)) => cell(v, row).map(|x| x as i64),
+            (Self::Text(map), Column::Utf8(v)) => match v.get(row) { Some(Some(x)) => Some(intern(map, x)), _ => None },
             (Self::Text(map), Column::Categorical(v)) =>
-                v.codes()[row].map(|i| intern(map, &v.labels()[i as usize])),
-            (Self::Bytes(map), Column::Binary(v)) => v[row].as_ref().map(|x| intern(map, x)),
+                match cell(v.codes(), row).and_then(|k| v.labels().get(k as usize)) {
+                    Some(label) => Some(intern(map, label)),
+                    None => None,
+                },
+            (Self::Bytes(map), Column::Binary(v)) => match v.get(row) { Some(Some(x)) => Some(intern(map, x)), _ => None },
             (Self::Category { labels, remap }, Column::Categorical(v)) => {
-                v.codes()[row].map(|code| {
-                    let i = code as usize;
-                    *remap[i].get_or_insert_with(|| intern(labels, &v.labels()[i]))
-                })
+                let Some(code) = cell(v.codes(), row) else { return Ok(None); };
+                let i = code as usize;
+                let (Some(known), Some(label)) = (remap.get_mut(i), v.labels().get(i)) else {
+                    return Err(ReportError::Failed);
+                };
+                if known.is_none() { *known = Some(intern(labels, label)); }
+                *known
             }
             _ => return Err(ReportError::Failed),
         })
@@ -60,13 +65,13 @@ impl Dictionary {
 
 fn append_label(dst: &mut Column, src: &Column, row: usize) -> Result<(), ReportError> {
     match (dst, src) {
-        (Column::Int32(out), Column::Int32(v)) | (Column::Date32(out), Column::Date32(v)) => out.push(v[row]),
+        (Column::Int32(out), Column::Int32(v)) | (Column::Date32(out), Column::Date32(v)) => out.push(cell(v, row)),
         (Column::Int64(out), Column::Int64(v)) |
-        (Column::Timestamp(_, _, out), Column::Timestamp(_, _, v)) => out.push(v[row]),
-        (Column::Boolean(out), Column::Boolean(v)) => out.push(v[row]),
+        (Column::Timestamp(_, _, out), Column::Timestamp(_, _, v)) => out.push(cell(v, row)),
+        (Column::Boolean(out), Column::Boolean(v)) => out.push(cell(v, row)),
         (Column::Utf8(out), Column::Categorical(v)) => out.push(v.get(row).map(|s| s.to_string())),
-        (Column::Utf8(out), Column::Utf8(v)) => out.push(v[row].clone()),
-        (Column::Binary(out), Column::Binary(v)) => out.push(v[row].clone()),
+        (Column::Utf8(out), Column::Utf8(v)) => out.push(v.get(row).cloned().flatten()),
+        (Column::Binary(out), Column::Binary(v)) => out.push(v.get(row).cloned().flatten()),
         _ => return Err(ReportError::Failed),
     }
     Ok(())
@@ -77,7 +82,7 @@ fn append_label(dst: &mut Column, src: &Column, row: usize) -> Result<(), Report
 const SIDE: usize = 128;
 const CELLS: usize = SIDE * SIDE;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Drop)]
 struct Nearby {
     base: (i64, i64),
     slots: Vec<usize>,
@@ -92,21 +97,21 @@ impl Nearby {
             self.slots.resize(CELLS, usize::MAX);
         }
         let offset = self.offset(a, b, pair)?;
-        Some(&mut self.slots[offset])
+        self.slots.get_mut(offset)
     }
 
     fn offset(&self, a: Option<i64>, b: Option<i64>, pair: bool) -> Option<usize> {
         let (x, y) = (a?, b?);
         let width = if pair { SIDE } else { CELLS };
         // Wrapping subtraction is one-to-one across the entire i64 domain.
-        let i = x.wrapping_sub(self.base.0) as u64;
-        let j = y.wrapping_sub(self.base.1) as u64;
+        let i = x.wrapping_sub(self.base.0).cast_unsigned();
+        let j = y.wrapping_sub(self.base.1).cast_unsigned();
         if i >= width as u64 || j >= SIDE as u64 { return None; }
         Some(if pair { i as usize * SIDE + j as usize } else { i as usize })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Drop)]
 pub(crate) struct KeyIndex {
     output: Vec<Column>,
     dictionaries: Vec<Dictionary>,
@@ -121,12 +126,12 @@ impl KeyIndex {
     pub(crate) fn new(names: &[String], keys: &[&Column]) -> Result<Self, ReportError> {
         let mut output = Vec::new();
         let mut dictionaries = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
+        for (key, name) in keys.iter().zip(names) {
             dictionaries.push(match key {
                 Column::Categorical(_) => Dictionary::Category { labels: BTreeMap::new(), remap: Vec::new() },
                 Column::Utf8(_) => Dictionary::Text(BTreeMap::new()),
                 Column::Binary(_) => Dictionary::Bytes(BTreeMap::new()),
-                Column::Float32(_) | Column::Float64(_) => return Err(ReportError::TypeMismatch(names[i].clone())),
+                Column::Float32(_) | Column::Float64(_) => return Err(ReportError::TypeMismatch(name.clone())),
                 _ => Dictionary::Plain,
             });
             output.push(match key {
@@ -165,16 +170,16 @@ impl KeyIndex {
     }
 
     pub(crate) fn check(&mut self, names: &[String], keys: &[&Column]) -> Result<(), ReportError> {
-        for (i, key) in keys.iter().enumerate() {
-            if let Dictionary::Category { remap, .. } = &mut self.dictionaries[i] {
+        for (((key, name), dict), output) in keys.iter().zip(names).zip(&mut self.dictionaries).zip(&self.output) {
+            if let Dictionary::Category { remap, .. } = dict {
                 let Column::Categorical(v) = key else {
-                    return Err(ReportError::SchemaMismatch(names[i].clone()));
+                    return Err(ReportError::SchemaMismatch(name.clone()));
                 };
                 // Code numbers are local to each input dictionary.
                 remap.clear();
                 remap.resize(v.labels().len(), None);
-            } else if key.data_type() != self.output[i].data_type() {
-                return Err(ReportError::SchemaMismatch(names[i].clone()));
+            } else if key.data_type() != output.data_type() {
+                return Err(ReportError::SchemaMismatch(name.clone()));
             }
         }
         Ok(())
@@ -182,10 +187,13 @@ impl KeyIndex {
 
     // Probe an immutable index shared by independent as-of streams.
     pub(crate) fn lookup(&self, keys: &[&Column], row: usize, probe: &mut Vec<Option<i64>>) -> Option<usize> {
-        if keys.len() == 1 || keys.len() == 2 {
-            let a = self.dictionaries[0].lookup(keys[0], row)?;
-            let b = if keys.len() == 2 { self.dictionaries[1].lookup(keys[1], row)? } else { Some(0) };
-            if let Some(i) = self.nearby.offset(a, b, keys.len() == 2) {
+        let near = match (keys, self.dictionaries.as_slice()) {
+            ([x], [d]) => Some((d.lookup(x, row)?, Some(0), false)),
+            ([x, y], [d, e]) => Some((d.lookup(x, row)?, e.lookup(y, row)?, true)),
+            _ => None,
+        };
+        if let Some((a, b, pair)) = near {
+            if let Some(i) = self.nearby.offset(a, b, pair) {
                 if let Some(&id) = self.nearby.slots.get(i) {
                     return if id == usize::MAX { None } else { Some(id) };
                 }
@@ -193,34 +201,37 @@ impl KeyIndex {
             return self.sparse.get(&(a, b)).copied();
         }
         probe.clear();
-        for (i, key) in keys.iter().enumerate() {
-            probe.push(self.dictionaries[i].lookup(key, row)?);
+        for (key, dict) in keys.iter().zip(&self.dictionaries) {
+            probe.push(dict.lookup(key, row)?);
         }
-        self.index.get(probe).copied()
+        self.index.get(&*probe).copied()
     }
 
     // Windows need partition IDs only. Reports also materialize labels.
     pub(crate) fn group_id(&mut self, keys: &[&Column], row: usize) -> Result<usize, ReportError> {
-        if keys.len() == 1 || keys.len() == 2 {
-            let a = self.dictionaries[0].code(keys[0], row)?;
-            let b = if keys.len() == 2 { self.dictionaries[1].code(keys[1], row)? } else { Some(0) };
-            let id = match self.nearby.slot(a, b, keys.len() == 2) {
+        let near = match (keys, self.dictionaries.as_mut_slice()) {
+            ([x], [d]) => Some((d.code(x, row)?, Some(0), false)),
+            ([x, y], [d, e]) => Some((d.code(x, row)?, e.code(y, row)?, true)),
+            _ => None,
+        };
+        if let Some((a, b, pair)) = near {
+            let id = match self.nearby.slot(a, b, pair) {
                 Some(slot) => slot,
                 None => self.sparse.entry((a, b)).or_insert(usize::MAX),
             };
             if *id == usize::MAX {
                 *id = self.groups;
-                self.groups += 1;
+                self.groups = self.groups.saturating_add(1);
             }
             return Ok(*id);
         }
         self.probe.clear();
-        for (i, key) in keys.iter().enumerate() {
-            self.probe.push(self.dictionaries[i].code(key, row)?);
+        for (key, dict) in keys.iter().zip(&mut self.dictionaries) {
+            self.probe.push(dict.code(key, row)?);
         }
         if let Some(id) = self.index.get(&self.probe) { return Ok(*id); }
         let id = self.groups;
-        self.groups += 1;
+        self.groups = self.groups.saturating_add(1);
         self.index.insert(self.probe.clone(), id);
         Ok(id)
     }
@@ -229,8 +240,8 @@ impl KeyIndex {
         let next = self.groups;
         let id = self.group_id(keys, row)?;
         if id == next {
-            for (i, key) in keys.iter().enumerate() {
-                append_label(&mut self.output[i], key, row)?;
+            for (key, output) in keys.iter().zip(&mut self.output) {
+                append_label(output, key, row)?;
             }
         }
         Ok(id)

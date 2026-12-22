@@ -12,7 +12,7 @@ It compiles the program with `--unproved` and runs it inside a container.
 Use `./run prove` for the [contract checks](verification.md).
 
 ```sh
-git clone --branch v0.1.1 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.2.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```
@@ -46,8 +46,6 @@ chooses its own limit. The Bazel proof target is unchanged.
 Save this program as `query.rt` in the repository root.
 
 ```rust
-#![dialect(Rust)]
-
 use dataframe::DataFrame;
 
 fn main() {
@@ -78,7 +76,7 @@ pinned in [run](../run). Clone `rattle-dataframe` beside the project,
 then add this dependency to the project's `MODULE.bazel`.
 
 ```starlark
-bazel_dep(name = "rattle_dataframe", version = "0.1.1")
+bazel_dep(name = "rattle_dataframe", version = "0.2.0")
 local_path_override(
     module_name = "rattle_dataframe",
     path = "../rattle-dataframe",

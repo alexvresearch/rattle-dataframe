@@ -2,7 +2,22 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
-## Unreleased
+## 0.2.0
+
+- Rewrite the library, tests, examples and benchmarks in plain Rattle. No
+  file uses the Rust dialect.
+- Prove the whole library against bad indexes, integer overflow, bad shifts
+  and lossy casts. Contracts now also cover sorting, grouping, `join`,
+  ranks, frequencies, editing and filtering of named columns and null
+  filling. The [proof coverage](API.md#proofs) lists what still has runtime
+  tests only.
+- Ask for `Drop` on row types and callbacks. Plain Rattle programs need
+  `#[derive(Drop)]` on their own types. A proved program also shows that its
+  callbacks accept every row. Visitors of CSV, JSON Lines, Arrow and Parquet
+  batches need callbacks without a precondition.
+- Declare `x86_64-linux`, Rattle's only official target. The proofs rely on
+  64-bit integers. The community macOS port was untested before and is now
+  unsupported.
 
 - Read and write [Zstandard](docs/columnar.md#zstandard-compression) in
   Arrow IPC and Parquet. Add `Zstd` to matches on either `Compression` enum.

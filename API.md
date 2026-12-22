@@ -1074,18 +1074,37 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 [Learn how to read a contract](docs/verification.md) using a left join as an example.
 
-Run `./run prove` to check the Rattle contracts, [specifications](specs/Lib.antt) and [loop invariants](proofs/Invariants.antt) with Bazel and AnTT.
+The library is plain Rattle, and `./run prove` checks every crate and the
+public [dataframe target](BUILD.bazel). The library is proved to stay inside
+its slices, not to overflow an integer, not to shift too far and not to lose
+bits in a cast. The [lz4](lz4/src/lib.rt), [zstd](zstd/src/lib.rt),
+[calendar](calendar/src/lib.rt) and [floats](floats/src/lib.rt) crates are also
+proved not to panic. Methods that take a callback require it to accept every
+row, and a panic in a callback reaches the caller. The specifications and
+loop invariants are in the `specs` and `proofs` folders of each crate.
 
-| Operation | Checked property |
+| Operation | What its contract covers |
 | --- | --- |
-| [Row access](src/rows.rt) | `is_empty` agrees with the row count. `head`, `tail` and `slice` return the exact requested subsequence, clamped to the input. `concat` appends the second sequence in order. |
-| [Projections](src/lib.rt) | `select` returns one value per row in order. `filter_map` keeps the present results in order. `try_select` returns all values or the first error. |
-| [Filtering](src/lib.rt) | `filter` returns one clone for each matching row, in input order. Its length cannot exceed the input length. |
-| [Joins and partitions](src/lib.rt) | A successful `left_join` preserves every left row in order. Duplicate lookup keys produce an error. The two outputs of `partition_by_key` together account for the input rows. |
-| [Grouped totals](src/lib.rt) | The generic `group_sum` follows the ordered map of checked sums, including integer overflow. |
-| [Windows](src/window.rt) | Signed and unsigned cumulative sums give the exact prefix totals. Rolling sums and means reject zero width, preserve length on success and return `None` exactly where a full window is unavailable. |
-| Binary reads | [Arrow byte ranges](src/arrow/flat.rt), [Parquet cursor reads](src/parquet/compact.rt) and [LZ4 cursor reads](src/lz4.rt) terminate without panic. They return the exact bytes on success. Out-of-bounds reads fail, leaving the cursor unchanged. |
+| [Row access](frame/src/rows.rt) | `head`, `tail` and `slice` return the exact requested rows, clamped to the input. `concat` appends the second table in order. `len` and `is_empty` agree with the rows. |
+| [Projections](frame/src/lib.rt) | `select` returns one value per row in order. `filter_map` keeps the present results in order. `try_select` returns all values or the first error. |
+| [Filtering](frame/src/lib.rt) | `filter` returns one clone for each matching row, in input order. `filter_select` keeps the projected matches. |
+| [Missing rows](frame/src/rows.rt) | `drop_missing` keeps the present values and `fill_missing` replaces the others. `unique_by` keeps the first row of each key. |
+| [Sorting](frame/src/lib.rt) | `sort_by_key` returns the same rows in key order. |
+| [Joins](frame/src/join.rt) | `join` pairs the rows of each kind of join. A successful `left_join` preserves every left row in order, and duplicate lookup keys produce an error. The two outputs of `partition_by_key` account for the input rows. |
+| [Groups](frame/src/group.rt) | `group_by` puts each row in the group of its key. `count`, `agg` and `describe` return one result per group. The generic `group_sum` follows the ordered map of checked sums, including integer overflow. |
+| [Ranks and counts](frame/src/frequency.rt) | `value_counts`, `n_unique`, `duplicated_by`, `rank_by` and `dense_rank_by` give the counts, repeats and ranks defined over the keys. |
+| [Windows](frame/src/window.rt) | Signed and unsigned cumulative sums give the exact prefix totals. Rolling sums and means reject zero width and return `None` exactly where a full window is unavailable. |
+| [Named columns](src/batch.rt) | `RecordBatch::new` accepts only columns of one length. Lookups, `project`, `filter`, `slice`, `take`, `with_column`, `rename`, `drop_nulls`, null counts, null masks and forward and backward filling return the right columns and cells. |
+| [Compact columns](src/compact.rt) | A column always holds the bytes that its type and length need. `get` returns the value at a row. |
+| Byte reads and codecs | [Arrow ranges](src/arrow/flat.rt), [Parquet](src/parquet/compact.rt) and [LZ4](lz4/src/decode.rt) cursor reads return the exact bytes on success. A successful LZ4 or Zstandard decode has exactly the declared length. |
 
-Results involving callbacks, cloning and key comparison depend on their declared contracts. The rolling window proofs cover the positions of values. The arithmetic inside those windows is checked against direct sums in [runtime tests](tests/unsigned.rt).
+Results that involve callbacks, cloning and key comparison depend on their own contracts.
 
-The proofs cover individual operations. Ranking, top-k selection, row offsets, group transforms, batch editing, selectors, named expressions, grouped windows, calendar operations, visitor callbacks, complete file codecs, lazy execution, numeric summaries, specialized `group_sum_i64`, compact storage, file joins, many-to-many joins and as-of joins rely on [runtime tests](tests/). Test programs and examples run with `--unproved`.
+These have runtime tests only:
+
+- The values of rolling sums and means, row offsets, group transforms, quantiles, variance and correlation, and the totals of the specialized `group_sum_i64`.
+- Top-k selection, pivots, lazy pipelines and as-of matches.
+- Results of column expressions, selectors, named joins, grouped and time windows, grouped reports and file scans.
+- That a decoded file or frame equals what was written, packing into compact columns and calendar values beyond their ranges.
+
+A contract says what a successful call returns. It does not say when a call succeeds. The [tests](tests/) and examples compile with `--unproved`.

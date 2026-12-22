@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 use super::{block_at, descriptor, field_nulls, header, layout, unpack, visit, Block, Budget, Buffer, Compression,
     Error, Field, BATCH};
 use crate::compact::{bitmap_len, size};
@@ -7,30 +5,32 @@ use crate::{CompactBatch, CompactColumn};
 use std::io::{ErrorKind, Read, Seek};
 
 fn schema_size(fields: &[Field<'_>]) -> Result<usize, Error> {
-    let mut names = 0;
+    let mut names = 0usize;
     for field in fields {
         if field.encoding.is_some() { return Err(Error::UnsupportedEncoding); }
         size(field.ty, 0).map_err(|_| Error::UnsupportedType)?;
-        names += field.name.len();
+        names = names.saturating_add(field.name.len());
     }
     Ok(names)
 }
 
 // Gaps and alignment bytes need not be retained, even when the input declares
 // large amounts of padding. Never read past the current message.
-fn discard<R: Read>(reader: &mut R, mut len: usize) -> Result<(), Error> {
+fn discard<R: Drop + Read>(reader: &mut R, mut len: usize) -> Result<(), Error> {
     if len == 0 { return Ok(()); }
     let mut scratch = [0u8; 4096];
     while len != 0 {
         let n = len.min(scratch.len());
-        reader.read_exact(&mut scratch[..n]).map_err(|e| {
+        let Some(part) = scratch.get_mut(..n) else { return Err(Error::Io); };
+        reader.read_exact(part).map_err(|e| {
             if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
         })?;
-        len -= n;
+        len = len.saturating_sub(n);
     }
     Ok(())
 }
 
+#[derive(Drop)]
 struct Body<'a> {
     descriptors: &'a [u8],
     end: usize,
@@ -39,12 +39,12 @@ struct Body<'a> {
 }
 
 impl<'a> Body<'a> {
-    fn take<R: Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget, spare: Vec<u8>)
+    fn take<R: Drop + Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget, spare: Vec<u8>)
         -> Result<Vec<u8>, Error> {
         let prev = self.end;
         let (offset, len) = descriptor(&mut self.descriptors, &mut self.end)?;
         if self.end > self.len { return Err(Error::Truncated); }
-        discard(reader, offset - prev)?;
+        discard(reader, offset.saturating_sub(prev))?;
         // Plain data goes straight into its final vector. A compressed buffer
         // needs the entire frame, including the eight-byte Arrow prefix.
         let compressed = self.codec != Compression::None;
@@ -55,10 +55,10 @@ impl<'a> Body<'a> {
             spare.capacity() <= read.saturating_mul(2) { spare }
         else { Vec::zeroed(read.min(1024 * 1024)) };
         if visit::read_bytes(reader, &mut data, read)? != read { return Err(Error::Truncated); }
-        discard(reader, len - read)?;
+        discard(reader, len.saturating_sub(read))?;
         if compressed && len != 0 {
             data = match unpack(&data, budget, self.codec)? {
-                Buffer::Raw(raw) => raw[..raw.len().min(expected)].to_vec(),
+                Buffer::Raw(raw) => raw.get(..expected).unwrap_or(raw).to_vec(),
                 Buffer::Decoded(mut bytes) => {
                     bytes.truncate(expected);
                     bytes
@@ -69,14 +69,14 @@ impl<'a> Body<'a> {
     }
 }
 
-fn batch<R: Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
+fn batch<R: Drop + Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
     fields: &[Field<'_>], names: usize, budget: &mut Budget, spare: Option<CompactBatch>,
 ) -> Result<CompactBatch, Error> {
     let (tag, table, len) = header(metadata)?;
     if tag != BATCH { return Err(Error::UnsupportedEncoding); }
     if len > visit::MAX_BODY { return Err(Error::LimitExceeded); }
     if let Some(block) = indexed {
-        if block.metadata != metadata.len() + 8 || block.body != len {
+        if block.metadata != metadata.len().saturating_add(8) || block.body != len {
             return Err(Error::InvalidMetadata);
         }
     }
@@ -96,18 +96,18 @@ fn batch<R: Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
         columns.push((field.name.to_string(), column));
     }
     if !body.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
-    discard(reader, len - body.end)?;
+    discard(reader, len.saturating_sub(body.end))?;
     CompactBatch::new(columns).map_err(|_| Error::InvalidMetadata)
 }
 
 /// Read one stream into packed fixed-width columns. Stop at EOS or clean EOF.
 /// Plain and LZ4 batches are supported. Dictionary encoding is unsupported.
-pub fn read_compact_stream<R: Read>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact_stream<R: Drop + Read>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
     read_compact_stream_reusing(reader, Vec::new())
 }
 
 /// Read a new stream using allocations from a previous result when possible.
-pub fn read_compact_stream_reusing<R: Read>(
+pub fn read_compact_stream_reusing<R: Drop + Read>(
     reader: &mut R, previous: Vec<CompactBatch>,
 ) -> Result<Vec<CompactBatch>, Error> {
     let mut spare = previous.into_iter();
@@ -125,13 +125,13 @@ pub fn read_compact_stream_reusing<R: Read>(
 
 /// Validate the footer and load fixed-width record batches in file order.
 /// Uses the same cumulative limits and encodings as read_compact_stream.
-pub fn read_compact_file<R: Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact_file<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
     read_compact_file_reusing(reader, Vec::new())
 }
 
 /// Reuse only storage, even when rereading the same file. Revalidate its
 /// footer, schema, descriptors, null counts and buffers on every call.
-pub fn read_compact_file_reusing<R: Read + Seek>(
+pub fn read_compact_file_reusing<R: Drop + Read + Seek>(
     reader: &mut R, previous: Vec<CompactBatch>,
 ) -> Result<Vec<CompactBatch>, Error> {
     let mut spare = previous.into_iter();
@@ -146,7 +146,7 @@ pub fn read_compact_file_reusing<R: Read + Seek>(
     for item in records.chunks_exact(24) {
         let block = block_at(item)?;
         visit::seek(reader, block.offset)?;
-        let mut limited = reader.take((block.metadata + block.body) as u64);
+        let mut limited = reader.take(block.metadata.saturating_add(block.body) as u64);
         if !visit::next_metadata(&mut limited, &mut metadata)? { return Err(Error::InvalidMetadata); }
         result.push(batch(&mut limited, &metadata, Some(block), &fields, names, &mut budget, spare.next())?);
     }

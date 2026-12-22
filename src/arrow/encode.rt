@@ -1,11 +1,10 @@
-#![dialect(Rust)]
-
 use crate::batch::DataType;
 use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_COLUMNS, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, TEXT, BOOL};
 use crate::{Column, RecordBatch, TimeUnit, TimeZone};
+use std::marker::Unconditional;
 
 fn align(bytes: &mut Vec<u8>, to: usize) {
-    while bytes.len() % to != 0 {
+    while bytes.len().checked_rem(to).unwrap_or(0) != 0 {
         bytes.push(0);
     }
 }
@@ -17,25 +16,38 @@ fn length(value: usize) -> Result<[u8; 4], Error> {
     Ok((value as i32).to_le_bytes())
 }
 
+fn put(bytes: &mut [u8], base: usize, offset: usize, value: u8) -> Result<(), Error> {
+    *bytes.get_mut(base.saturating_add(offset)).ok_or(Error::InvalidMetadata)? = value;
+    Ok(())
+}
+
+fn fill<const N: usize>(bytes: &mut [u8], slot: usize, value: [u8; N]) -> Result<(), Error> {
+    let place = bytes.get_mut(slot..).and_then(|rest| rest.first_chunk_mut::<N>());
+    *place.ok_or(Error::InvalidMetadata)? = value;
+    Ok(())
+}
+
+fn at(base: usize, offset: usize) -> usize { base.saturating_add(offset) }
+
 // Build metadata forward. Every reference is patched after its target exists.
 fn link(bytes: &mut [u8], slot: usize, target: usize) -> Result<(), Error> {
     let distance = target.checked_sub(slot).ok_or(Error::InvalidMetadata)?;
-    bytes[slot..slot + 4].copy_from_slice(&length(distance)?);
-    Ok(())
+    fill(bytes, slot, length(distance)?)
 }
 
 fn table(bytes: &mut Vec<u8>, fields: &[u16], size: u16) -> usize {
     align(bytes, 2);
     let vtable = bytes.len();
-    bytes.extend_from_slice(&((fields.len() as u16 + 2) * 2).to_le_bytes());
+    bytes.extend_from_slice(&((fields.len().min(16) as u16 + 2) * 2).to_le_bytes());
     bytes.extend_from_slice(&size.to_le_bytes());
     for offset in fields {
         bytes.extend_from_slice(&offset.to_le_bytes());
     }
     align(bytes, 8);
+    // At most four fields, so neither limit here is ever reached.
     let start = bytes.len();
-    bytes.extend_from_slice(&((start - vtable) as i32).to_le_bytes());
-    bytes.resize(start + size as usize, 0);
+    bytes.extend_from_slice(&(start.saturating_sub(vtable).min(1024) as i32).to_le_bytes());
+    bytes.resize(at(start, size as usize), 0);
     start
 }
 
@@ -53,21 +65,21 @@ fn vector(bytes: &mut Vec<u8>, slot: usize, count: usize) -> Result<usize, Error
 fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: bool) -> Result<(), Error> {
     let schema = if compressed {
         let header = table(bytes, &[0, 4, 0, 8], 12);
-        vector(bytes, header + 8, 1)?;
+        vector(bytes, at(header, 8), 1)?;
         bytes.extend_from_slice(&COMPRESSED_BODY.to_le_bytes());
         header
     } else {
         table(bytes, &[0, 4], 8)
     };
     link(bytes, slot, schema)?;
-    let fields = vector(bytes, schema + 4, first.columns().len())?;
-    bytes.resize(fields + first.columns().len() * 4, 0);
+    let fields = vector(bytes, at(schema, 4), first.columns().len())?;
+    bytes.resize(at(fields, first.columns().len().saturating_mul(4)), 0);
     for (i, (name, column)) in first.columns().iter().enumerate() {
         let field = table(bytes, &[4, 8, 9, 12], 16);
-        link(bytes, fields + 4 * i, field)?;
-        bytes[field + 8] = 1;
+        link(bytes, at(fields, i.saturating_mul(4)), field)?;
+        put(bytes, field, 8, 1)?;
         let ty = column.data_type();
-        bytes[field + 9] = match ty {
+        put(bytes, field, 9, match ty {
             DataType::Int32 | DataType::Int64 => INT,
             DataType::Float32 | DataType::Float64 => FLOAT,
             DataType::Date32 => DATE,
@@ -75,20 +87,20 @@ fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: boo
             DataType::Binary => BINARY,
             DataType::Utf8 | DataType::Categorical => TEXT,
             DataType::Boolean => BOOL,
-        };
-        vector(bytes, field + 4, name.len())?;
+        })?;
+        vector(bytes, at(field, 4), name.len())?;
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(0);
         let detail = match ty {
             DataType::Int32 | DataType::Int64 => {
                 let t = table(bytes, &[4, 8], 12);
-                bytes[t + 4] = if ty == DataType::Int32 { 32 } else { 64 };
-                bytes[t + 8] = 1;
+                put(bytes, t, 4, if ty == DataType::Int32 { 32 } else { 64 })?;
+                put(bytes, t, 8, 1)?;
                 t
             }
             DataType::Float32 | DataType::Float64 => {
                 let t = table(bytes, &[4], 8);
-                bytes[t + 4] = if ty == DataType::Float32 { 1 } else { 2 };
+                put(bytes, t, 4, if ty == DataType::Float32 { 1 } else { 2 })?;
                 t
             }
             // Date defaults to milliseconds. A day unit must be explicitly present.
@@ -96,27 +108,28 @@ fn schema(bytes: &mut Vec<u8>, slot: usize, first: &RecordBatch, compressed: boo
             DataType::Timestamp(unit, zone) => {
                 let t = if zone == TimeZone::Utc {
                     let t = table(bytes, &[4, 8], 12);
-                    vector(bytes, t + 8, 3)?;
+                    vector(bytes, at(t, 8), 3)?;
                     bytes.extend_from_slice(b"UTC\0");
                     t
                 } else {
                     table(bytes, &[4], 8)
                 };
-                bytes[t + 4] = match unit {
+                put(bytes, t, 4, match unit {
                     TimeUnit::Second => 0,
                     TimeUnit::Millisecond => 1,
                     TimeUnit::Microsecond => 2,
                     TimeUnit::Nanosecond => 3,
-                };
+                })?;
                 t
             }
             _ => table(bytes, &[], 4),
         };
-        link(bytes, field + 12, detail)?;
+        link(bytes, at(field, 12), detail)?;
     }
     Ok(())
 }
 
+#[derive(Drop)]
 struct Body {
     data: Vec<u8>,
     buffers: Vec<(usize, usize)>,
@@ -124,7 +137,7 @@ struct Body {
 
 impl Body {
     fn finish_buffer(&mut self, start: usize) {
-        self.buffers.push((start, self.data.len() - start));
+        self.buffers.push((start, self.data.len().saturating_sub(start)));
         align(&mut self.data, 8);
     }
 
@@ -135,14 +148,14 @@ impl Body {
             budget.take_buffer(len)?;
             let offset = body.data.len();
             if len != 0 {
-                let raw = &self.data[start..start + len];
+                let raw = self.data.get(start..at(start, len)).ok_or(Error::InvalidBuffer)?;
                 let frame = match codec {
-                    Compression::Lz4 => crate::lz4::encode_frame(raw),
-                    Compression::Zstd => crate::zstd::encode(raw),
+                    Compression::Lz4 => ::lz4::encode_frame(raw),
+                    Compression::Zstd => ::zstd::encode(raw),
                     Compression::None => return Err(Error::InvalidMetadata),
                 };
                 if frame.len() < len {
-                    body.data.extend_from_slice(&(len as i64).to_le_bytes());
+                    body.data.extend_from_slice(&(len as u64).to_le_bytes());
                     body.data.extend_from_slice(&frame);
                 } else {
                     body.data.extend_from_slice(&(-1i64).to_le_bytes());
@@ -154,22 +167,21 @@ impl Body {
         Ok(body)
     }
 
-    fn bits<T, F: Fn(&Option<T>) -> bool>(&mut self, values: &[Option<T>], enabled: bool, set: F) {
+    fn bits<T: Drop, F: Drop + Fn(&Option<T>) -> bool + Unconditional>(&mut self, values: &[Option<T>], enabled: bool, set: F) {
         let start = self.data.len();
         if enabled {
-            for (i, value) in values.iter().enumerate() {
-                if i % 8 == 0 {
-                    self.data.push(0);
+            for group in values.chunks(8) {
+                let mut byte = 0u8;
+                for (i, value) in group.iter().enumerate() {
+                    if set(value) { byte |= 1u8 << (i % 8); }
                 }
-                if set(value) {
-                    self.data[start + i / 8] |= 1u8 << (i % 8);
-                }
+                self.data.push(byte);
             }
         }
         self.finish_buffer(start);
     }
 
-    fn fixed<T, F: Fn(&mut Vec<u8>, &Option<T>)>(
+    fn fixed<T: Drop, F: Drop + Fn(&mut Vec<u8>, &Option<T>) + Unconditional>(
         &mut self, values: &[Option<T>], valid: bool, append: F,
     ) {
         self.bits(values, valid, |x| x.is_some());
@@ -180,7 +192,7 @@ impl Body {
         self.finish_buffer(start);
     }
 
-    fn variable<'a, T, F: Fn(&'a T) -> &'a [u8]>(
+    fn variable<'a, T: Drop, F: Drop + Fn(&'a T) -> &'a [u8] + Unconditional>(
         &mut self, values: &'a [Option<T>], valid: bool, bytes: F,
     ) -> Result<(), Error> {
         self.bits(values, valid, |x| x.is_some());
@@ -225,10 +237,10 @@ fn message(tag: u8, body_size: usize) -> Result<(Vec<u8>, usize), Error> {
     let mut bytes = vec![0u8; 4];
     let root = table(&mut bytes, &[4, 6, 8, 16], 24);
     link(&mut bytes, 0, root)?;
-    bytes[root + 4] = VERSION;
-    bytes[root + 6] = tag;
-    bytes[root + 16..root + 24].copy_from_slice(&(body_size as i64).to_le_bytes());
-    Ok((bytes, root + 8))
+    put(&mut bytes, root, 4, VERSION)?;
+    put(&mut bytes, root, 6, tag)?;
+    fill(&mut bytes, at(root, 16), (body_size as u64).to_le_bytes())?;
+    Ok((bytes, at(root, 8)))
 }
 
 fn emit(out: &mut Vec<u8>, mut metadata: Vec<u8>) -> Result<(), Error> {
@@ -254,32 +266,32 @@ fn batch(out: &mut Vec<u8>, rows: &RecordBatch, codec: Compression, budget: &mut
         // BodyCompression defaults to LZ4_FRAME and BUFFER. ZSTD is codec 1.
         let compression = if codec == Compression::Zstd {
             let config = table(&mut bytes, &[4], 8);
-            bytes[config + 4] = 1;
+            put(&mut bytes, config, 4, 1)?;
             config
         } else {
             table(&mut bytes, &[], 4)
         };
-        link(&mut bytes, record + 24, compression)?;
+        link(&mut bytes, at(record, 24), compression)?;
         record
     } else {
         table(&mut bytes, &[8, 16, 20], 24)
     };
     link(&mut bytes, slot, header)?;
-    let count = (rows.len() as i64).to_le_bytes();
-    bytes[header + 8..header + 16].copy_from_slice(&count);
-    vector(&mut bytes, header + 16, rows.columns().len())?;
+    let count = (rows.len() as u64).to_le_bytes();
+    fill(&mut bytes, at(header, 8), count)?;
+    vector(&mut bytes, at(header, 16), rows.columns().len())?;
     for (_, column) in rows.columns() {
         bytes.extend_from_slice(&count);
-        bytes.extend_from_slice(&(column.null_count() as i64).to_le_bytes());
+        bytes.extend_from_slice(&(column.null_count() as u64).to_le_bytes());
     }
-    vector(&mut bytes, header + 20, body.buffers.len())?;
+    vector(&mut bytes, at(header, 20), body.buffers.len())?;
     for (start, size) in body.buffers {
-        bytes.extend_from_slice(&(start as i64).to_le_bytes());
-        bytes.extend_from_slice(&(size as i64).to_le_bytes());
+        bytes.extend_from_slice(&(start as u64).to_le_bytes());
+        bytes.extend_from_slice(&(size as u64).to_le_bytes());
     }
     let offset = out.len();
     emit(out, bytes)?;
-    let metadata = out.len() - offset;
+    let metadata = out.len().saturating_sub(offset);
     out.extend_from_slice(&body.data);
     Ok(Block { offset, metadata, body: body.data.len() })
 }
@@ -288,14 +300,14 @@ fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block], compressed: 
     let mut bytes = vec![0u8; 4];
     let root = table(&mut bytes, &[4, 8, 0, 12], 16);
     link(&mut bytes, 0, root)?;
-    bytes[root + 4] = VERSION;
-    schema(&mut bytes, root + 8, first, compressed)?;
-    vector(&mut bytes, root + 12, blocks.len())?;
+    put(&mut bytes, root, 4, VERSION)?;
+    schema(&mut bytes, at(root, 8), first, compressed)?;
+    vector(&mut bytes, at(root, 12), blocks.len())?;
     for block in blocks {
-        bytes.extend_from_slice(&(block.offset as i64).to_le_bytes());
+        bytes.extend_from_slice(&(block.offset as u64).to_le_bytes());
         bytes.extend_from_slice(&length(block.metadata)?);
         bytes.extend_from_slice(&[0; 4]);
-        bytes.extend_from_slice(&(block.body as i64).to_le_bytes());
+        bytes.extend_from_slice(&(block.body as u64).to_le_bytes());
     }
     out.extend_from_slice(&bytes);
     out.extend_from_slice(&length(bytes.len())?);
