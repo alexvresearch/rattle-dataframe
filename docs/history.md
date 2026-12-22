@@ -2,6 +2,16 @@
 
 [DataFrames for Rattle](README.md) · [Roadmap](../ROADMAP.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
 
+## After 0.1.1
+
+The [native Zstandard codec](https://github.com/alexvresearch/rattle-dataframe/commit/94251310cb9fe063d324c291909ca5e3c65eb19c)
+supports [Arrow IPC and Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/be5414b7410eca3f7e9b23ce7daa342cc96ec298).
+The [taxi report](../benchmarks/fieldwork.md) now reads the original files.
+The [million-row comparison](../benchmarks/paths.md) measures the changes
+to [aligned joins](https://github.com/alexvresearch/rattle-dataframe/commit/fffb79288882dbc9b25482e6b0cff0ba82346a58),
+[nullable conversion](https://github.com/alexvresearch/rattle-dataframe/commit/95dddfccc79ba6f9a8b27fc815de4881ccf47030)
+and [checked arithmetic](https://github.com/alexvresearch/rattle-dataframe/commit/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8).
+
 ## 0.1 release
 
 The [consumer build](https://github.com/alexvresearch/rattle-dataframe/commit/f4b5ef9185cbcd2d81a679482236283233ae4a2f)

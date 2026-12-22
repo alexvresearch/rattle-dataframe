@@ -91,26 +91,29 @@ a city directory. Run it with `./run examples/stations.rt`.
 
 On one million rows, the filter kept 499,554 values in input order.
 The grouped sum returned 1,024 keys in sorted order. The table shows
-**median milliseconds** across 20 rounds, with output checks outside
+**median milliseconds** across 15 rounds, with output checks outside
 the timer. Lower is faster.
 
 | Workload | Rattle | pandas 3.1.2 | Polars 2.2.0 |
 | --- | ---: | ---: | ---: |
-| Filter and project in memory, fused | 1.449 | 3.038 | 1.906 |
-| Filter and project in memory, lazy | 3.330 | 3.038 | 1.906 |
-| Parse CSV, filter and project | 20.435 | 36.453 | 26.755 |
-| Group and sum integer columns | 1.304 | 9.278 | 5.434 |
-| Group and sum with the generic API | 8.771 | 9.278 | 5.434 |
+| Filter and project in memory, fused | 1.295 | 2.872 | 1.909 |
+| Filter and project in memory, lazy | 3.354 | 2.872 | 1.909 |
+| Parse CSV, filter and project | 19.850 | 36.211 | 27.451 |
+| Group and sum integer columns | 1.310 | 9.177 | 5.312 |
+| Group and sum with the generic API | 8.753 | 9.177 | 5.312 |
 
 Both peers finished the in-memory filter sooner than Rattle's lazy
 pipeline. The fused `filter_select` had the lowest median for the same
 result. For grouping, `group_sum_i64` specializes in integer keys and
 values. The generic method accepts any ordered key.
 
-We measured [revision 87c8ae1](https://github.com/alexvresearch/rattle-dataframe/tree/87c8ae1ebe7e9bd90a3b9f3f77c61f90edc537ea)
+We measured [revision 41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8)
 on one Linux x86-64 Docker CPU under Rosetta on an Apple M4 Pro.
-Translation can affect the engines differently. See the [raw samples](benchmarks/transforms.json),
-[method and ranges](benchmarks/README.md) and [CSV and Parquet reports](benchmarks/fieldwork.md).
+Translation can affect the engines differently. See the [raw samples](benchmarks/paths-41cd03d-rows.json),
+[method, ranges and slower paths](benchmarks/paths.md) and [CSV and Parquet reports](benchmarks/fieldwork.md).
+
+The [taxi report](examples/fieldwork/) on `main` reads Zstandard-compressed
+Parquet directly. The `v0.1.1` release uses a Snappy conversion.
 
 ## Documentation
 

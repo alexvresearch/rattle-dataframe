@@ -10,6 +10,10 @@
   when the embedded Arrow schema records a finer precision with the same zone.
 - Run the [taxi example](examples/fieldwork/) directly on the original
   Parquet files.
+- Compare aligned join keys by value, process fixed-width nullable
+  columns eight values at a time and select checked arithmetic once per
+  column pair. See [timings by API](benchmarks/paths.md) for gains and
+  remaining costs, including joins that copy their output.
 
 ## 0.1.1
 
