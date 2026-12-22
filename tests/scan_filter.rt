@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, Input, RecordBatch, Scan, Schema, TimeUnit, TimeZone, col};
+
+fn check(mask: Vec<Option<bool>>) {
+    let n = mask.len();
+    let v: Vec<_> = (0..n).map(|i| if i % 5 == 0 { None } else { Some(i as i32) }).collect();
+    let text: Vec<_> = v.iter().map(|x| x.map(|i| format!("街{}", i % 4))).collect();
+    let batch = RecordBatch::new(vec![
+        ("keep".into(), Column::Boolean(mask.clone())),
+        ("id".into(), Column::Int32(v.clone())),
+        ("day".into(), Column::Date32(v.clone())),
+        ("count".into(), Column::Int64(v.iter().map(|x| x.map(|i| i as i64)).collect())),
+        ("at".into(), Column::Timestamp(TimeUnit::Second, TimeZone::Utc,
+            v.iter().map(|x| x.map(|i| i as i64)).collect())),
+        ("x".into(), Column::Float32(v.iter().map(|x| x.map(|i| i as f32)).collect())),
+        ("y".into(), Column::Float64(v.iter().map(|x| x.map(|i| i as f64)).collect())),
+        ("name".into(), Column::Utf8(text.clone())),
+        ("kind".into(), Column::Utf8(text)),
+        ("blob".into(), Column::Binary(v.iter().map(|x| x.map(|i| vec![i as u8])).collect())),
+    ]).unwrap().categorize("kind").unwrap();
+    let expected = batch.filter(&mask).unwrap();
+    let ptr = batch.int32("id").unwrap().as_ptr();
+    let schema = Schema::union(&[&batch]).unwrap();
+    let out = Scan::new().filter(col("keep")).collect_files(&schema, [Input::batch(batch)]).unwrap();
+    if expected.is_empty() {
+        assert!(out.is_empty());
+    } else {
+        assert_eq!(out[0], expected);
+        assert_eq!(out.len(), 1);
+        if expected.len() * 2 >= n {
+            assert!(ptr == out[0].int32("id").unwrap().as_ptr());
+        }
+    }
+}
+
+fn main() {
+    for n in [0, 1, 2, 7, 8, 9, 63, 64, 65, 1025] {
+        check(vec![Some(true); n]);
+        check(vec![None; n]);
+        for period in [2, 3, 7, 128] {
+            check((0..n).map(|i| match i % period {
+                0 => None, 1 => Some(false), _ => Some(true),
+            }).collect());
+            check((0..n).map(|i| Some(i % period == 0)).collect());
+        }
+    }
+    println!("ok 100 nullable masks across all column types and dense buffer reuse");
+}

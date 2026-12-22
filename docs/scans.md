@@ -7,6 +7,13 @@ owns its operations. You can reuse it on another reader with compatible
 columns. Each execution starts with fresh limits and [window history](windows.md).
 [Selectors](selectors.md) resolve against the schema at each projection.
 
+A scan owns its current batch. If a filter keeps every row, the scan
+passes the batch through unchanged. If at least half survive, it compacts
+the columns in place, including string and binary payloads. A smaller
+result gets a new, right-sized allocation. Only `Some(true)` passes.
+The borrowed `RecordBatch::filter_expr` method always leaves its input
+available to the caller.
+
 A [file join](file-joins.md) can add columns from a directory before
 you group or filter the data. A [grouped as-of join](asof.md) can add
 the latest value known at the time of each reading. Both reuse the

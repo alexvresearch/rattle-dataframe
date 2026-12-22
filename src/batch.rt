@@ -232,6 +232,51 @@ impl RecordBatch {
         self.select_rows(Selection::Slice(start, end))
     }
 
+    // A scan owns the input. Dense masks can keep its allocations, including
+    // the strings and byte buffers behind variable-width columns.
+    pub(crate) fn into_filter(mut self, mask: &[Option<bool>]) -> Result<Self, BatchError> {
+        if mask.len() != self.len() {
+            return Err(BatchError::MaskLength { expected: self.len(), actual: mask.len() });
+        }
+        let kept = mask.iter().filter(|v| **v == Some(true)).count();
+        if kept == mask.len() { return Ok(self); }
+        // Avoid keeping a large input allocation alive for a small result.
+        if kept < mask.len() - kept {
+            return Ok(self.select_rows(Selection::Mask(mask, kept)));
+        }
+        fn compact<T: Copy>(values: &mut Vec<T>, mask: &[Option<bool>]) {
+            let values_len = values.len();
+            let mask = &mask[..values_len];
+            let mut dest = 0;
+            for source in 0..values_len {
+                let flag = &mask[source];
+                // The write cursor never passes the row being read.
+                if *flag == Some(true) {
+                    values[dest] = values[source];
+                    dest += 1;
+                }
+            }
+            values.truncate(dest);
+        }
+        fn retain<T>(values: &mut Vec<T>, mask: &[Option<bool>]) {
+            let mut keep = mask.iter();
+            values.retain(|_| keep.next() == Some(&Some(true)));
+        }
+        for (_, column) in &mut self.columns {
+            match column {
+                Column::Int32(v) | Column::Date32(v) => compact(v, mask),
+                Column::Int64(v) | Column::Timestamp(_, _, v) => compact(v, mask),
+                Column::Float32(v) => compact(v, mask),
+                Column::Float64(v) => compact(v, mask),
+                Column::Boolean(v) => compact(v, mask),
+                Column::Utf8(v) => retain(v, mask),
+                Column::Binary(v) => retain(v, mask),
+                Column::Categorical(v) => v.retain(mask),
+            }
+        }
+        Ok(self)
+    }
+
     /// Keep rows whose mask entry is Some(true). False and null both exclude a row.
     pub fn filter(&self, mask: &[Option<bool>]) -> Result<Self, BatchError> {
         if mask.len() != self.len() {
