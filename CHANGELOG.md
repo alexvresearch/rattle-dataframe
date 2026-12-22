@@ -1,0 +1,42 @@
+# Changelog
+
+[Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
+
+## 0.1.0
+
+First versioned release of Rattle DataFrame. The public module is
+`rattle_dataframe` and the import is `dataframe`. The [consumer build](tests/consumer/)
+shows a complete dependency declaration and library target.
+
+### Data analysis
+
+- Use [typed rows](docs/queries.md) for filtering, projections, joins,
+  pivots, ranking and [statistics](docs/statistics.md).
+- Work with nullable named columns using [expressions](docs/expressions.md),
+  [selectors and conditions](docs/selectors.md), [text and categories](docs/text.md)
+  and [compact fixed-width buffers](docs/compact.md).
+- Run [lazy queries](docs/scans.md) over CSV, JSON Lines, Arrow IPC and
+  Parquet. Combine [multiple sources](docs/files.md), apply [lookup joins](docs/file-joins.md)
+  and aggregate [across batches](docs/reports.md).
+- Analyze time series with [dates and timestamps](docs/dates.md),
+  [grouped windows](docs/windows.md), [resampling](docs/time-windows.md)
+  and [as-of joins](docs/asof.md).
+
+### From the development branch
+
+A grouped CSV query with an invalid reduction now returns its schema
+error before reading the input. A valid query with a zero-row limit
+still checks the CSV header.
+
+For complete applications, run the [penguin and taxi reports](examples/fieldwork/).
+The [benchmark suite](benchmarks/README.md) records the workloads and
+peer versions. [Verification](docs/verification.md) separates checked
+function contracts from runtime tests.
+
+### Limitations
+
+The tested environment is Linux x86-64 with AVX2. The file readers
+support flat data and selected codecs. Zstandard and nested columns
+are unsupported. Lookups and aggregation state must fit in memory.
+See the [workflow comparison](ROADMAP.md#comparison-with-pandas-and-polars)
+for other gaps.

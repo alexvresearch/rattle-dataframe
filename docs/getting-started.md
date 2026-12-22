@@ -44,7 +44,12 @@ fn main() {
 ./run query.rt
 ```
 
-A successful assertion produces no output. To try an example from the
+A successful assertion produces no output. To read local files, run
+`./run --data ./input query.rt` with an existing input directory.
+The program sees it read-only at `/data`. Both paths are relative to
+the caller's working directory. See the [complete reports](../examples/fieldwork/).
+
+To try an example from the
 [guides](README.md#user-guide) or the [API reference](../API.md), replace the
 body of `main` with the code in that example. Keep the import at the top.
 

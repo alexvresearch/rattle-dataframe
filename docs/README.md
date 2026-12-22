@@ -2,8 +2,10 @@
 
 [Project home](../README.md) · [API reference](../API.md) · [Examples](../examples/) · [Roadmap](../ROADMAP.md) · [Project history](history.md)
 
-[Get started](getting-started.md) with a temperature summary, then run a query of
-your own. Each guide includes examples you can [run locally](getting-started.md#run-a-guide-example).
+[Get started](getting-started.md) with a temperature summary or run
+[two reports on public datasets](../examples/fieldwork/). For an existing
+project, check the [compatibility policy](compatibility.md) and
+[changelog](../CHANGELOG.md).
 
 ## User guide
 
