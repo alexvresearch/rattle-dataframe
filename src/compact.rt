@@ -207,14 +207,32 @@ fn encode<T: Copy, const W: usize, F: Fn(T) -> [u8; W]>(
     let mut values = Vec::with_capacity(size(ty, len)?);
     let mut validity = Vec::with_capacity(bitmap_len(len));
     let mut dense = true;
-    for group in input.chunks(8) {
+    // A full bitmap byte covers one block of words. Append the whole block
+    // at once, leaving zero bytes in every absent lane.
+    let (groups, tail) = input.as_chunks::<8>();
+    for group in groups {
         let mut mask = 0u8;
+        let mut words = [[0u8; W]; 8];
         for (j, v) in group.iter().enumerate() {
-            let word = match v {
-                Some(x) => { mask |= 1 << j; bytes(*x) }
-                None => { dense = false; [0u8; W] }
-            };
-            values.extend_from_slice(&word);
+            if let Some(x) = v {
+                mask |= 1 << j;
+                words[j] = bytes(*x);
+            }
+        }
+        dense &= mask == 255;
+        values.extend_from_slice(words.as_flattened());
+        validity.push(mask);
+    }
+    if !tail.is_empty() {
+        let mut mask = 0u8;
+        for (j, v) in tail.iter().enumerate() {
+            if let Some(x) = v {
+                mask |= 1 << j;
+                values.extend_from_slice(&bytes(*x));
+            } else {
+                dense = false;
+                values.extend_from_slice(&[0u8; W]);
+            }
         }
         validity.push(mask);
     }
@@ -254,9 +272,16 @@ impl CompactColumn {
         if self.validity.is_empty() {
             out.extend(words.iter().map(|word| Some(read(*word))));
         } else {
-            out.extend(words.iter().enumerate().map(|(i, word)| {
-                if bit(&self.validity, i) { Some(read(*word)) } else { None }
-            }));
+            let (groups, tail) = words.as_chunks::<8>();
+            for (group, &mask) in groups.iter().zip(&self.validity) {
+                for (j, word) in group.iter().enumerate() {
+                    out.push(if mask & (1 << j) != 0 { Some(read(*word)) } else { None });
+                }
+            }
+            for (j, word) in tail.iter().enumerate() {
+                let mask = self.validity[groups.len()];
+                out.push(if mask & (1 << j) != 0 { Some(read(*word)) } else { None });
+            }
         }
     }
 
