@@ -36,7 +36,7 @@ def cases(report, metric):
             actual = {k for k, t in times.items() if slower(k, t, times["pandas"])}
             if actual != set(case["slower_than_pandas"]):
                 raise ValueError(f"{name} inconsistent pandas comparison")
-        yield name, report["rows"], times
+        yield name, case["rows"] if "rows" in case else report["rows"], times
 
 
 def slower(key, times, pandas):

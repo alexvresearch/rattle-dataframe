@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
-    --workflows|--scan|--queries|--shapes|--pipelines|--series)
+    --workflows|--scan|--queries|--shapes|--pipelines|--series|--fieldwork)
         binary=${1#--}
         driver=$binary
         shift
@@ -28,7 +28,7 @@ docker run --rm --platform linux/amd64 --cap-drop ALL \
     ' >&2
 revision=
 if git rev-parse --verify HEAD >/dev/null 2>&1 &&
-    [ -z "$(git status --porcelain -- src run benchmarks)" ]; then
+    [ -z "$(git status --porcelain -- src run benchmarks examples/fieldwork)" ]; then
     revision=$(git rev-parse HEAD)
 fi
 set -- "$python_image" python -B /compare.py --binary /query "$@"
@@ -51,7 +51,11 @@ fi
 if [ "$binary" = queries ] || [ "$binary" = shapes ] || [ "$binary" = pipelines ]; then
     set -- -v "$PWD/benchmarks/scan.py:/scan.py:ro" "$@"
 fi
-if [ "$binary" = series ]; then
+if [ "$binary" = fieldwork ]; then
+    test -d .work/fieldwork || { echo "Run sh examples/fieldwork/prepare.sh first" >&2; exit 1; }
+    set -- -v "$PWD/.work/fieldwork:/data:ro" "$@"
+fi
+if [ "$binary" = series ] || [ "$binary" = fieldwork ]; then
     set -- -v "$PWD/benchmarks:/bench:ro" "$@"
 fi
 if [ "$binary" != query ]; then
