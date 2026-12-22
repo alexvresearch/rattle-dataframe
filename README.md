@@ -36,6 +36,10 @@ cd rattle-dataframe
 ./run
 ```
 
+To read Zstandard-compressed Parquet files directly, omit `--branch v0.1.1`
+to clone `main`. In v0.1.1, the [taxi report](examples/fieldwork/) uses
+a preparation step to convert the files to Snappy.
+
 `./run` compiles examples with `--unproved`. Use `./run prove` to check
 the library's [AnTT contracts](docs/verification.md).
 
@@ -93,8 +97,6 @@ five-minute mean per station and joins the results to a city directory.
 ./run examples/stations.rt
 ```
 
-The [taxi report](examples/fieldwork/) on `main` reads Zstandard-compressed
-Parquet directly. The `v0.1.1` release uses a Snappy conversion.
 [Browse all examples](examples/).
 
 ## Compare with pandas and Polars
