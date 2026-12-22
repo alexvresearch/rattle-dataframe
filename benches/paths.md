@@ -144,5 +144,5 @@ Run at each linked revision, saving the JSON outside the source tree.
 ./run benchmark --scan --rows 1000000 --batch 16384 --rounds 5
 ```
 
-Run `python3 benchmarks/audit.py benchmarks/paths-41cd03d-*.json`
+Run `python3 benches/audit.py benches/paths-41cd03d-*.json`
 to list the later comparisons with higher repeat medians than pandas.

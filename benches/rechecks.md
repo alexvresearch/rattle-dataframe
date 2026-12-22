@@ -94,9 +94,9 @@ that stops at a limit.
 ./run benchmark --queries --rows 1000000 --batch 16384 --rounds 5
 ./run benchmark --scan --rows 1000000 --batch 16384 --rounds 5
 ./run benchmark --workflows --rows 1000000 --rounds 8
-python3 benchmarks/audit.py
-python3 benchmarks/audit.py --metric first
-python3 benchmarks/audit.py --metric rss
+python3 benches/audit.py
+python3 benches/audit.py --metric first
+python3 benches/audit.py --metric rss
 ```
 
 The [query](queries.md), [file](scan.md) and [workflow](workflows.md)

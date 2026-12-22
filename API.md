@@ -206,7 +206,7 @@ Both methods below accumulate values in input order without storing groups of ro
 
 Use `group_sum_i64` for signed integer IDs, including negative keys and widely spaced values. The first key sets the center of the page range. Each page holds 128 possible IDs and is allocated only when touched. Keys outside the range share a hash table whose capacity grows with the number of distinct keys. The result is always sorted, even when both storage methods are used.
 
-Both selectors run once per visited row. A key whose values sum to zero still appears in the result. See the [grouping benchmarks](benchmarks/README.md#integer-grouping) for timings at different key counts.
+Both selectors run once per visited row. A key whose values sum to zero still appears in the result. See the [grouping benchmarks](benches/README.md#integer-grouping) for timings at different key counts.
 
 ```rust
 let readings = DataFrame::new(vec![(17i64, 4i64), (-2, 3), (17, -4)]);

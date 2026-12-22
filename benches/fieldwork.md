@@ -109,7 +109,7 @@ that setting while keeping the files and program fixed.
 ## Reproduce
 
 Download and verify the pinned inputs once, then redirect results
-outside `benchmarks/` so the driver can record the current commit.
+outside `benches/` so the driver can record the current commit.
 
 For the native Zstandard measurements at
 [da7c21b](https://github.com/alexvresearch/rattle-dataframe/tree/da7c21b4a4f8731077d71bb5fa69a173e8f3e765):

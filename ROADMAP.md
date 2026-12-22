@@ -1,6 +1,6 @@
 # Rattle DataFrame roadmap
 
-[User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benchmarks/README.md) · [Project history](docs/history.md)
+[User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
 ## On main
 
@@ -37,17 +37,17 @@ observations to a station directory.
 | [Compare rows in groups](API.md#row-offsets-and-group-transforms) | Align lags, leads, differences and per-group results with the input. |
 | [Measure variation](API.md#variance-and-correlation) | Compute variance, standard deviation, covariance and Pearson correlation on a table or by group. |
 
-The [file join and compact column benchmarks](benchmarks/indices.md)
+The [file join and compact column benchmarks](benches/indices.md)
 compare regular and irregular keys, timestamp ordering, complete reads
 and conversion costs.
-The [join and time series benchmarks](benchmarks/series.md) vary key
+The [join and time series benchmarks](benches/series.md) vary key
 distribution, file layout and sampling intervals.
-The [pipeline benchmarks](benchmarks/pipelines.md) compare column expressions,
+The [pipeline benchmarks](benches/pipelines.md) compare column expressions,
 grouped windows and JSON Lines, then vary group count, order and text length.
-The [query benchmarks](benchmarks/queries.md) compare a selective Parquet
+The [query benchmarks](benches/queries.md) compare a selective Parquet
 scan, a two-key report and a string filter with pandas and Polars.
-The [file and calendar benchmarks](benchmarks/scan.md) report peak memory, bytes read and elapsed time.
-The [workflow benchmarks](benchmarks/workflows.md) compare stable top-100
+The [file and calendar benchmarks](benches/scan.md) report peak memory, bytes read and elapsed time.
+The [workflow benchmarks](benches/workflows.md) compare stable top-100
 selection and reading two of eight Parquet columns with pandas and Polars.
 
 ## Release priorities
@@ -62,7 +62,7 @@ application code. A CSV reader option should keep that policy local to
 each field so a real label such as `N/A` survives in another column.
 
 For performance, track elapsed time and retained allocations separately.
-Measure copies of [aligned joins and nullable buffers](benchmarks/indices.md)
+Measure copies of [aligned joins and nullable buffers](benches/indices.md)
 alongside the borrowed and reusable paths. Check the same programs on
 native x86-64 before generalizing from translated Docker measurements.
 

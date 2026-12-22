@@ -215,9 +215,9 @@ for rows in 200000 1000000; do
     matchtime_grouped_nearest matchtime_interleaved_backward \
     matchtime_interleaved_nearest probe_irregular joins_dense
 done
-python3 benchmarks/audit.py --metric repeat
-python3 benchmarks/audit.py --metric first
-python3 benchmarks/audit.py --metric rss
+python3 benches/audit.py --metric repeat
+python3 benches/audit.py --metric first
+python3 benches/audit.py --metric rss
 ```
 
 [Source revision](https://github.com/alexvresearch/rattle-dataframe/tree/7158a8dec0632b6be844918d39f18e8f117062f8).

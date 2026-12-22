@@ -79,7 +79,7 @@ def main():
     print("controls, and earlier implementations such as `rattle_old`. First-block")
     print("reads are excluded because they return fewer rows. Files link to the")
     print("complete measurements. Runs without the selected metric are omitted.")
-    print(f"Run `python3 benchmarks/audit.py --metric {args.metric}` to regenerate.\n")
+    print(f"Run `python3 benches/audit.py --metric {args.metric}` to regenerate.\n")
     print("| Run | Rows | Query | Path | Rattle | pandas | Overlap |")
     print("| --- | ---: | --- | --- | ---: | ---: | --- |")
     for file, count, case, key, value, ref, overlap in rows:

@@ -47,6 +47,6 @@ project, check the [compatibility policy](compatibility.md) and
 
 The [API reference](../API.md) lists methods, input constraints, errors and ordering rules.
 The [proof coverage table](../API.md#proofs) identifies the properties checked by AnTT.
-The [benchmark report](../benchmarks/README.md) includes raw measurements and reproduction commands.
+The [benchmark report](../benches/README.md) includes raw measurements and reproduction commands.
 
 For changes to the library, see [Contributing](../CONTRIBUTING.md).

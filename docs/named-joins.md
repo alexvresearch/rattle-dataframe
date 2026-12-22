@@ -91,4 +91,4 @@ the row ceiling alone cannot bound the bytes in repeated strings.
 For a dimension table shared by many left batches, use a
 [file join](file-joins.md). To align times within each key, use a
 [grouped as-of join](asof.md).
-[Compare key distributions](../benchmarks/series.md#named-joins).
+[Compare key distributions](../benches/series.md#named-joins).

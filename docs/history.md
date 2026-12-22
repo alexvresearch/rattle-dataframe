@@ -6,8 +6,8 @@
 
 The [native Zstandard codec](https://github.com/alexvresearch/rattle-dataframe/commit/94251310cb9fe063d324c291909ca5e3c65eb19c)
 supports [Arrow IPC and Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/be5414b7410eca3f7e9b23ce7daa342cc96ec298).
-The [taxi report](../benchmarks/fieldwork.md) now reads the original files.
-The [million-row comparison](../benchmarks/paths.md) measures the changes
+The [taxi report](../benches/fieldwork.md) now reads the original files.
+The [million-row comparison](../benches/paths.md) measures the changes
 to [aligned joins](https://github.com/alexvresearch/rattle-dataframe/commit/fffb79288882dbc9b25482e6b0cff0ba82346a58),
 [nullable conversion](https://github.com/alexvresearch/rattle-dataframe/commit/95dddfccc79ba6f9a8b27fc815de4881ccf47030)
 and [checked arithmetic](https://github.com/alexvresearch/rattle-dataframe/commit/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8).
@@ -20,7 +20,7 @@ checks the public Bazel dependency from a second project. The
 keeps invalid plans from consuming input.
 [Dense filters](https://github.com/alexvresearch/rattle-dataframe/commit/9c3c5124165dbdb99fcd1b7c5790ff7f9f3fad40)
 reuse owned scan buffers. The [public data reports](https://github.com/alexvresearch/rattle-dataframe/commit/5258752044f3f4b6ddc8d803dc8d1a4b764cbb93)
-have [timings and memory measurements](../benchmarks/fieldwork.md)
+have [timings and memory measurements](../benches/fieldwork.md)
 against pandas and Polars. See the [changelog](../CHANGELOG.md)
 for the release scope.
 
@@ -66,7 +66,7 @@ for the release scope.
 | As-of joins | [Per-key matching](https://github.com/alexvresearch/rattle-dataframe/commit/a82558d29e1d6f320f356294f7101e7cb47e24d7) supports all three directions. [File queries](https://github.com/alexvresearch/rattle-dataframe/commit/679cc6621ca637befb3fdf5c05b384bb644e0122) preserve each cursor across batches. [Ordered backward joins](https://github.com/alexvresearch/rattle-dataframe/commit/6255658ca178d8b49b470324802ec3d7e1220b69) can use a single pass. |
 | Compact storage | [Fixed-width columns](https://github.com/alexvresearch/rattle-dataframe/commit/3cb3c72ca1fb380ade8cf77b49027247efb59941) retain their validity maps through [Arrow IPC](https://github.com/alexvresearch/rattle-dataframe/commit/f11733219db194d2d029b5ddf37218ba50fed2ab), [Parquet](https://github.com/alexvresearch/rattle-dataframe/commit/92731a11de3abaf11145ca3aae42ac448039cc7e) and [checked expressions](https://github.com/alexvresearch/rattle-dataframe/commit/eb7f4e60efcd1fb40ef8a488c8713c2ef4f278b9). [Reusable buffers](https://github.com/alexvresearch/rattle-dataframe/commit/8d48f005c95a967d5469c673987e3b194e0b863e) support repeated reads and conversions. |
 | CSV input | [UTF-8 byte order marks](https://github.com/alexvresearch/rattle-dataframe/commit/ad07c4076e3696b347d117e3ae3ef2d7a4fe3768) are recognized across read boundaries. Quoting preserves a literal mark at the start of a column name. |
-| Performance | [Two input sizes](https://github.com/alexvresearch/rattle-dataframe/commit/51cb462f3842563120d870eca286982b460b6ab1) compare file joins, time matching and nullable storage. The [benchmark report](../benchmarks/indices.md) separates fresh allocations, reused buffers and borrowed views. |
+| Performance | [Two input sizes](https://github.com/alexvresearch/rattle-dataframe/commit/51cb462f3842563120d870eca286982b460b6ab1) compare file joins, time matching and nullable storage. The [benchmark report](../benches/indices.md) separates fresh allocations, reused buffers and borrowed views. |
 
 ### Compatibility notes
 

@@ -12,13 +12,14 @@
   Parquet files.
 - Compare aligned join keys by value, process fixed-width nullable
   columns eight values at a time and select checked arithmetic once per
-  column pair. See [timings by API](benchmarks/paths.md) for gains and
+  column pair. See [timings by API](benches/paths.md) for gains and
   remaining costs, including joins that copy their output.
+- Move the benchmark programs from `benchmarks/` to `benches/`.
 
 ## 0.1.1
 
 - The local runner reserves 16 MiB for generic type tables by default.
-  This reduced peak resident memory by [240 MiB in two reports](benchmarks/memory.md)
+  This reduced peak resident memory by [240 MiB in two reports](benches/memory.md)
   on Linux under Rosetta. Set [`RATTLE_TABLE_SPACE`](docs/getting-started.md#runtime-memory)
   in bytes for programs that need a larger table.
 - The LZ4 cursor contract now has a distinct label, `take.bytes`. This
@@ -51,12 +52,12 @@ A grouped CSV query with an invalid reduction now returns its schema
 error before reading the input. A valid query with a zero-row limit
 still checks the CSV header.
 
-[Dense filters](benchmarks/retention.md) in lazy scans reuse owned
+[Dense filters](benches/retention.md) in lazy scans reuse owned
 buffers. Borrowed filters still return an independent result.
 
 For complete applications, run the [penguin and taxi reports](examples/fieldwork/).
-The [benchmark suite](benchmarks/README.md) includes
-[elapsed time and peak memory](benchmarks/fieldwork.md) on these reports. [Verification](docs/verification.md) separates checked
+The [benchmark suite](benches/README.md) includes
+[elapsed time and peak memory](benches/fieldwork.md) on these reports. [Verification](docs/verification.md) separates checked
 function contracts from runtime tests.
 
 ### Limitations

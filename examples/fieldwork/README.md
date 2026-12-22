@@ -46,6 +46,6 @@ pages directly. The two input files retain their original row groups
 and timestamp metadata. No input data is included in the repository.
 
 Run `./run benchmark --fieldwork --rounds 5` to compare both reports
-with pandas and Polars on the same inputs. The [driver](../../benchmarks/fieldwork.py)
+with pandas and Polars on the same inputs. The [driver](../../benches/fieldwork.py)
 checks every group against a reference calculation on the original files.
 See [Arrow and Parquet](../../docs/columnar.md) for the supported file formats.

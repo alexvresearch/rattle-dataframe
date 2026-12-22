@@ -10,7 +10,7 @@ Runs cover different revisions. They include historical baselines, full-read
 controls, and earlier implementations such as `rattle_old`. First-block
 reads are excluded because they return fewer rows. Files link to the
 complete measurements. Runs without the selected metric are omitted.
-Run `python3 benchmarks/audit.py --metric repeat` to regenerate.
+Run `python3 benches/audit.py --metric repeat` to regenerate.
 
 | Run | Rows | Query | Path | Rattle | pandas | Overlap |
 | --- | ---: | --- | --- | ---: | ---: | --- |

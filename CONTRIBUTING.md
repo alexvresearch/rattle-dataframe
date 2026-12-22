@@ -33,4 +33,4 @@ For Arrow or Parquet changes, run `sh tests/interop/run.sh`. It exchanges files 
 
 For verified operations, check the contracts in `src/`, the [specifications](specs/Lib.antt) and the [loop invariants](proofs/Invariants.antt). Keep the guarantees in [Proofs](API.md#proofs) aligned with what AnTT checks.
 
-For performance changes, compare the same inputs on the same machine before and after your change. Include the command, software versions and raw results. See [Benchmarks](benchmarks/README.md#reproduce-locally).
+For performance changes, compare the same inputs on the same machine before and after your change. Include the command, software versions and raw results. See [Benchmarks](benches/README.md#reproduce-locally).

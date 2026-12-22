@@ -36,7 +36,7 @@ This experiment measures elapsed time. It does not measure process RSS.
 ## Reproduce
 
 ```sh
-sh benchmarks/retention.sh > .work/filter-times.csv
+sh benches/retention.sh > .work/filter-times.csv
 ```
 
 Use a Git clone with [the baseline](https://github.com/alexvresearch/rattle-dataframe/tree/08cfaa84f01660dbe47a51977a32f3ab42660333)

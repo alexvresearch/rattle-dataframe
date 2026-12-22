@@ -121,8 +121,8 @@ values. The generic method accepts any ordered key.
 
 We measured [revision 41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8)
 on one Linux x86-64 Docker CPU under Rosetta on an Apple M4 Pro.
-Translation can affect the engines differently. See the [raw samples](benchmarks/paths-41cd03d-rows.json),
-[method, ranges and slower paths](benchmarks/paths.md) and [CSV and Parquet reports](benchmarks/fieldwork.md).
+Translation can affect the engines differently. See the [raw samples](benches/paths-41cd03d-rows.json),
+[method, ranges and slower paths](benches/paths.md) and [CSV and Parquet reports](benches/fieldwork.md).
 
 ## Documentation
 
@@ -130,7 +130,7 @@ Start with the [user guide](docs/README.md) or go straight to
 [column selectors](docs/selectors.md), [compact nullable columns](docs/compact.md),
 [grouped as-of joins](docs/asof.md) and [grouped windows](docs/windows.md).
 
-The [machine learning example](https://github.com/alexvresearch/rattle-machine-learning/blob/main/integrations/train.rt)
+The [machine learning example](https://github.com/alexvresearch/rattle-machine-learning/blob/main/examples/integrations/train.rt)
 uses DataFrame to read a CSV file and select features and labels by name.
 
 [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Project history](docs/history.md)

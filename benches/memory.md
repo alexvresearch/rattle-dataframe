@@ -30,7 +30,7 @@ Running this on a later checkout measures its current reports.
 
 ```sh
 sh examples/fieldwork/prepare.sh
-sh benchmarks/memory.sh
+sh benches/memory.sh
 ```
 
 For applications with many generic types, see [runtime memory](../docs/getting-started.md#runtime-memory)
