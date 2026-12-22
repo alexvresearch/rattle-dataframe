@@ -81,6 +81,10 @@ let ok = CompactColumn::from_buffers(DataType::Boolean, 3, valid, flags).unwrap(
 assert_eq!(ok.get(0).unwrap(), Some(Value::Boolean(true)));
 assert_eq!(ok.get(1).unwrap(), None);
 assert_eq!(ok.get(2).unwrap(), Some(Value::Boolean(false)));
+
+let (validity, values) = ok.into_buffers();
+assert_eq!(validity, vec![0b0000_0101]);
+assert_eq!(values, vec![0b0000_0011]);
 ```
 
 The least significant bit represents row zero in each byte. One validity

@@ -881,9 +881,11 @@ accessors return `CompactError` on failure. Expressions use `ExprError`.
 
 `arrow::read_compact_file` and `arrow::read_compact_stream` take the
 same readers as the corresponding visitors. They return all batches.
-Both accept plain or LZ4 IPC without dictionaries. Append `_reusing`
-to either function and pass a previous `Vec<CompactBatch>` as the
-second argument to recycle storage while validating new input.
+Both accept plain or LZ4 IPC without dictionaries.
+`arrow::read_compact_file_reusing(&mut reader, previous)` and
+`arrow::read_compact_stream_reusing(&mut reader, previous)` consume
+a previous `Vec<CompactBatch>` to recycle storage while validating
+the new input.
 `parquet::read_compact(&mut reader)` and
 `parquet::read_compact_columns(&mut reader, names)` return one batch
 per row group. Project only supported types in mixed files.
