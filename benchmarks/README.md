@@ -1,5 +1,7 @@
 # Rattle, pandas and Polars benchmarks
 
+[Public CSV and Parquet reports](fieldwork.md) · [Scan filter memory reuse](retention.md)
+
 [File joins, grouped as-of joins and compact columns](indices.md) · [Named joins, multi-file reads and time windows](series.md) · [Performance follow-up](rechecks.md) · [Slower medians against pandas](pandas.md)
 
 [Windows, JSON Lines and input distribution](pipelines.md) · [Lazy queries, grouped reports and text](queries.md) · [File reads, peak memory and monthly reports](scan.md) · [Top-k and Parquet](workflows.md) · [Filtering](#filtering) · [Floating-point summaries](#floating-point-summaries) · [Integer grouping](#integer-grouping) · [Reproduce locally](#reproduce-locally)
