@@ -71,7 +71,7 @@ def main():
     metric, name, unit = metrics[args.metric]
     rows = list(losses(args.files, metric))
     print(f"# Higher {name} than pandas\n")
-    print("[Benchmarks](README.md) · [Latest comparisons and analysis](indices.md)\n")
+    print("[Benchmarks](README.md) · [Latest comparisons and analysis](paths.md)\n")
     print(f"Each row compares the two {name} medians in one saved run, in {unit}.")
     print("A higher Rattle median appears even if the sample ranges overlap.")
     print("The last column compares those ranges. It is not a significance test.\n")

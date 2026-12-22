@@ -1,6 +1,6 @@
 # Higher repeat time than pandas
 
-[Benchmarks](README.md) · [Latest comparisons and analysis](indices.md)
+[Benchmarks](README.md) · [Latest comparisons and analysis](paths.md)
 
 Each row compares the two repeat time medians in one saved run, in milliseconds.
 A higher Rattle median appears even if the sample ranges overlap.
@@ -49,6 +49,30 @@ Run `python3 benchmarks/audit.py --metric repeat` to regenerate.
 | [million.json](million.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.375 | 2.956 | no |
 | [million.json](million.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.193 | 2.956 | yes |
 | [million.json](million.json) | 1,000,000 | `group_sum` | `rattle_generic` | 88.853 | 50.060 | no |
+| [paths-3081b4b-groups.json](paths-3081b4b-groups.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.640 | 3.031 | yes |
+| [paths-3081b4b-groups.json](paths-3081b4b-groups.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.433 | 3.031 | yes |
+| [paths-3081b4b-groups.json](paths-3081b4b-groups.json) | 1,000,000 | `group_sum` | `rattle_generic` | 83.756 | 48.742 | no |
+| [paths-3081b4b-rows.json](paths-3081b4b-rows.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.634 | 2.861 | no |
+| [paths-3081b4b-rows.json](paths-3081b4b-rows.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.353 | 2.861 | no |
+| [paths-3081b4b-scan.json](paths-3081b4b-scan.json) | 1,000,000 | `ipc` | `rattle_full` | 8.640 | 5.315 | no |
+| [paths-3081b4b-scan.json](paths-3081b4b-scan.json) | 1,000,000 | `ipc` | `rattle_collect` | 8.415 | 5.315 | no |
+| [paths-3081b4b-series.json](paths-3081b4b-series.json) | 1,000,000 | `joins_dense` | `rattle` | 10.187 | 3.167 | no |
+| [paths-3081b4b-series.json](paths-3081b4b-series.json) | 1,000,000 | `packed_ipc` | `rattle_expanded` | 8.787 | 5.143 | no |
+| [paths-3081b4b-series.json](paths-3081b4b-series.json) | 1,000,000 | `packed_expr` | `rattle_expanded` | 3.905 | 3.003 | no |
+| [paths-3081b4b-series.json](paths-3081b4b-series.json) | 1,000,000 | `packed_convert` | `rattle` | 4.553 | 3.370 | no |
+| [paths-41cd03d-groups.json](paths-41cd03d-groups.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.618 | 2.947 | no |
+| [paths-41cd03d-groups.json](paths-41cd03d-groups.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.347 | 2.947 | yes |
+| [paths-41cd03d-groups.json](paths-41cd03d-groups.json) | 1,000,000 | `group_sum` | `rattle_generic` | 82.988 | 48.344 | no |
+| [paths-41cd03d-rows.json](paths-41cd03d-rows.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.583 | 2.872 | no |
+| [paths-41cd03d-rows.json](paths-41cd03d-rows.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.354 | 2.872 | yes |
+| [paths-41cd03d-scan.json](paths-41cd03d-scan.json) | 1,000,000 | `ipc` | `rattle_full` | 9.074 | 5.473 | no |
+| [paths-41cd03d-scan.json](paths-41cd03d-scan.json) | 1,000,000 | `ipc` | `rattle_collect` | 8.405 | 5.473 | no |
+| [paths-41cd03d-scan.json](paths-41cd03d-scan.json) | 1,000,000 | `parquet` | `rattle_collect` | 9.532 | 9.426 | yes |
+| [paths-41cd03d-series.json](paths-41cd03d-series.json) | 1,000,000 | `joins_dense` | `rattle` | 10.400 | 3.067 | no |
+| [paths-41cd03d-series.json](paths-41cd03d-series.json) | 1,000,000 | `packed_ipc` | `rattle` | 5.134 | 5.086 | yes |
+| [paths-41cd03d-series.json](paths-41cd03d-series.json) | 1,000,000 | `packed_ipc` | `rattle_expanded` | 9.023 | 5.086 | no |
+| [paths-41cd03d-series.json](paths-41cd03d-series.json) | 1,000,000 | `packed_expr` | `rattle_expanded` | 3.297 | 2.990 | yes |
+| [paths-41cd03d-series.json](paths-41cd03d-series.json) | 1,000,000 | `packed_convert` | `rattle` | 3.860 | 3.249 | no |
 | [previous.json](previous.json) | 1,000,000 | `filter_project` | `rattle_eager` | 3.499 | 2.822 | no |
 | [previous.json](previous.json) | 1,000,000 | `filter_project` | `rattle_lazy` | 3.246 | 2.822 | no |
 | [previous.json](previous.json) | 1,000,000 | `group_sum` | `rattle` | 29.215 | 16.650 | no |

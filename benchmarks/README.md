@@ -1,6 +1,6 @@
 # Rattle, pandas and Polars benchmarks
 
-[Runtime memory](memory.md) · [Public CSV and Parquet reports](fieldwork.md) · [Scan filter memory reuse](retention.md)
+[One million rows before and after](paths.md) · [Runtime memory](memory.md) · [Public CSV and Parquet reports](fieldwork.md) · [Scan filter memory reuse](retention.md)
 
 [File joins, grouped as-of joins and compact columns](indices.md) · [Named joins, multi-file reads and time windows](series.md) · [Performance follow-up](rechecks.md) · [Slower medians against pandas](pandas.md)
 
