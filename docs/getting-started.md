@@ -50,11 +50,13 @@ body of `main` with the code in that example. Keep the import at the top.
 
 ## Add the library to a Rattle project
 
-Clone `rattle-dataframe` beside your project. In the project's `MODULE.bazel`,
-declare the dependency and point it at that checkout.
+Start with a project that already builds against `@rattle`. The tested
+toolchain uses Rattle revision `3237c1496`. Its exact container digest is
+pinned in [run](../run). Clone `rattle-dataframe` beside the project,
+then add this dependency to the project's `MODULE.bazel`.
 
 ```starlark
-bazel_dep(name = "rattle_dataframe")
+bazel_dep(name = "rattle_dataframe", version = "0.1.0")
 local_path_override(
     module_name = "rattle_dataframe",
     path = "../rattle-dataframe",
@@ -65,6 +67,14 @@ In the target's `BUILD.bazel`, add `"@rattle_dataframe//:dataframe"` to
 `deps` alongside `"@rattle//library/std"`. Import `dataframe::DataFrame` as in
 the example above. The [library target](../BUILD.bazel) includes its
 [AnTT specifications](../specs/Lib.antt).
+
+The [consumer project](../tests/consumer/) shows all three files. Run
+`./run consumer` in the library checkout to build that separate module
+offline once the image is cached. The runner sets
+`--override_module=rattle="$RATTLE_HOME/rattle"` inside the container.
+For a local Bazel build, keep your root project's existing Rattle override.
+A path override always uses the files at that path, even if the checkout
+moves to another version.
 
 ## Next steps
 
