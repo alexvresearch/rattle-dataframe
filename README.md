@@ -2,26 +2,26 @@
   <img src="assets/dataframe.svg" width="96" alt="">
 </p>
 <h1 align="center">DataFrames for Rattle</h1>
+<p align="center">Read, join and summarize tables in memory or across files.</p>
 <p align="center">
-  <strong><a href="docs/README.md">Documentation</a></strong> ·
+  <a href="https://github.com/alexvresearch/rattle-dataframe/releases/latest"><img src="https://img.shields.io/github/v/release/alexvresearch/rattle-dataframe" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/alexvresearch/rattle-dataframe" alt="Apache License 2.0"></a>
+</p>
+<p align="center">
+  <strong><a href="#quick-start">Quick start</a></strong> ·
+  <a href="docs/README.md">Documentation</a> ·
   <a href="API.md">API reference</a> ·
-  <a href="examples/">Examples</a> ·
+  <a href="#examples">Examples</a> ·
   <a href="#compare-with-pandas-and-polars">Benchmarks</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="docs/history.md">Project history</a>
+  <a href="#contributing">Get help</a>
 </p>
 
-**rattle-dataframe** is an independent DataFrame library for [Rattle](https://github.com/anthropics/rattle).
-Read CSV, JSON Lines, Apache Arrow IPC and Parquet. Run lazy queries,
-[join tables by column name](docs/named-joins.md) and [resample time series](docs/time-windows.md).
-
-A `DataFrame<T>` uses your row type as its schema. Write filters and
-aggregations as Rattle functions, with field names and types checked at
-compile time. Use [named expressions](docs/expressions.md) on nullable
-`RecordBatch` columns to clean [text and categories](docs/text.md) or group
-by [calendar period](docs/dates.md). A [lazy file query](docs/scans.md)
-can skip Parquet row groups, [join a lookup table](docs/file-joins.md)
-and build a [report](docs/reports.md) across [files with different schemas](docs/files.md).
+**rattle-dataframe** brings familiar pandas and Polars workflows to
+[Rattle](https://github.com/anthropics/rattle). Use your own row type
+with `DataFrame<T>` for compile-time checks, or write [named expressions](docs/expressions.md)
+over nullable `RecordBatch` columns. A [lazy query](docs/scans.md) can
+skip Parquet row groups and [join a lookup table](docs/file-joins.md)
+as each batch arrives.
 
 ## Installation
 
@@ -73,19 +73,29 @@ Lima   19   22  20.5
 Oslo    8   12    10
 ```
 
-## Query a stream
+## Examples
 
-[Track delays by route and direction](docs/jsonl.md#track-delays-by-route).
-The [example](examples/delays.rt) fills missing readings from estimates
-and computes a lag and rolling mean across batches.
+| Task | Example | Guide |
+| --- | --- | --- |
+| Track delays by route and direction | [delays.rt](examples/delays.rt) | [JSON Lines](docs/jsonl.md#track-delays-by-route) |
+| Combine CSV and JSON Lines readings by station | [stations.rt](examples/stations.rt) | [Time windows](docs/time-windows.md#a-five-minute-mean) |
+| Convert between Arrow IPC and Parquet | [convert.rt](examples/convert.rt) | [File conversion](docs/columnar.md#convert-a-file-on-disk) |
+| Summarize NYC taxi trips by borough | [trips.rt](examples/fieldwork/trips.rt) | [Public datasets](examples/fieldwork/) |
+
+### Query a stream
+
+The transit example fills missing readings from estimates and computes a
+lag and rolling mean across batches. The station example calculates a
+five-minute mean per station and joins the results to a city directory.
 
 ```sh
 ./run examples/delays.rt < examples/arrivals.jsonl
+./run examples/stations.rt
 ```
 
-The [station example](examples/stations.rt) combines two file formats,
-computes a five-minute mean for each station and joins the readings to
-a city directory. Run it with `./run examples/stations.rt`.
+The [taxi report](examples/fieldwork/) on `main` reads Zstandard-compressed
+Parquet directly. The `v0.1.1` release uses a Snappy conversion.
+[Browse all examples](examples/).
 
 ## Compare with pandas and Polars
 
@@ -112,24 +122,22 @@ on one Linux x86-64 Docker CPU under Rosetta on an Apple M4 Pro.
 Translation can affect the engines differently. See the [raw samples](benchmarks/paths-41cd03d-rows.json),
 [method, ranges and slower paths](benchmarks/paths.md) and [CSV and Parquet reports](benchmarks/fieldwork.md).
 
-The [taxi report](examples/fieldwork/) on `main` reads Zstandard-compressed
-Parquet directly. The `v0.1.1` release uses a Snappy conversion.
-
 ## Documentation
 
-Try [two end-to-end reports](examples/fieldwork/) on Palmer penguin
-measurements and NYC green taxi trips. See the [user guide](docs/README.md)
-for [column selectors](docs/selectors.md), [reading in batches](docs/reading.md),
-[compact nullable columns](docs/compact.md), [grouped as-of joins](docs/asof.md)
-or [grouped windows](docs/windows.md).
+Start with the [user guide](docs/README.md) or go straight to
+[column selectors](docs/selectors.md), [compact nullable columns](docs/compact.md),
+[grouped as-of joins](docs/asof.md) and [grouped windows](docs/windows.md).
 
-See the [AnTT proofs](API.md#proofs) for the guarantees on individual operations,
-the [changelog](CHANGELOG.md) for the `0.1.1` release summary, and the
-[pandas and Polars benchmarks](benchmarks/README.md) for timings and workloads.
+The [machine learning example](https://github.com/alexvresearch/rattle-machine-learning/blob/main/integrations/train.rt)
+uses DataFrame to read a CSV file and select features and labels by name.
+
+[Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Project history](docs/history.md)
 
 ## Contributing
 
-See the [contribution guide](CONTRIBUTING.md) for local testing and pull requests.
+Ask [usage questions](https://github.com/alexvresearch/rattle-dataframe/discussions),
+[report a bug](https://github.com/alexvresearch/rattle-dataframe/issues)
+or follow the [contribution guide](CONTRIBUTING.md) to test and submit a change.
 
 ## License
 
