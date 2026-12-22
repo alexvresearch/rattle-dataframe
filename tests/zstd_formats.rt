@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, RecordBatch, Scan, arrow, parquet, zstd};
+use std::io::Cursor;
+
+fn payload(bytes: &[u8]) -> usize {
+    bytes.windows(4).position(|w| w == [40, 181, 47, 253]).expect("missing Zstandard frame")
+}
+
+fn frames() {
+    for len in [0usize, 1, 7, 31, 255, 256, 4096, 65791, 65792, 131071, 131072, 131073, 524321] {
+        for period in [1usize, 13, 251] {
+            let input: Vec<u8> = (0..len).map(|i| (i % period) as u8).collect();
+            let frame = zstd::encode(&input);
+            assert_eq!(zstd::decode(&frame, len), Some(input));
+            assert!(zstd::decode(&frame, len + 1).is_none());
+            assert!(zstd::decode(&frame[..frame.len() - 1], len).is_none());
+            if len > 4095 { assert!(frame.len() < len / 2); }
+        }
+    }
+}
+
+fn main() {
+    frames();
+    let batch = RecordBatch::new(vec![
+        ("id".into(), Column::Int64((0..32017).map(|i| Some(i % 29)).collect())),
+        ("n".into(), Column::Int32((0..32017).map(|i| {
+            if i % 9 == 0 { None } else { Some(i % 17) }
+        }).collect())),
+    ]).unwrap();
+    let all = [batch.clone(), batch.slice(0, 0), batch.slice(1234, 513)];
+    let mut stream = arrow::write_stream_with_compression(&all, arrow::Compression::Zstd).unwrap();
+    assert_eq!(arrow::read_stream(&stream).unwrap(), all.to_vec());
+    assert_eq!(arrow::read_integer_stream(&mut stream.as_slice()).unwrap().len(), 32530);
+    let packed = arrow::read_compact_stream(&mut stream.as_slice()).unwrap();
+    assert_eq!(packed[0].to_batch(), batch);
+    let pos = payload(&stream);
+    stream[pos] ^= 1;
+    assert_eq!(arrow::read_stream(&stream), Err(arrow::Error::InvalidBuffer));
+    assert!(arrow::read_compact_stream(&mut stream.as_slice()).is_err());
+
+    let file = arrow::write_file_with_compression(&all, arrow::Compression::Zstd).unwrap();
+    assert_eq!(arrow::read_file(&file).unwrap(), all.to_vec());
+    assert_eq!(arrow::read_compact_file_reusing(&mut Cursor::new(&file), packed).unwrap()[2].to_batch(), all[2]);
+
+    for version in [parquet::DataPageVersion::V1, parquet::DataPageVersion::V2] {
+        let opts = parquet::WriteOptions { version, compression: parquet::Compression::Zstd, checksum: false };
+        let mut bytes = parquet::write_file_with_options(&all, opts).unwrap();
+        assert_eq!(parquet::read_file(&bytes).unwrap(), all.to_vec());
+        let packed = parquet::read_compact(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(packed[0].to_batch(), batch);
+        let projection = Scan::new().select(&["n"]).collect_parquet(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(projection[0], batch.project(&["n"]).unwrap());
+        let pos = payload(&bytes);
+        bytes[pos] ^= 1;
+        assert_eq!(parquet::read_file(&bytes), Err(parquet::Error::InvalidPage));
+    }
+    println!("ok Zstandard frame boundaries, compressed IPC and Parquet, compact reads and invalid magic");
+}

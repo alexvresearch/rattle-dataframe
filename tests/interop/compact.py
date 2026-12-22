@@ -1,4 +1,5 @@
 """Verify non-byte-aligned batches, timestamp metadata, joins and numeric nulls."""
+import os
 import struct
 import sys
 
@@ -13,7 +14,7 @@ def send(data):
 
 def ipc(data, file=False):
     sink = pa.BufferOutputStream()
-    options = pa.ipc.IpcWriteOptions(compression=None if file else "lz4")
+    options = pa.ipc.IpcWriteOptions(compression=os.getenv("TEST_COMPRESSION", None if file else "lz4"))
     with (pa.ipc.new_file if file else pa.ipc.new_stream)(sink, data.schema, options=options) as writer:
         writer.write_table(data, max_chunksize=117)
     send(sink.getvalue())
@@ -35,7 +36,7 @@ if sys.argv[1] == "write":
     ipc(table)
     ipc(table, file=True)
     sink = pa.BufferOutputStream()
-    pq.write_table(table, sink, compression="snappy", row_group_size=117, data_page_version="2.0")
+    pq.write_table(table, sink, compression=os.getenv("TEST_COMPRESSION", "snappy"), row_group_size=117, data_page_version="2.0")
     send(sink.getvalue())
     ipc(pa.table({"site": [1, 0, 1, 2], "t": pa.array([3, -5, 3, 110], clock),
                   "offset": [2, 1, 4, 3]}))

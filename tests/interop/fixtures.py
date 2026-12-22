@@ -71,10 +71,24 @@ def temporal_cases():
             yield table, 2, buf.getvalue()
 
 
+    # Writers can coerce a finer original Arrow unit to the physical ticks
+    # on disk. Check negative and null values in both local and UTC columns.
+    for source, target, scale in [("ns", "us", 1000), ("ns", "ms", 1000000), ("us", "ms", 1000)]:
+        for zone in (None, "UTC"):
+            ticks = [-120, None, 0, 7]
+            original = pa.table({"time": pa.array(
+                [v * scale if v is not None else None for v in ticks], pa.timestamp(source, zone))})
+            buf = io.BytesIO()
+            pq.write_table(original, buf, coerce_timestamps=target, row_group_size=2, compression="snappy")
+            expected = pa.table({"time": pa.array(ticks, pa.timestamp(target, zone))})
+            assert pq.read_table(io.BytesIO(buf.getvalue())).equals(expected)
+            yield expected, 2, buf.getvalue()
+
+
 def dictionary_cases():
     for index in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
-        for new, codec in product((pa.ipc.new_stream, pa.ipc.new_file), (None, "lz4")):
+        for new, codec in product((pa.ipc.new_stream, pa.ipc.new_file), (None, "lz4", "zstd")):
             batches = []
             # The second batch extends the dictionary. Streams also allow replacement.
             labels = [["Kyoto", None, "Bern"], ["Kyoto", None, "Bern", "Oslo"]]
@@ -153,7 +167,7 @@ def cases():
                 with new(buf, encoded.schema, options=pa.ipc.IpcWriteOptions(compression="lz4")) as writer:
                     writer.write_table(encoded)
                 yield table, 1, buf.getvalue()
-        for new, codec in product((pa.ipc.new_file, pa.ipc.new_stream), (None, "lz4")):
+        for new, codec in product((pa.ipc.new_file, pa.ipc.new_stream), (None, "lz4", "zstd")):
             buf = io.BytesIO()
             options = pa.ipc.IpcWriteOptions(compression=codec)
             with new(buf, table.schema, options=options) as writer:
@@ -162,8 +176,10 @@ def cases():
             yield table, len(batches), buf.getvalue()
             if new is pa.ipc.new_stream and codec == "lz4":
                 yield table, len(batches), b"LZ4!" + buf.getvalue()
+            if codec == "zstd":
+                yield table, len(batches), b"ZSTD" + buf.getvalue()
         for codec, dictionary, version, checksum in product(
-            ("NONE", "SNAPPY", "GZIP", "LZ4"), (False, True), ("1.0", "2.0"), (False, True)
+            ("NONE", "SNAPPY", "GZIP", "LZ4", "ZSTD"), (False, True), ("1.0", "2.0"), (False, True)
         ):
             buf = io.BytesIO()
             pq.write_table(table, buf, row_group_size=4000, data_page_size=1024,
@@ -171,6 +187,8 @@ def cases():
                            data_page_version=version, write_page_checksum=checksum)
             data = buf.getvalue()
             yield table, len(batches), data
+            if codec == "ZSTD" and not dictionary and not checksum and version == "1.0":
+                yield table, len(batches), b"ZSTD" + data
             # Decode a reordered subset, leaving at least one physical column unread.
             tag = b"P32!" if "raw" in table.column_names else b"P64!"
             if "day" in table.column_names:
@@ -247,7 +265,7 @@ if __name__ == "__main__":
             if expected is None:
                 assert result == b"rejected"
             else:
-                codec = "LZ4" if data.startswith(b"LZ4!") else "GZIP"
+                codec = {b"LZ4!": "LZ4", b"ZSTD": "ZSTD"}.get(data[:4], "GZIP")
                 check(result, expected, groups, codec)
     if sys.argv[1] == "check":
         assert not sys.stdin.buffer.read(1)

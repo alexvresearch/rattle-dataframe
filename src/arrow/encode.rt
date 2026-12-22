@@ -129,14 +129,18 @@ impl Body {
     }
 
     // Buffer lengths include the i64 prefix and exclude alignment padding.
-    fn compress(self, budget: &mut Budget) -> Result<Self, Error> {
+    fn compress(self, codec: Compression, budget: &mut Budget) -> Result<Self, Error> {
         let mut body = Body { data: Vec::new(), buffers: Vec::new() };
         for (start, len) in self.buffers {
             budget.take_buffer(len)?;
             let offset = body.data.len();
             if len != 0 {
                 let raw = &self.data[start..start + len];
-                let frame = crate::lz4::encode_frame(raw);
+                let frame = match codec {
+                    Compression::Lz4 => crate::lz4::encode_frame(raw),
+                    Compression::Zstd => crate::zstd::encode(raw),
+                    Compression::None => return Err(Error::InvalidMetadata),
+                };
                 if frame.len() < len {
                     body.data.extend_from_slice(&(len as i64).to_le_bytes());
                     body.data.extend_from_slice(&frame);
@@ -235,19 +239,26 @@ fn emit(out: &mut Vec<u8>, mut metadata: Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
-fn batch(out: &mut Vec<u8>, rows: &RecordBatch, compressed: bool, budget: &mut Budget) -> Result<Block, Error> {
+fn batch(out: &mut Vec<u8>, rows: &RecordBatch, codec: Compression, budget: &mut Budget) -> Result<Block, Error> {
     let mut body = Body { data: Vec::new(), buffers: Vec::new() };
     for (_, column) in rows.columns() {
         body.column(column)?;
     }
+    let compressed = codec != Compression::None;
     if compressed {
-        body = body.compress(budget)?;
+        body = body.compress(codec, budget)?;
     }
     let (mut bytes, slot) = message(BATCH, body.data.len())?;
     let header = if compressed {
         let record = table(&mut bytes, &[8, 16, 20, 24], 28);
-        // Both defaults in BodyCompression are zero (LZ4_FRAME, BUFFER).
-        let compression = table(&mut bytes, &[], 4);
+        // BodyCompression defaults to LZ4_FRAME and BUFFER. ZSTD is codec 1.
+        let compression = if codec == Compression::Zstd {
+            let config = table(&mut bytes, &[4], 8);
+            bytes[config + 4] = 1;
+            config
+        } else {
+            table(&mut bytes, &[], 4)
+        };
         link(&mut bytes, record + 24, compression)?;
         record
     } else {
@@ -293,7 +304,7 @@ fn footer(out: &mut Vec<u8>, first: &RecordBatch, blocks: &[Block], compressed: 
 }
 
 pub(super) fn write(batches: &[RecordBatch], file: bool, compression: Compression) -> Result<Vec<u8>, Error> {
-    let compressed = compression == Compression::Lz4;
+    let compressed = compression != Compression::None;
     let first = batches.first().ok_or(Error::MissingSchema)?;
     let columns = first.columns().len();
     if columns > MAX_COLUMNS {
@@ -324,7 +335,7 @@ pub(super) fn write(batches: &[RecordBatch], file: bool, compression: Compressio
                 return Err(Error::SchemaMismatch);
             }
         }
-        blocks.push(batch(&mut out, rows, compressed, &mut budget)?);
+        blocks.push(batch(&mut out, rows, compression, &mut budget)?);
     }
     out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
     if file {

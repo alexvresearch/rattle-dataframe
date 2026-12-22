@@ -6,7 +6,7 @@ pub(super) mod integer;
 pub(super) mod visit;
 use dictionary::{Dictionaries, Encoding};
 use super::flat::{size, span, wide, word, Table};
-use super::{Block, Budget, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, BOOL, TEXT};
+use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, BOOL, TEXT};
 use crate::{Column, RecordBatch, TimeUnit, TimeZone};
 use crate::batch::DataType;
 use std::lang::rust::native::BTreeSet;
@@ -116,7 +116,7 @@ impl<'a> Buffer<'a> {
 }
 
 struct Buffers<'a, 'b> {
-    compressed: bool,
+    codec: Compression,
     budget: &'b mut Budget,
     descriptors: &'a [u8],
     data: &'a [u8],
@@ -133,7 +133,7 @@ fn descriptor(descriptors: &mut &[u8], end: &mut usize) -> Result<(usize, usize)
     Ok((start, len))
 }
 
-fn unpack<'a>(data: &'a [u8], budget: &mut Budget) -> Result<Buffer<'a>, Error> {
+fn unpack<'a>(data: &'a [u8], budget: &mut Budget, codec: Compression) -> Result<Buffer<'a>, Error> {
     if data.len() < 8 { return Err(Error::InvalidBuffer); }
     let expected = wide(data, 0)?;
     let payload = &data[8..];
@@ -143,7 +143,11 @@ fn unpack<'a>(data: &'a [u8], budget: &mut Budget) -> Result<Buffer<'a>, Error> 
     }
     if expected < 0 { return Err(Error::InvalidBuffer); }
     budget.take_buffer(expected as usize)?;
-    let decoded = crate::lz4::decode_frame(payload, expected as usize).ok_or(Error::InvalidBuffer)?;
+    let decoded = match codec {
+        Compression::Lz4 => crate::lz4::decode_frame(payload, expected as usize),
+        Compression::Zstd => crate::zstd::decode(payload, expected as usize),
+        Compression::None => return Err(Error::InvalidBuffer),
+    }.ok_or(Error::InvalidBuffer)?;
     Ok(Buffer::Decoded(decoded))
 }
 
@@ -151,8 +155,8 @@ impl<'a, 'b> Buffers<'a, 'b> {
     fn take(&mut self) -> Result<Buffer<'a>, Error> {
         let (start, len) = descriptor(&mut self.descriptors, &mut self.end)?;
         let data = span(self.data, start, len)?;
-        if !self.compressed || data.is_empty() { return Ok(Buffer::Raw(data)); }
-        unpack(data, self.budget)
+        if self.codec == Compression::None || data.is_empty() { return Ok(Buffer::Raw(data)); }
+        unpack(data, self.budget, self.codec)
     }
 
     fn validity(&mut self, n: usize, nulls: usize) -> Result<Buffer<'a>, Error> {
@@ -249,20 +253,22 @@ fn variable<T, F: Fn(&[u8]) -> Result<T, Error>>(
 
 fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &'b mut Budget)
     -> Result<(usize, &'a [u8], Buffers<'a, 'b>), Error> {
-    let (n, nodes, descriptors, compressed) = layout(meta, columns, names, budget)?;
-    let buffers = Buffers { compressed, budget, descriptors, data: body, end: 0 };
+    let (n, nodes, descriptors, codec) = layout(meta, columns, names, budget)?;
+    let buffers = Buffers { codec, budget, descriptors, data: body, end: 0 };
     Ok((n, nodes, buffers))
 }
 
 fn layout<'a>(meta: Table<'a>, columns: usize, names: usize, budget: &mut Budget)
-    -> Result<(usize, &'a [u8], &'a [u8], bool), Error> {
-    let compressed = meta.present(3)?;
-    if compressed {
+    -> Result<(usize, &'a [u8], &'a [u8], Compression), Error> {
+    let codec = if meta.present(3)? {
         let config = meta.child(3)?;
-        if config.byte(0)? != 0 || config.byte(1)? != 0 {
-            return Err(Error::UnsupportedEncoding);
+        if config.byte(1)? != 0 { return Err(Error::UnsupportedEncoding); }
+        match config.byte(0)? {
+            0 => Compression::Lz4,
+            1 => Compression::Zstd,
+            _ => return Err(Error::UnsupportedEncoding),
         }
-    }
+    } else { Compression::None };
     meta.require_empty(4)?;
     let n = meta.count(0)?;
     budget.take(n, columns, names)?;
@@ -270,7 +276,7 @@ fn layout<'a>(meta: Table<'a>, columns: usize, names: usize, budget: &mut Budget
     if nodes.len() != columns * 16 {
         return Err(Error::InvalidMetadata);
     }
-    Ok((n, nodes, meta.vector(2, 16)?, compressed))
+    Ok((n, nodes, meta.vector(2, 16)?, codec))
 }
 
 fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
