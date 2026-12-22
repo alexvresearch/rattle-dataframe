@@ -1,7 +1,7 @@
 # Two reports from public data
 
 Run these commands at the repository root. The preparation step uses
-`curl`, a SHA-256 utility and Docker. The examples read files under
+`curl` and a SHA-256 utility. The examples read files under
 `/data` through a read-only mount and write one JSON object per group.
 
 ```sh
@@ -41,10 +41,9 @@ as a typical trip distance.
 
 [prepare.sh](prepare.sh) downloads four files and checks their
 [SHA-256 digests](SHA256SUMS). If a publisher replaces a file, the
-check fails. The original taxi files use Zstandard. [prepare.py](prepare.py)
-uses PyArrow to rewrite all 20 columns with Snappy in groups of 8,192
-rows and checks equality including schema metadata. The examples use
-these local copies. No input data is included in the repository.
+check fails. The native Parquet reader decodes the original Zstandard
+pages directly. The two input files retain their original row groups
+and timestamp metadata. No input data is included in the repository.
 
 Run `./run benchmark --fieldwork --rounds 5` to compare both reports
 with pandas and Polars on the same inputs. The [driver](../../benchmarks/fieldwork.py)

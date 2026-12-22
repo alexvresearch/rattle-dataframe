@@ -16,14 +16,13 @@ import scan  # Set affinity and worker limits before importing any engine.
 DATA = Path("/data")
 PENGUINS = DATA / "penguins.csv"
 ZONES = DATA / "taxi_zone_lookup.csv"
-RAW = [DATA / f"green_tripdata_2024-{month}.parquet" for month in ("01", "02")]
-TRIPS = [p.with_suffix(".snappy.parquet") for p in RAW]
+TRIPS = [DATA / f"green_tripdata_2024-{month}.parquet" for month in ("01", "02")]
 COLUMNS = ["PULocationID", "trip_distance", "passenger_count"]
 KEYS = {"penguins": ["species", "island"], "trips": ["borough"]}
 
 
 def reference(case):
-    """Row-at-a-time oracle. Read the original Zstd files instead of the benchmark copies."""
+    """Row-at-a-time oracle over the pinned input files."""
     groups = defaultdict(list)
     if case == "penguins":
         with PENGUINS.open(newline="") as source:
@@ -47,7 +46,7 @@ def reference(case):
                 raise ValueError(f"duplicate LocationID {key}")
             zones[key] = row["Borough"]
     n = 0
-    for path in RAW:
+    for path in TRIPS:
         for row in pq.read_table(path, columns=COLUMNS).to_pylist():
             n += 1
             if (row["trip_distance"] or 0) > 0:

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fetch source data once, verify it, and transcode the TLC files for the native reader.
+# Download each original source once and check its digest.
 set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p .work/fieldwork
@@ -22,8 +22,3 @@ mkdir -p .work/fieldwork
         shasum -a 256 -c ../../examples/fieldwork/SHA256SUMS
     fi
 )
-. ./tests/interop/pyarrow.sh
-docker run --rm --platform linux/amd64 --network none --cap-drop ALL \
-    --user "$(id -u):$(id -g)" -e PYTHONPATH=/arrow -v "$arrow_deps:/arrow:ro" \
-    -v "$PWD/.work/fieldwork:/data" -v "$PWD/examples/fieldwork:/scripts:ro" \
-    "$arrow_image" python -B /scripts/prepare.py

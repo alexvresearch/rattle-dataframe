@@ -9,7 +9,10 @@ projects three columns from two 20-column Parquet files, keeps 104,412
 of 110,128 trips and joins a CSV directory on pickup location. The
 seven borough groups include separate `Unknown` and `N/A` labels.
 
-## Timings
+## Historical timings with Snappy
+
+These figures use the converted taxi files at [9c3c512](https://github.com/alexvresearch/rattle-dataframe/tree/9c3c5124165dbdb99fcd1b7c5790ff7f9f3fad40).
+The current example reads the two original Zstandard files directly.
 
 Each cell shows median milliseconds with the observed range in parentheses.
 Lower is faster. A first call runs after process startup and imports.
@@ -75,8 +78,9 @@ rate or attribute the difference to a specific runtime component.
 
 ## Reproduce
 
-Run inside a clean checkout. Redirect the result outside `benchmarks/` so
-the driver can record the current commit before it starts.
+Use the linked revision to repeat the Snappy run. On `main`, the same
+commands measure native Zstandard. Redirect the result outside
+`benchmarks/` so the driver can record the current commit.
 
 ```sh
 sh examples/fieldwork/prepare.sh
