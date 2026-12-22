@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+use dataframe::{Column, Input, RecordBatch, Scan, Schema, col};
+use dataframe::expr::lit_i64;
+use std::time::Instant;
+
+fn check(n: usize, percent: usize, text: bool) {
+    let mut fields = vec![
+        ("id".into(), Column::Int64((0..n).map(|i| Some(i as i64)).collect())),
+        ("bucket".into(), Column::Int64((0..n).map(|i| Some((i * 37 % 100) as i64)).collect())),
+        ("value".into(), Column::Float64((0..n).map(|i| Some(i as f64)).collect())),
+    ];
+    if text {
+        fields.push(("city".into(), Column::Utf8((0..n).map(|i|
+            Some(if i % 2 == 0 { "Chicago".into() } else { "Zürich".into() })
+        ).collect())));
+    }
+    let input = RecordBatch::new(fields).unwrap();
+    let schema = Schema::union(&[&input]).unwrap();
+    let query = Scan::new().filter(col("bucket").lt(lit_i64(percent as i64)));
+    let start = Instant::now();
+    let result = query.collect_files(&schema, [Input::batch(input)]).unwrap();
+    let ns = start.elapsed().as_nanos();
+    let out = &result[0];
+    assert_eq!(out.len(), n / 100 * percent);
+    let ids = out.int64("id").unwrap();
+    let values = out.float64("value").unwrap();
+    let names = out.utf8("city").ok();
+    for (row, i) in (0..n).filter(|i| i * 37 % 100 < percent).enumerate() {
+        assert_eq!(ids[row], Some(i as i64));
+        assert_eq!(values[row], Some(i as f64));
+        if text {
+            assert_eq!(names.unwrap()[row].as_deref(), Some(if i % 2 == 0 { "Chicago" } else { "Zürich" }));
+        }
+    }
+    println!("{percent} {text} {ns}");
+}
+
+fn main() {
+    for _ in 0..8 {
+        for text in [false, true] {
+            for percent in [5, 50, 95, 100] { check(100000, percent, text); }
+        }
+    }
+}
