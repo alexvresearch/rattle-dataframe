@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+use dataframe::zstd::decode;
+
+fn check(label: &str, ok: bool) {
+    if !ok { eprintln!("failed {label}"); std::process::exit(1); }
+}
+
+fn main() {
+    let mut tree = [40,181,47,253,32,48,76,0,0,2,65,1,128,16,85,85,1,0,149,0,0,7,130,3,2,0,2,0,2,0,85,1,85,1,85,1,85,1,0];
+    let raw: Vec<u8> = (0..48).map(|i| (i % 2) as u8).collect();
+    check("four streams", decode(&tree, 48) == Some(raw));
+    tree[16] = 0;
+    check("missing end", decode(&tree, 48).is_none());
+    let missing = [40,181,47,253,32,16,61,0,0,3,193,0,85,85,1,0];
+    check("missing tree", decode(&missing, 16).is_none());
+    let encoded = [40,181,47,253,32,32,149,0,0,2,130,3,4,16,63,7,9,27,27,27,27,27,27,27,27,1,0];
+    let raw: Vec<u8> = (0..32).map(|i| (i % 4) as u8).collect();
+    check("FSE tree", decode(&encoded, 32) == Some(raw));
+
+    // A zero sequence count may use one or two bytes. Nothing may follow it.
+    let zero = [40,181,47,253,0,0, 37,0,0, 8,b'x',128,0];
+    check("two-byte zero count", decode(&zero, 1).as_deref() == Some(&b"x"[..]));
+    let trailing = [40,181,47,253,0,0, 45,0,0, 8,b'x',128,0,0];
+    check("data after zero count", decode(&trailing, 1).is_none());
+
+    // RLE sequence tables followed by repeat mode in the next block.
+    let mut pairs = [40,181,47,253,32,24, 84,0,0,
+        24,97,98,99,1,84,3,2,6,6, 61,0,0, 24,100,101,102,1,252,6];
+    check("repeat tables", decode(&pairs, 24).as_deref() == Some(&b"abcabcabcabcdefdefdefdef"[..]));
+    for i in 0..pairs.len() { check("truncation", decode(&pairs[..i], 24).is_none()); }
+    for (i, value) in [(14,252), (14,85), (15,36), (16,32), (17,53), (18,0), (18,10)] {
+        let saved = pairs[i];
+        pairs[i] = value;
+        check("invalid sequences", decode(&pairs, 24).is_none());
+        pairs[i] = saved;
+    }
+    let mut history = [40,181,47,253,32,14, 64,0,0, 97,98,99,100,101,102,103,104,
+        61,0,0, 0,1,84,0,1,3,2];
+    check("zero-literal repeat", decode(&history, 14).as_deref() == Some(&b"abcdefghabcdef"[..]));
+    history[26] = 3;
+    check("zero offset", decode(&history, 14).is_none());
+    // A match may reach exactly one 1 KiB window behind the output cursor.
+    let mut window = [40,181,47,253,0,0, 8,0,0,b'x', 2,32,0,b'a',
+                      69,0,0, 0,1,84,0,10,3,3,4];
+    let mut expected = vec![b'a'; 1031];
+    expected[0] = b'x';
+    check("window boundary", decode(&window, 1031) == Some(expected));
+    window[23] = 4;
+    check("beyond window", decode(&window, 1031).is_none());
+    println!("ok FSE and Huffman literals, table reuse, overlap and malformed streams");
+}

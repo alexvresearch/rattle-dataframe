@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+// Zstandard frames, RFC 8878 section 3. External dictionaries are unsupported.
+mod encode;
+pub use encode::encode;
+mod checksum;
+mod entropy;
+mod sequences;
+
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+const MAX_BLOCK: usize = 128 * 1024;
+const MAGIC: usize = 0xfd2fb528;
+
+struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.rest.len() { return None; }
+        let (bytes, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        Some(bytes)
+    }
+
+    fn byte(&mut self) -> Option<usize> {
+        Some(self.take(1)?[0] as usize)
+    }
+
+    fn number(&mut self, n: usize) -> Option<usize> {
+        let mut raw = [0u8; 8];
+        raw[..n].copy_from_slice(self.take(n)?);
+        usize::try_from(u64::from_le_bytes(raw)).ok()
+    }
+}
+
+fn frame(source: &mut Cursor<'_>, out: &mut Vec<u8>, expected: usize) -> Option<()> {
+    let start = out.len();
+    let flags = source.byte()?;
+    if flags & 8 != 0 { return None; }
+    let single = flags & 32 != 0;
+    let mut window = 0;
+    if !single {
+        let descriptor = source.byte()?;
+        let base = 1024usize.checked_shl((descriptor >> 3) as u32)?;
+        window = base + (base >> 3) * (descriptor & 7);
+        if window > MAX_BYTES { return None; }
+    }
+    let id_bytes = [0, 1, 2, 4][flags & 3];
+    if source.number(id_bytes)? != 0 { return None; }
+    let size_bytes = [single as usize, 2, 4, 8][flags >> 6];
+    let end = if size_bytes == 0 { expected } else {
+        let mut n = source.number(size_bytes)?;
+        if size_bytes == 2 { n += 256; }
+        if n > expected - start { return None; }
+        if single { window = n; }
+        start + n
+    };
+    let max_block = window.min(MAX_BLOCK);
+    let mut history = sequences::History::new();
+    loop {
+        let header = source.number(3)?;
+        let n = header >> 3;
+        if n > max_block { return None; }
+        match (header >> 1) & 3 {
+            0 if n <= end - out.len() => {
+                let raw = source.take(n)?;
+                out.try_reserve(n).ok()?;
+                out.extend_from_slice(raw);
+            }
+            1 if n <= end - out.len() => {
+                let value = source.byte()? as u8;
+                out.try_reserve(n).ok()?;
+                out.resize(out.len() + n, value);
+            }
+            2 => {
+                let limit = out.len() + max_block.min(end - out.len());
+                history.block(source.take(n)?, out, start, window, limit)?;
+            }
+            _ => return None,
+        }
+        if header & 1 == 1 { break; }
+    }
+    if size_bytes != 0 && out.len() != end { return None; }
+    if flags & 4 != 0 && source.number(4)? != checksum::checksum(&out[start..]) as usize {
+        return None;
+    }
+    Some(())
+}
+
+/// Decode complete frames of known combined size, up to 512 MiB.
+/// An external dictionary, malformed frame or length mismatch returns None.
+pub fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if expected > MAX_BYTES { return None; }
+    let mut source = Cursor { rest: input };
+    let mut out = Vec::new();
+    let mut found = false;
+    while !source.rest.is_empty() {
+        let magic = source.number(4)?;
+        if magic == MAGIC {
+            frame(&mut source, &mut out, expected)?;
+            found = true;
+        } else if magic >> 4 == 0x184d2a5 {
+            let n = source.number(4)?;
+            source.take(n)?;
+        } else {
+            return None;
+        }
+    }
+    if found && out.len() == expected { Some(out) } else { None }
+}
