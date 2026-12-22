@@ -5,7 +5,7 @@
 ## Pin a release
 
 Use a release tag and keep the compiler image pinned alongside it. For
-`0.1.0` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
+`0.1.1` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
 x86-64 image. The host must support AVX2 directly or through translation.
 The public Bazel target is `@rattle_dataframe//:dataframe`. The Rattle
 import is `dataframe`.

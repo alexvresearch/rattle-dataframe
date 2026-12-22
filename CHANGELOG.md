@@ -2,6 +2,16 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## 0.1.1
+
+- The local runner reserves 16 MiB for generic type tables by default.
+  This reduced peak resident memory by [240 MiB in two reports](benchmarks/memory.md)
+  on Linux under Rosetta. Set [`RATTLE_TABLE_SPACE`](docs/getting-started.md#runtime-memory)
+  in bytes for programs that need a larger table.
+- The LZ4 cursor contract now has a distinct label, `take.bytes`. This
+  resolves a packaging collision with the Parquet contract `take.read`.
+  Both statements and the runtime behavior are unchanged.
+
 ## 0.1.0
 
 First versioned release of Rattle DataFrame. The public module is
