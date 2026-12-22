@@ -28,9 +28,12 @@ A grouped CSV query with an invalid reduction now returns its schema
 error before reading the input. A valid query with a zero-row limit
 still checks the CSV header.
 
+[Dense filters](benchmarks/retention.md) in lazy scans reuse owned
+buffers. Borrowed filters still return an independent result.
+
 For complete applications, run the [penguin and taxi reports](examples/fieldwork/).
-The [benchmark suite](benchmarks/README.md) records the workloads and
-peer versions. [Verification](docs/verification.md) separates checked
+The [benchmark suite](benchmarks/README.md) includes
+[elapsed time and peak memory](benchmarks/fieldwork.md) on these reports. [Verification](docs/verification.md) separates checked
 function contracts from runtime tests.
 
 ### Limitations

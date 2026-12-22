@@ -14,6 +14,12 @@ Start Docker with Linux x86-64 and AVX2 support. The first run downloads the pin
 
 The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples, documentation examples and the AnTT build. To check only the proofs, run `./run prove`.
 
+Run `./run consumer` after changing the public Bazel target, the module
+version or the import instructions. The [example consumer](tests/consumer/)
+builds in a separate module against the current checkout. For changes
+to file queries, the [public data reports](examples/fieldwork/) provide
+a second check against independent results and two other engines.
+
 ## Make a change
 
 1. Fork the repository and branch from `main`.

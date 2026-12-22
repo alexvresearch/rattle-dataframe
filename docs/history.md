@@ -2,6 +2,18 @@
 
 [DataFrames for Rattle](README.md) · [Roadmap](../ROADMAP.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
 
+## 0.1 release
+
+The [consumer build](https://github.com/alexvresearch/rattle-dataframe/commit/f4b5ef9185cbcd2d81a679482236283233ae4a2f)
+checks the public Bazel dependency from a second project. The
+[CSV report fix](https://github.com/alexvresearch/rattle-dataframe/commit/08cfaa84f01660dbe47a51977a32f3ab42660333)
+keeps invalid plans from consuming input.
+[Dense filters](https://github.com/alexvresearch/rattle-dataframe/commit/9c3c5124165dbdb99fcd1b7c5790ff7f9f3fad40)
+reuse owned scan buffers. The [public data reports](https://github.com/alexvresearch/rattle-dataframe/commit/5258752044f3f4b6ddc8d803dc8d1a4b764cbb93)
+have [timings and memory measurements](../benchmarks/fieldwork.md)
+against pandas and Polars. See the [changelog](../CHANGELOG.md)
+for the release scope.
+
 ## 21 December 2026
 
 | Milestone | What changed |
