@@ -58,8 +58,8 @@ let second = arrow::read_compact_file_reusing(&mut Cursor::new(&bytes), first).u
 assert_eq!(second[0].to_batch(), batch);
 ```
 
-- `arrow::read_compact_file` and `arrow::read_compact_stream` accept plain
-  and LZ4 batches without dictionary encoding. Their `_reusing` variants
+- `arrow::read_compact_file` and `arrow::read_compact_stream` accept plain,
+  LZ4 and Zstandard batches without dictionary encoding. Their `_reusing` variants
   consume a previous result and can overwrite its storage. They still
   read the new input and validate it.
 - `parquet::read_compact` and `parquet::read_compact_columns` expand

@@ -2,6 +2,12 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benchmarks/README.md) · [Project history](docs/history.md)
 
+## On main
+
+[Native Zstandard compression](docs/columnar.md#zstandard-compression)
+works with Arrow IPC files and streams and both Parquet data page versions.
+The [taxi example](examples/fieldwork/) reads the original files directly.
+
 ## Available in 0.1
 
 The [station example](examples/stations.rt) combines CSV and JSON Lines,
@@ -51,10 +57,7 @@ Report an incorrect result with a minimal table, the query and the expected
 output. The [compatibility policy](docs/compatibility.md) describes patch
 releases and toolchain changes.
 
-The [public data examples](examples/fieldwork/) expose two practical gaps.
-The taxi files need a separate conversion from Zstandard. Native support
-needs independent decoding tests, including malformed frames and output
-limits. The penguin example handles a dataset-specific null marker in
+The [penguin example](examples/fieldwork/) handles a dataset-specific null marker in
 application code. A CSV reader option should keep that policy local to
 each field so a real label such as `N/A` survives in another column.
 
@@ -89,12 +92,12 @@ columns. A method with a similar name can have different ordering, type and erro
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots and unpivot | Named column pivots with aggregation, outer joins in scans |
 | Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [calendar grouping](docs/dates.md), [time windows and resampling](docs/time-windows.md) | Named zones, daylight-saving transitions and calendar-aware windows |
 | Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [compact fixed-width types](docs/compact.md) | Regular expressions, decimal, list and struct columns |
-| File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Zstandard, nested JSON and database adapters |
+| File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Nested JSON and database adapters |
 | Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [multi-file scans](docs/files.md) with Parquet projection and integer pruning | Compound predicates, page-level skipping and spilling large right tables to disk |
 
 ## Longer term
 
 - **Query planning.** Reuse common subexpressions across projections, filters and aggregations. Track peak memory for intermediate results.
-- **Interoperability.** Add Zstandard and nested data with independent round-trip fixtures. Keep unsupported logical types explicit.
+- **Interoperability.** Add nested data with independent round-trip fixtures. Keep unsupported logical types explicit.
 - **Verification.** Extend [AnTT coverage](API.md#proofs) from rolling window alignment to the integer totals themselves. Add contracts for stable top-k selection and row-aligned grouping.
 - **Scale.** Track peak memory and elapsed time on compact and sparse keys, wide files and large joins. Establish a single-thread baseline before evaluating parallel execution.

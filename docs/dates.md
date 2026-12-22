@@ -74,8 +74,13 @@ A numeric offset in a string is applied during parsing. The UTC value
 retains the instant, and the original offset is discarded. There are no
 named-zone or daylight-saving rules. Parquet stores only an adjustment
 flag. If the file also carries an embedded Arrow schema, the reader checks
-that its temporal types agree with the Parquet annotations. Without that
-schema the original zone name or precision before conversion is unknowable.
+that its zone agrees with the Parquet annotations.
+
+A writer can [coerce timestamps on write](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html)
+and preserve a finer unit in the embedded Arrow schema. The reader accepts
+nanoseconds stored as microseconds or milliseconds, and microseconds
+stored as milliseconds. The result uses the unit and signed ticks from
+the Parquet column. Discarded precision cannot be recovered.
 
 Parquet writes reject seconds. Choose a supported unit at ingestion if you
 plan to write Parquet. Date64, INT96 and other zone labels are unsupported.

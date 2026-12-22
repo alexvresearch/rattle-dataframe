@@ -48,7 +48,8 @@ check these choices against a small known answer.
   timestamps. Named time zones and daylight-saving rules are outside
   this release.
 - **Files.** [Arrow IPC and Parquet](columnar.md) support a flat subset.
-  Nested columns and Zstandard compression require preprocessing.
+  The development branch adds [Zstandard](columnar.md#zstandard-compression)
+  to both formats. Nested columns still need preprocessing.
   [JSON Lines](jsonl.md) accepts flat objects. The [multi-file schema](files.md)
   rejects unexpected columns and fills absent fields with typed nulls.
 - **Memory.** A visitor can discard each batch after use. Collecting

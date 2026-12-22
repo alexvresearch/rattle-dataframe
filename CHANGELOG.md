@@ -2,6 +2,15 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## Unreleased
+
+- Read and write [Zstandard](docs/columnar.md#zstandard-compression) in
+  Arrow IPC and Parquet. Add `Zstd` to matches on either `Compression` enum.
+- Read [coerced Parquet timestamps](docs/dates.md) in their stored unit
+  when the embedded Arrow schema records a finer precision with the same zone.
+- Run the [taxi example](examples/fieldwork/) directly on the original
+  Parquet files.
+
 ## 0.1.1
 
 - The local runner reserves 16 MiB for generic type tables by default.

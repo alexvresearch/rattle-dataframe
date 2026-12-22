@@ -175,6 +175,43 @@ Check the [Arrow IPC](../API.md#arrow-ipc) and [Parquet](../API.md#parquet)
 format limits before converting data from another tool. This converter holds the complete
 input in memory. For incremental access use [batch readers](reading.md).
 See [dates and timestamps](dates.md) for unit and zone restrictions.
-Nested columns and Zstandard compression are unsupported.
+Nested columns are unsupported.
+
+## Zstandard compression
+
+Available on `main` after v0.1.1. If you match every variant of
+`arrow::Compression` or `parquet::Compression`, add a `Zstd` arm.
+
+The native readers detect Zstandard in Arrow IPC files, streams and
+Parquet pages. The [taxi report](../examples/fieldwork/) reads the
+original compressed files. No preprocessing or external codec is needed.
+
+```rust
+use dataframe::{Column, RecordBatch, arrow, parquet};
+
+let batch = RecordBatch::new(vec![
+    ("station".into(), Column::Int64((0..4096).map(|i| Some(i % 12)).collect())),
+]).unwrap();
+let rows = [batch];
+let stream = arrow::write_stream_with_compression(&rows, arrow::Compression::Zstd).unwrap();
+let batches = arrow::read_stream(&stream).unwrap();
+let options = parquet::WriteOptions {
+    version: parquet::DataPageVersion::V2,
+    compression: parquet::Compression::Zstd,
+    checksum: true,
+};
+let bytes = parquet::write_file_with_options(&batches, options).unwrap();
+assert_eq!(parquet::read_file(&bytes).unwrap(), rows.to_vec());
+```
+
+[Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html#compression)
+compresses individual buffers. [Parquet](https://parquet.apache.org/docs/file-format/data-pages/compression/)
+compresses page bodies. IPC and V2 data pages can store the values
+uncompressed when a frame would take more space.
+
+File dictionaries and compression dictionaries are separate features.
+A dictionary-encoded Parquet column can use Zstandard. Frames that
+require an external Zstandard dictionary are unsupported. The
+[frame API](../API.md#zstandard-frames) describes the size limits.
 
 [Continue to Formal verification](verification.md)

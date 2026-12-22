@@ -851,7 +851,7 @@ The writer needs at least one batch, which may have zero rows. All batches must 
 
 Supported IPC messages use V5 metadata, little-endian buffers, the continuation marker and the nine flat [column types](#typed-columns) on disk. Categorical inputs are written as `Utf8`. The library checks field types, validity counts, UTF-8, buffer offsets and file block metadata. Nested arrays and custom schema metadata are unsupported.
 
-`write_file` and `write_stream` default to uncompressed buffers. For LZ4 frames, pass `arrow::Compression::Lz4` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
+`write_file` and `write_stream` default to uncompressed buffers. Pass `arrow::Compression::Lz4` or `arrow::Compression::Zstd` to `write_file_with_compression` or `write_stream_with_compression`. The writer stores a buffer uncompressed when the frame would be larger. Readers detect compression per batch. Decoded buffers in compressed batches share a 256 MiB limit.
 
 Dictionary arrays decode to ordinary nullable columns. Indices may be signed or unsigned integers of 8, 16, 32 or 64 bits. Null indices and null dictionary values both produce nulls. Files and streams support dictionary deltas. Streams also support replacement dictionaries. The writer emits plain arrays.
 
@@ -881,7 +881,7 @@ accessors return `CompactError` on failure. Expressions use `ExprError`.
 
 `arrow::read_compact_file` and `arrow::read_compact_stream` take the
 same readers as the corresponding visitors. They return all batches.
-Both accept plain or LZ4 IPC without dictionaries.
+Both accept plain, LZ4 or Zstandard IPC without dictionaries.
 `arrow::read_compact_file_reusing(&mut reader, previous)` and
 `arrow::read_compact_stream_reusing(&mut reader, previous)` consume
 a previous `Vec<CompactBatch>` to recycle storage while validating
@@ -894,7 +894,7 @@ per row group. Project only supported types in mixed files.
 
 `arrow::read_integer_stream(&mut reader)?` collects a signed `Int32` or
 `Int64` IPC stream in an owned `arrow::IntegerTable`. It retains the
-value buffers and null maps after the reader closes. Plain and LZ4
+value buffers and null maps after the reader closes. Plain, LZ4 and Zstandard
 batches can mix. Dictionary arrays and other types are rejected.
 The cumulative IPC limits above apply.
 
@@ -916,6 +916,22 @@ value to `i64`. Out-of-range rows and unknown columns return `BatchError`.
 `sum(name)` returns `None` for an empty or all-null column. The first
 overflow identifies the column and the global zero-based row.
 Use `read_stream` for full `RecordBatch` operations on mixed types.
+
+## Zstandard frames
+
+`dataframe::zstd::encode(&bytes)` returns a `Vec<u8>` containing a
+[Zstandard frame](https://www.rfc-editor.org/rfc/rfc8878.html). The
+encoder chooses raw, run-length or compressed blocks with a maximum
+size of 128 KiB. It uses predefined sequence tables and requires no
+external dictionary.
+
+`zstd::decode(&frame, expected)` returns `Option<Vec<u8>>`. Supply the
+exact total decoded byte count. A stream must contain at least one
+data frame. The reader supports concatenation, skippable frames and
+optional content checksums. It rejects a nonzero dictionary ID, a
+window or total output over 512 MiB, truncation and size mismatches.
+IPC and Parquet apply their own limits before decoding. See the
+[compression example](docs/columnar.md#zstandard-compression).
 
 ## Parquet
 
@@ -955,7 +971,7 @@ Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_f
 
 - **Types** include the nine flat [column types](#typed-columns), required or optional. Categorical inputs are written as `Utf8`. Timestamps support milliseconds, microseconds and nanoseconds. Second precision returns `UnsupportedType`. Nested fields are unsupported.
 - **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Date32, Timestamp, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
-- **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
+- **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip`, `Zstd` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
 - **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
 Files are limited to 4,096 columns and 16,384 column chunks. Slice reads and writes allow 8,388,608 cells. The slice reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
