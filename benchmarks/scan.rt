@@ -38,7 +38,7 @@ fn convert(r: &[&str]) -> Result<(i64, i64), &'static str> {
     Ok((r[0].parse::<i64>().map_err(|_| "id")?, r[1].parse::<i64>().map_err(|_| "score")?))
 }
 
-fn scan(mode: &str, block: usize) -> (usize, u64, u64, u128) {
+fn scan(mode: &str, block: usize, verify: bool) -> (usize, u64, u64, u128) {
     let csv = mode.starts_with("csv");
     let ipc = mode.starts_with("ipc");
     let full = mode.ends_with("_full");
@@ -65,24 +65,44 @@ fn scan(mode: &str, block: usize) -> (usize, u64, u64, u128) {
         } else {
             csv::visit_with(&mut file, block, convert, visit).unwrap();
         }
+    } else if full || mode.ends_with("_collect") {
+        let batches = if full {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            if ipc { arrow::read_stream(&bytes).unwrap() } else { parquet::read_file(&bytes).unwrap() }
+        } else {
+            let scan = Scan::new();
+            if ipc { scan.collect_arrow_stream(&mut file).unwrap() }
+                else { scan.collect_parquet(&mut file).unwrap() }
+        };
+        for batch in &batches {
+            count += batch.len();
+            for value in batch.int64("score").unwrap() { sum += value.unwrap() as u64; }
+        }
+        // Retain the materialized result through the timestamp, as both peers do.
+        let ns = start.elapsed().as_nanos();
+        if verify {
+            let mut offset = 0usize;
+            for batch in &batches {
+                assert_eq!(batch.columns().len(), 2);
+                assert_eq!(batch.columns()[0].0.as_str(), "id");
+                let ids = batch.int64("id").unwrap();
+                let scores = batch.int64("score").unwrap();
+                for i in 0..batch.len() {
+                    assert_eq!(ids[i], Some((offset + 1) as i64));
+                    assert_eq!(scores[i], Some(((offset * 17) % 1009 + 1) as i64));
+                    offset += 1;
+                }
+            }
+        }
+        return (count, sum, file.bytes, ns);
     } else {
         let mut visit = |batch: RecordBatch| {
             count += batch.len();
             for value in batch.int64("score").unwrap() { sum += value.unwrap() as u64; }
             more
         };
-        if full {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            let batches = if ipc { arrow::read_stream(&bytes).unwrap() }
-                else { parquet::read_file(&bytes).unwrap() };
-            for batch in batches { visit(batch); }
-        } else if mode.ends_with("_collect") {
-            let scan = Scan::new();
-            let batches = if ipc { scan.collect_arrow_stream(&mut file).unwrap() }
-                else { scan.collect_parquet(&mut file).unwrap() };
-            for batch in batches { visit(batch); }
-        } else if ipc {
+        if ipc {
             arrow::visit_stream(&mut file, visit).unwrap();
         } else {
             parquet::visit_file(&mut file, visit).unwrap();
@@ -131,7 +151,7 @@ fn named(n: usize) -> (Vec<(i64, u64)>, u128) {
     ((0..totals.len()).map(|i| (months[i].unwrap(), quarters(rates[i].unwrap()))).collect(), elapsed)
 }
 
-fn query(mode: &str, n: usize) {
+fn query(mode: &str, n: usize, verify: bool) {
     if mode == "report_rows" || mode == "report_named" {
         let (result, ns) = if mode == "report_rows" { rows(n) } else { named(n) };
         let check = result.iter().map(|r| (r.0 + 1000) as u64 * r.1).sum::<u64>();
@@ -139,7 +159,7 @@ fn query(mode: &str, n: usize) {
         for (key, value) in result { print!("{} {} ", key, value); }
         println!("");
     } else {
-        let (count, total, bytes, ns) = scan(mode, n);
+        let (count, total, bytes, ns) = scan(mode, n, verify);
         println!("{} {} {} {}", count, total, bytes, ns);
     }
     io::stdout().flush().unwrap();
@@ -148,9 +168,9 @@ fn query(mode: &str, n: usize) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n = args[2].parse::<usize>().unwrap();
-    query(args[1].as_str(), n);
+    query(args[1].as_str(), n, false);
     // Wait for a peak RSS sample, then time a second call in the warm process.
     if io::stdin().read_line(&mut String::new()).unwrap() != 0 {
-        query(args[1].as_str(), n);
+        query(args[1].as_str(), n, true);
     }
 }

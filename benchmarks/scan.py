@@ -55,7 +55,7 @@ def fixture(rows, batch):
                    use_dictionary=False, data_page_version="1.0")
 
 
-def file_query(engine, kind):
+def file_query(engine, kind, verify=False):
     path = FILES[kind]
     if engine == "pandas":
         pa = arrow()
@@ -88,6 +88,15 @@ def file_query(engine, kind):
     ns = time.perf_counter_ns() - start
     if list(frame.columns) != ["id", "score"]:
         raise ValueError(f"unexpected columns: {frame.columns}")
+    if verify and kind in ("ipc", "parquet"):
+        import numpy as np
+
+        for start_row in range(0, count, 16384):
+            pos = np.arange(start_row, min(start_row + 16384, count), dtype=np.int64)
+            for name, expected in (("id", pos + 1), ("score", (pos * 17) % 1009 + 1)):
+                actual = frame[name][start_row:start_row + len(pos)].to_numpy()
+                if not np.array_equal(actual, expected):
+                    raise ValueError(f"{kind} {engine} {name} differs at block {start_row}")
     return count, total, -1, ns
 
 
@@ -300,7 +309,7 @@ def main():
         python=platform.python_version(), binary_sha256=digest(binary), driver_sha256=digest(SCRIPT),
         rows=args.rows, batch=args.batch, rounds=args.rounds, warmups=WARMUPS,
         timing="Fresh child for each pair, first_ns then samples_ns in the same process. Files: open, read and sum score with warm filesystem cache. "
-               "Report: derive rate, filter and sum by month from an in-memory table. "
+               "IPC and Parquet materializations live through the timestamp and are checked row by row after the repeat. Report: derive rate, filter and sum by month from an in-memory table. "
                "Excludes process startup, imports, input generation, checksums and IPC.",
         rss="Linux VmHWM in KiB for the child through the first call, including startup, inputs and imports.",
         bytes="Bytes returned by Rattle input reads including read-ahead, null for file peers.",
@@ -326,16 +335,16 @@ if __name__ == "__main__":
         fixture(int(sys.argv[2]), int(sys.argv[3]))
     elif sys.argv[1:2] == ["_peer"]:
         engine, kind, size = sys.argv[2:]
-        def query():
+        def query(verify=False):
             if kind == "report":
                 header, values = report_query(engine, int(size))
                 print(*header)
                 print(*(int(n) for pair in values for n in pair), flush=True)
             else:
-                print(*file_query(engine, kind), flush=True)
+                print(*file_query(engine, kind, verify), flush=True)
 
         query()
         if sys.stdin.readline():
-            query()
+            query(verify=True)
     else:
         main()
