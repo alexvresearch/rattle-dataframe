@@ -27,6 +27,20 @@ Lima   19   22  20.5
 Oslo    8   12    10
 ```
 
+## Runtime memory
+
+`./run` sets aside 16 MiB for the executable's generic type tables.
+The [Rattle compiler](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/REFERENCE.md#generic-code-is-compiled-once)
+defaults to 256 MiB. On the tested Apple silicon Docker setup that
+reservation contributes to resident memory even before the first query.
+This limit controls type metadata, independent of the number of data rows.
+
+If a larger program exhausts its table space, the runtime can stop with
+`SIGTRAP`. Restore the compiler default with
+`RATTLE_TABLE_SPACE=268435456 ./run query.rt`. This setting affects
+programs and benchmarks compiled by the runner. A downstream executable
+chooses its own limit. The Bazel proof target is unchanged.
+
 ## Run a guide example
 
 Save this program as `query.rt` in the repository root.
