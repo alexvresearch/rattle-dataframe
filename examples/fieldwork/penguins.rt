@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, GroupReport, RecordBatch, csv, jsonl};
+use std::{fs, io, process};
+
+pub fn report() -> Result<RecordBatch, String> {
+    let input = fs::read_to_string("/data/penguins.csv").map_err(|e| format!("{e:?}"))?;
+    let table = csv::parse(&input).map_err(|e| format!("{e:?}"))?;
+    let field = |name: &str| table.column_index(name).ok_or_else(|| format!("missing {name}"));
+    let (species, island, mass) = (field("species")?, field("island")?, field("body_mass_g")?);
+
+    // NA is the missing-value marker for this dataset's measurements.
+    let mut grams = Vec::with_capacity(table.rows.len());
+    for (i, row) in table.rows.rows().iter().enumerate() {
+        grams.push(match row[mass].as_str() {
+            "NA" | "" => None,
+            s => Some(s.parse::<i64>().map_err(|_| format!("invalid body_mass_g at record {}", i + 2))?),
+        });
+    }
+    let observations = RecordBatch::new(vec![
+        ("species".into(), Column::from(table.rows.select(|r| Some(r[species].clone())))),
+        ("island".into(), Column::from(table.rows.select(|r| Some(r[island].clone())))),
+        ("grams".into(), Column::Int64(grams)),
+    ]).map_err(|e| format!("{e:?}"))?;
+    let mut summary = GroupReport::new(&["species", "island"], &[
+        Agg::size("birds"), Agg::count("grams", "weighed"),
+        Agg::min("grams", "min_g"), Agg::mean("grams", "mean_g"), Agg::max("grams", "max_g"),
+    ]).map_err(|e| format!("{e:?}"))?;
+    summary.update(&observations).map_err(|e| format!("{e:?}"))?;
+    summary.finish().map_err(|e| format!("{e:?}"))
+}
+
+fn main() {
+    let result = report().and_then(|batch| {
+        jsonl::write_batch(&mut io::stdout(), &batch).map_err(|e| format!("{e:?}"))
+    });
+    if let Err(error) = result {
+        eprintln!("penguins: {error}");
+        process::exit(1);
+    }
+}

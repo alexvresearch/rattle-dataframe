@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+use dataframe::{Agg, Column, DataType, Input, NamedJoin, RecordBatch, Scan, Schema,
+    TimeUnit, TimeZone, col, csv, jsonl};
+use dataframe::expr::lit_f64;
+use std::lang::rust::native::BTreeSet;
+use std::{fs, io, path::Path, process};
+
+// The January and February 2024 green taxi files share this layout.
+// The query projects three columns before decoding any row group.
+fn schema() -> Result<Schema, String> {
+    use dataframe::DataType::{Float64, Int32, Int64, Utf8};
+    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Naive);
+    Schema::new(&[
+        ("VendorID", Int32), ("lpep_pickup_datetime", timestamp),
+        ("lpep_dropoff_datetime", timestamp), ("store_and_fwd_flag", Utf8),
+        ("RatecodeID", Int64), ("PULocationID", Int32), ("DOLocationID", Int32),
+        ("passenger_count", Int64), ("trip_distance", Float64), ("fare_amount", Float64),
+        ("extra", Float64), ("mta_tax", Float64), ("tip_amount", Float64),
+        ("tolls_amount", Float64), ("ehail_fee", Float64), ("improvement_surcharge", Float64),
+        ("total_amount", Float64), ("payment_type", Int64), ("trip_type", Int64),
+        ("congestion_surcharge", Float64),
+    ]).map_err(|e| format!("{e:?}"))
+}
+
+fn zones() -> Result<RecordBatch, String> {
+    let input = fs::read_to_string("/data/taxi_zone_lookup.csv").map_err(|e| format!("{e:?}"))?;
+    let table = csv::parse(&input).map_err(|e| format!("{e:?}"))?;
+    let id = table.column_index("LocationID").ok_or("missing LocationID")?;
+    let borough = table.column_index("Borough").ok_or("missing Borough")?;
+    let mut ids = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in table.rows.into_rows() {
+        let key = row[id].parse::<i32>().map_err(|_| format!("invalid LocationID: {}", row[id]))?;
+        if !seen.insert(key) { return Err(format!("duplicate LocationID: {key}")); }
+        ids.push(Some(key));
+        names.push(Some(row[borough].clone()));
+    }
+    RecordBatch::new(vec![
+        ("PULocationID".into(), Column::Int32(ids)), ("borough".into(), Column::Utf8(names)),
+    ]).and_then(|b| b.categorize("borough")).map_err(|e| format!("{e:?}"))
+}
+
+pub fn report() -> Result<RecordBatch, String> {
+    let files = [
+        Input::parquet_path(Path::new("/data/green_tripdata_2024-01.snappy.parquet")),
+        Input::parquet_path(Path::new("/data/green_tripdata_2024-02.snappy.parquet")),
+    ];
+    Scan::new().select(&["PULocationID", "trip_distance", "passenger_count"])
+        .filter(col("trip_distance").gt(lit_f64(0.0)))
+        .join_on(zones()?, &["PULocationID"], NamedJoin::Left).map_err(|e| format!("{e:?}"))?
+        .group_by(&["borough"], &[
+            Agg::size("trips"), Agg::count("passenger_count", "reported"),
+            Agg::mean("trip_distance", "mean_miles"), Agg::max("trip_distance", "max_miles"),
+        ]).map_err(|e| format!("{e:?}"))?
+        .collect_files(&schema()?, files).map_err(|e| format!("{e:?}"))
+}
+
+fn main() {
+    let result = report().and_then(|batch| {
+        jsonl::write_batch(&mut io::stdout(), &batch).map_err(|e| format!("{e:?}"))
+    });
+    if let Err(error) = result {
+        eprintln!("trips: {error}");
+        process::exit(1);
+    }
+}
