@@ -1,0 +1,108 @@
+//! Numbers for pairs of integers, counted from zero in the order in which the pairs first come.
+
+use std::collections::HashMap;
+
+ghost { from Prim.Native.Nat use suc, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use None, Ok, Err, Some, ℕ };
+ghost { from native.List use length };
+ghost { from std.Bool use cond };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Two parts of a key.
+pub(super) type Two = (Option<i64>, Option<i64>);
+
+const NONE: usize = usize::MAX;
+const CELLS: usize = 16384;
+
+/// Pairs that are close to the first one have a place in a small table, and the others are hashed.
+/// The size of the table doesn't depend on the values.
+#[derive(Clone, Debug, Drop)]
+pub(super) struct Numbers {
+    count: usize,
+    /// How many values of the second part have a place.
+    side: usize,
+    base: (i64, i64),
+    near: Vec<usize>,
+    far: HashMap<Two, usize>,
+    ghost sound: { specs.Sound count side base near far },
+}
+
+/// Where a pair has its place, if it's close enough.
+#[inline(always)]
+fn place(base: (i64, i64), side: usize, key: Two) -> Option<usize>
+    requires small { side ≤ 128 }
+    ensures { result ≡ specs.place_in base side key }
+{
+    let (Some(x), Some(y)) = key else { return None; };
+    let i = x.wrapping_sub(base.0).cast_unsigned();
+    let j = y.wrapping_sub(base.1).cast_unsigned();
+    if i >= CELLS as u64 || j >= side as u64 { return None; }
+    Some(i as usize * side + j as usize)
+}
+
+impl Numbers {
+    /// For pairs, or for single values whose second part is always the same.
+    pub(super) fn new(single: bool) -> Self
+        ensures count { result.count ≡ 0 }
+        ensures none { (key : _) → specs.number_of result key ≡ None }
+    {
+        Self { count: 0, side: if single { 1 } else { 128 }, base: (0, 0), near: Vec::new(), far: HashMap::new() }
+    }
+
+    /// The number of a pair that has one.
+    #[inline(always)]
+    pub(super) fn get(&self, key: Two) -> Option<usize>
+        ensures { result ≡ specs.number_of self.now key }
+    {
+        if let Some(at) = place(self.base, self.side, key) {
+            if let Some(&found) = self.near.get(at) {
+                return if found == NONE { None } else { Some(found) };
+            }
+        }
+        match self.far.get(&key) { Some(&found) => Some(found), None => None }
+    }
+
+    /// The table, once the first whole pair says where it is.
+    fn open(&mut self, x: i64, y: i64)
+        requires closed { self.old.near ≡ [] }
+        ensures count { self.new.count ≡ self.old.count }
+        ensures open { length self.new.near ≡ 16384 }
+        ensures same { (key : _) → specs.number_of self.new key ≡ specs.number_of self.old key }
+    {
+        let base = (x.wrapping_sub((CELLS / self.side / 2) as i64), y.wrapping_sub((self.side / 2) as i64));
+        let far = std::mem::take(&mut self.far);
+        *self = Self { count: self.count, side: self.side, base, near: vec![NONE; CELLS], far };
+    }
+
+    /// The number of a pair. A new pair takes the next number, if there is one.
+    #[inline(always)]
+    pub(super) fn enter(&mut self, key: Two) -> Option<usize>
+        ensures { elim result [ None ↦ self.old.count ≡ specs.missing | Some id ↦ specs.Entered self.old key id self.new ] }
+    {
+        if let (Some(x), Some(y)) = key {
+            if self.near.is_empty() { self.open(x, y); }
+        }
+        if let Some(found) = self.get(key) { return Some(found); }
+        self.add(key)
+    }
+
+    fn add(&mut self, key: Two) -> Option<usize>
+        requires none { specs.number_of self.old key ≡ None }
+        requires partly { (self.old.near ≡ [] → (specs.is_filled key.0 && specs.is_filled key.1) ≡ Bool.false) }
+        ensures { elim result [ None ↦ self.old.count ≡ specs.missing | Some id ↦ specs.Entered self.old key id self.new ] }
+    {
+        let id = self.count;
+        if id == NONE { return None; }
+        if let Some(at) = place(self.base, self.side, key) {
+            if at < self.near.len() {
+                self.near[at] = id;
+                self.count = id + 1;
+                return Some(id);
+            }
+        }
+        self.far.insert(key, id);
+        self.count = id + 1;
+        Some(id)
+    }
+}
