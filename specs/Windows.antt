@@ -1,9 +1,12 @@
 from RattleGenerated.Prelude use List, true, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
-from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from Rattle.dataframe.specs.Expressions use in_range
-from Rattle.dataframe.specs.Reductions use mean_of, row_value
-from Rattle.dataframe.types use grouped_window-step-Fault
+from Rattle.dataframe.specs.Reductions use mean_of, number_cell, paired, row_value, widened_cell
+from Rattle.dataframe.specs.Categories use encoded, label_of
+from Rattle.dataframe.specs.Columns use type_of
+from Rattle.dataframe.specs.Schemas use numeric
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, grouped_window-Op, grouped_window-history-State, grouped_window-step-Fault
 from Rattle.frame.specs use minus, over as over_float, plus, size, whole
 from RattleIeee.Compare use eq, lt
 from RattleIeee.Convert use of_int
@@ -12,7 +15,7 @@ from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?
 from std.Bool use Bool, cond
-from std.List use ◌++◌
+from std.List use map, ◌++◌
 
 -- ---- Rows of groups
 
@@ -154,3 +157,110 @@ rolling_float width past value =
           let mean = over_float (parts_total parts) (whole count) in
           cond (eqb count 0) (Ok None) (cond (is_finite mean) (Ok (Some mean)) (Err grouped_window-step-Fault.Overflow)) ])
     (Err grouped_window-step-Fault.NonFinite))
+
+-- ---- Whole columns
+
+-- Categories as their text.
+abbrev pub as_text : batch-Column → batch-Column
+as_text (batch-Column.Categorical it) = batch-Column.Utf8 (map (label_of it.labels) it.codes)
+as_text column = column
+
+abbrev pub Fault : Type 0
+Fault = ℕ × grouped_window-step-Fault
+
+abbrev pub Results : Type 0
+Results = Result batch-Column Fault
+
+abbrev pub made : {A : Type 0} → (A → batch-Column) → Result A Fault → Results
+made _ (Err error) = Err error
+made make (Ok cells) = Ok (make cells)
+
+-- Two columns of different types never meet here.
+abbrev pub no_match : Results
+no_match = Err (0, grouped_window-step-Fault.Overflow)
+
+-- The same for the cells of two columns of one type.
+abbrev pub on_both : ((A : Type 0) → List (Option A) → List (Option A) → Result (List (Option A)) Fault) → (before now : batch-Column) → Results
+on_both f (batch-Column.Int32 a) (batch-Column.Int32 b) = made batch-Column.Int32 (f _ a b)
+on_both f (batch-Column.Int64 a) (batch-Column.Int64 b) = made batch-Column.Int64 (f _ a b)
+on_both f (batch-Column.Date32 a) (batch-Column.Date32 b) = made batch-Column.Date32 (f _ a b)
+on_both f (batch-Column.Timestamp _ _ a) (batch-Column.Timestamp unit zone b) = made (batch-Column.Timestamp unit zone) (f _ a b)
+on_both f (batch-Column.Float32 a) (batch-Column.Float32 b) = made batch-Column.Float32 (f _ a b)
+on_both f (batch-Column.Float64 a) (batch-Column.Float64 b) = made batch-Column.Float64 (f _ a b)
+on_both f (batch-Column.Boolean a) (batch-Column.Boolean b) = made batch-Column.Boolean (f _ a b)
+on_both f (batch-Column.Binary a) (batch-Column.Binary b) = made batch-Column.Binary (f _ a b)
+on_both f (batch-Column.Utf8 a) (batch-Column.Utf8 b) = made batch-Column.Utf8 (f _ a b)
+on_both _ _ _ = no_match
+
+abbrev pub wholes : batch-Column → Option (List (Option ℤ))
+wholes (batch-Column.Int32 cells) = Some cells
+wholes (batch-Column.Int64 cells) = Some cells
+wholes _ = None
+
+abbrev pub reals : batch-Column → Option (List (Option Float))
+reals (batch-Column.Float32 cells) = Some (map number_cell (map widened_cell cells))
+reals (batch-Column.Float64 cells) = Some (map number_cell cells)
+reals _ = None
+
+abbrev pub on_numbers : (List (Option ℤ) → List (Option ℤ) → Results) → (List (Option Float) → List (Option Float) → Results) → (before now : batch-Column) → Results
+on_numbers whole _ (batch-Column.Int32 a) (batch-Column.Int32 b) = whole a b
+on_numbers whole _ (batch-Column.Int64 a) (batch-Column.Int64 b) = whole a b
+on_numbers _ real (batch-Column.Float32 a) (batch-Column.Float32 b) = real (map number_cell (map widened_cell a)) (map number_cell (map widened_cell b))
+on_numbers _ real (batch-Column.Float64 a) (batch-Column.Float64 b) = real (map number_cell a) (map number_cell b)
+on_numbers _ _ _ _ = no_match
+
+-- What a window gives for the rows of `now`, after the rows of `before`.
+abbrev pub window_column : {K : Type 0} → (K → K → Bool) → grouped_window-Op → (past keys : List K) → (before now : batch-Column) → Results
+window_column same (grouped_window-Op.Lag offset) past keys =
+  on_both (λ _ before now. over same (lagged offset) (paired past before) 0 (paired keys now))
+window_column same grouped_window-Op.CumulativeSum past keys = on_numbers
+  (λ before now. made batch-Column.Int64 (over same running_sum (paired past before) 0 (paired keys now)))
+  (λ before now. made batch-Column.Float64 (over same running_float (paired past before) 0 (paired keys now)))
+window_column same (grouped_window-Op.RollingMean width) past keys = on_numbers
+  (λ before now. made batch-Column.Float64 (over same (rolling_mean width) (paired past before) 0 (paired keys now)))
+  (λ before now. made batch-Column.Float64 (over same (rolling_float width) (paired past before) 0 (paired keys now)))
+
+-- The rows of one column and then those of another. The first column's type stays.
+abbrev pub joined_column : (before now : batch-Column) → batch-Column
+joined_column before now = elim (on_both (λ _ a b. Ok (a ++ b)) before now) [ Ok column ↦ column | Err _ ↦ before ]
+
+abbrev pub can_window : grouped_window-Op → batch-Column → Bool
+can_window (grouped_window-Op.Lag _) _ = true
+can_window _ column = elim (numeric (type_of column)) [ Some _ ↦ true | None ↦ false ]
+
+-- Categories come back as categories, numbered anew.
+abbrev pub finished : (kind : batch-DataType) → batch-Column → Result batch-Column batch-BatchError
+finished batch-DataType.Categorical (batch-Column.Utf8 rows) = elim (encoded rows) [ Ok it ↦ Ok (batch-Column.Categorical it) | Err error ↦ Err error ]
+finished _ column = Ok column
+
+-- ---- What a history keeps
+
+-- The states of a rule for these cells, whose groups are `past`.
+abbrev pub Kept : {A S : Type 0} → (Keeps : List A → S → Type 0) → (past : List ℕ) → (cells : List A) → List S → Type 0
+Kept Keeps past cells states = (length cells ≡ length past) × EachKeeps Keeps (paired past cells) states
+
+abbrev pub Queued : (offset : ℕ) → {A : Type 0} → List (Option A) → List (Option A) → Type 0
+Queued offset past queue = cond (eqb offset 0) (queue ≡ []) (queue ≡ last_rows offset past)
+
+abbrev pub Remembers : grouped_window-Op → (past : List ℕ) → grouped_window-history-State → (before : batch-Column) → Type 0
+Remembers op past (grouped_window-history-State.LagInteger rule queues) (batch-Column.Int32 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagInteger rule queues) (batch-Column.Date32 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagLong rule queues) (batch-Column.Int64 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagLong rule queues) (batch-Column.Timestamp _ _ cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagSingle rule queues) (batch-Column.Float32 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagDouble rule queues) (batch-Column.Float64 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagFlag rule queues) (batch-Column.Boolean cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagBytes rule queues) (batch-Column.Binary cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.LagText rule queues) (batch-Column.Utf8 cells) = (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past cells queues
+Remembers op past (grouped_window-history-State.Sum sums) before = (op ≡ grouped_window-Op.CumulativeSum)
+  × elim (wholes before) [ None ↦ ⊥ | Some cells ↦ Kept (λ rows sum. sum ≡ value_sum rows) past cells sums ]
+Remembers op past (grouped_window-history-State.FloatSum sums) before = (op ≡ grouped_window-Op.CumulativeSum)
+  × elim (reals before) [ None ↦ ⊥ | Some cells ↦ Kept (λ rows sum. with_parts [] rows ≡ Some sum.parts) past cells sums ]
+Remembers op past (grouped_window-history-State.Mean rule frames) before = (op ≡ grouped_window-Op.RollingMean rule.width)
+  × elim (wholes before) [ None ↦ ⊥ | Some cells ↦ Kept (λ rows frame. frame.tail ≡ last_rows rule.width rows) past cells frames ]
+Remembers op past (grouped_window-history-State.FloatMean rule frames) before = (op ≡ grouped_window-Op.RollingMean rule.width)
+  × elim (reals before) [ None ↦ ⊥ | Some cells ↦ Kept (λ rows frame. 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ Some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) past cells frames ]
+Remembers _ _ _ _ = ⊥
+
+abbrev pub lag_op : (offset : ℕ) → grouped_window-Op
+lag_op = grouped_window-Op.Lag

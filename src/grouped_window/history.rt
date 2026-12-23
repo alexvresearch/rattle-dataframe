@@ -1,153 +1,232 @@
-use super::{Column, FloatTotal, Op, Window, WindowError};
-use super::queues::{Lag, delay};
-use crate::batch::cell;
-use floats::{count, float, plain, wide};
+//! What each window keeps of the rows before, and its results for the rows of a batch.
+
+use super::floating::{FloatFrame, RollingFloat, RunningFloat};
+use super::integer::{Frame, RollingMean, RunningSum};
+use super::lag::Lag;
+use super::step::{Fault, run};
+use super::total::FloatTotal;
+use super::Op;
+use crate::{BatchError, Categorical, Column, DataType};
+use crate::batch::same_type;
+use floats::{Float, exact, float};
 use std::collections::VecDeque;
 use std::num::casts::FloatCast;
 
-#[derive(Debug, Drop)]
-struct Integer {
-    // Wide enough for the sum of every row that fits in memory.
-    sum: i128,
-    count: usize,
-    tail: VecDeque<Option<i64>>,
-}
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
 
-#[derive(Debug, Drop)]
-struct Floating {
-    sum: FloatTotal,
-    count: usize,
-    tail: VecDeque<Option<f64>>,
-}
+type Queues<T> = Vec<VecDeque<Option<T>>>;
 
-impl Floating {
-    fn rolling(&mut self, n: usize, value: Option<f64>) -> Result<Option<f64>, ()> {
-        let old = delay(&mut self.tail, n, value);
-        if old.is_some() { self.count = self.count.saturating_sub(1); }
-        if self.count == 0 {
-            // No previous values remain. Drop any rounding residual too.
-            self.sum.clear();
-            if value.is_some_and(|x| !self.sum.try_add(float(x))) { return Err(()); }
-        } else {
-            let remove = -old.unwrap_or(0.0);
-            let insert = value.unwrap_or(0.0);
-            // Cancel first if an eviction alone would overflow a finite frame.
-            if self.sum.try_add(float(remove)) {
-                if !self.sum.try_add(float(insert)) { return Err(()); }
-            } else if !self.sum.try_add(float(insert)) || !self.sum.try_add(float(remove)) {
-                return Err(());
-            }
-        }
-        if value.is_some() { self.count = self.count.saturating_add(1); }
-        Ok(if self.count == 0 { None } else { Some(plain(self.sum.total() / count(self.count))) })
-    }
-}
-
+/// One state for each group.
 #[derive(Debug, Drop)]
 enum State {
-    Lag(Lag),
-    Integer(Vec<Integer>),
-    Float(Vec<Floating>),
+    LagInteger(Lag, Queues<i32>),
+    LagLong(Lag, Queues<i64>),
+    LagSingle(Lag, Queues<f32>),
+    LagDouble(Lag, Queues<f64>),
+    LagFlag(Lag, Queues<bool>),
+    LagBytes(Lag, Queues<Vec<u8>>),
+    LagText(Lag, Queues<String>),
+    Sum(Vec<i64>),
+    Mean(RollingMean, Vec<Frame>),
+    FloatSum(Vec<FloatTotal>),
+    FloatMean(RollingFloat, Vec<FloatFrame>),
 }
 
 #[derive(Debug, Drop)]
 pub(super) struct History {
-    schema: Column,
+    kind: DataType,
     state: State,
 }
 
 impl History {
-    pub(super) fn new(window: &Window, input: &Column) -> Result<Self, WindowError> {
-        let state = match (window.op, input) {
-            (Op::Lag(_), _) => State::Lag(Lag::new(input)),
-            (_, Column::Int32(_)) | (_, Column::Int64(_)) => State::Integer(Vec::new()),
-            (_, Column::Float32(_)) | (_, Column::Float64(_)) => State::Float(Vec::new()),
-            _ => return Err(WindowError::TypeMismatch(window.input.clone())),
+    /// A history without rows, unless the window needs numbers and the column has none.
+    pub(super) fn new(op: Op, input: &Column) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ specs.can_window op input.now ≡ Bool.false
+              | Some it ↦ (specs.can_window op input.now ≡ Bool.true) × (it.kind ≡ specs.type_of input.now)
+                  × specs.Remembers op [] it.state (specs.blank (specs.wire_of it.kind) 0) ]
+        }
+    {
+        let state = match op {
+            Op::Lag(offset) => lags(Lag { offset }, input),
+            Op::CumulativeSum => match input {
+                Column::Int32(_) | Column::Int64(_) => State::Sum(Vec::new()),
+                Column::Float32(_) | Column::Float64(_) => State::FloatSum(Vec::new()),
+                _ => return None,
+            },
+            Op::RollingMean(width) => match input {
+                Column::Int32(_) | Column::Int64(_) => State::Mean(RollingMean { width }, Vec::new()),
+                Column::Float32(_) | Column::Float64(_) => State::FloatMean(RollingFloat { width }, Vec::new()),
+                _ => return None,
+            },
         };
-        Ok(Self { schema: input.data_type().empty(), state })
+        Some(Self { kind: input.data_type(), state })
     }
 
-    pub(super) fn output(&self, window: &Window, input: &Column) -> Result<Column, WindowError> {
-        if input.data_type() != self.schema.data_type() {
-            return Err(WindowError::SchemaMismatch(window.input.clone()));
-        }
-        Ok(match window.op {
-            Op::Lag(_) => input.wire_type().empty(),
-            Op::CumulativeSum if matches!(self.state, State::Integer(_)) => Column::Int64(Vec::new()),
-            Op::CumulativeSum => Column::Float64(Vec::new()),
-            Op::RollingMean(_) => Column::Float64(Vec::new()),
-        })
+    /// Whether the column has the type of the ones before.
+    pub(super) fn takes(&self, input: &Column) -> bool
+        ensures { result ≡ specs.same_type (specs.type_of input.now) self.now.kind }
+    {
+        same_type(input.data_type(), self.kind)
     }
 
-    pub(super) fn finish(&self, output: Column) -> Result<Column, WindowError> {
-        match (&self.schema, output) {
-            (Column::Categorical(_), Column::Utf8(v)) =>
-                Ok(Column::Categorical(super::Categorical::try_encode(&v).map_err(WindowError::Batch)?)),
-            (_, column) => Ok(column),
+    /// The results for another batch, or the first row that has none. Text stands
+    /// for categories, since their codes differ from batch to batch.
+    pub(super) fn push(&mut self, input: &Column, count: usize, ids: &[usize]) -> Result<Column, (usize, Fault)>
+        requires takes { specs.same_type (specs.type_of input.now) self.old.kind ≡ Bool.true }
+        requires below { specs.AllBelow count ids.now }
+        requires long { specs.cells input.now ≡ length ids.now }
+        ensures same { self.new.kind ≡ self.old.kind }
+        ensures told {
+            (op : _) (past : _) (before : _) → specs.type_of before ≡ specs.wire_of self.old.kind → specs.Remembers op past self.old.state before
+              → (result ≡ specs.window_column eqb op past ids.now before (specs.as_text input.now))
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.Remembers op (past ++ ids.now) self.new.state (specs.joined_column before (specs.as_text input.now)) ])
         }
+    {
+        self.state.push(input, count, ids)
     }
 
-    pub(super) fn push(&mut self, window: &Window, input: &Column, output: &mut Column,
-                       id: usize, row: usize, global: usize) -> Result<(), WindowError> {
-        let overflow = || WindowError::Overflow { name: window.output.clone(), row: global };
-        match &mut self.state {
-            State::Integer(groups) => {
-                if id == groups.len() { groups.push(Integer { sum: 0, count: 0, tail: VecDeque::new() }); }
-                let Some(g) = groups.get_mut(id) else { return Err(WindowError::Failed); };
-                let value = match input {
-                    Column::Int32(v) => cell(v, row).map(|x| x as i64),
-                    Column::Int64(v) => cell(v, row),
-                    _ => return Err(WindowError::Failed),
-                };
-                match (window.op, output) {
-                    (Op::CumulativeSum, Column::Int64(out)) => {
-                        if let Some(x) = value {
-                            g.sum = g.sum.wrapping_add(x as i128);
-                            out.push(Some(i64::try_from(g.sum).map_err(|_| overflow())?));
-                        } else { out.push(None); }
-                    }
-                    (Op::RollingMean(n), Column::Float64(out)) => {
-                        if let Some(old) = delay(&mut g.tail, n, value) {
-                            g.sum = g.sum.wrapping_sub(old as i128);
-                            g.count = g.count.saturating_sub(1);
-                        }
-                        if let Some(x) = value {
-                            g.sum = g.sum.wrapping_add(x as i128);
-                            g.count = g.count.saturating_add(1);
-                        }
-                        out.push(if g.count == 0 { None } else { Some(plain(wide(g.sum) / count(g.count))) });
-                    }
-                    _ => return Err(WindowError::Failed),
-                }
+    /// The column that a window gives, from its results.
+    pub(super) fn finish(&self, output: Column) -> Result<Column, BatchError>
+        ensures { result ≡ specs.finished self.now.kind output }
+    {
+        match (self.kind, output) {
+            (DataType::Categorical, Column::Utf8(rows)) => Ok(Column::Categorical(Categorical::try_encode(&rows)?)),
+            (_, output) => Ok(output),
+        }
+    }
+}
+
+impl State {
+    fn push(&mut self, input: &Column, count: usize, ids: &[usize]) -> Result<Column, (usize, Fault)>
+        requires below { specs.AllBelow count ids.now }
+        requires long { specs.cells input.now ≡ length ids.now }
+        ensures {
+            (op : _) (past : _) (before : _) → specs.type_of before ≡ specs.type_of (specs.as_text input.now) → specs.Remembers op past self.old before
+              → (result ≡ specs.window_column eqb op past ids.now before (specs.as_text input.now))
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.Remembers op (past ++ ids.now) self.new (specs.joined_column before (specs.as_text input.now)) ])
+        }
+    {
+        match self {
+            Self::LagInteger(rule, groups) => match input {
+                Column::Int32(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Int32(out)), Err(fault) => Err(fault) },
+                Column::Date32(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Date32(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagLong(rule, groups) => match input {
+                Column::Int64(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Int64(out)), Err(fault) => Err(fault) },
+                Column::Timestamp(unit, zone, cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Timestamp(*unit, *zone, out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagSingle(rule, groups) => match input {
+                Column::Float32(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Float32(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagDouble(rule, groups) => match input {
+                Column::Float64(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Float64(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagFlag(rule, groups) => match input {
+                Column::Boolean(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Boolean(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagBytes(rule, groups) => match input {
+                Column::Binary(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Binary(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::LagText(rule, groups) => match input {
+                Column::Utf8(cells) => return match run(rule, groups, count, ids, cells.clone()) { Ok(out) => Ok(Column::Utf8(out)), Err(fault) => Err(fault) },
+                Column::Categorical(column) => return match run(rule, groups, count, ids, column.decode()) { Ok(out) => Ok(Column::Utf8(out)), Err(fault) => Err(fault) },
+                _ => return Err((0, Fault::Overflow)),
+            },
+            Self::Sum(groups) => {
+                let Some(cells) = longs(input) else { return Err((0, Fault::Overflow)); };
+                return match run(&RunningSum, groups, count, ids, cells) { Ok(out) => Ok(Column::Int64(out)), Err(fault) => Err(fault) };
             }
-            State::Float(groups) => {
-                if id == groups.len() { groups.push(Floating { sum: FloatTotal::new(), count: 0, tail: VecDeque::new() }); }
-                let Some(g) = groups.get_mut(id) else { return Err(WindowError::Failed); };
-                let value = match input {
-                    Column::Float32(v) => cell(v, row).map(|x| FloatCast::cast(x)),
-                    Column::Float64(v) => cell(v, row),
-                    _ => return Err(WindowError::Failed),
-                };
-                let Column::Float64(out) = output else { return Err(WindowError::Failed); };
-                if value.is_some_and(|x| !x.is_finite()) {
-                    return Err(WindowError::NonFinite { name: window.output.clone(), row: global });
-                }
-                let result = match window.op {
-                    Op::CumulativeSum => if let Some(x) = value {
-                        if !g.sum.try_add(float(x)) { return Err(overflow()); }
-                        Some(plain(g.sum.total()))
-                    } else { None },
-                    Op::RollingMean(n) => g.rolling(n, value).map_err(|_| overflow())?,
-                    _ => return Err(WindowError::Failed),
-                };
-                if result.is_some_and(|x| !x.is_finite()) { return Err(overflow()); }
-                out.push(result);
+            Self::Mean(rule, groups) => {
+                let Some(cells) = longs(input) else { return Err((0, Fault::Overflow)); };
+                return match run(rule, groups, count, ids, cells) { Ok(out) => Ok(Column::Float64(plains(&out))), Err(fault) => Err(fault) };
             }
-            State::Lag(groups) => {
-                let Op::Lag(n) = window.op else { return Err(WindowError::Failed); };
-                groups.push(input, output, id, row, n)?;
+            Self::FloatSum(groups) => {
+                let Some(cells) = reals(input) else { return Err((0, Fault::Overflow)); };
+                return match run(&RunningFloat, groups, count, ids, cells) { Ok(out) => Ok(Column::Float64(plains(&out))), Err(fault) => Err(fault) };
+            }
+            Self::FloatMean(rule, groups) => {
+                let Some(cells) = reals(input) else { return Err((0, Fault::Overflow)); };
+                return match run(rule, groups, count, ids, cells) { Ok(out) => Ok(Column::Float64(plains(&out))), Err(fault) => Err(fault) };
             }
         }
-        Ok(())
     }
+}
+
+/// The cells of a column of integers, in 64 bits.
+fn longs(input: &Column) -> Option<Vec<Option<i64>>>
+    ensures { result ≡ specs.wholes input.now }
+{
+    match input {
+        Column::Int32(cells) => Some(wide(cells)),
+        Column::Int64(cells) => Some(cells.clone()),
+        _ => None,
+    }
+}
+
+fn reals(input: &Column) -> Option<Vec<Option<Float>>>
+    ensures { result ≡ specs.reals input.now }
+{
+    match input {
+        Column::Float32(cells) => Some(singles(cells)),
+        Column::Float64(cells) => Some(doubles(cells)),
+        _ => None,
+    }
+}
+
+fn lags(rule: Lag, input: &Column) -> State
+    ensures { specs.Remembers (specs.lag_op rule.offset) [] result (specs.blank (specs.wire_type input.now) 0) }
+{
+    match input {
+        Column::Int32(_) | Column::Date32(_) => State::LagInteger(rule, Vec::new()),
+        Column::Int64(_) | Column::Timestamp(_, _, _) => State::LagLong(rule, Vec::new()),
+        Column::Float32(_) => State::LagSingle(rule, Vec::new()),
+        Column::Float64(_) => State::LagDouble(rule, Vec::new()),
+        Column::Boolean(_) => State::LagFlag(rule, Vec::new()),
+        Column::Binary(_) => State::LagBytes(rule, Vec::new()),
+        Column::Utf8(_) | Column::Categorical(_) => State::LagText(rule, Vec::new()),
+    }
+}
+
+fn wide(cells: &[Option<i32>]) -> Vec<Option<i64>>
+    ensures { result ≡ cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells { all.push(match cell { None => None, Some(n) => Some(*n as i64) }); }
+    all
+}
+
+fn singles(cells: &[Option<f32>]) -> Vec<Option<Float>>
+    ensures { result ≡ map specs.number_cell (map specs.widened_cell cells.now) }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells { all.push(match cell { None => None, Some(n) => Some(float(FloatCast::cast(*n))) }); }
+    all
+}
+
+fn doubles(cells: &[Option<f64>]) -> Vec<Option<Float>>
+    ensures { result ≡ map specs.number_cell cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells { all.push(match cell { None => None, Some(n) => Some(float(*n)) }); }
+    all
+}
+
+fn plains(cells: &[Option<Float>]) -> Vec<Option<f64>>
+    ensures { result ≡ cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells { all.push(match cell { None => None, Some(n) => Some(exact(*n)) }); }
+    all
 }

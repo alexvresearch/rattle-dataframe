@@ -1,0 +1,426 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Histories ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
+from Rattle.dataframe.crate.needs use grouped_window-history-longs-returns-goal, grouped_window-history-impl-History-push-returns-clause-told-goal
+from Rattle.dataframe.crate.needs use grouped_window-history-impl-State-push-returns-in-Int32-goal, grouped_window-history-impl-State-push-returns-in-Date32-goal, grouped_window-history-impl-State-push-returns-in-Int64-goal, grouped_window-history-impl-State-push-returns-in-Timestamp-goal, grouped_window-history-impl-State-push-returns-in-Float32-goal, grouped_window-history-impl-State-push-returns-in-Float64-goal, grouped_window-history-impl-State-push-returns-in-Boolean-goal, grouped_window-history-impl-State-push-returns-in-Binary-goal, grouped_window-history-impl-State-push-returns-in-Utf8-goal, grouped_window-history-impl-State-push-returns-in-Categorical-goal, grouped_window-history-impl-State-push-returns-in-Sum-goal, grouped_window-history-impl-State-push-returns-in-Mean-goal, grouped_window-history-impl-State-push-returns-in-FloatSum-goal, grouped_window-history-impl-State-push-returns-in-FloatMean-goal
+from Rattle.dataframe.crate.proofs.Dispatch use kinds-same
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.dataframe.crate.proofs.Stepping use append-three
+from Rattle.dataframe.specs use cells, EachKeeps, Fault, Kept, Queued, Remembers, Results, as_text, joined_column, lagged, last_rows, made, no_match, number_cell, on_numbers, over, paired, reals, rolling_float, rolling_mean, running_float, running_sum, slid_all, type_of, value_sum, wholes, widened_cell, wire_of, window_column, with_parts
+from Rattle.dataframe.types use batch-Column, batch-DataType, grouped_window-Op, grouped_window-floating-FloatFrame, grouped_window-history-History, grouped_window-history-State, grouped_window-integer-Frame, grouped_window-total-FloatTotal
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- A column of a type has the cells of that type
+
+abbrev Shape : batch-DataType → batch-Column → Type 0
+Shape batch-DataType.Int32 it = (cells : List (Option (ℤ))) × (it ≡ batch-Column.Int32 cells)
+Shape batch-DataType.Int64 it = (cells : List (Option (ℤ))) × (it ≡ batch-Column.Int64 cells)
+Shape batch-DataType.Date32 it = (cells : List (Option (ℤ))) × (it ≡ batch-Column.Date32 cells)
+Shape batch-DataType.Float32 it = (cells : List (Option (Float))) × (it ≡ batch-Column.Float32 cells)
+Shape batch-DataType.Float64 it = (cells : List (Option (Float))) × (it ≡ batch-Column.Float64 cells)
+Shape batch-DataType.Boolean it = (cells : List (Option (Bool))) × (it ≡ batch-Column.Boolean cells)
+Shape batch-DataType.Binary it = (cells : List (Option (List ℕ))) × (it ≡ batch-Column.Binary cells)
+Shape batch-DataType.Utf8 it = (cells : List (Option (List ℕ))) × (it ≡ batch-Column.Utf8 cells)
+Shape (batch-DataType.Timestamp unit zone) it = (cells : List (Option ℤ)) × (it ≡ batch-Column.Timestamp unit zone cells)
+Shape batch-DataType.Categorical _ = ⊤
+
+by-type : (it : batch-Column) → Shape (type_of it) it
+by-type (batch-Column.Int32 cells) = (cells, refl)
+by-type (batch-Column.Int64 cells) = (cells, refl)
+by-type (batch-Column.Date32 cells) = (cells, refl)
+by-type (batch-Column.Float32 cells) = (cells, refl)
+by-type (batch-Column.Float64 cells) = (cells, refl)
+by-type (batch-Column.Boolean cells) = (cells, refl)
+by-type (batch-Column.Binary cells) = (cells, refl)
+by-type (batch-Column.Utf8 cells) = (cells, refl)
+by-type (batch-Column.Timestamp _ _ cells) = (cells, refl)
+by-type (batch-Column.Categorical _) = tt
+
+-- ---- One rule's states after another batch
+
+paired-append : {A B : Type 0} (a b : List A) (c d : List B) → length c ≡ length a → paired (a ++ b) (c ++ d) ≡ paired a c ++ paired b d
+paired-append [] _ [] _ _ = refl
+paired-append [] _ (_ ∷ _) _ is = absurd (omega is)
+paired-append (_ ∷ _) _ [] _ is = absurd (omega is)
+paired-append (x ∷ a) b (y ∷ c) d is = ap (λ it. (x, y) ∷ it) (paired-append a b c d (omega is))
+
+arm : {P A B S : Type 0} (C : List B → batch-Column) (Keeps : List A → S → Type 0) (after : List A → A → _) (past ids : List ℕ) (a b : List A) (old new : List S)
+  (found : Result (List B) Fault) (result : Results)
+  → ((rows : List (ℕ × A)) → EachKeeps Keeps rows old → (found ≡ over eqb after rows 0 (paired ids b)) × (elim found [ Err _ ↦ ⊤ | Ok _ ↦ EachKeeps Keeps (rows ++ paired ids b) new ]))
+  → length b ≡ length ids → P × Kept Keeps past a old → result ≡ made C found
+  → (result ≡ made C (over eqb after (paired past a) 0 (paired ids b))) × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ P × Kept Keeps (past ++ ids) (a ++ b) new ])
+arm {P = P} {B = B} C Keeps after past ids a b old new found result ran long (p, (same, kept)) is =
+  let (told, next) = ran (paired past a) kept in
+  ( is ∙ ap (made C) told
+  , subst (λ it. elim it [ Err _ ↦ ⊤ | Ok _ ↦ P × Kept Keeps (past ++ ids) (a ++ b) new ]) (sym is) (split found next) )
+  where
+    split : (it : Result (List B) Fault) → elim it [ Err _ ↦ ⊤ | Ok _ ↦ EachKeeps Keeps (paired past a ++ paired ids b) new ]
+      → elim (made C it) [ Err _ ↦ ⊤ | Ok _ ↦ P × Kept Keeps (past ++ ids) (a ++ b) new ]
+    split (Err _) _ = tt
+    split (Ok _) keeps =
+      let long' : length (a ++ b) ≡ length (past ++ ids) = omega (length-append a b, length-append past ids, same, long) in
+      (p, (long', subst (λ rows. EachKeeps Keeps rows new) (sym (paired-append past ids a b same)) keeps))
+
+abbrev Told : grouped_window-Op → (past ids : List ℕ) → (before now : batch-Column) → grouped_window-history-State → Results → Type 0
+Told op past ids before now state result =
+  (result ≡ window_column eqb op past ids before now) × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ ids) state (joined_column before now) ])
+
+-- ---- Columns of numbers
+
+abbrev Wholes : (before now : batch-Column) → List (Option ℤ) → Type 0
+Wholes before now b = (a : List (Option ℤ)) × (wholes before ≡ some a) × (wholes (joined_column before now) ≡ some (a ++ b))
+  × ((whole : List (Option ℤ) → List (Option ℤ) → Results) (real : List (Option Float) → List (Option Float) → Results) → on_numbers whole real before now ≡ whole a b)
+
+whole-cells : (before now : batch-Column) (b : List (Option ℤ)) → type_of before ≡ type_of (as_text now) → wholes now ≡ some b → Wholes before (as_text now) b
+whole-cells before (batch-Column.Int32 cells) b types is =
+  let (a, at) = subst (λ kind. Shape kind before) types (by-type before) in
+  let same : cells ≡ b = grind only is in
+  subst (λ it. Wholes it (batch-Column.Int32 cells) b) (sym at) (a, refl, ap (λ it. some (a ++ it)) same, λ whole real. ap (whole a) same)
+whole-cells before (batch-Column.Int64 cells) b types is =
+  let (a, at) = subst (λ kind. Shape kind before) types (by-type before) in
+  let same : cells ≡ b = grind only is in
+  subst (λ it. Wholes it (batch-Column.Int64 cells) b) (sym at) (a, refl, ap (λ it. some (a ++ it)) same, λ whole real. ap (whole a) same)
+whole-cells _ (batch-Column.Date32 _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Float32 _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Float64 _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Boolean _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Binary _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Utf8 _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Categorical _) _ _ is = absurd (grind only is)
+whole-cells _ (batch-Column.Timestamp _ _ _) _ _ is = absurd (grind only is)
+
+abbrev Reals : (before now : batch-Column) → List (Option Float) → Type 0
+Reals before now b = (a : List (Option Float)) × (reals before ≡ some a) × (reals (joined_column before now) ≡ some (a ++ b))
+  × ((whole : List (Option ℤ) → List (Option ℤ) → Results) (real : List (Option Float) → List (Option Float) → Results) → on_numbers whole real before now ≡ real a b)
+
+real-cells : (before now : batch-Column) (b : List (Option Float)) → type_of before ≡ type_of (as_text now) → reals now ≡ some b → Reals before (as_text now) b
+real-cells before (batch-Column.Float32 cells) b types is =
+  let (a, at) = subst (λ kind. Shape kind before) types (by-type before) in
+  let same : map number_cell (map widened_cell cells) ≡ b = ap (λ it. elim it [ none ↦ map number_cell (map widened_cell cells) | some rows ↦ rows ]) is in
+  subst (λ it. Reals it (batch-Column.Float32 cells) b) (sym at) (map number_cell (map widened_cell a), refl, ap some (ap (map number_cell) (map-append widened_cell a cells) ∙ map-append number_cell (map widened_cell a) (map widened_cell cells) ∙ ap (λ it. map number_cell (map widened_cell a) ++ it) same), λ whole real. ap (real (map number_cell (map widened_cell a))) same)
+real-cells before (batch-Column.Float64 cells) b types is =
+  let (a, at) = subst (λ kind. Shape kind before) types (by-type before) in
+  let same : map number_cell cells ≡ b = ap (λ it. elim it [ none ↦ map number_cell cells | some rows ↦ rows ]) is in
+  subst (λ it. Reals it (batch-Column.Float64 cells) b) (sym at) (map number_cell a, refl, ap some (map-append number_cell a cells ∙ ap (λ it. map number_cell a ++ it) same), λ whole real. ap (real (map number_cell a)) same)
+real-cells _ (batch-Column.Int32 _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Int64 _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Date32 _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Boolean _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Binary _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Utf8 _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Categorical _) _ _ is = absurd (grind only is)
+real-cells _ (batch-Column.Timestamp _ _ _) _ _ is = absurd (grind only is)
+
+map-length : {A B : Type 0} (f : A → B) (list : List A) → length (map f list) ≡ length list
+map-length _ [] = refl
+map-length f (_ ∷ rest) = ap suc (map-length f rest)
+
+whole-long : (now : batch-Column) (b : List (Option ℤ)) → wholes now ≡ some b → cells now ≡ length b
+whole-long (batch-Column.Int32 _) _ is = ap (λ it. elim it [ none ↦ 0 | some rows ↦ length rows ]) is
+whole-long (batch-Column.Int64 _) _ is = ap (λ it. elim it [ none ↦ 0 | some rows ↦ length rows ]) is
+whole-long (batch-Column.Date32 _) _ is = absurd (grind only is)
+whole-long (batch-Column.Float32 _) _ is = absurd (grind only is)
+whole-long (batch-Column.Float64 _) _ is = absurd (grind only is)
+whole-long (batch-Column.Boolean _) _ is = absurd (grind only is)
+whole-long (batch-Column.Binary _) _ is = absurd (grind only is)
+whole-long (batch-Column.Utf8 _) _ is = absurd (grind only is)
+whole-long (batch-Column.Categorical _) _ is = absurd (grind only is)
+whole-long (batch-Column.Timestamp _ _ _) _ is = absurd (grind only is)
+
+real-long : (now : batch-Column) (b : List (Option Float)) → reals now ≡ some b → cells now ≡ length b
+real-long (batch-Column.Float32 all) _ is = sym (map-length number_cell (map widened_cell all) ∙ map-length widened_cell all) ∙ ap (λ it. elim it [ none ↦ length (map number_cell (map widened_cell all)) | some rows ↦ length rows ]) is
+real-long (batch-Column.Float64 all) _ is = sym (map-length number_cell all) ∙ ap (λ it. elim it [ none ↦ length (map number_cell all) | some rows ↦ length rows ]) is
+real-long (batch-Column.Int32 _) _ is = absurd (grind only is)
+real-long (batch-Column.Int64 _) _ is = absurd (grind only is)
+real-long (batch-Column.Date32 _) _ is = absurd (grind only is)
+real-long (batch-Column.Boolean _) _ is = absurd (grind only is)
+real-long (batch-Column.Binary _) _ is = absurd (grind only is)
+real-long (batch-Column.Utf8 _) _ is = absurd (grind only is)
+real-long (batch-Column.Categorical _) _ is = absurd (grind only is)
+real-long (batch-Column.Timestamp _ _ _) _ is = absurd (grind only is)
+
+pub grouped_window-history-impl-State-push-returns-in-Int32 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Int32-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Int32 known op past before types kept =
+  let copied : known.clone.result ≡ known.in-Int32.field-0 = grind with_exact_clones in
+  let rule = known.in-LagInteger.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagInteger rule known.borrow-groups.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagInteger it known.borrow-groups.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Int32 known.clone.result = ap as_text known.in-Int32.is ∙ ap batch-Column.Int32 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagInteger.field-1 =
+    transport (λ i. Remembers op past (known.in-LagInteger.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run.value ≡ made batch-Column.Int32 known.run.result = elim known.match-run.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Int32) (sym way.in-Ok.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Int32) (sym way.in-Err.is) ] in
+  let done = arm batch-Column.Int32 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone.result known.in-LagInteger.field-1 known.borrow-groups.new known.run.result known.match-run.value
+    known.run.ensures.value (ap length copied ∙ ap cells (sym known.in-Int32.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Date32 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Date32-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Date32 known op past before types kept =
+  let copied : known.clone-in-Date32.result ≡ known.in-Date32.field-0 = grind with_exact_clones in
+  let rule = known.in-LagInteger.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagInteger rule known.borrow-groups.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagInteger it known.borrow-groups.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Date32 known.clone-in-Date32.result = ap as_text known.in-Date32.is ∙ ap batch-Column.Date32 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagInteger.field-1 =
+    transport (λ i. Remembers op past (known.in-LagInteger.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Date32.value ≡ made batch-Column.Date32 known.run-in-Date32.result = elim known.match-run-in-Date32.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Date32) (sym way.in-Ok-run.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Date32) (sym way.in-Err-run.is) ] in
+  let done = arm batch-Column.Date32 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Date32.result known.in-LagInteger.field-1 known.borrow-groups.new known.run-in-Date32.result known.match-run-in-Date32.value
+    known.run-in-Date32.ensures.value (ap length copied ∙ ap cells (sym known.in-Date32.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Date32.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Int64 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Int64-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Int64 known op past before types kept =
+  let copied : known.clone-in-Int64.result ≡ known.in-Int64.field-0 = grind with_exact_clones in
+  let rule = known.in-LagLong.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagLong rule known.borrow-groups-in-LagLong.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagLong it known.borrow-groups-in-LagLong.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Int64 known.clone-in-Int64.result = ap as_text known.in-Int64.is ∙ ap batch-Column.Int64 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagLong.field-1 =
+    transport (λ i. Remembers op past (known.in-LagLong.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Int64.value ≡ made batch-Column.Int64 known.run-in-Int64.result = elim known.match-run-in-Int64.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Int64) (sym way.in-Ok-run-2.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Int64) (sym way.in-Err-run-2.is) ] in
+  let done = arm batch-Column.Int64 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Int64.result known.in-LagLong.field-1 known.borrow-groups-in-LagLong.new known.run-in-Int64.result known.match-run-in-Int64.value
+    known.run-in-Int64.ensures.value (ap length copied ∙ ap cells (sym known.in-Int64.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Int64.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Timestamp {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Timestamp-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Timestamp known op past before types kept =
+  let copied : known.clone-in-Timestamp.result ≡ known.in-Timestamp.field-2 = grind with_exact_clones in
+  let rule = known.in-LagLong.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagLong rule known.borrow-groups-in-LagLong.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagLong it known.borrow-groups-in-LagLong.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1) known.clone-in-Timestamp.result = ap as_text known.in-Timestamp.is ∙ ap (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1) (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagLong.field-1 =
+    transport (λ i. Remembers op past (known.in-LagLong.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Timestamp.value ≡ made (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1) known.run-in-Timestamp.result = elim known.match-run-in-Timestamp.branch [
+      inl way ↦ way.value-is ∙ ap (made (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1)) (sym way.in-Ok-run-3.is)
+    | inr way ↦ way.value-is ∙ ap (made (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1)) (sym way.in-Err-run-3.is) ] in
+  let done = arm (batch-Column.Timestamp known.in-Timestamp.field-0 known.in-Timestamp.field-1) (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Timestamp.result known.in-LagLong.field-1 known.borrow-groups-in-LagLong.new known.run-in-Timestamp.result known.match-run-in-Timestamp.value
+    known.run-in-Timestamp.ensures.value (ap length copied ∙ ap cells (sym known.in-Timestamp.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Timestamp.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Float32 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Float32-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Float32 known op past before types kept =
+  let copied : known.clone-in-Float32.result ≡ known.in-Float32.field-0 = grind with_exact_clones in
+  let rule = known.in-LagSingle.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagSingle rule known.borrow-groups-in-LagSingle.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagSingle it known.borrow-groups-in-LagSingle.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Float32 known.clone-in-Float32.result = ap as_text known.in-Float32.is ∙ ap batch-Column.Float32 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagSingle.field-1 =
+    transport (λ i. Remembers op past (known.in-LagSingle.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Float32.value ≡ made batch-Column.Float32 known.run-in-Float32.result = elim known.match-run-in-Float32.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Float32) (sym way.in-Ok-run-4.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Float32) (sym way.in-Err-run-4.is) ] in
+  let done = arm batch-Column.Float32 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Float32.result known.in-LagSingle.field-1 known.borrow-groups-in-LagSingle.new known.run-in-Float32.result known.match-run-in-Float32.value
+    known.run-in-Float32.ensures.value (ap length copied ∙ ap cells (sym known.in-Float32.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Float32.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Float64 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Float64-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Float64 known op past before types kept =
+  let copied : known.clone-in-Float64.result ≡ known.in-Float64.field-0 = grind with_exact_clones in
+  let rule = known.in-LagDouble.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagDouble rule known.borrow-groups-in-LagDouble.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagDouble it known.borrow-groups-in-LagDouble.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Float64 known.clone-in-Float64.result = ap as_text known.in-Float64.is ∙ ap batch-Column.Float64 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagDouble.field-1 =
+    transport (λ i. Remembers op past (known.in-LagDouble.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Float64.value ≡ made batch-Column.Float64 known.run-in-Float64.result = elim known.match-run-in-Float64.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Float64) (sym way.in-Ok-run-5.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Float64) (sym way.in-Err-run-5.is) ] in
+  let done = arm batch-Column.Float64 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Float64.result known.in-LagDouble.field-1 known.borrow-groups-in-LagDouble.new known.run-in-Float64.result known.match-run-in-Float64.value
+    known.run-in-Float64.ensures.value (ap length copied ∙ ap cells (sym known.in-Float64.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Float64.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Boolean {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Boolean-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Boolean known op past before types kept =
+  let copied : known.clone-in-Boolean.result ≡ known.in-Boolean.field-0 = grind with_exact_clones in
+  let rule = known.in-LagFlag.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagFlag rule known.borrow-groups-in-LagFlag.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagFlag it known.borrow-groups-in-LagFlag.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Boolean known.clone-in-Boolean.result = ap as_text known.in-Boolean.is ∙ ap batch-Column.Boolean (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagFlag.field-1 =
+    transport (λ i. Remembers op past (known.in-LagFlag.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Boolean.value ≡ made batch-Column.Boolean known.run-in-Boolean.result = elim known.match-run-in-Boolean.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Boolean) (sym way.in-Ok-run-6.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Boolean) (sym way.in-Err-run-6.is) ] in
+  let done = arm batch-Column.Boolean (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Boolean.result known.in-LagFlag.field-1 known.borrow-groups-in-LagFlag.new known.run-in-Boolean.result known.match-run-in-Boolean.value
+    known.run-in-Boolean.ensures.value (ap length copied ∙ ap cells (sym known.in-Boolean.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Boolean.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Binary {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Binary-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Binary known op past before types kept =
+  let copied : known.clone-in-Binary.result ≡ known.in-Binary.field-0 = grind with_exact_clones in
+  let rule = known.in-LagBytes.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagBytes rule known.borrow-groups-in-LagBytes.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagBytes it known.borrow-groups-in-LagBytes.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Binary known.clone-in-Binary.result = ap as_text known.in-Binary.is ∙ ap batch-Column.Binary (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagBytes.field-1 =
+    transport (λ i. Remembers op past (known.in-LagBytes.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Binary.value ≡ made batch-Column.Binary known.run-in-Binary.result = elim known.match-run-in-Binary.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Binary) (sym way.in-Ok-run-7.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Binary) (sym way.in-Err-run-7.is) ] in
+  let done = arm batch-Column.Binary (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Binary.result known.in-LagBytes.field-1 known.borrow-groups-in-LagBytes.new known.run-in-Binary.result known.match-run-in-Binary.value
+    known.run-in-Binary.ensures.value (ap length copied ∙ ap cells (sym known.in-Binary.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Binary.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Utf8 {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Utf8-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Utf8 known op past before types kept =
+  let copied : known.clone-in-Utf8.result ≡ known.in-Utf8.field-0 = grind with_exact_clones in
+  let rule = known.in-LagText.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagText rule known.borrow-groups-in-LagText.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagText it known.borrow-groups-in-LagText.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Utf8 known.clone-in-Utf8.result = ap as_text known.in-Utf8.is ∙ ap batch-Column.Utf8 (sym copied) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagText.field-1 =
+    transport (λ i. Remembers op past (known.in-LagText.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Utf8.value ≡ made batch-Column.Utf8 known.run-in-Utf8.result = elim known.match-run-in-Utf8.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Utf8) (sym way.in-Ok-run-8.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Utf8) (sym way.in-Err-run-8.is) ] in
+  let done = arm batch-Column.Utf8 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.clone-in-Utf8.result known.in-LagText.field-1 known.borrow-groups-in-LagText.new known.run-in-Utf8.result known.match-run-in-Utf8.value
+    known.run-in-Utf8.ensures.value (ap length copied ∙ ap cells (sym known.in-Utf8.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Utf8.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Categorical {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Categorical-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Categorical known op past before types kept =
+  let rule = known.in-LagText.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.LagText rule known.borrow-groups-in-LagText.new = known.end-self ∙ ap (λ it. grouped_window-history-State.LagText it known.borrow-groups-in-LagText.new) known.end-rule in
+  let now : as_text known.args.input.now ≡ batch-Column.Utf8 known.decode.result = ap as_text known.in-Categorical.is ∙ ap batch-Column.Utf8 (sym known.decode.ensures.value) in
+  let (a, was) = subst (λ kind. Shape kind before) (types ∙ ap type_of now) (by-type before) in
+  let held : (op ≡ grouped_window-Op.Lag rule.offset) × Kept (Queued rule.offset) past a known.in-LagText.field-1 =
+    transport (λ i. Remembers op past (known.in-LagText.is i) (was i)) kept in
+  let same : grouped_window-Op.Lag rule.offset ≡ grouped_window-Op.Lag rule.offset = refl in
+  let result : known.match-run-in-Categorical.value ≡ made batch-Column.Utf8 known.run-in-Categorical.result = elim known.match-run-in-Categorical.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Utf8) (sym way.in-Ok-run-9.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Utf8) (sym way.in-Err-run-9.is) ] in
+  let done = arm batch-Column.Utf8 (Queued rule.offset) (lagged rule.offset) past known.args.ids.now a known.decode.result known.in-LagText.field-1 known.borrow-groups-in-LagText.new known.run-in-Categorical.result known.match-run-in-Categorical.value
+    known.run-in-Categorical.ensures.value (ap length known.decode.ensures.value ∙ map-length _ known.in-Categorical.field-0.codes ∙ ap cells (sym known.in-Categorical.is) ∙ known.requires.long) (same, held.1) result in
+  transport (λ i. Told (sym held.0 i) past known.args.ids.now (sym was i) (sym now i) (sym state i) known.match-run-in-Categorical.value) done
+
+pub grouped_window-history-impl-State-push-returns-in-Sum {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Sum-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Sum known op past before types kept =
+  let state : known.args.self.new ≡ grouped_window-history-State.Sum known.borrow-groups-in-Sum.new = known.end-self in
+  let b = known.in-Some.field-0 in
+  let now : wholes known.args.input.now ≡ some b = sym known.longs-cells.ensures.value ∙ known.in-Some.is in
+  let (a, was, joined, gives) = whole-cells before known.args.input.now b types now in
+  let held : (op ≡ grouped_window-Op.CumulativeSum) × elim (wholes before) [ none ↦ ⊥ | some cells ↦ Kept (λ rows sum. sum ≡ value_sum rows) past cells known.in-Sum.field-0 ] =
+    subst (λ it. Remembers op past it before) known.in-Sum.is kept in
+  let result : known.match-run-in-Sum.value ≡ made batch-Column.Int64 known.run-in-Sum.result = elim known.match-run-in-Sum.branch [
+      inl way ↦ way.value-is ∙ ap (made batch-Column.Int64) (sym way.in-Ok-run-10.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Int64) (sym way.in-Err-run-10.is) ] in
+  let held' : (op ≡ grouped_window-Op.CumulativeSum) × Kept (λ rows sum. sum ≡ value_sum rows) past a known.in-Sum.field-0 =
+    (held.0, subst (λ it. elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows sum. sum ≡ value_sum rows) past cells known.in-Sum.field-0 ]) was held.1) in
+  let done = arm batch-Column.Int64 (λ rows sum. sum ≡ value_sum rows) running_sum past known.args.ids.now a b known.in-Sum.field-0 known.borrow-groups-in-Sum.new known.run-in-Sum.result known.match-run-in-Sum.value
+    known.run-in-Sum.ensures.value (sym (whole-long known.args.input.now b now) ∙ known.requires.long) held' result in
+  ( done.0 ∙ sym (ap (λ it. window_column eqb it past known.args.ids.now before (as_text known.args.input.now)) held.0 ∙ gives (λ before now. made batch-Column.Int64 (over eqb running_sum (paired past before) 0 (paired known.args.ids.now now))) (λ before now. made batch-Column.Float64 (over eqb running_float (paired past before) 0 (paired known.args.ids.now now))))
+  , subst (λ it. elim known.match-run-in-Sum.value [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ known.args.ids.now) it (joined_column before (as_text known.args.input.now)) ]) (sym state)
+      (subst (λ it. elim known.match-run-in-Sum.value [ Err _ ↦ ⊤ | Ok _ ↦ (op ≡ grouped_window-Op.CumulativeSum) × elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows sum. sum ≡ value_sum rows) (past ++ known.args.ids.now) cells known.borrow-groups-in-Sum.new ] ]) (sym joined) done.1) )
+
+pub grouped_window-history-impl-State-push-returns-in-Mean {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-Mean-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-Mean known op past before types kept =
+  let rule = known.in-Mean.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.Mean rule known.borrow-groups-in-Mean.new = known.end-self ∙ ap (λ it. grouped_window-history-State.Mean it known.borrow-groups-in-Mean.new) known.end-rule in
+  let b = known.in-Some-longs.field-0 in
+  let now : wholes known.args.input.now ≡ some b = sym known.longs-cells-in-Mean.ensures.value ∙ known.in-Some-longs.is in
+  let (a, was, joined, gives) = whole-cells before known.args.input.now b types now in
+  let held : (op ≡ (grouped_window-Op.RollingMean rule.width)) × elim (wholes before) [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-integer-Frame). frame.tail ≡ last_rows rule.width rows) past cells known.in-Mean.field-1 ] =
+    subst (λ it. Remembers op past it before) known.in-Mean.is kept in
+  let result : known.match-run-in-Mean.value ≡ made batch-Column.Float64 known.run-in-Mean.result = elim known.match-run-in-Mean.branch [
+      inl way ↦ way.value-is ∙ ap (λ it. Ok (batch-Column.Float64 it)) (way.plains.ensures.value ∙ way.deref.ensures.value) ∙ ap (made batch-Column.Float64) (sym way.in-Ok-run-11.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Float64) (sym way.in-Err-run-11.is) ] in
+  let held' : (op ≡ (grouped_window-Op.RollingMean rule.width)) × Kept (λ rows (frame : grouped_window-integer-Frame). frame.tail ≡ last_rows rule.width rows) past a known.in-Mean.field-1 =
+    (held.0, subst (λ it. elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-integer-Frame). frame.tail ≡ last_rows rule.width rows) past cells known.in-Mean.field-1 ]) was held.1) in
+  let done = arm batch-Column.Float64 (λ rows (frame : grouped_window-integer-Frame). frame.tail ≡ last_rows rule.width rows) (rolling_mean rule.width) past known.args.ids.now a b known.in-Mean.field-1 known.borrow-groups-in-Mean.new known.run-in-Mean.result known.match-run-in-Mean.value
+    known.run-in-Mean.ensures.value (sym (whole-long known.args.input.now b now) ∙ known.requires.long) held' result in
+  ( done.0 ∙ sym (ap (λ it. window_column eqb it past known.args.ids.now before (as_text known.args.input.now)) held.0 ∙ gives (λ before now. made batch-Column.Float64 (over eqb (rolling_mean rule.width) (paired past before) 0 (paired known.args.ids.now now))) (λ before now. made batch-Column.Float64 (over eqb (rolling_float rule.width) (paired past before) 0 (paired known.args.ids.now now))))
+  , subst (λ it. elim known.match-run-in-Mean.value [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ known.args.ids.now) it (joined_column before (as_text known.args.input.now)) ]) (sym state)
+      (subst (λ it. elim known.match-run-in-Mean.value [ Err _ ↦ ⊤ | Ok _ ↦ (op ≡ (grouped_window-Op.RollingMean rule.width)) × elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-integer-Frame). frame.tail ≡ last_rows rule.width rows) (past ++ known.args.ids.now) cells known.borrow-groups-in-Mean.new ] ]) (sym joined) done.1) )
+
+pub grouped_window-history-impl-State-push-returns-in-FloatSum {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-FloatSum-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-FloatSum known op past before types kept =
+  let state : known.args.self.new ≡ grouped_window-history-State.FloatSum known.borrow-groups-in-FloatSum.new = known.end-self in
+  let b = known.in-Some-reals.field-0 in
+  let now : reals known.args.input.now ≡ some b = sym known.reals-cells.ensures.value ∙ known.in-Some-reals.is in
+  let (a, was, joined, gives) = real-cells before known.args.input.now b types now in
+  let held : (op ≡ grouped_window-Op.CumulativeSum) × elim (reals before) [ none ↦ ⊥ | some cells ↦ Kept (λ rows (sum : grouped_window-total-FloatTotal). with_parts [] rows ≡ some sum.parts) past cells known.in-FloatSum.field-0 ] =
+    subst (λ it. Remembers op past it before) known.in-FloatSum.is kept in
+  let result : known.match-run-in-FloatSum.value ≡ made batch-Column.Float64 known.run-in-FloatSum.result = elim known.match-run-in-FloatSum.branch [
+      inl way ↦ way.value-is ∙ ap (λ it. Ok (batch-Column.Float64 it)) (way.plains-in-Ok.ensures.value ∙ way.deref-in-Ok.ensures.value) ∙ ap (made batch-Column.Float64) (sym way.in-Ok-run-12.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Float64) (sym way.in-Err-run-12.is) ] in
+  let held' : (op ≡ grouped_window-Op.CumulativeSum) × Kept (λ rows (sum : grouped_window-total-FloatTotal). with_parts [] rows ≡ some sum.parts) past a known.in-FloatSum.field-0 =
+    (held.0, subst (λ it. elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (sum : grouped_window-total-FloatTotal). with_parts [] rows ≡ some sum.parts) past cells known.in-FloatSum.field-0 ]) was held.1) in
+  let done = arm batch-Column.Float64 (λ rows (sum : grouped_window-total-FloatTotal). with_parts [] rows ≡ some sum.parts) running_float past known.args.ids.now a b known.in-FloatSum.field-0 known.borrow-groups-in-FloatSum.new known.run-in-FloatSum.result known.match-run-in-FloatSum.value
+    known.run-in-FloatSum.ensures.value (sym (real-long known.args.input.now b now) ∙ known.requires.long) held' result in
+  ( done.0 ∙ sym (ap (λ it. window_column eqb it past known.args.ids.now before (as_text known.args.input.now)) held.0 ∙ gives (λ before now. made batch-Column.Int64 (over eqb running_sum (paired past before) 0 (paired known.args.ids.now now))) (λ before now. made batch-Column.Float64 (over eqb running_float (paired past before) 0 (paired known.args.ids.now now))))
+  , subst (λ it. elim known.match-run-in-FloatSum.value [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ known.args.ids.now) it (joined_column before (as_text known.args.input.now)) ]) (sym state)
+      (subst (λ it. elim known.match-run-in-FloatSum.value [ Err _ ↦ ⊤ | Ok _ ↦ (op ≡ grouped_window-Op.CumulativeSum) × elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (sum : grouped_window-total-FloatTotal). with_parts [] rows ≡ some sum.parts) (past ++ known.args.ids.now) cells known.borrow-groups-in-FloatSum.new ] ]) (sym joined) done.1) )
+
+pub grouped_window-history-impl-State-push-returns-in-FloatMean {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-State-push-returns-in-FloatMean-goal {𝓁}
+grouped_window-history-impl-State-push-returns-in-FloatMean known op past before types kept =
+  let rule = known.in-FloatMean.field-0 in
+  let state : known.args.self.new ≡ grouped_window-history-State.FloatMean rule known.borrow-groups-in-FloatMean.new = known.end-self ∙ ap (λ it. grouped_window-history-State.FloatMean it known.borrow-groups-in-FloatMean.new) known.end-rule in
+  let b = known.in-Some-reals-2.field-0 in
+  let now : reals known.args.input.now ≡ some b = sym known.reals-cells-in-FloatMean.ensures.value ∙ known.in-Some-reals-2.is in
+  let (a, was, joined, gives) = real-cells before known.args.input.now b types now in
+  let held : (op ≡ (grouped_window-Op.RollingMean rule.width)) × elim (reals before) [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-floating-FloatFrame). 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) past cells known.in-FloatMean.field-1 ] =
+    subst (λ it. Remembers op past it before) known.in-FloatMean.is kept in
+  let result : known.match-run-in-FloatMean.value ≡ made batch-Column.Float64 known.run-in-FloatMean.result = elim known.match-run-in-FloatMean.branch [
+      inl way ↦ way.value-is ∙ ap (λ it. Ok (batch-Column.Float64 it)) (way.plains-in-Ok-2.ensures.value ∙ way.deref-in-Ok-2.ensures.value) ∙ ap (made batch-Column.Float64) (sym way.in-Ok-run-13.is)
+    | inr way ↦ way.value-is ∙ ap (made batch-Column.Float64) (sym way.in-Err-run-13.is) ] in
+  let held' : (op ≡ (grouped_window-Op.RollingMean rule.width)) × Kept (λ rows (frame : grouped_window-floating-FloatFrame). 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) past a known.in-FloatMean.field-1 =
+    (held.0, subst (λ it. elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-floating-FloatFrame). 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) past cells known.in-FloatMean.field-1 ]) was held.1) in
+  let done = arm batch-Column.Float64 (λ rows (frame : grouped_window-floating-FloatFrame). 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) (rolling_float rule.width) past known.args.ids.now a b known.in-FloatMean.field-1 known.borrow-groups-in-FloatMean.new known.run-in-FloatMean.result known.match-run-in-FloatMean.value
+    known.run-in-FloatMean.ensures.value (sym (real-long known.args.input.now b now) ∙ known.requires.long) held' result in
+  ( done.0 ∙ sym (ap (λ it. window_column eqb it past known.args.ids.now before (as_text known.args.input.now)) held.0 ∙ gives (λ before now. made batch-Column.Float64 (over eqb (rolling_mean rule.width) (paired past before) 0 (paired known.args.ids.now now))) (λ before now. made batch-Column.Float64 (over eqb (rolling_float rule.width) (paired past before) 0 (paired known.args.ids.now now))))
+  , subst (λ it. elim known.match-run-in-FloatMean.value [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ known.args.ids.now) it (joined_column before (as_text known.args.input.now)) ]) (sym state)
+      (subst (λ it. elim known.match-run-in-FloatMean.value [ Err _ ↦ ⊤ | Ok _ ↦ (op ≡ (grouped_window-Op.RollingMean rule.width)) × elim it [ none ↦ ⊥ | some cells ↦ Kept (λ rows (frame : grouped_window-floating-FloatFrame). 1 ≤ rule.width → (slid_all rule.width [] [] rows ≡ some frame.total.parts) × (frame.tail ≡ last_rows rule.width rows)) (past ++ known.args.ids.now) cells known.borrow-groups-in-FloatMean.new ] ]) (sym joined) done.1) )
+
+text-type : (it : batch-Column) → type_of (as_text it) ≡ wire_of (type_of it)
+text-type (batch-Column.Int32 _) = refl
+text-type (batch-Column.Int64 _) = refl
+text-type (batch-Column.Date32 _) = refl
+text-type (batch-Column.Float32 _) = refl
+text-type (batch-Column.Float64 _) = refl
+text-type (batch-Column.Boolean _) = refl
+text-type (batch-Column.Binary _) = refl
+text-type (batch-Column.Utf8 _) = refl
+text-type (batch-Column.Categorical _) = refl
+text-type (batch-Column.Timestamp _ _ _) = refl
+
+pub grouped_window-history-longs-returns {𝓁} : grouped_window-history-longs-returns-goal {𝓁}
+grouped_window-history-longs-returns known = elim known.match-input.branch [
+    inl way ↦ way.value-is ∙ ap some (way.wide.ensures.value ∙ way.deref.ensures.value) ∙ ap wholes (sym way.in-Int32.is)
+  | inr (inl way) ↦
+      let copied : way.clone.result ≡ way.in-Int64.field-0 = grind with_exact_clones in
+      way.value-is ∙ ap some copied ∙ ap wholes (sym way.in-Int64.is)
+  | inr (inr way) ↦ grind auto ]
+
+pub grouped_window-history-impl-History-push-returns-clause-told {𝓁} : ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-history-impl-History-push-returns-clause-told-goal {𝓁}
+grouped_window-history-impl-History-push-returns-clause-told known op past before types kept =
+  let same : type_of known.args.input.now ≡ known.args.self.old.kind = kinds-same _ _ known.requires.takes in
+  let alike : type_of before ≡ type_of (as_text known.args.input.now) = types ∙ ap wire_of (sym same) ∙ sym (text-type known.args.input.now) in
+  let (is, next) = known.push.ensures.value op past before alike kept in
+  (is, subst (λ (it : grouped_window-history-History). elim known.push.result [ Err _ ↦ ⊤ | Ok _ ↦ Remembers op (past ++ known.args.ids.now) it.state (joined_column before (as_text known.args.input.now)) ]) (sym known.end-self) next)
