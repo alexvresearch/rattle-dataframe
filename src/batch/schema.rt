@@ -1,6 +1,12 @@
-use super::{Categorical, Column, DataType, RecordBatch};
+use super::{blank, same_type, Column, DataType, RecordBatch};
 use crate::{col, ExprError, NumericType};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from native.List use length };
+ghost { from std.Bool use false, true };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum SchemaError {
@@ -14,132 +20,221 @@ pub enum SchemaError {
 }
 
 /// Ordered target columns for aligning batches with missing or reordered fields.
-#[derive(Clone, Debug, PartialEq, Drop)]
+#[derive(Debug, PartialEq, Drop)]
 pub struct Schema {
     fields: Vec<(String, DataType)>,
+    // Where each name stands among the fields.
     index: BTreeMap<String, usize>,
-    casts: BTreeSet<usize>,
+    // Whether each field accepts other numeric types.
+    casts: Vec<bool>,
+    ghost placed: { specs.Placed index fields },
+    ghost level: { length casts ≡ length fields },
 }
 
-fn numeric(kind: DataType) -> Option<NumericType> {
-    match kind {
-        DataType::Int32 => Some(NumericType::Int32),
-        DataType::Int64 => Some(NumericType::Int64),
-        DataType::Float32 => Some(NumericType::Float32),
-        DataType::Float64 => Some(NumericType::Float64),
-        _ => None,
+impl Clone for Schema {
+    ghost is_clone = { λ schema clone. clone ≡ schema };
+
+    fn clone(&self) -> Self {
+        Self { fields: self.fields.clone(), index: self.index.clone(), casts: self.casts.clone() }
     }
 }
 
-fn nulls(kind: DataType, n: usize) -> Column {
+fn numeric(kind: DataType) -> Option<NumericType>
+    ensures { result ≡ specs.numeric kind }
+{
     match kind {
-        DataType::Int32 => Column::Int32(vec![None; n]),
-        DataType::Int64 => Column::Int64(vec![None; n]),
-        DataType::Date32 => Column::Date32(vec![None; n]),
-        DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, vec![None; n]),
-        DataType::Float32 => Column::Float32(vec![None; n]),
-        DataType::Float64 => Column::Float64(vec![None; n]),
-        DataType::Boolean => Column::Boolean(vec![None; n]),
-        DataType::Binary => Column::Binary(vec![None; n]),
-        DataType::Utf8 => Column::Utf8(vec![None; n]),
-        DataType::Categorical => Column::Categorical(Categorical::encode(&[]).with_codes(vec![None; n])),
+        DataType::Int32 => return Some(NumericType::Int32),
+        DataType::Int64 => return Some(NumericType::Int64),
+        DataType::Float32 => return Some(NumericType::Float32),
+        DataType::Float64 => return Some(NumericType::Float64),
+        DataType::Date32 => return None,
+        DataType::Timestamp(_, _) => return None,
+        DataType::Boolean => return None,
+        DataType::Binary => return None,
+        DataType::Utf8 => return None,
+        DataType::Categorical => return None,
     }
+}
+
+fn raise(flags: &mut Vec<bool>, i: usize)
+    ensures { flags.new ≡ specs.raised i flags.old }
+{
+    if i < flags.len() { flags[i] = true; }
 }
 
 impl Schema {
-    fn collect<'a, I: Drop + Iterator<Item = (&'a str, DataType)>>(
-        fields: I, merge: bool,
-    ) -> Result<Self, SchemaError> {
-        let mut schema = Self { fields: Vec::new(), index: BTreeMap::new(), casts: BTreeSet::new() };
-        for (name, actual) in fields {
-            if name.is_empty() { return Err(SchemaError::EmptyName(schema.fields.len())); }
-            if let Some(&i) = schema.index.get(name) {
+    fn start() -> Self
+        ensures { (result.fields ≡ []) × (result.casts ≡ []) }
+    {
+        Self { fields: Vec::new(), index: BTreeMap::new(), casts: Vec::new() }
+    }
+
+    /// Add a field. With `merge`, one that is there already with the same type is fine.
+    fn add(&mut self, name: &str, kind: DataType, merge: bool) -> Result<(), SchemaError>
+        ensures { elim result [ Ok _ ↦ Ok self.new.fields | Err error ↦ Err error ] ≡ specs.added merge name.now kind self.old.fields }
+        ensures strict { specs.unset_flags self.old.casts → specs.unset_flags self.new.casts }
+    {
+        if name.is_empty() { return Err(SchemaError::EmptyName(self.fields.len())); }
+        match self.position(name) {
+            Some((_, expected)) => {
                 if !merge { return Err(SchemaError::DuplicateName(name.to_string())); }
-                if let Some(&(_, expected)) = schema.fields.get(i) && expected != actual {
-                    return Err(SchemaError::TypeMismatch { name: name.to_string(), expected, actual });
+                if !same_type(expected, kind) {
+                    return Err(SchemaError::TypeMismatch { name: name.to_string(), expected, actual: kind });
                 }
-            } else {
-                schema.index.insert(name.to_string(), schema.fields.len());
-                schema.fields.push((name.to_string(), actual));
+                return Ok(());
+            }
+            None => {
+                self.index.insert(name.to_string(), self.fields.len());
+                self.fields.push((name.to_string(), kind));
+                self.casts.push(false);
+                return Ok(());
             }
         }
-        if schema.fields.is_empty() { return Err(SchemaError::NoFields); }
-        Ok(schema)
     }
 
-    pub fn new(fields: &[(&str, DataType)]) -> Result<Self, SchemaError> {
-        Self::collect(fields.iter().copied(), false)
+    fn add_batch(&mut self, batch: &RecordBatch) -> Result<(), SchemaError>
+        ensures { elim result [ Ok _ ↦ Ok self.new.fields | Err error ↦ Err error ] ≡ specs.merged true (specs.header batch.now.columns) self.old.fields }
+    {
+        for (name, column) in batch.columns() { self.add(name, column.data_type(), true)?; }
+        Ok(())
     }
 
-    /// Merge fields in first appearance order. Shared names must have identical types.
-    pub fn union(batches: &[&RecordBatch]) -> Result<Self, SchemaError> {
-        let fields = batches.iter().flat_map(|b| b.columns().iter()
-            .map(|(name, column)| (name.as_str(), column.data_type())));
-        Self::collect(fields, true)
+    fn add_fields(&mut self, fields: &[(String, DataType)]) -> Result<(), SchemaError>
+        ensures { elim result [ Ok _ ↦ Ok self.new.fields | Err error ↦ Err error ] ≡ specs.merged true fields.now self.old.fields }
+    {
+        for (name, kind) in fields { self.add(name, *kind, true)?; }
+        Ok(())
     }
 
-    /// Union declarations only. Numeric casts must be enabled on the result.
-    pub fn union_schemas(schemas: &[&Schema]) -> Result<Self, SchemaError> {
-        let fields = schemas.iter().flat_map(|s| s.fields().iter()
-            .map(|(name, kind)| (name.as_str(), *kind)));
-        Self::collect(fields, true)
+    fn with_casts(self, casts: Vec<bool>) -> Self
+        requires { length casts ≡ length self.fields }
+        ensures { (result.fields ≡ self.fields) × (result.casts ≡ casts) }
+    {
+        Self { fields: self.fields, index: self.index, casts }
     }
 
-    /// Retain fields in requested order, including their cast permissions.
-    pub fn project(&self, names: &[&str]) -> Result<Self, SchemaError> {
-        let mut fields = Vec::with_capacity(names.len());
-        let mut casts = BTreeSet::new();
-        for &name in names {
-            let (i, kind) = self.position(name)?;
-            if self.casts.contains(&i) { casts.insert(fields.len()); }
-            fields.push((name, kind));
-        }
-        let mut projected = Self::new(&fields)?;
-        projected.casts = casts;
-        Ok(projected)
-    }
-
-    pub fn fields(&self) -> &[(String, DataType)] { &self.fields }
-
-    pub(crate) fn missing_batch(&self, rows: usize) -> RecordBatch {
-        let columns = self.fields.iter().map(|(name, kind)| (name.clone(), nulls(*kind, rows))).collect();
-        RecordBatch { columns }
-    }
-
-    pub fn empty_batch(&self) -> RecordBatch {
-        let columns = self.fields.iter().map(|(name, kind)| (name.clone(), kind.empty())).collect();
-        RecordBatch { columns }
-    }
-
-    // Where a field is, and its type.
-    fn position(&self, name: &str) -> Result<(usize, DataType), SchemaError> {
-        if let Some(&i) = self.index.get(name) && let Some(&(_, kind)) = self.fields.get(i) {
-            return Ok((i, kind));
-        }
-        Err(SchemaError::UnknownColumn(name.to_string()))
-    }
-
-    /// Permit checked conversion to this field's declared numeric type.
-    pub fn allow_numeric_cast(mut self, name: &str) -> Result<Self, SchemaError> {
-        let (i, kind) = self.position(name)?;
-        if numeric(kind).is_none() { return Err(SchemaError::NotNumeric(name.to_string())); }
-        self.casts.insert(i);
+    fn done(self) -> Result<Self, SchemaError>
+        ensures { elim result [ Ok schema ↦ (schema ≡ self) × (specs.some_fields self.fields ≡ Ok self.fields) | Err error ↦ specs.some_fields self.fields ≡ Err error ] }
+    {
+        if self.fields.is_empty() { return Err(SchemaError::NoFields); }
         Ok(self)
     }
 
-    fn resolve(
-        &self, name: &str, actual: DataType,
-    ) -> Result<(usize, Option<NumericType>), SchemaError> {
-        let (i, expected) = self.position(name)?;
-        if expected == actual { return Ok((i, None)); }
-        if self.casts.contains(&i) && numeric(actual).is_some() {
-            return Ok((i, numeric(expected)));
+    pub fn new(fields: &[(&str, DataType)]) -> Result<Self, SchemaError>
+        ensures { elim result [ Ok schema ↦ Ok schema.fields | Err error ↦ Err error ] ≡ specs.declared fields.now }
+        ensures strict { elim result [ Ok schema ↦ specs.unset_flags schema.casts | Err _ ↦ ⊤ ] }
+    {
+        let mut schema = Self::start();
+        for &(name, kind) in fields { schema.add(name, kind, false)?; }
+        schema.done()
+    }
+
+    /// Merge fields in first appearance order. Shared names must have identical types.
+    pub fn union(batches: &[&RecordBatch]) -> Result<Self, SchemaError>
+        ensures { elim result [ Ok schema ↦ Ok schema.fields | Err error ↦ Err error ] ≡ specs.united (specs.headers batches.now) }
+    {
+        let mut all = Self::start();
+        for batch in batches { all.add_batch(batch)?; }
+        all.done()
+    }
+
+    /// Union declarations only. Numeric casts must be enabled on the result.
+    pub fn union_schemas(schemas: &[&Schema]) -> Result<Self, SchemaError>
+        ensures { elim result [ Ok schema ↦ Ok schema.fields | Err error ↦ Err error ] ≡ specs.united (specs.field_lists schemas.now) }
+    {
+        let mut all = Self::start();
+        for schema in schemas { all.add_fields(schema.fields())?; }
+        all.done()
+    }
+
+    /// Retain fields in requested order, including their cast permissions.
+    pub fn project(&self, names: &[&str]) -> Result<Self, SchemaError>
+        ensures {
+            elim result [ Ok schema ↦ Ok (schema.fields, schema.casts) | Err error ↦ Err error ]
+            ≡ specs.narrowed names.now self.now.fields self.now.casts
         }
+    {
+        let mut fields = Vec::with_capacity(names.len());
+        let mut casts = Vec::with_capacity(names.len());
+        for &name in names {
+            let (i, kind) = self.find(name)?;
+            casts.push(self.castable(i));
+            fields.push((name, kind));
+        }
+        Ok(Self::new(&fields)?.with_casts(casts))
+    }
+
+    pub fn fields(&self) -> &[(String, DataType)]
+        ensures { result.now ≡ self.now.fields }
+    { &self.fields }
+
+    pub(crate) fn missing_batch(&self, rows: usize) -> RecordBatch
+        ensures { result.columns ≡ specs.blank_table rows self.now.fields }
+    {
+        let mut columns = Vec::with_capacity(self.fields.len());
+        for (name, kind) in &self.fields { columns.push((name.clone(), blank(*kind, rows))); }
+        RecordBatch { columns }
+    }
+
+    pub fn empty_batch(&self) -> RecordBatch
+        ensures { result.columns ≡ specs.blank_table 0 self.now.fields }
+    {
+        self.missing_batch(0)
+    }
+
+    // Where a field is, and its type.
+    fn position(&self, name: &str) -> Option<(usize, DataType)>
+        ensures { result ≡ specs.seat 0 name.now self.now.fields }
+    {
+        let Some(&i) = self.index.get(name) else { return None; };
+        let Some(&(_, kind)) = self.fields.get(i) else { return None; };
+        Some((i, kind))
+    }
+
+    fn find(&self, name: &str) -> Result<(usize, DataType), SchemaError>
+        ensures { result ≡ specs.found name.now self.now.fields }
+    {
+        match self.position(name) {
+            Some(it) => return Ok(it),
+            None => return Err(SchemaError::UnknownColumn(name.to_string())),
+        }
+    }
+
+    fn castable(&self, i: usize) -> bool
+        ensures { result ≡ specs.castable i self.now.casts }
+    {
+        match self.casts.get(i) {
+            Some(it) => return *it,
+            None => return false,
+        }
+    }
+
+    /// Permit checked conversion to this field's declared numeric type.
+    pub fn allow_numeric_cast(mut self, name: &str) -> Result<Self, SchemaError>
+        ensures {
+            elim result [ Ok schema ↦ Ok (schema.fields, schema.casts) | Err error ↦ Err error ]
+            ≡ specs.permitted name.now self.fields self.casts
+        }
+    {
+        let (i, kind) = self.find(name)?;
+        if numeric(kind).is_none() { return Err(SchemaError::NotNumeric(name.to_string())); }
+        raise(&mut self.casts, i);
+        Ok(self)
+    }
+
+    fn resolve(&self, name: &str, actual: DataType) -> Result<(usize, Option<NumericType>), SchemaError>
+        ensures { result ≡ specs.settled name.now actual self.now.fields self.now.casts }
+    {
+        let (i, expected) = self.find(name)?;
+        if same_type(expected, actual) { return Ok((i, None)); }
+        if self.castable(i) && numeric(actual).is_some() { return Ok((i, numeric(expected))); }
         Err(SchemaError::TypeMismatch { name: name.to_string(), expected, actual })
     }
 
     /// Check input names and types without inspecting any row values.
-    pub fn validate(&self, batch: &RecordBatch) -> Result<(), SchemaError> {
+    pub fn validate(&self, batch: &RecordBatch) -> Result<(), SchemaError>
+        ensures { result ≡ specs.accepted (specs.header batch.now.columns) self.now.fields self.now.casts }
+    {
         for (name, column) in batch.columns() { self.resolve(name, column.data_type())?; }
         Ok(())
     }
@@ -169,7 +264,7 @@ impl Schema {
             if let Some(slot) = slots.get_mut(i) { *slot = Some(column); }
         }
         let columns = self.fields.iter().zip(slots).map(|((name, kind), slot)| {
-            slot.unwrap_or_else(|| (name.clone(), nulls(*kind, n)))
+            slot.unwrap_or_else(|| (name.clone(), blank(*kind, n)))
         }).collect();
         Ok(RecordBatch { columns })
     }

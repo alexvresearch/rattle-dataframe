@@ -1,0 +1,205 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.core.specs.Traits.Cmp use text_cmp
+from Rattle.dataframe.specs.Columns use Table, is_blank, same_name, type_of
+from Rattle.dataframe.types use batch-Column, batch-DataType, batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, expr-NumericType
+from Rattle.std.specs.Collections.BTree use BTreeMap, lookup
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use get_elem?, replicate
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use map, ◌++◌
+
+-- Ordered fields, each with a name and a type.
+
+-- Each type has its own number.
+abbrev pub code : batch-DataType → ℕ
+code batch-DataType.Int32 = 0
+code batch-DataType.Int64 = 1
+code batch-DataType.Date32 = 2
+code batch-DataType.Float32 = 3
+code batch-DataType.Float64 = 4
+code batch-DataType.Boolean = 5
+code batch-DataType.Binary = 6
+code batch-DataType.Utf8 = 7
+code batch-DataType.Categorical = 8
+code (batch-DataType.Timestamp TimeUnit.Second TimeZone.Naive) = 9
+code (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Naive) = 10
+code (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Naive) = 11
+code (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Naive) = 12
+code (batch-DataType.Timestamp TimeUnit.Second TimeZone.Utc) = 13
+code (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Utc) = 14
+code (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Utc) = 15
+code (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Utc) = 16
+
+abbrev pub same_type : batch-DataType → batch-DataType → Bool
+same_type left right = eqb (code left) (code right)
+
+abbrev pub unset : {A : Type 0} → ℕ → List (Option A)
+unset rows = replicate rows None
+
+-- Nothing but nulls.
+abbrev pub blank : batch-DataType → ℕ → batch-Column
+blank batch-DataType.Int32 rows = batch-Column.Int32 (unset rows)
+blank batch-DataType.Int64 rows = batch-Column.Int64 (unset rows)
+blank batch-DataType.Date32 rows = batch-Column.Date32 (unset rows)
+blank batch-DataType.Float32 rows = batch-Column.Float32 (unset rows)
+blank batch-DataType.Float64 rows = batch-Column.Float64 (unset rows)
+blank batch-DataType.Boolean rows = batch-Column.Boolean (unset rows)
+blank batch-DataType.Binary rows = batch-Column.Binary (unset rows)
+blank batch-DataType.Utf8 rows = batch-Column.Utf8 (unset rows)
+blank (batch-DataType.Timestamp unit zone) rows = batch-Column.Timestamp unit zone (unset rows)
+blank batch-DataType.Categorical rows = batch-Column.Categorical (record { labels = []; codes = unset rows })
+
+abbrev pub numeric : batch-DataType → Option expr-NumericType
+numeric batch-DataType.Int32 = Some expr-NumericType.Int32
+numeric batch-DataType.Int64 = Some expr-NumericType.Int64
+numeric batch-DataType.Float32 = Some expr-NumericType.Float32
+numeric batch-DataType.Float64 = Some expr-NumericType.Float64
+numeric _ = None
+
+abbrev pub Fields : Type 0
+Fields = List (List ℕ × batch-DataType)
+
+-- The first field with this name: its place and its type.
+abbrev pub seat : ℕ → List ℕ → Fields → Option (ℕ × batch-DataType)
+seat _ _ [] = None
+seat at name (first ∷ rest) = cond (same_name name first.0) (Some (at, first.1)) (seat (at + 1) name rest)
+
+abbrev pub place : Option (ℕ × batch-DataType) → Option ℕ
+place None = None
+place (Some it) = Some it.0
+
+-- The index gives the place of each name.
+abbrev pub Placed : BTreeMap (List ℕ) ℕ → Fields → Type 0
+Placed index fields = (name : List ℕ) → lookup (text_cmp name) index ≡ place (seat 0 name fields)
+
+abbrev pub found : List ℕ → Fields → Result (ℕ × batch-DataType) batch-schema-SchemaError
+found name fields = elim (seat 0 name fields) [
+    None ↦ Err (batch-schema-SchemaError.UnknownColumn name)
+  | Some it ↦ Ok it
+  ]
+
+-- One more field. It goes last if its name is new.
+abbrev pub added : (merge : Bool) → List ℕ → batch-DataType → Fields → Result Fields batch-schema-SchemaError
+added merge name kind fields =
+  cond (is_blank name) (Err (batch-schema-SchemaError.EmptyName (length fields)))
+    (elim (seat 0 name fields) [
+        None ↦ Ok (fields ++ [ (name, kind) ])
+      | Some it ↦ cond merge
+          (cond (same_type it.1 kind) (Ok fields) (Err (batch-schema-SchemaError.TypeMismatch name it.1 kind)))
+          (Err (batch-schema-SchemaError.DuplicateName name))
+      ])
+
+-- All of them, one after the other, up to the first error.
+abbrev pub merged : (merge : Bool) → (more done : Fields) → Result Fields batch-schema-SchemaError
+merged _ [] done = Ok done
+merged merge (first ∷ rest) done = elim (added merge first.0 first.1 done) [
+    Ok fields ↦ merged merge rest fields
+  | Err error ↦ Err error
+  ]
+
+abbrev pub merged_lists : (more : List Fields) → (done : Fields) → Result Fields batch-schema-SchemaError
+merged_lists [] done = Ok done
+merged_lists (first ∷ rest) done = elim (merged true first done) [
+    Ok fields ↦ merged_lists rest fields
+  | Err error ↦ Err error
+  ]
+
+abbrev pub some_fields : Fields → Result Fields batch-schema-SchemaError
+some_fields [] = Err batch-schema-SchemaError.NoFields
+some_fields (first ∷ rest) = Ok (first ∷ rest)
+
+abbrev pub and_some : Result Fields batch-schema-SchemaError → Result Fields batch-schema-SchemaError
+and_some (Ok fields) = some_fields fields
+and_some (Err error) = Err error
+
+abbrev pub Named : Type 0
+Named = List (RefValue (List ℕ) × batch-DataType)
+
+abbrev pub read : Named → Fields
+read fields = map (λ it. (it.0.now, it.1)) fields
+
+abbrev pub declared : Named → Result Fields batch-schema-SchemaError
+declared fields = and_some (merged false (read fields) [])
+
+abbrev pub united : List Fields → Result Fields batch-schema-SchemaError
+united lists = and_some (merged_lists lists [])
+
+abbrev pub header : Table → Fields
+header columns = map (λ it. (it.0, type_of it.1)) columns
+
+abbrev pub headers : List (RefValue batch-RecordBatch) → List Fields
+headers batches = map (λ it. header it.now.columns) batches
+
+abbrev pub field_lists : List (RefValue batch-schema-Schema) → List Fields
+field_lists schemas = map (λ it. it.now.fields) schemas
+
+abbrev pub blank_table : ℕ → Fields → Table
+blank_table rows fields = map (λ it. (it.0, blank it.1 rows)) fields
+
+-- ---- Which fields accept other numeric types
+
+abbrev pub castable : ℕ → List Bool → Bool
+castable i flags = elim (get_elem? flags i) [ None ↦ false | Some it ↦ it ]
+
+abbrev pub unset_flags : List Bool → Type 0
+unset_flags [] = Unit
+unset_flags (first ∷ rest) = (first ≡ false) × unset_flags rest
+
+abbrev pub raised : ℕ → List Bool → List Bool
+raised _ [] = []
+raised zero (_ ∷ rest) = true ∷ rest
+raised (suc i) (first ∷ rest) = first ∷ raised i rest
+
+abbrev pub permitted : List ℕ → Fields → List Bool → Result (Fields × List Bool) batch-schema-SchemaError
+permitted name fields casts = elim (found name fields) [
+    Err error ↦ Err error
+  | Ok it ↦ elim (numeric it.1) [
+        None ↦ Err (batch-schema-SchemaError.NotNumeric name)
+      | Some _ ↦ Ok (fields, raised it.0 casts)
+      ]
+  ]
+
+-- Where a column goes, and the type that it has to be converted to first.
+abbrev pub settled : List ℕ → batch-DataType → Fields → List Bool
+  → Result (ℕ × Option expr-NumericType) batch-schema-SchemaError
+settled name actual fields casts = elim (found name fields) [
+    Err error ↦ Err error
+  | Ok it ↦ cond (same_type it.1 actual) (Ok (it.0, None))
+      (elim (numeric actual) [
+          None ↦ Err (batch-schema-SchemaError.TypeMismatch name it.1 actual)
+        | Some _ ↦ cond (castable it.0 casts) (Ok (it.0, numeric it.1))
+            (Err (batch-schema-SchemaError.TypeMismatch name it.1 actual))
+        ])
+  ]
+
+abbrev pub accepted : Fields → Fields → List Bool → Result (Unit {0}) batch-schema-SchemaError
+accepted [] _ _ = Ok tt
+accepted (first ∷ rest) fields casts = elim (settled first.0 first.1 fields casts) [
+    Err error ↦ Err error
+  | Ok _ ↦ accepted rest fields casts
+  ]
+
+-- The fields with these names, in this order, each with its flag.
+abbrev pub sought : List (RefValue (List ℕ)) → Fields → List Bool
+  → Result (List ((List ℕ × batch-DataType) × Bool)) batch-schema-SchemaError
+sought [] _ _ = Ok []
+sought (name ∷ names) fields casts = elim (found name.now fields) [
+    Err error ↦ Err error
+  | Ok it ↦ elim (sought names fields casts) [
+        Err error ↦ Err error
+      | Ok rest ↦ Ok (((name.now, it.1), castable it.0 casts) ∷ rest)
+      ]
+  ]
+
+abbrev pub narrowed : List (RefValue (List ℕ)) → Fields → List Bool
+  → Result (Fields × List Bool) batch-schema-SchemaError
+narrowed names fields casts = elim (sought names fields casts) [
+    Err error ↦ Err error
+  | Ok all ↦ elim (and_some (merged false (map (λ it. it.0) all) [])) [
+        Err error ↦ Err error
+      | Ok made ↦ Ok (made, map (λ it. it.1) all)
+      ]
+  ]
