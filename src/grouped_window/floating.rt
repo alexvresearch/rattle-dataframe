@@ -1,0 +1,110 @@
+use super::lag::delay;
+use super::step::{Fault, Rule};
+use super::total::FloatTotal;
+use floats::{Float, count, finite};
+use std::collections::VecDeque;
+use std::fmt;
+
+ghost { from RattleGenerated.Prelude use Some, ⊤ };
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from std.List use [] };
+ghost { from std.Path use ◌≡◌ };
+
+/// The sum of the values so far. It has to be finite in every row.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct RunningFloat;
+
+impl Rule<Option<Float>> for RunningFloat {
+    type State = FloatTotal;
+    type Out = Option<Float>;
+
+    ghost after = { λ _. specs.running_float };
+    ghost Keeps = { λ _ past state. specs.with_parts [] past ≡ Some state.parts };
+
+    fn start(&self) -> FloatTotal { FloatTotal::new() }
+
+    fn step(&self, state: &mut FloatTotal, value: Option<Float>) -> Result<Option<Float>, Fault> {
+        let Some(value) = value else { return Ok(None); };
+        if !finite(value) { return Err(Fault::NonFinite); }
+        if !state.try_add(value) { return Err(Fault::Overflow); }
+        let total = state.total();
+        if finite(total) { Ok(Some(total)) } else { Err(Fault::Overflow) }
+    }
+}
+
+/// The values in the last rows of a group.
+#[derive(Drop)]
+pub(super) struct FloatFrame {
+    total: FloatTotal,
+    count: usize,
+    tail: VecDeque<Option<Float>>,
+
+    ghost sound: { count ≡ specs.value_count tail },
+}
+
+impl fmt::Debug for FloatFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FloatFrame").field("total", &self.total).field("count", &self.count).finish_non_exhaustive()
+    }
+}
+
+/// The mean of the values in the last `width` rows of the group.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct RollingFloat { pub(super) width: usize }
+
+impl Rule<Option<Float>> for RollingFloat {
+    type State = FloatFrame;
+    type Out = Option<Float>;
+
+    ghost after = { λ rule. specs.rolling_float rule.width };
+    ghost Keeps = {
+        λ rule past state. 1 ≤ rule.width →
+          (specs.slid_all rule.width [] [] past ≡ Some state.total.parts) × (state.tail ≡ specs.last_rows rule.width past)
+    };
+
+    fn start(&self) -> FloatFrame { FloatFrame { total: FloatTotal::new(), count: 0, tail: VecDeque::new() } }
+
+    fn step(&self, state: &mut FloatFrame, value: Option<Float>) -> Result<Option<Float>, Fault> {
+        if self.width == 0 { return Ok(None); }
+        if let Some(value) = value {
+            if !finite(value) { return Err(Fault::NonFinite); }
+        }
+        let old = delay(&mut state.tail, self.width, value);
+        let left = if old.is_some() { state.count - 1 } else { state.count };
+        state.count = if value.is_some() { left + 1 } else { left };
+        if !slide(&mut state.total, left, old, value) { return Err(Fault::Overflow); }
+        if state.count == 0 { return Ok(None); }
+        let mean = state.total.total() / count(state.count);
+        if finite(mean) { Ok(Some(mean)) } else { Err(Fault::Overflow) }
+    }
+}
+
+/// Take one value out and put another in. `left` values stay.
+fn slide(total: &mut FloatTotal, left: usize, old: Option<Float>, new: Option<Float>) -> bool
+    ensures {
+        elim (specs.slid total.old.parts left old new) [
+            None ↦ result ≡ Bool.false
+          | Some parts ↦ (result ≡ Bool.true) × (total.new.parts ≡ parts) ]
+    }
+{
+    // No earlier value remains, so neither may a rounding residue.
+    if left == 0 {
+        total.clear();
+        return put(total, new);
+    }
+    let Some(old) = old else { return put(total, new); };
+    if total.try_add(-old) { return put(total, new); }
+    // Leaving first would overflow. The new value may make up for it.
+    put(total, new) && total.try_add(-old)
+}
+
+fn put(total: &mut FloatTotal, value: Option<Float>) -> bool
+    ensures {
+        elim (specs.with_value total.old.parts value) [
+            None ↦ (result ≡ Bool.false) × (total.new.parts ≡ total.old.parts)
+          | Some parts ↦ (result ≡ Bool.true) × (total.new.parts ≡ parts) ]
+    }
+{
+    let Some(value) = value else { return true; };
+    total.try_add(value)
+}

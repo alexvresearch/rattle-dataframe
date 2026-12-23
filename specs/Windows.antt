@@ -1,13 +1,13 @@
-from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from RattleGenerated.Prelude use List, true, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
 from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from Rattle.dataframe.specs.Expressions use in_range
 from Rattle.dataframe.specs.Reductions use mean_of, row_value
 from Rattle.dataframe.types use grouped_window-step-Fault
-from Rattle.frame.specs use minus, plus, size
+from Rattle.frame.specs use minus, over as over_float, plus, size, whole
 from RattleIeee.Compare use eq, lt
 from RattleIeee.Convert use of_int
-from RattleIeee.Float use Float, binary64
+from RattleIeee.Float use Float, binary64, neg
 from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?
@@ -105,3 +105,52 @@ moved_up value kept (part ∷ rest) =
 -- The parts with one more value, unless the total is too large.
 abbrev pub with_part : List Float → Float → Option (List Float)
 with_part parts value = cond (is_finite (sum_from value parts)) (Some (moved_up value [] parts)) None
+
+abbrev pub with_value : List Float → Option Float → Option (List Float)
+with_value parts None = Some parts
+with_value parts (Some value) = with_part parts value
+
+abbrev pub with_parts : List Float → List (Option Float) → Option (List Float)
+with_parts parts [] = Some parts
+with_parts parts (value ∷ rest) = elim (with_value parts value) [ None ↦ None | Some more ↦ with_parts more rest ]
+
+-- The sum through this row, as parts. It has to be finite.
+abbrev pub running_float : List (Option Float) → Option Float → Given (Option Float)
+running_float _ None = Ok None
+running_float past (Some value) = cond (is_finite value)
+  (elim (with_parts [] (past ++ [ Some value ])) [
+      None ↦ Err grouped_window-step-Fault.Overflow
+    | Some parts ↦ cond (is_finite (parts_total parts)) (Ok (Some (parts_total parts))) (Err grouped_window-step-Fault.Overflow) ])
+  (Err grouped_window-step-Fault.NonFinite)
+
+-- One value leaves and another comes. With no value left between them the sum
+-- starts over. If the sum would be too large without the old value, the new one
+-- comes first.
+abbrev pub slid : List Float → (left : ℕ) → (old new : Option Float) → Option (List Float)
+slid parts zero _ new = with_value [] new
+slid parts (suc _) None new = with_value parts new
+slid parts (suc _) (Some old) new = elim (with_part parts (neg old)) [
+    Some less ↦ with_value less new
+  | None ↦ elim (with_value parts new) [ None ↦ None | Some more ↦ with_part more (neg old) ]
+  ]
+
+abbrev pub slid_all : (width : ℕ) → (before : List (Option Float)) → List Float → List (Option Float) → Option (List Float)
+slid_all width before parts [] = Some parts
+slid_all width before parts (value ∷ rest) =
+  let old = leaving width before in
+  elim (slid parts (value_count (last_rows width before) - value_count [ old ]) old value) [
+      None ↦ None
+    | Some more ↦ slid_all width (before ++ [ value ]) more rest
+    ]
+
+abbrev pub rolling_float : (width : ℕ) → List (Option Float) → Option Float → Given (Option Float)
+rolling_float width past value =
+  let rows = past ++ [ value ] in
+  let count = value_count (last_rows width rows) in
+  cond (eqb width 0) (Ok None) (cond (elim value [ None ↦ true | Some it ↦ is_finite it ])
+    (elim (slid_all width [] [] rows) [
+        None ↦ Err grouped_window-step-Fault.Overflow
+      | Some parts ↦
+          let mean = over_float (parts_total parts) (whole count) in
+          cond (eqb count 0) (Ok None) (cond (is_finite mean) (Ok (Some mean)) (Err grouped_window-step-Fault.Overflow)) ])
+    (Err grouped_window-step-Fault.NonFinite))
