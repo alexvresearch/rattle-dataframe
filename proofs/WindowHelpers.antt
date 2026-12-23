@@ -1,0 +1,393 @@
+from RattleGenerated.Prelude use ThisTarget
+mod WindowHelpers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
+
+from Rattle.dataframe.crate.needs use grouped_window-changed-in_bounds-names-goal, grouped_window-changed-returns-in-Some-goal, grouped_window-changed-returns-then-not-takes-goal, grouped_window-changed-loop-at-preserved-goal, grouped_window-changed-returns-goal, grouped_window-row_fault-returns-else-get-goal, grouped_window-row_fault-returns-goal, grouped_window-place_all-returns-in-Err-goal, grouped_window-place_all-returns-in-Err-2-goal, grouped_window-place_all-loop-column-preserved-goal, grouped_window-place_all-returns-goal, grouped_window-bind-in_bounds-names-goal, grouped_window-bind-returns-in-Err-goal, grouped_window-bind-returns-else-new-goal, grouped_window-bind-loop-at-preserved-goal, grouped_window-bind-returns-goal
+from Rattle.dataframe.crate.proofs.Assembling use opens
+from Rattle.dataframe.crate.proofs.Encoding use next-part
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.dataframe.crate.proofs.Stepping use found-below
+from Rattle.dataframe.specs use Asked, Follows, Knows, Ready, Recall, Remembers, is_float, key_type, Table, can_window, columns_in, finished, first_fault, float_at, later_fault, mismatch_at, other_type, placed_all, placement, row_fault, same_type, start_of, type_of, wire_of, without_numbers
+from Rattle.dataframe.types use batch-Column, batch-DataType, batch-BatchError, batch-RecordBatch, grouped_window-Bound, grouped_window-Window, grouped_window-WindowError, grouped_window-history-History, grouped_window-step-Fault
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden, collections-hash_map-map-HashMap-read-Hidden
+from RattleOwnership.References use RefValue
+from native.List use drop, drop_of_length-le, get_elem?, get_or, length, take, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+got-or : {A : Type 0} (list : List A) (i : ℕ) (d it : A) → get_elem? list i ≡ some it → get_or list i d ≡ it
+got-or [] _ _ _ is = absurd (grind only is)
+got-or (x ∷ _) zero _ it is = grind only is
+got-or (_ ∷ rest) (suc i) d it is = got-or rest i d it is
+
+take-more : {A : Type 0} (list : List A) (i : ℕ) (it : A) → get_elem? list i ≡ some it → take (suc i) list ≡ take i list ++ [ it ]
+take-more [] _ _ is = absurd (grind only is)
+take-more (x ∷ _) zero it is = ap (λ y. [ y ]) (let same : x ≡ it = grind only is in same)
+take-more (x ∷ rest) (suc i) it is = ap (λ more. x ∷ more) (take-more rest i it is)
+
+got-map : {A B : Type 0} (f : A → B) (list : List A) (i : ℕ) (it : A) → get_elem? list i ≡ some it → get_elem? (map f list) i ≡ some (f it)
+got-map _ [] _ _ is = absurd (grind only is)
+got-map f (x ∷ _) zero it is = ap (λ y. some (f y)) (let same : x ≡ it = grind only is in same)
+got-map f (_ ∷ rest) (suc i) it is = got-map f rest i it is
+
+-- ---- The place of a column that is refused
+
+float-below : (at : ℕ) (columns : List batch-Column) (found : ℕ) → float_at at columns ≡ some found → found < at + length columns
+float-below _ [] _ is = absurd (grind only is)
+float-below at (column ∷ rest) found is = split (is_float (type_of column)) refl (float-below (suc at) rest found)
+  where
+    split : (it : Bool) → is_float (type_of column) ≡ it → (float_at (suc at) rest ≡ some found → found < suc at + length rest) → found < at + length (column ∷ rest)
+    split true p _ = let same : at ≡ found = grind only (p, is) in omega same
+    split false p more = omega (more (sym (ap (λ it. cond it (some at) (float_at (suc at) rest)) p) ∙ is))
+
+other-below : (mixed : Bool) (at : ℕ) (kinds : List batch-DataType) (columns : List batch-Column) (found : ℕ) → mismatch_at mixed at kinds columns ≡ some found → found < at + length columns
+other-below _ _ [] _ _ is = absurd (grind only is)
+other-below _ _ (_ ∷ _) [] _ is = absurd (grind only is)
+other-below mixed at (kind ∷ kinds) (column ∷ rest) found is = split (same_type (key_type mixed column) kind) refl (other-below mixed (suc at) kinds rest found)
+  where
+    split : (it : Bool) → same_type (key_type mixed column) kind ≡ it → (mismatch_at mixed (suc at) kinds rest ≡ some found → found < suc at + length rest) → found < at + length (column ∷ rest)
+    split false p _ = let same : at ≡ found = grind only (p, is) in omega same
+    split true p more = omega (more (sym (ap (λ it. cond it (mismatch_at mixed (suc at) kinds rest) (some at)) p) ∙ is))
+
+map-long : {A B : Type 0} (f : A → B) (list : List A) → length (map f list) ≡ length list
+map-long _ [] = refl
+map-long f (_ ∷ rest) = ap suc (map-long f rest)
+
+-- ---- One more history
+
+recall-more : (past : List ℕ) (windows : Asked) (befores : List batch-Column) (histories : List grouped_window-history-History)
+  (window : grouped_window-Window) (before : batch-Column) (history : grouped_window-history-History)
+  → Recall past windows befores histories → Remembers window.op past history.state before × (type_of before ≡ wire_of history.kind)
+  → Recall past (windows ++ [ window ]) (befores ++ [ before ]) (histories ++ [ history ])
+recall-more _ [] [] [] _ _ _ _ (keeps, kind) = (keeps, kind, tt)
+recall-more past (_ ∷ windows) (_ ∷ befores) (_ ∷ histories) window before history (first, kind, rest) new = (first, kind, recall-more past windows befores histories window before history rest new)
+recall-more _ [] [] (_ ∷ _) _ _ _ never _ = absurd never
+recall-more _ [] (_ ∷ _) _ _ _ _ never _ = absurd never
+recall-more _ (_ ∷ _) [] _ _ _ _ never _ = absurd never
+recall-more _ (_ ∷ _) (_ ∷ _) [] _ _ _ never _ = absurd never
+
+columns-more : (windows : Asked) (kinds : List batch-DataType) (window : grouped_window-Window) (kind : batch-DataType) → length windows ≡ length kinds
+  → columns_in (windows ++ [ window ]) (kinds ++ [ kind ]) [] ≡ columns_in windows kinds [] ++ [ start_of kind ]
+columns-more [] [] _ _ _ = refl
+columns-more [] (_ ∷ _) _ _ is = absurd (omega is)
+columns-more (_ ∷ _) [] _ _ is = absurd (omega is)
+columns-more (_ ∷ windows) (first ∷ kinds) window kind is = ap (λ it. start_of first ∷ it) (columns-more windows kinds window kind (omega is))
+
+blank-type : (kind : batch-DataType) → type_of (start_of kind) ≡ wire_of kind
+blank-type batch-DataType.Int32 = refl
+blank-type batch-DataType.Int64 = refl
+blank-type batch-DataType.Date32 = refl
+blank-type batch-DataType.Float32 = refl
+blank-type batch-DataType.Float64 = refl
+blank-type batch-DataType.Boolean = refl
+blank-type batch-DataType.Binary = refl
+blank-type batch-DataType.Utf8 = refl
+blank-type batch-DataType.Categorical = refl
+blank-type (batch-DataType.Timestamp _ _) = refl
+
+stops : (windows : Asked) (kinds : List batch-DataType) (columns : List batch-Column) (table : Table) → ((windows ≡ []) ⊎ (kinds ≡ [])) ⊎ (columns ≡ []) → placed_all windows kinds columns table ≡ Ok table
+stops [] _ _ _ _ = refl
+stops (_ ∷ _) [] _ _ _ = refl
+stops (_ ∷ _) (_ ∷ _) [] _ _ = refl
+stops (_ ∷ _) (_ ∷ _) (_ ∷ _) _ (inl (inl never)) = absurd (grind only never)
+stops (_ ∷ _) (_ ∷ _) (_ ∷ _) _ (inl (inr never)) = absurd (grind only never)
+stops (_ ∷ _) (_ ∷ _) (_ ∷ _) _ (inr never) = absurd (grind only never)
+
+same-taken : {A B : Type 0} (n : ℕ) (one : List A) (other : List B) → length other ≡ length one → length (take n one) ≡ length (take n other)
+same-taken zero _ _ _ = refl
+same-taken (suc _) [] [] _ = refl
+same-taken (suc _) [] (_ ∷ _) is = absurd (omega is)
+same-taken (suc _) (_ ∷ _) [] is = absurd (omega is)
+same-taken (suc n) (_ ∷ one) (_ ∷ other) is = ap suc (same-taken n one other (omega is))
+
+no-more : (windows : Asked) (columns : List batch-Column) → length windows ≡ length columns → (at : ℕ) → length windows ≤ at → without_numbers (drop at windows) (drop at columns) ≡ none
+no-more windows columns _ at past = ap (λ it. without_numbers it (drop at columns)) (drop_of_length-le windows past)
+
+pub grouped_window-bind-in_bounds-names {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → grouped_window-bind-in_bounds-names-goal {𝓁}
+grouped_window-bind-in_bounds-names known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let bad : float_at 0 keys ≡ some known.in-Err.field-0 = subst (λ it. elim it [ Err at ↦ float_at 0 keys ≡ some at | Ok index ↦ (float_at 0 keys ≡ none) × (index.mixed ≡ false) × (index.types ≡ map (λ (it : RefValue batch-Column). key_type false it.now) known.args.keys.now) × Ready index × Knows [] 0 index ]) known.in-Err.is known.new.ensures.value in
+  let below = float-below 0 keys known.in-Err.field-0 bad in
+  omega (below, map-long (λ (it : RefValue batch-Column). it.now) known.args.keys.now, known.requires.keys)
+
+pub grouped_window-bind-returns-in-Err {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → grouped_window-bind-returns-in-Err-goal {𝓁}
+grouped_window-bind-returns-in-Err known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let bad : float_at 0 keys ≡ some known.in-Err.field-0 = subst (λ it. elim it [ Err at ↦ float_at 0 keys ≡ some at | Ok index ↦ (float_at 0 keys ≡ none) × (index.mixed ≡ false) × (index.types ≡ map (λ (it : RefValue batch-Column). key_type false it.now) known.args.keys.now) × Ready index × Knows [] 0 index ]) known.in-Err.is known.new.ensures.value in
+  let named : get_or known.args.names.now known.in-Err.field-0 [] ≡ known.clone.result = got-or known.args.names.now known.in-Err.field-0 [] known.element-names.value known.element-names.is ∙ sym (grind with_exact_clones) in
+  ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.TypeMismatch (get_or known.args.names.now at [])) | none ↦ without_numbers known.args.windows.now inputs ]) bad
+    ∙ ap (λ it. some (grouped_window-WindowError.TypeMismatch it)) named
+
+pub grouped_window-bind-returns-else-new {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-bind-returns-else-new-goal {𝓁}
+grouped_window-bind-returns-else-new known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let fine = subst (λ it. elim it [ Err at ↦ float_at 0 keys ≡ some at | Ok index ↦ (float_at 0 keys ≡ none) × (index.mixed ≡ false) × (index.types ≡ map (λ (it : RefValue batch-Column). key_type false it.now) known.args.keys.now) × Ready index × Knows [] 0 index ]) known.in-Ok.is known.new.ensures.value in
+  let at = known.loop-at.at in
+  let window = known.element-windows.value in
+  let input = known.element-inputs.value.now in
+  let ahead : without_numbers (drop at known.args.windows.now) (drop at inputs) ≡ cond (can_window window.op input) (without_numbers (drop (suc at) known.args.windows.now) (drop (suc at) inputs)) (some (grouped_window-WindowError.TypeMismatch window.input)) =
+    λ i. without_numbers (opens known.args.windows.now at known.element-windows.is i) (next-part (λ (it : RefValue batch-Column). it.now) known.args.inputs.now at known.element-inputs.value known.element-inputs.is i) in
+  let refused : can_window window.op input ≡ false = subst (λ it. elim it [ none ↦ can_window window.op input ≡ false | some it ↦ (can_window window.op input ≡ true) × (it.kind ≡ type_of input) × Remembers window.op [] it.state (start_of it.kind) ]) known.in-None.is known.new-history.ensures.value in
+  let named : known.clone-else-new.result ≡ window.input = grind with_exact_clones in
+  ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.TypeMismatch (get_or known.args.names.now at [])) | none ↦ without_numbers known.args.windows.now inputs ]) fine.0 ∙ known.loop-at.invariant.1 ∙ ahead ∙ ap (λ it. cond it (without_numbers (drop (suc at) known.args.windows.now) (drop (suc at) inputs)) (some (grouped_window-WindowError.TypeMismatch window.input))) refused ∙ ap (λ it. some (grouped_window-WindowError.TypeMismatch it)) (sym named)
+
+pub grouped_window-bind-loop-at-preserved {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-bind-loop-at-preserved-goal {𝓁}
+grouped_window-bind-loop-at-preserved known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let at = known.loop-at.at in
+  let window = known.element-windows.value in
+  let input = known.element-inputs.value.now in
+  let ahead : without_numbers (drop at known.args.windows.now) (drop at inputs) ≡ cond (can_window window.op input) (without_numbers (drop (suc at) known.args.windows.now) (drop (suc at) inputs)) (some (grouped_window-WindowError.TypeMismatch window.input)) =
+    λ i. without_numbers (opens known.args.windows.now at known.element-windows.is i) (next-part (λ (it : RefValue batch-Column). it.now) known.args.inputs.now at known.element-inputs.value known.element-inputs.is i) in
+  let windows = known.args.windows.now in
+  let histories = known.loop-at.histories in
+  let history = known.in-Some.field-0 in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) histories in
+  let types = map (λ (it : RefValue batch-Column). type_of it.now) known.args.inputs.now in
+  let (small, numbers, same, recall) = known.loop-at.invariant in
+  let (allowed, kind, keeps) = subst (λ it. elim it [ none ↦ can_window window.op input ≡ false | some it ↦ (can_window window.op input ≡ true) × (it.kind ≡ type_of input) × Remembers window.op [] it.state (start_of it.kind) ]) known.in-Some.is known.new-history.ensures.value in
+  let next : suc at ≡ known.at.result = omega known.at.is in
+  let more-types : take (suc at) types ≡ take at types ++ [ type_of input ] = take-more types at (type_of input) (got-map (λ (it : RefValue batch-Column). type_of it.now) known.args.inputs.now at known.element-inputs.value known.element-inputs.is) in
+  let more-windows : take (suc at) windows ≡ take at windows ++ [ window ] = take-more windows at window known.element-windows.is in
+  let more-kinds : map (λ (it : grouped_window-history-History). it.kind) known.borrow-push.new ≡ kinds ++ [ history.kind ] = ap (map (λ (it : grouped_window-history-History). it.kind)) known.push.ensures.value ∙ map-append (λ (it : grouped_window-history-History). it.kind) histories [ history ] in
+  let long : length (take at windows) ≡ length kinds = same-taken at windows types (map-long (λ (it : RefValue batch-Column). type_of it.now) known.args.inputs.now ∙ known.requires.inputs) ∙ sym (ap length same) in
+  let recall' = recall-more [] (take at windows) (columns_in (take at windows) kinds []) histories window (start_of history.kind) history recall (keeps, blank-type history.kind) in
+  subst (λ n. (n ≤ length windows) × (without_numbers windows inputs ≡ without_numbers (drop n windows) (drop n inputs)) × (map (λ (it : grouped_window-history-History). it.kind) known.borrow-push.new ≡ take n types)
+      × Recall [] (take n windows) (columns_in (take n windows) (map (λ (it : grouped_window-history-History). it.kind) known.borrow-push.new) []) known.borrow-push.new) next
+    ( omega (found-below windows at known.element-windows.is)
+    , numbers ∙ ahead ∙ ap (λ it. cond it (without_numbers (drop (suc at) windows) (drop (suc at) inputs)) (some (grouped_window-WindowError.TypeMismatch window.input))) allowed
+    , more-kinds ∙ (λ i. same i ++ [ kind i ]) ∙ sym more-types
+    , transport (λ i. Recall [] (sym more-windows i) (columns_in (sym more-windows i) (sym more-kinds i) []) (sym known.push.ensures.value i))
+        (subst (λ befores. Recall [] (take at windows ++ [ window ]) befores (histories ++ [ history ])) (sym (columns-more (take at windows) kinds window history.kind long)) recall') )
+
+pub grouped_window-bind-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-bind-returns-goal {𝓁}
+grouped_window-bind-returns known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let fine = subst (λ it. elim it [ Err at ↦ float_at 0 keys ≡ some at | Ok index ↦ (float_at 0 keys ≡ none) × (index.mixed ≡ false) × (index.types ≡ map (λ (it : RefValue batch-Column). key_type false it.now) known.args.keys.now) × Ready index × Knows [] 0 index ]) known.in-Ok.is known.new.ensures.value in
+  let at = known.loop-at.at in
+  let windows = known.args.windows.now in
+  let types = map (λ (it : RefValue batch-Column). type_of it.now) known.args.inputs.now in
+  let (small, numbers, same, recall) = known.loop-at.invariant in
+  let end : length windows ≤ at = omega (known.loop-at-test.is, known.len-2.ensures.value) in
+  let long : length types ≡ length windows = map-long (λ (it : RefValue batch-Column). type_of it.now) known.args.inputs.now ∙ known.requires.inputs in
+  let all = take_of_length-le windows end in
+  ( ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.TypeMismatch (get_or known.args.names.now at [])) | none ↦ without_numbers known.args.windows.now inputs ]) fine.0 ∙ numbers ∙ no-more windows inputs (sym (map-long (λ (it : RefValue batch-Column). it.now) known.args.inputs.now ∙ known.requires.inputs)) at end
+  , fine.2, same ∙ take_of_length-le types (omega (end, long))
+  , (fine.3, fine.4, fine.1, [], refl
+  , subst (λ it. Recall [] it (columns_in it (map (λ (it : grouped_window-history-History). it.kind) known.loop-at.histories) []) known.loop-at.histories) all recall) )
+
+none-other : (windows : Asked) (kinds : List batch-DataType) (inputs : List batch-Column) (at : ℕ) → (length kinds ≤ at) ⊎ (length windows ≤ at) → other_type (drop at windows) (drop at kinds) (drop at inputs) ≡ none
+none-other windows kinds inputs at (inl past) = ap (λ it. other_type (drop at windows) it (drop at inputs)) (drop_of_length-le kinds past) ∙ skipped (drop at windows) (drop at inputs)
+  where
+    skipped : (windows : Asked) (inputs : List batch-Column) → other_type windows [] inputs ≡ none
+    skipped [] _ = refl
+    skipped (_ ∷ _) _ = refl
+none-other windows kinds inputs at (inr past) = ap (λ it. other_type it (drop at kinds) (drop at inputs)) (drop_of_length-le windows past)
+
+pub grouped_window-changed-in_bounds-names {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-changed-in_bounds-names-goal {𝓁}
+grouped_window-changed-in_bounds-names known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let bad : mismatch_at false 0 known.args.bound.now.index.types keys ≡ some known.in-Some.field-0 =
+    (λ i. mismatch_at (sym known.requires.mixed i) 0 known.args.bound.now.index.types keys) ∙ sym known.mismatch.ensures.value ∙ known.in-Some.is in
+  let below = other-below false 0 known.args.bound.now.index.types keys known.in-Some.field-0 bad in
+  omega (below, map-long (λ (it : RefValue batch-Column). it.now) known.args.keys.now, known.requires.keys)
+
+pub grouped_window-changed-returns-in-Some {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-changed-returns-in-Some-goal {𝓁}
+grouped_window-changed-returns-in-Some known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let bad : mismatch_at false 0 known.args.bound.now.index.types keys ≡ some known.in-Some.field-0 =
+    (λ i. mismatch_at (sym known.requires.mixed i) 0 known.args.bound.now.index.types keys) ∙ sym known.mismatch.ensures.value ∙ known.in-Some.is in
+  let named : get_or known.args.names.now known.in-Some.field-0 [] ≡ known.clone.result = got-or known.args.names.now known.in-Some.field-0 [] known.element-names.value known.element-names.is ∙ sym (grind with_exact_clones) in
+  sym (ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.SchemaMismatch (get_or known.args.names.now at [])) | none ↦ other_type known.args.windows.now kinds inputs ]) bad ∙ ap (λ it. some (grouped_window-WindowError.SchemaMismatch it)) named)
+
+pub grouped_window-changed-returns-then-not-takes {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-changed-returns-then-not-takes-goal {𝓁}
+grouped_window-changed-returns-then-not-takes known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let fine : mismatch_at false 0 known.args.bound.now.index.types keys ≡ none =
+    (λ i. mismatch_at (sym known.requires.mixed i) 0 known.args.bound.now.index.types keys) ∙ sym known.mismatch.ensures.value ∙ known.in-None.is in
+  let at = known.loop-at.at in
+  let window = known.element-windows.value in
+  let input = known.element-inputs.value.now in
+  let history = known.element-value.value in
+  let refuse = some (grouped_window-WindowError.SchemaMismatch window.input) in
+  let rest = other_type (drop (suc at) known.args.windows.now) (drop (suc at) kinds) (drop (suc at) inputs) in
+  let found : get_elem? known.args.bound.now.histories at ≡ some history = ap (λ it. get_elem? it at) (sym known.deref.ensures.value) ∙ known.element-value.is in
+  let ahead : other_type (drop at known.args.windows.now) (drop at kinds) (drop at inputs) ≡ cond (same_type (type_of input) history.kind) rest refuse =
+    λ i. other_type (opens known.args.windows.now at known.element-windows.is i) (next-part (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories at history found i)
+      (next-part (λ (it : RefValue batch-Column). it.now) known.args.inputs.now at known.element-inputs.value known.element-inputs.is i) in
+  let named : known.clone-then-not-takes.result ≡ window.input = grind with_exact_clones in
+  sym (ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.SchemaMismatch (get_or known.args.names.now at [])) | none ↦ other_type known.args.windows.now kinds inputs ]) fine ∙ known.loop-at.invariant.1 ∙ ahead ∙ ap (λ it. cond it rest refuse) (sym known.takes.ensures.value ∙ known.if-not-takes.is) ∙ ap (λ it. some (grouped_window-WindowError.SchemaMismatch it)) (sym named))
+
+other-next : (windows : Asked) (histories : List grouped_window-history-History) (inputs : List batch-Column) (at : ℕ) (history : grouped_window-history-History) (input : batch-Column)
+  → at < length windows → get_elem? histories at ≡ some history → get_elem? inputs at ≡ some input → same_type (type_of input) history.kind ≡ true
+  → other_type (drop at windows) (drop at (map (λ (it : grouped_window-history-History). it.kind) histories)) (drop at inputs)
+      ≡ other_type (drop (suc at) windows) (drop (suc at) (map (λ (it : grouped_window-history-History). it.kind) histories)) (drop (suc at) inputs)
+other-next [] _ _ _ _ _ small _ _ _ = absurd (omega small)
+other-next (_ ∷ _) [] _ _ _ _ _ is _ _ = absurd (grind only is)
+other-next (_ ∷ _) (_ ∷ _) [] _ _ _ _ _ is _ = absurd (grind only is)
+other-next (window ∷ windows) (one ∷ histories) (first ∷ inputs) zero history input _ is came same =
+  ap (λ it. cond it (other_type windows (map (λ (it : grouped_window-history-History). it.kind) histories) inputs) (some (grouped_window-WindowError.SchemaMismatch window.input)))
+    ((λ i. same_type (type_of (one-input i)) (grouped_window-history-History.kind (one-history i))) ∙ same)
+  where
+    one-input : first ≡ input
+    one-input = grind only came
+    one-history : one ≡ history
+    one-history = grind only is
+other-next (_ ∷ windows) (_ ∷ histories) (_ ∷ inputs) (suc at) history input small is came same = other-next windows histories inputs at history input (omega small) is came same
+
+pub grouped_window-changed-loop-at-preserved {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-changed-loop-at-preserved-goal {𝓁}
+grouped_window-changed-loop-at-preserved known =
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let at = known.loop-at.at in
+  let next : suc at ≡ known.at.result = omega known.at.is in
+  let small : at < length known.args.windows.now = omega (known.if-at-len-then-at-len.is, known.len-then-at-len.ensures.value) in
+  subst (λ n. (n ≤ length known.args.windows.now) × (other_type known.args.windows.now kinds inputs ≡ other_type (drop n known.args.windows.now) (drop n kinds) (drop n inputs))) next
+    ( omega small
+    , known.loop-at.invariant.1 ∙ other-next known.args.windows.now known.args.bound.now.histories inputs at known.element-value.value known.element-inputs.value.now small
+        (ap (λ it. get_elem? it at) (sym known.deref.ensures.value) ∙ known.element-value.is)
+        (got-map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now at known.element-inputs.value known.element-inputs.is)
+        (sym known.takes.ensures.value ∙ known.if-not-takes.is) )
+
+pub grouped_window-changed-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ → grouped_window-changed-returns-goal {𝓁}
+grouped_window-changed-returns known =
+  let keys = map (λ (it : RefValue batch-Column). it.now) known.args.keys.now in
+  let inputs = map (λ (it : RefValue batch-Column). it.now) known.args.inputs.now in
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let fine : mismatch_at false 0 known.args.bound.now.index.types keys ≡ none =
+    (λ i. mismatch_at (sym known.requires.mixed i) 0 known.args.bound.now.index.types keys) ∙ sym known.mismatch.ensures.value ∙ known.in-None.is in
+  let long = map-long (λ (it : grouped_window-history-History). it.kind) known.args.bound.now.histories in
+  let end : (length kinds ≤ known.loop-at.at) ⊎ (length known.args.windows.now ≤ known.loop-at.at) = elim known.not-then-at-len.branch [
+      inl way ↦ inl (omega (way.if-at-len.is, known.len.ensures.value, long))
+    | inr way ↦ inr (omega (way.if-at-len-then-at-len.is, way.len-then-at-len.ensures.value))
+    ] in
+  sym (ap (λ (it : Option ℕ). elim it [ some at ↦ some (grouped_window-WindowError.SchemaMismatch (get_or known.args.names.now at [])) | none ↦ other_type known.args.windows.now kinds inputs ]) fine ∙ known.loop-at.invariant.1 ∙ none-other known.args.windows.now kinds inputs known.loop-at.at end)
+
+no-window : (windows : Asked) (rows at : ℕ) (fault : ℕ × grouped_window-step-Fault) → length windows ≤ at → row_fault windows rows (at, fault) ≡ grouped_window-WindowError.Failed
+no-window [] _ _ _ _ = refl
+no-window (_ ∷ _) _ zero _ is = absurd (omega is)
+no-window (_ ∷ rest) rows (suc at) fault is = no-window rest rows at fault (omega is)
+
+too-large : (windows : Asked) (rows at row : ℕ) (window : grouped_window-Window) → get_elem? windows at ≡ some window
+  → row_fault windows rows (at, (row, grouped_window-step-Fault.Overflow)) ≡ grouped_window-WindowError.Overflow window.output (rows + row)
+too-large [] _ _ _ _ is = absurd (grind only is)
+too-large (one ∷ _) rows zero row window is = ap (λ (it : grouped_window-Window). grouped_window-WindowError.Overflow it.output (rows + row)) (let same : one ≡ window = grind only is in same)
+too-large (_ ∷ rest) rows (suc at) row window is = too-large rest rows at row window is
+
+not-finite : (windows : Asked) (rows at row : ℕ) (window : grouped_window-Window) → get_elem? windows at ≡ some window
+  → row_fault windows rows (at, (row, grouped_window-step-Fault.NonFinite)) ≡ grouped_window-WindowError.NonFinite window.output (rows + row)
+not-finite [] _ _ _ _ is = absurd (grind only is)
+not-finite (one ∷ _) rows zero row window is = ap (λ (it : grouped_window-Window). grouped_window-WindowError.NonFinite it.output (rows + row)) (let same : one ≡ window = grind only is in same)
+not-finite (_ ∷ rest) rows (suc at) row window is = not-finite rest rows at row window is
+
+pub grouped_window-row_fault-returns-else-get {𝓁} : grouped_window-row_fault-returns-else-get-goal {𝓁}
+grouped_window-row_fault-returns-else-get known =
+  let missing : length known.args.windows.now ≤ known.args.place.0 = grind (auto, known.get-window.ensures.value, known.in-None.is) in
+  sym (no-window known.args.windows.now known.args.rows known.args.place.0 known.args.place.1 missing)
+
+pub grouped_window-row_fault-returns {𝓁} : grouped_window-row_fault-returns-goal {𝓁}
+grouped_window-row_fault-returns known =
+  let window = known.in-Some.field-0.now in
+  let found : get_elem? known.args.windows.now known.args.place.0 ≡ some window = grind (auto, known.get-window.ensures.value, known.in-Some.is) in
+  let named : known.clone-name.result ≡ window.output = grind with_exact_clones in
+  let row = known.args.place.1.0 in
+  elim known.match-fault.branch [
+      inl way ↦ way.value-is ∙ ap (λ it. grouped_window-WindowError.Overflow it (known.args.rows + row)) named
+        ∙ sym (ap (λ it. row_fault known.args.windows.now known.args.rows (known.args.place.0, (row, it))) way.in-Overflow.is ∙ too-large known.args.windows.now known.args.rows known.args.place.0 row window found)
+    | inr way ↦ way.value-is ∙ ap (λ it. grouped_window-WindowError.NonFinite it (known.args.rows + row)) named
+        ∙ sym (ap (λ it. row_fault known.args.windows.now known.args.rows (known.args.place.0, (row, it))) way.in-NonFinite.is ∙ not-finite known.args.windows.now known.args.rows known.args.place.0 row window found)
+    ]
+
+-- What one window does to the table.
+abbrev place-one : (window : grouped_window-Window) (kind : batch-DataType) (column : batch-Column) (table : Table) (rest : Table → Result Table grouped_window-WindowError) → Result batch-Column batch-BatchError → Result Table grouped_window-WindowError
+place-one window _ _ table rest done = elim done [
+    Err error ↦ Err (grouped_window-WindowError.Batch error)
+  | Ok column ↦ elim (placement window.output column table) [ Err error ↦ Err (grouped_window-WindowError.Batch error) | Ok table ↦ rest table ]
+  ]
+
+finish-fails : (windows : Asked) (kind : batch-DataType) (kinds : List batch-DataType) (column : batch-Column) (columns : List batch-Column) (table : Table) (error : batch-BatchError)
+  (at : ℕ) → at < length windows → finished kind column ≡ Err error → placed_all (drop at windows) (kind ∷ kinds) (column ∷ columns) table ≡ Err (grouped_window-WindowError.Batch error)
+finish-fails [] _ _ _ _ _ _ _ small _ = absurd (omega small)
+finish-fails (window ∷ windows) kind kinds column columns table error zero _ is =
+  ap (place-one window kind column table (λ it. placed_all windows kinds columns it)) is
+finish-fails (_ ∷ windows) kind kinds column columns table error (suc at) small is = finish-fails windows kind kinds column columns table error at (omega small) is
+
+pub grouped_window-place_all-returns-in-Err {𝓁} : grouped_window-place_all-returns-in-Err-goal {𝓁}
+grouped_window-place_all-returns-in-Err known =
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.histories.now in
+  let at = known.loop-column.at in
+  let left : known.loop-column.column-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind (auto, known.next.ensures.value, known.in-Some.is) in
+  let history = known.element-histories.value in
+  let ahead : placed_all (drop at known.args.windows.now) (drop at kinds) known.loop-column.column-iterator known.loop-column.batch.columns
+      ≡ placed_all (drop at known.args.windows.now) (history.kind ∷ drop (suc at) kinds) (known.in-Some.field-0 ∷ known.borrow-next.new) known.loop-column.batch.columns = λ i. placed_all (drop at known.args.windows.now) (next-part (λ (it : grouped_window-history-History). it.kind) known.args.histories.now at history known.element-histories.is i) (left i) known.loop-column.batch.columns in
+  sym (sym known.loop-column.invariant ∙ ahead
+    ∙ finish-fails known.args.windows.now history.kind (drop (suc at) kinds) known.in-Some.field-0 known.borrow-next.new known.loop-column.batch.columns known.in-Err.field-0 at
+        (omega (known.if-at-len.is, known.len.ensures.value)) (sym known.finish.ensures.value ∙ known.in-Err.is))
+
+pub grouped_window-place_all-returns-in-Err-2 {𝓁} : grouped_window-place_all-returns-in-Err-2-goal {𝓁}
+grouped_window-place_all-returns-in-Err-2 known =
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.histories.now in
+  let at = known.loop-column.at in
+  let left : known.loop-column.column-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind (auto, known.next.ensures.value, known.in-Some.is) in
+  let history = known.element-histories.value in
+  let window = known.element-windows.value in
+  let table = known.loop-column.batch.columns in
+  let more = λ (it : Table). placed_all (drop (suc at) known.args.windows.now) (drop (suc at) kinds) known.borrow-next.new it in
+  let ahead : placed_all (drop at known.args.windows.now) (drop at kinds) known.loop-column.column-iterator table ≡ place-one window history.kind known.in-Some.field-0 table more (finished history.kind known.in-Some.field-0) =
+    λ i. placed_all (opens known.args.windows.now at known.element-windows.is i) (next-part (λ (it : grouped_window-history-History). it.kind) known.args.histories.now at history known.element-histories.is i) (left i) table in
+  let named : known.clone.result ≡ window.output = grind with_exact_clones in
+  let put : elim known.with_column.result [ Err error ↦ Err error | Ok batch ↦ Ok batch.columns ] ≡ placement window.output known.in-Ok.field-0 table = grind (known.with_column.ensures.exactly, named) in
+  let then : Result Table batch-BatchError → Result Table grouped_window-WindowError = λ it. elim it [ Err error ↦ Err (grouped_window-WindowError.Batch error) | Ok table ↦ more table ] in
+  let whole = sym known.loop-column.invariant ∙ ahead ∙ ap (place-one window history.kind known.in-Some.field-0 table more) (sym known.finish.ensures.value ∙ known.in-Ok.is) ∙ ap then (sym put) in
+  sym (whole ∙ ap (λ (it : Result batch-RecordBatch batch-BatchError). then (elim it [ Err error ↦ Err error | Ok batch ↦ Ok batch.columns ])) known.in-Err-with_column.is)
+
+pub grouped_window-place_all-loop-column-preserved {𝓁} : grouped_window-place_all-loop-column-preserved-goal {𝓁}
+grouped_window-place_all-loop-column-preserved known =
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.histories.now in
+  let at = known.loop-column.at in
+  let left : known.loop-column.column-iterator ≡ known.in-Some.field-0 ∷ known.borrow-next.new = grind (auto, known.next.ensures.value, known.in-Some.is) in
+  let history = known.element-histories.value in
+  let window = known.element-windows.value in
+  let table = known.loop-column.batch.columns in
+  let more = λ (it : Table). placed_all (drop (suc at) known.args.windows.now) (drop (suc at) kinds) known.borrow-next.new it in
+  let ahead : placed_all (drop at known.args.windows.now) (drop at kinds) known.loop-column.column-iterator table ≡ place-one window history.kind known.in-Some.field-0 table more (finished history.kind known.in-Some.field-0) =
+    λ i. placed_all (opens known.args.windows.now at known.element-windows.is i) (next-part (λ (it : grouped_window-history-History). it.kind) known.args.histories.now at history known.element-histories.is i) (left i) table in
+  let named : known.clone.result ≡ window.output = grind with_exact_clones in
+  let put : elim known.with_column.result [ Err error ↦ Err error | Ok batch ↦ Ok batch.columns ] ≡ placement window.output known.in-Ok.field-0 table = grind (known.with_column.ensures.exactly, named) in
+  let then : Result Table batch-BatchError → Result Table grouped_window-WindowError = λ it. elim it [ Err error ↦ Err (grouped_window-WindowError.Batch error) | Ok table ↦ more table ] in
+  let whole = sym known.loop-column.invariant ∙ ahead ∙ ap (place-one window history.kind known.in-Some.field-0 table more) (sym known.finish.ensures.value ∙ known.in-Ok.is) ∙ ap then (sym put) in
+  let next : suc at ≡ known.at.result = omega known.at.is in
+  subst (λ n. placed_all (drop n known.args.windows.now) (drop n kinds) known.borrow-next.new known.in-Ok-with_column.field-0.columns ≡ placed_all known.args.windows.now kinds known.args.columns known.args.batch.columns) next
+    (sym (whole ∙ ap (λ (it : Result batch-RecordBatch batch-BatchError). then (elim it [ Err error ↦ Err error | Ok batch ↦ Ok batch.columns ])) known.in-Ok-with_column.is))
+
+pub grouped_window-place_all-returns {𝓁} : grouped_window-place_all-returns-goal {𝓁}
+grouped_window-place_all-returns known =
+  let kinds = map (λ (it : grouped_window-history-History). it.kind) known.args.histories.now in
+  let at = known.loop-column.at in
+  let long = map-long (λ (it : grouped_window-history-History). it.kind) known.args.histories.now in
+  let end : ((drop at known.args.windows.now ≡ []) ⊎ (drop at kinds ≡ [])) ⊎ (known.loop-column.column-iterator ≡ []) = elim known.after-loop-column.branch [
+      inl way ↦ inl (elim way.after-if-at-len-2.branch [
+          inl over ↦ inl (drop_of_length-le known.args.windows.now (omega (over.if-at-len.is, way.len.ensures.value)))
+        | inr over ↦ inr (drop_of_length-le kinds (omega (over.if-at-len-else-at-len.is, over.len-else-at-len.ensures.value, long)))
+        ])
+    | inr way ↦ inr (grind (auto, known.next.ensures.value, way.in-None.is))
+    ] in
+  sym (sym known.loop-column.invariant ∙ stops (drop at known.args.windows.now) (drop at kinds) known.loop-column.column-iterator known.loop-column.batch.columns end)
+

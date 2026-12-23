@@ -12,6 +12,14 @@ use history::History;
 use step::Fault;
 use std::collections::BTreeSet;
 
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+ghost { from Rattle.dataframe.types use grouped_window-WindowError as grouped_window_WindowError };
+ghost { from std.Path use ◌≡◌ };
+
 #[derive(Debug, PartialEq, Drop)]
 pub enum WindowError {
     NoKeys,
@@ -77,8 +85,28 @@ pub struct GroupWindow {
     failed: bool,
 }
 
-fn require<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Column, WindowError> {
-    batch.column(name).ok_or_else(|| WindowError::UnknownColumn(name.to_string()))
+fn columns_for<'a>(batch: &'a RecordBatch, names: &[String]) -> Result<Vec<&'a Column>, WindowError>
+    ensures { elim result [ Err error ↦ Err error | Ok columns ↦ Ok (map (λ it. it.now) columns) ] ≡ specs.columns_for names.now batch.now.columns }
+{
+    let mut columns = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(column) = batch.column(name) else { return Err(WindowError::UnknownColumn(name.clone())); };
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+/// The column that each window reads. A window may not replace a column.
+fn inputs_for<'a>(batch: &'a RecordBatch, windows: &[Window]) -> Result<Vec<&'a Column>, WindowError>
+    ensures { elim result [ Err error ↦ Err error | Ok columns ↦ Ok (map (λ it. it.now) columns) ] ≡ specs.inputs_for windows.now batch.now.columns }
+{
+    let mut columns = Vec::with_capacity(windows.len());
+    for window in windows {
+        if batch.column(&window.output).is_some() { return Err(WindowError::DuplicateName(window.output.clone())); }
+        let Some(column) = batch.column(&window.input) else { return Err(WindowError::UnknownColumn(window.input.clone())); };
+        columns.push(column);
+    }
+    Ok(columns)
 }
 
 impl GroupWindow {
@@ -105,7 +133,15 @@ impl GroupWindow {
 
     /// Append one new column per window. A failed update invalidates this state.
     /// Errors identify the output alias and zero-based row across input batches.
-    pub fn update(&mut self, batch: RecordBatch) -> Result<RecordBatch, WindowError> {
+    pub fn update(&mut self, batch: RecordBatch) -> Result<RecordBatch, WindowError>
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.windows ≡ self.old.windows) }
+        ensures broken { self.old.failed ≡ Bool.true → (result ≡ Err grouped_window_WindowError.Failed) × (self.new.failed ≡ Bool.true) }
+        ensures told {
+            (past : _) → specs.After past self.old
+              → (elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ] ≡ specs.windowed self.old.keys self.old.windows past batch.columns)
+                  × (elim result [ Err _ ↦ self.new.failed ≡ Bool.true | Ok _ ↦ specs.After (past ++ [ batch.columns ]) self.new ])
+        }
+    {
         if self.failed { return Err(WindowError::Failed); }
         let result = self.apply(batch);
         if result.is_err() {
@@ -115,90 +151,140 @@ impl GroupWindow {
         result
     }
 
-    fn apply(&mut self, batch: RecordBatch) -> Result<RecordBatch, WindowError> {
-        let end = self.rows.checked_add(batch.len()).ok_or(WindowError::RowCountOverflow)?;
-        let mut keys = Vec::new();
-        let mut inputs = Vec::new();
-        for key in &self.keys { keys.push(require(&batch, key)?); }
-        for window in &self.windows {
-            if batch.column(&window.output).is_some() {
-                return Err(WindowError::DuplicateName(window.output.clone()));
-            }
-            inputs.push(require(&batch, &window.input)?);
+    fn apply(&mut self, batch: RecordBatch) -> Result<RecordBatch, WindowError>
+        requires { self.old.failed ≡ Bool.false }
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.windows ≡ self.old.windows) × (self.new.failed ≡ self.old.failed) }
+        ensures told {
+            (past : _) → specs.After past self.old
+              → (elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ] ≡ specs.windowed self.old.keys self.old.windows past batch.columns)
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.After (past ++ [ batch.columns ]) self.new ])
         }
-        if self.bound.is_none() { self.bound = Some(self.bind(&keys, &inputs)?); }
-        let Some(state) = &mut self.bound else { return Err(WindowError::Failed); };
-        if let Some(at) = state.index.mismatch(&keys) { return Err(WindowError::SchemaMismatch(self.keys[at].clone())); }
-        if let Some(at) = strange(&state.histories, &inputs) { return Err(WindowError::SchemaMismatch(self.windows[at].input.clone())); }
-        state.index.attach(&keys);
-        let Some(ids) = state.index.group_ids(&keys, batch.len()) else { return Err(WindowError::Failed); };
-        let columns = match push_all(&mut state.histories, &inputs, state.index.len(), &ids) {
-            Ok(columns) => columns,
-            Err((at, (row, fault))) => {
-                let name = self.windows[at].output.clone();
-                let row = self.rows + row;
-                return Err(match fault {
-                    Fault::Overflow => WindowError::Overflow { name, row },
-                    Fault::NonFinite => WindowError::NonFinite { name, row },
-                });
-            }
-        };
-        let batch = place_all(batch, &self.windows, &state.histories, columns)?;
+    {
+        let Some(end) = self.rows.checked_add(batch.len()) else { return Err(WindowError::RowCountOverflow); };
+        let keys = columns_for(&batch, &self.keys)?;
+        let inputs = inputs_for(&batch, &self.windows)?;
+        if self.bound.is_none() { self.bound = Some(bind(&self.keys, &self.windows, &keys, &inputs)?); }
+        let Some(bound) = &mut self.bound else { return Err(WindowError::Failed); };
+        if let Some(error) = changed(bound, &self.keys, &self.windows, &keys, &inputs) { return Err(error); }
+        bound.index.attach(&keys);
+        let Some(ids) = bound.index.group_ids(&keys, batch.len()) else { return Err(WindowError::Failed); };
+        let mut columns = Vec::with_capacity(inputs.len());
+        let fault = push_all(&mut bound.histories, &inputs, 0, bound.index.len(), &ids, &mut columns);
+        if let Some(place) = fault { return Err(row_fault(&self.windows, self.rows, place)); }
+        let batch = place_all(batch, &self.windows, &bound.histories, columns)?;
         self.rows = end;
         Ok(batch)
     }
-
-    fn bind(&self, keys: &[&Column], inputs: &[&Column]) -> Result<Bound, WindowError> {
-        let index = match KeyIndex::new(keys, false) {
-            Ok(index) => index,
-            Err(at) => return Err(WindowError::TypeMismatch(self.keys[at].clone())),
-        };
-        let mut histories = Vec::new();
-        for (window, input) in self.windows.iter().zip(inputs) {
-            let Some(history) = History::new(window.op, input) else {
-                return Err(WindowError::TypeMismatch(window.input.clone()));
-            };
-            histories.push(history);
-        }
-        Ok(Bound { index, histories })
-    }
 }
 
-/// The place of the first input whose type is another one than before.
-fn strange(histories: &[History], inputs: &[&Column]) -> Option<usize> {
+/// The state before any row, unless a column has a type that is no use here.
+fn bind(names: &[String], windows: &[Window], keys: &[&Column], inputs: &[&Column]) -> Result<Bound, WindowError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length windows.now }
+    ensures {
+        elim result [
+            Err error ↦ specs.first_fault names.now windows.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ Some error
+          | Ok bound ↦ (specs.first_fault names.now windows.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ None)
+              × (bound.index.types ≡ map (λ it. specs.type_of it.now) keys.now) × (map (λ it. it.kind) bound.histories ≡ map (λ it. specs.type_of it.now) inputs.now)
+              × specs.Follows names.now windows.now [] bound ]
+    }
+{
+    let index = match KeyIndex::new(keys, false) {
+        Ok(index) => index,
+        Err(at) => return Err(WindowError::TypeMismatch(names[at].clone())),
+    };
+    let mut histories = Vec::with_capacity(windows.len());
     let mut at = 0;
-    while at < histories.len() && at < inputs.len() {
-        if !histories[at].takes(inputs[at]) { return Some(at); }
+    while at < windows.len() {
+        let Some(history) = History::new(windows[at].op, inputs[at]) else {
+            return Err(WindowError::TypeMismatch(windows[at].input.clone()));
+        };
+        histories.push(history);
+        at += 1;
+    }
+    Ok(Bound { index, histories })
+}
+
+/// What is wrong with a batch that has other types than the first one.
+fn changed(bound: &Bound, names: &[String], windows: &[Window], keys: &[&Column], inputs: &[&Column]) -> Option<WindowError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length windows.now }
+    requires mixed { bound.now.index.mixed ≡ Bool.false }
+    ensures { result ≡ specs.later_fault names.now windows.now bound.now.index.types (map (λ it. it.kind) bound.now.histories) (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) }
+{
+    if let Some(at) = bound.index.mismatch(keys) { return Some(WindowError::SchemaMismatch(names[at].clone())); }
+    let mut at = 0;
+    while at < bound.histories.len() && at < windows.len() {
+        if !bound.histories[at].takes(inputs[at]) { return Some(WindowError::SchemaMismatch(windows[at].input.clone())); }
         at += 1;
     }
     None
 }
 
+/// A window's place, and the row that it has no result for.
 type Place = (usize, (usize, Fault));
 
-/// The results of every window, or the first row that a window has none for. Of
-/// two windows that fail in one row the first counts.
-fn push_all(histories: &mut [History], inputs: &[&Column], count: usize, ids: &[usize]) -> Result<Vec<Column>, Place> {
-    let mut columns = Vec::with_capacity(histories.len());
-    let mut worst: Option<Place> = None;
-    let mut at = 0;
-    while at < histories.len() && at < inputs.len() {
-        match histories[at].push(inputs[at], count, ids) {
-            Ok(column) => columns.push(column),
-            Err((row, fault)) => {
-                let sooner = match worst { None => true, Some((_, (other, _))) => row < other };
-                if sooner { worst = Some((at, (row, fault))); }
-            }
-        }
-        at += 1;
+/// Add the results of every window to `columns`. Give the first row that a window
+/// has no result for. Of two windows that fail in one row the first counts.
+fn push_all(histories: &mut [History], inputs: &[&Column], at: usize, count: usize, ids: &[usize], columns: &mut Vec<Column>) -> Option<Place>
+    requires takes { specs.AllTake histories.old (map (λ it. it.now) inputs.now) (length ids.now) }
+    requires below { specs.AllBelow count ids.now }
+    requires few { at + length inputs.now ≤ specs.missing }
+    ensures same { map (λ it. it.kind) histories.new ≡ map (λ it. it.kind) histories.old }
+    ensures row { elim result [ None ↦ ⊤ | Some fault ↦ fault.1.0 ≤ length ids.now ] }
+    ensures told {
+        (windows : _) (past : _) (befores : _) → specs.Recall past windows befores histories.old
+          → (result ≡ specs.worst at (specs.numbered_results past ids.now windows befores (map (λ it. it.now) inputs.now)))
+              × (columns.new ≡ columns.old ++ specs.given (specs.numbered_results past ids.now windows befores (map (λ it. it.now) inputs.now)))
+              × (elim result [ Some _ ↦ ⊤ | None ↦ specs.Recall (past ++ ids.now) windows (specs.joined_all befores (map (λ it. it.now) inputs.now)) histories.new ])
     }
-    match worst { None => Ok(columns), Some(place) => Err(place) }
+{
+    let Some((history, histories)) = histories.split_first_mut() else { return None; };
+    let Some((input, inputs)) = inputs.split_first() else { return None; };
+    let mine = match history.push(input, count, ids) {
+        Ok(column) => { columns.push(column); None }
+        Err(fault) => Some((at, fault)),
+    };
+    let other = push_all(histories, inputs, at + 1, count, ids, columns);
+    sooner(mine, other)
 }
 
-fn place_all(mut batch: RecordBatch, windows: &[Window], histories: &[History], columns: Vec<Column>) -> Result<RecordBatch, WindowError> {
-    for ((window, history), column) in windows.iter().zip(histories).zip(columns) {
-        let column = history.finish(column).map_err(WindowError::Batch)?;
-        batch = batch.with_column(window.output.clone(), column).map_err(WindowError::Batch)?;
+fn sooner(one: Option<Place>, other: Option<Place>) -> Option<Place>
+    ensures { result ≡ specs.sooner one other }
+{
+    let Some((_, (row, _))) = one else { return other; };
+    match other {
+        Some((_, (second, _))) if second < row => other,
+        _ => one,
+    }
+}
+
+fn row_fault(windows: &[Window], rows: usize, place: Place) -> WindowError
+    requires { rows + place.1.0 ≤ specs.missing }
+    ensures { result ≡ specs.row_fault windows.now rows place }
+{
+    let (at, (row, fault)) = place;
+    let Some(window) = windows.get(at) else { return WindowError::Failed; };
+    let name = window.output.clone();
+    match fault {
+        Fault::Overflow => WindowError::Overflow { name, row: rows + row },
+        Fault::NonFinite => WindowError::NonFinite { name, row: rows + row },
+    }
+}
+
+fn place_all(batch: RecordBatch, windows: &[Window], histories: &[History], columns: Vec<Column>) -> Result<RecordBatch, WindowError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ]
+          ≡ specs.placed_all windows.now (map (λ it. it.kind) histories.now) columns batch.columns
+    }
+{
+    let mut batch = batch;
+    let mut at = 0;
+    for column in columns {
+        if at >= windows.len() || at >= histories.len() { break; }
+        let column = match histories[at].finish(column) { Ok(column) => column, Err(error) => return Err(WindowError::Batch(error)) };
+        batch = match batch.with_column(windows[at].output.clone(), column) { Ok(batch) => batch, Err(error) => return Err(WindowError::Batch(error)) };
+        at += 1;
     }
     Ok(batch)
 }

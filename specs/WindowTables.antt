@@ -1,0 +1,217 @@
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from Rattle.dataframe.specs.Categories use encoded
+from Rattle.dataframe.specs.Columns use Table, cells, column_of, height, placement, type_of
+from Rattle.dataframe.specs.Joins use same_parts
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, float_at, mismatch_at, place_among, row_keys, wire_of, with_all
+from Rattle.dataframe.specs.Schemas use blank, same_type
+from Rattle.dataframe.specs.Windows use Fault, Remembers, Results, as_text, can_window, finished, joined_column, window_column
+from Rattle.dataframe.types use batch-Column, batch-DataType, grouped_window-Bound, grouped_window-GroupWindow, grouped_window-Window, grouped_window-WindowError, grouped_window-history-History, grouped_window-step-Fault
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+
+-- Windows over tables that come in batches. The keys of a row decide its group.
+
+abbrev pub Asked : Type 0
+Asked = List grouped_window-Window
+
+abbrev pub Failure : Type 0
+Failure = grouped_window-WindowError
+
+-- The named columns, or the first name that is missing.
+abbrev pub columns_for : List (List ℕ) → Table → Result (List batch-Column) Failure
+columns_for [] _ = Ok []
+columns_for (name ∷ names) table = elim (column_of name table) [
+    None ↦ Err (grouped_window-WindowError.UnknownColumn name)
+  | Some column ↦ elim (columns_for names table) [ Err error ↦ Err error | Ok rest ↦ Ok (column ∷ rest) ]
+  ]
+
+-- The column that each window reads. A window may not replace a column.
+abbrev pub inputs_for : Asked → Table → Result (List batch-Column) Failure
+inputs_for [] _ = Ok []
+inputs_for (window ∷ windows) table = elim (column_of window.output table) [
+    Some _ ↦ Err (grouped_window-WindowError.DuplicateName window.output)
+  | None ↦ elim (column_of window.input table) [
+      None ↦ Err (grouped_window-WindowError.UnknownColumn window.input)
+    | Some column ↦ elim (inputs_for windows table) [ Err error ↦ Err error | Ok rest ↦ Ok (column ∷ rest) ]
+    ]
+  ]
+
+abbrev pub or_none : Result (List batch-Column) Failure → List batch-Column
+or_none (Ok columns) = columns
+or_none (Err _) = []
+
+-- ---- Types
+
+abbrev pub without_numbers : Asked → List batch-Column → Option Failure
+without_numbers (window ∷ windows) (input ∷ inputs) =
+  cond (can_window window.op input) (without_numbers windows inputs) (Some (grouped_window-WindowError.TypeMismatch window.input))
+without_numbers _ _ = None
+
+-- What the first batch may not have: floats as keys, or no numbers for a sum or a mean.
+abbrev pub first_fault : List (List ℕ) → Asked → (keys inputs : List batch-Column) → Option Failure
+first_fault names windows keys inputs = elim (float_at 0 keys) [
+    Some at ↦ Some (grouped_window-WindowError.TypeMismatch (get_or names at []))
+  | None ↦ without_numbers windows inputs
+  ]
+
+abbrev pub other_type : Asked → (kinds : List batch-DataType) → List batch-Column → Option Failure
+other_type (window ∷ windows) (kind ∷ kinds) (input ∷ inputs) =
+  cond (same_type (type_of input) kind) (other_type windows kinds inputs) (Some (grouped_window-WindowError.SchemaMismatch window.input))
+other_type _ _ _ = None
+
+-- Every batch has the types of the first one.
+abbrev pub later_fault : List (List ℕ) → Asked → (key_kinds input_kinds : List batch-DataType) → (keys inputs : List batch-Column) → Option Failure
+later_fault names windows key_kinds input_kinds keys inputs = elim (mismatch_at false 0 key_kinds keys) [
+    Some at ↦ Some (grouped_window-WindowError.SchemaMismatch (get_or names at []))
+  | None ↦ other_type windows input_kinds inputs
+  ]
+
+-- ---- Rows
+
+abbrev pub rows_in : List Table → ℕ
+rows_in [] = 0
+rows_in (table ∷ rest) = height table + rows_in rest
+
+abbrev pub keys_in : List (List ℕ) → List Table → List (List Part)
+keys_in _ [] = []
+keys_in names (table ∷ rest) = row_keys (or_none (columns_for names table)) 0 (height table) ++ keys_in names rest
+
+-- The rows of a column in all these tables, after the ones of `before`.
+abbrev pub column_in : List ℕ → (before : batch-Column) → List Table → batch-Column
+column_in _ before [] = before
+column_in name before (table ∷ rest) = elim (column_of name table) [
+    None ↦ column_in name before rest
+  | Some column ↦ column_in name (joined_column before (as_text column)) rest
+  ]
+
+abbrev pub start_of : batch-DataType → batch-Column
+start_of kind = blank (wire_of kind) 0
+
+-- What each window gives for the rows of the batch.
+abbrev pub window_results : (past keys : List (List Part)) → List Table → Asked → List batch-Column → List Results
+window_results past keys tables (window ∷ windows) (input ∷ inputs) =
+  window_column same_parts window.op past keys (column_in window.input (start_of (type_of input)) tables) (as_text input) ∷ window_results past keys tables windows inputs
+window_results _ _ _ _ _ = []
+
+abbrev pub Place : Type 0
+Place = ℕ × Fault
+
+-- Of two faults the one in the earlier row counts. In one row the first window counts.
+abbrev pub sooner : Option Place → Option Place → Option Place
+sooner None other = other
+sooner one None = one
+sooner (Some one) (Some other) = cond (leb one.1.0 other.1.0) (Some one) (Some other)
+
+abbrev pub worst : (at : ℕ) → List Results → Option Place
+worst _ [] = None
+worst at (result ∷ rest) = sooner (elim result [ Ok _ ↦ None | Err fault ↦ Some (at, fault) ]) (worst (suc at) rest)
+
+abbrev pub given : List Results → List batch-Column
+given [] = []
+given (Ok column ∷ rest) = column ∷ given rest
+given (Err _ ∷ rest) = given rest
+
+abbrev pub row_fault : Asked → (rows : ℕ) → Place → Failure
+row_fault [] _ _ = grouped_window-WindowError.Failed
+row_fault (window ∷ _) rows (zero, (row, grouped_window-step-Fault.Overflow)) = grouped_window-WindowError.Overflow window.output (rows + row)
+row_fault (window ∷ _) rows (zero, (row, grouped_window-step-Fault.NonFinite)) = grouped_window-WindowError.NonFinite window.output (rows + row)
+row_fault (_ ∷ windows) rows (suc at, fault) = row_fault windows rows (at, fault)
+
+-- One new column for each window.
+abbrev pub placed_all : Asked → (kinds : List batch-DataType) → List batch-Column → Table → Result Table Failure
+placed_all (window ∷ windows) (kind ∷ kinds) (column ∷ columns) table = elim (finished kind column) [
+    Err error ↦ Err (grouped_window-WindowError.Batch error)
+  | Ok column ↦ elim (placement window.output column table) [
+      Err error ↦ Err (grouped_window-WindowError.Batch error)
+    | Ok table ↦ placed_all windows kinds columns table
+    ]
+  ]
+placed_all _ _ _ table = Ok table
+
+-- ---- A batch after others
+
+abbrev pub first_of : List Table → Table → Table
+first_of [] table = table
+first_of (first ∷ _) _ = first
+
+abbrev pub type_fault : List (List ℕ) → Asked → (first table : Table) → (keys inputs : List batch-Column) → Option Failure
+type_fault names windows first table keys inputs =
+  let first_keys = or_none (columns_for names first) in
+  let first_inputs = or_none (inputs_for windows first) in
+  elim (first_fault names windows first_keys first_inputs) [
+      Some error ↦ Some error
+    | None ↦ later_fault names windows (map type_of first_keys) (map type_of first_inputs) keys inputs
+    ]
+
+-- The batch with its new columns, when the batches of `past` came before.
+abbrev pub windowed : List (List ℕ) → Asked → (past : List Table) → Table → Result Table Failure
+windowed names windows past table = cond (ltb (rows_in past + height table) 18446744073709551616)
+  (elim (columns_for names table) [
+      Err error ↦ Err error
+    | Ok keys ↦ elim (inputs_for windows table) [
+        Err error ↦ Err error
+      | Ok inputs ↦ elim (type_fault names windows (first_of past table) table keys inputs) [
+          Some error ↦ Err error
+        | None ↦
+            let results = window_results (keys_in names past) (row_keys keys 0 (height table)) past windows inputs in
+            elim (worst 0 results) [
+                Some place ↦ Err (row_fault windows (rows_in past) place)
+              | None ↦ placed_all windows (map type_of inputs) (given results) table
+              ]
+        ]
+      ]
+    ])
+  (Err grouped_window-WindowError.RowCountOverflow)
+
+-- ---- What is kept between batches
+
+-- The histories know these windows and the rows before, whose groups are `past`.
+abbrev pub Recall : (past : List ℕ) → Asked → (befores : List batch-Column) → List grouped_window-history-History → Type 0
+Recall _ [] [] [] = ⊤
+Recall past (window ∷ windows) (before ∷ befores) (history ∷ histories) =
+  Remembers window.op past history.state before × (type_of before ≡ wire_of history.kind) × Recall past windows befores histories
+Recall _ _ _ _ = ⊥
+
+abbrev pub numbered_results : (past ids : List ℕ) → Asked → (befores inputs : List batch-Column) → List Results
+numbered_results past ids (window ∷ windows) (before ∷ befores) (input ∷ inputs) =
+  window_column eqb window.op past ids before (as_text input) ∷ numbered_results past ids windows befores inputs
+numbered_results _ _ _ _ _ = []
+
+abbrev pub joined_all : (befores inputs : List batch-Column) → List batch-Column
+joined_all (before ∷ befores) (input ∷ inputs) = joined_column before (as_text input) ∷ joined_all befores inputs
+joined_all befores _ = befores
+
+-- Each column has the type of its history, and that many rows.
+abbrev pub AllTake : List grouped_window-history-History → List batch-Column → (rows : ℕ) → Type 0
+AllTake [] [] _ = ⊤
+AllTake (history ∷ histories) (input ∷ inputs) rows =
+  (same_type (type_of input) history.kind ≡ true) × (cells input ≡ rows) × AllTake histories inputs rows
+AllTake _ _ _ = ⊥
+
+abbrev pub columns_in : Asked → (kinds : List batch-DataType) → List Table → List batch-Column
+columns_in (window ∷ windows) (kind ∷ kinds) tables = column_in window.input (start_of kind) tables ∷ columns_in windows kinds tables
+columns_in _ _ _ = []
+
+-- The state after the batches of `past`.
+abbrev pub Follows : List (List ℕ) → Asked → List Table → grouped_window-Bound → Type 0
+Follows names windows past bound =
+  let keys = keys_in names past in
+  let seen = with_all [] keys in
+  Ready bound.index × Knows seen (rows_in past) bound.index × (bound.index.mixed ≡ false)
+    × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key seen) keys)
+    × Recall ids windows (columns_in windows (map (λ it. it.kind) bound.histories) past) bound.histories
+
+abbrev pub Opened : List (List ℕ) → Asked → Table → grouped_window-Bound → Type 0
+Opened names windows first bound =
+  (first_fault names windows (or_none (columns_for names first)) (or_none (inputs_for windows first)) ≡ None)
+    × (bound.index.types ≡ map type_of (or_none (columns_for names first)))
+    × (map (λ it. it.kind) bound.histories ≡ map type_of (or_none (inputs_for windows first)))
+
+abbrev pub After : List Table → grouped_window-GroupWindow → Type 0
+After past window = (window.failed ≡ false) × (window.rows ≡ rows_in past) × elim window.bound [
+    None ↦ past ≡ []
+  | Some bound ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ Opened window.keys window.windows first bound × Follows window.keys window.windows (first ∷ rest) bound ]
+  ]
