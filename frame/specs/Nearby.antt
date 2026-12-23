@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌-ℤ◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Int use magnitude
+from Rattle.frame.specs.Offsets use picked
+from Rattle.frame.specs.Rows use Project
+from Rattle.frame.types use asof-AsOfError, asof-AsOfStrategy
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use leb, ltb
+from native.List use drop
+from std.Bool use Bool, cond
+
+abbrev pub falls_below : (time : ℤ) → Option ℤ → Bool
+falls_below _ None = false
+falls_below time (Some last) = ltb_ℤ time last
+
+-- The first position whose time is before the one it follows, counting from `at`.
+abbrev pub falls : (last : Option ℤ) → List ℤ → (at : ℕ) → Option ℕ
+falls _ [] _ = None
+falls last (time ∷ rest) at = cond (falls_below time last) (Some at) (falls (Some time) rest (at + 1))
+
+abbrev pub passes : (strict : Bool) → (time stamp : ℤ) → Bool
+passes strict time stamp = cond strict (ltb_ℤ stamp time) (leb_ℤ stamp time)
+
+-- How many times come first that are before `time`, or at it too unless `strict`.
+abbrev pub passed : (strict : Bool) → (time : ℤ) → List ℤ → ℕ
+passed _ _ [] = 0
+passed strict time (stamp ∷ rest) = cond (passes strict time stamp) (suc (passed strict time rest)) 0
+
+-- Counting may start at `next`.
+abbrev pub Reaches : (strict : Bool) → List ℤ → (next : ℕ) → (time : ℤ) → Type 0
+Reaches strict times next time = next + passed strict time (drop next times) ≡ passed strict time times
+
+abbrev pub first_of : (one other : Option ℕ) → Option ℕ
+first_of (Some at) _ = Some at
+first_of None other = other
+
+-- The nearer of two positions, or the first of them on an equal distance.
+abbrev pub nearer : (times : List ℤ) → (time : ℤ) → (before after : Option ℕ) → Option ℕ
+nearer times time before after = elim (picked times before) [
+    None ↦ first_of before after
+  | Some a ↦ elim (picked times after) [
+      None ↦ first_of before after
+    | Some b ↦ cond (leb (magnitude (time -ℤ a.now)) (magnitude (time -ℤ b.now))) before after
+    ]
+  ]
+
+abbrev pub within : (times : List ℤ) → (time : ℤ) → (tolerance : Option ℕ) → Option ℕ → Option ℕ
+within times time tolerance at = elim (picked times at) [
+    None ↦ None
+  | Some stamp ↦ elim tolerance [ None ↦ at | Some limit ↦ cond (leb (magnitude (time -ℤ stamp.now)) limit) at None ]
+  ]
+
+-- The first `next` times come before `time`, so the last of them and the one after them are the neighbours.
+abbrev pub choice : (times : List ℤ) → (time : ℤ) → (next : ℕ) → asof-AsOfStrategy → (tolerance : Option ℕ) → Option ℕ
+choice times time next strategy tolerance =
+  let before = cond (ltb 0 next) (Some (next - 1)) None in
+  let after = cond (ltb next (length times)) (Some next) None in
+  within times time tolerance (elim strategy [
+      asof-AsOfStrategy.Backward ↦ before
+    | asof-AsOfStrategy.Forward ↦ after
+    | asof-AsOfStrategy.Nearest ↦ nearer times time before after
+    ])
+
+-- A forward join counts a match at the same time as after.
+abbrev pub is_forward : asof-AsOfStrategy → Bool
+is_forward asof-AsOfStrategy.Backward = false
+is_forward asof-AsOfStrategy.Forward = true
+is_forward asof-AsOfStrategy.Nearest = false
+
+abbrev pub choices : (left right : List ℤ) → asof-AsOfStrategy → (tolerance : Option ℕ) → List (Option ℕ)
+choices [] _ _ _ = []
+choices (time ∷ rest) right strategy tolerance =
+  choice right time (passed (is_forward strategy) time right) strategy tolerance ∷ choices rest right strategy tolerance
+
+mod _ {T R : Type 0} where
+  abbrev pub paired : List T → List R → List (Option ℕ) → List (RefValue T × Option (RefValue R))
+  paired [] _ _ = []
+  paired (_ ∷ _) _ [] = []
+  paired (row ∷ rest) right (at ∷ places) = (record { now = row }, picked right at) ∷ paired rest right places
+
+  -- Every left row in order, with the right row that the strategy picks, if one is near enough.
+  abbrev pub AsOfJoined {𝓀 𝓁} : (RefValue T → ℤ → Type 𝓀) → (RefValue R → ℤ → Type 𝓁) → asof-AsOfStrategy → (tolerance : Option ℕ)
+      → List T → List R → Result (List (RefValue T × Option (RefValue R))) asof-AsOfError → Type (𝓀 ⊔ 𝓁)
+  AsOfJoined left_time right_time strategy tolerance left right result =
+    (times : List ℤ) × Project right_time right [] times × elim (falls None times 0) [
+      Some i ↦ (result ≡ Err (asof-AsOfError.UnsortedRight i)) × Unit {𝓀}
+    | None ↦ (own : List ℤ) × Project left_time left [] own × (result ≡ elim (falls None own 0) [
+        Some i ↦ Err (asof-AsOfError.UnsortedLeft i)
+      | None ↦ Ok (paired left right (choices own times strategy tolerance))
+      ])
+    ]

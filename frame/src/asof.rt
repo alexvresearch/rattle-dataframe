@@ -1,5 +1,6 @@
 
 use crate::DataFrame;
+use crate::offset::picked;
 
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum AsOfStrategy {
@@ -15,74 +16,123 @@ pub enum AsOfError {
     UnsortedRight(usize),
 }
 
-fn choose<'a, R: Drop>(
-    time: i64,
-    before: Option<(i64, &'a R)>,
-    after: Option<(i64, &'a R)>,
-    strategy: AsOfStrategy,
-    tolerance: Option<u64>,
-) -> Option<&'a R> {
-    let (stamp, row) = match strategy {
+/// The first position whose time is before the one it follows.
+fn unsorted(times: &[i64]) -> Option<usize>
+    ensures { result ≡ specs.falls None times.now 0 }
+{
+    let mut last: Option<i64> = None;
+    let mut i = 0usize;
+    for time in times {
+        if let Some(before) = last {
+            if *time < before { return Some(i); }
+        }
+        last = Some(*time);
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn passes(stamp: i64, time: i64, strict: bool) -> bool
+    ensures { result ≡ specs.passes strict time stamp }
+{
+    if strict { stamp < time } else { stamp <= time }
+}
+
+/// How many times are before `time`, or at it too unless `strict`. The first `next` are.
+#[inline]
+fn advance(times: &[i64], time: i64, strict: bool, start: usize) -> usize
+    requires known { specs.Reaches strict times.now start time }
+    requires inside { start ≤ length times.now }
+    ensures { result ≡ specs.passed strict time times.now }
+{
+    let mut next = start;
+    while next < times.len() {
+        if !passes(times[next], time, strict) { return next; }
+        next += 1;
+    }
+    next
+}
+
+/// The nearer of two positions, or the first of them on an equal distance.
+fn nearer(times: &[i64], time: i64, before: Option<usize>, after: Option<usize>) -> Option<usize>
+    ensures { result ≡ specs.nearer times.now time before after }
+{
+    let (Some(a), Some(b)) = (picked(times, before), picked(times, after)) else {
+        return match before {
+            Some(_) => before,
+            None => after,
+        };
+    };
+    if time.abs_diff(*a) <= time.abs_diff(*b) { before } else { after }
+}
+
+/// The match among sorted times, of which the first `next` come before `time`.
+#[inline]
+fn choose(
+    times: &[i64], time: i64, next: usize, strategy: AsOfStrategy, tolerance: Option<u64>,
+) -> Option<usize>
+    ensures { result ≡ specs.choice times.now time next strategy tolerance }
+{
+    let before = if 0 < next { Some(next - 1) } else { None };
+    let after = if next < times.len() { Some(next) } else { None };
+    let at = match strategy {
         AsOfStrategy::Backward => before,
         AsOfStrategy::Forward => after,
-        AsOfStrategy::Nearest => match (before, after) {
-            (Some((a, _)), Some((b, _))) => {
-                if time.abs_diff(a) <= time.abs_diff(b) { before } else { after }
-            }
-            _ => before.or(after),
-        },
-    }?;
-    if time.abs_diff(stamp) <= tolerance.unwrap_or(u64::MAX) { Some(row) } else { None }
+        AsOfStrategy::Nearest => nearer(times, time, before, after),
+    };
+    let Some(stamp) = picked(times, at) else { return None; };
+    let Some(limit) = tolerance else { return at; };
+    if time.abs_diff(*stamp) <= limit { at } else { None }
+}
+
+/// The match for each time. Both lists are sorted, so the sweep only moves ahead.
+fn matches(left: &[i64], right: &[i64], strategy: AsOfStrategy, tolerance: Option<u64>) -> Vec<Option<usize>>
+    requires sorted { specs.falls None left.now 0 ≡ None }
+    ensures { result ≡ specs.choices left.now right.now strategy tolerance }
+{
+    let strict = strategy == AsOfStrategy::Forward;
+    let mut out = Vec::with_capacity(left.len());
+    let mut next = 0usize;
+    for time in left {
+        next = advance(right, *time, strict, next);
+        out.push(choose(right, *time, next, strategy, tolerance));
+    }
+    out
+}
+
+fn paired<'a, 'b, T: Drop, R: Drop>(left: &'a [T], right: &'b [R], places: &[Option<usize>]) -> Vec<(&'a T, Option<&'b R>)>
+    ensures { result ≡ specs.paired left.now right.now places.now }
+{
+    let mut out = Vec::with_capacity(left.len());
+    let mut places = places.iter();
+    for row in left {
+        let Some(at) = places.next() else { return out; };
+        out.push((row, picked(right, *at)));
+    }
+    out
 }
 
 impl<T: Drop> DataFrame<T> {
     /// Join sorted timestamps in a single sweep. Backward takes the last match,
     /// forward takes the first, and nearest prefers backward on an equal distance.
     /// Tolerance is inclusive and measured in the same units as both timestamps.
+    /// If neither table is sorted, the error is the right one's.
     pub fn asof_join<'a, 'b, R: Drop, L: Drop + Fn(&T) -> i64, F: Drop + Fn(&R) -> i64>(
         &'a self, right: &'b DataFrame<R>, left_time: L, right_time: F,
         strategy: AsOfStrategy, tolerance: Option<u64>,
     ) -> Result<DataFrame<(&'a T, Option<&'b R>)>, AsOfError>
         requires left_time_fits { (arguments : _) → L-Fn.pre left_time arguments }
         requires right_time_fits { (arguments : _) → F-Fn.pre right_time arguments }
-    {
-        let mut rows = Vec::with_capacity(self.len());
-        let mut i = 0usize;
-        let mut current = self.rows.first().map(|row| left_time(row));
-        let mut last: Option<i64> = None;
-        let mut before: Option<(i64, &'b R)> = None;
-        let mut next = 0usize;
-        loop {
-            // The final None emits all remaining left rows, even for an empty right table.
-            let after = right.rows.get(next).map(|row| (right_time(row), row));
-            if let (Some((prev, _)), Some((time, _))) = (before, after) {
-                if time < prev {
-                    return Err(AsOfError::UnsortedRight(next));
-                }
-            }
-            while let (Some(time), Some(row)) = (current, self.rows.get(i)) {
-                if let Some((stamp, _)) = after {
-                    // For backward and nearest, wait until the last equal timestamp.
-                    if stamp < time || stamp == time && strategy != AsOfStrategy::Forward {
-                        break;
-                    }
-                }
-                if let Some(prev) = last {
-                    if time < prev {
-                        return Err(AsOfError::UnsortedLeft(i));
-                    }
-                }
-                rows.push((row, choose(time, before, after, strategy, tolerance)));
-                last = current;
-                i += 1;
-                current = self.rows.get(i).map(|row| left_time(row));
-            }
-            if after.is_none() {
-                break;
-            }
-            before = after;
-            next += 1;
+        ensures {
+            specs.AsOfJoined (L-Fn.post left_time) (F-Fn.post right_time) strategy tolerance
+              self.now.rows right.now.rows (specs.rows_of result)
         }
-        Ok(DataFrame::new(rows))
+    {
+        let times = right.select(right_time).into_rows();
+        if let Some(i) = unsorted(&times) { return Err(AsOfError::UnsortedRight(i)); }
+        let own = self.select(left_time).into_rows();
+        if let Some(i) = unsorted(&own) { return Err(AsOfError::UnsortedLeft(i)); }
+        Ok(DataFrame::new(paired(self.rows(), right.rows(), &matches(&own, &times, strategy, tolerance))))
     }
 }
