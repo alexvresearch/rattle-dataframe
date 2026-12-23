@@ -1,116 +1,345 @@
+//! Runs the steps of an expression on packed columns, without unpacking them.
+
 mod binary;
 mod cells;
 mod unary;
 
-use super::{check, Column, Expr, ExprError, Step};
-use crate::{CompactBatch, CompactColumn, CompactError, DataType, RecordBatch};
-use std::borrow::Cow;
+use super::{Column, Expr, ExprError, Step, check};
+use crate::{CompactBatch, CompactColumn, CompactError, DataType};
+use cells::build;
 
-fn error(e: CompactError) -> ExprError {
-    match e {
-        CompactError::Batch(b) => ExprError::Batch(b),
-        _ => ExprError::TypeMismatch,
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, [], ⊤, ℕ };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.Bool use false, true };
+ghost { from std.List use map };
+ghost { from std.Path use ◌≡◌ };
+
+/// A column of the batch, or a new one.
+#[derive(Drop)]
+enum Held<'a> {
+    View(&'a CompactColumn),
+    Own(CompactColumn),
+}
+
+impl<'a> Held<'a> {
+    #[inline(always)]
+    fn as_column(&self) -> &CompactColumn
+        ensures { result.now ≡ specs.seen self.now }
+    {
+        match self {
+            Held::View(column) => return *column,
+            Held::Own(column) => return column,
+        }
+    }
+
+    fn into_column(self) -> CompactColumn
+        ensures { result ≡ specs.seen self }
+    {
+        match self {
+            Held::View(column) => return column.clone(),
+            Held::Own(column) => return column,
+        }
     }
 }
 
-use cells::build;
+fn fault(error: CompactError) -> ExprError
+    ensures { result ≡ specs.fault_of error }
+{
+    match error {
+        CompactError::Batch(error) => return ExprError::Batch(error),
+        _ => return ExprError::TypeMismatch,
+    }
+}
 
-// Only a literal or a unary operation on a literal can still be scalar here.
-fn broadcast(c: &CompactColumn, n: usize) -> Result<CompactColumn, ExprError> {
-    binary::conditional(None, c, c, n)
+/// Whether a literal is a single value of a fixed width.
+fn is_fixed(column: &Column) -> bool
+    ensures { result ≡ specs.is_fixed column.now }
+{
+    if column.len() != 1 { return false; }
+    match column {
+        Column::Binary(_) => return false,
+        Column::Utf8(_) => return false,
+        Column::Categorical(_) => return false,
+        _ => return true,
+    }
+}
+
+/// Whether every literal can be packed. A text literal can still give a fixed-width result, such as a length.
+fn all_fixed(steps: &[Step]) -> bool
+    ensures { result ≡ specs.all_fixed steps.now }
+{
+    for i in 0..steps.len() {
+        if let Step::Literal(column) = &steps[i] {
+            if !is_fixed(column) { return false; }
+        }
+    }
+    true
+}
+
+/// Take a column of the batch, whose floats must be finite.
+fn named<'a>(batch: &'a CompactBatch, name: &str) -> Result<Held<'a>, ExprError>
+    ensures { specs.shown_result result ≡ specs.named (specs.unpacked_table batch.now.columns) name.now }
+    ensures long { elim result [ Ok it ↦ specs.Spans (specs.seen it).len (specs.packed_rows batch.now.columns) | Err _ ↦ ⊤ ] }
+{
+    let Some(column) = batch.column(name) else { return Err(ExprError::UnknownColumn(String::from(name))); };
+    match unary::check_finite(column) {
+        Ok(_) => return Ok(Held::View(column)),
+        Err(error) => return Err(error),
+    }
+}
+
+/// An empty batch checks types without inventing a row for value errors.
+fn literal<'a>(batch: &CompactBatch, column: &Column) -> Result<Held<'a>, ExprError>
+    requires fixed { specs.is_fixed column.now ≡ true }
+    ensures { specs.shown_result result ≡ specs.literal (specs.unpacked_table batch.now.columns) (specs.as_stored column.now) }
+    ensures long { elim result [ Ok it ↦ specs.Spans (specs.seen it).len (specs.packed_rows batch.now.columns) | Err _ ↦ ⊤ ] }
+{
+    if batch.is_empty() { return Ok(Held::Own(build(column.data_type(), 0, Vec::new(), Vec::new()))); }
+    match CompactColumn::pack(column) {
+        Ok(made) => {
+            match unary::check_finite(&made) {
+                Ok(_) => return Ok(Held::Own(made)),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(fault(error)),
+    }
+}
+
+fn pop<'a>(stack: &mut Vec<Held<'a>>) -> Result<Held<'a>, ExprError>
+    ensures { specs.Popped (map specs.shown stack.old) (map specs.shown stack.new) (specs.shown_result result) }
+    ensures long {
+        (n : ℕ) → specs.AllSpan n stack.old → specs.AllSpan n stack.new × elim result [ Ok it ↦ specs.Spans (specs.seen it).len n | Err _ ↦ ⊤ ]
+    }
+{
+    match stack.pop() {
+        Some(top) => return Ok(top),
+        None => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn own<'a>(value: Result<CompactColumn, ExprError>) -> Result<Held<'a>, ExprError>
+    ensures { result ≡ specs.owned value }
+{
+    match value {
+        Ok(column) => return Ok(Held::Own(column)),
+        Err(error) => return Err(error),
+    }
+}
+
+/// A step on one column.
+fn on_one<'a>(input: Held<'a>, step: &Step) -> Result<Held<'a>, ExprError>
+    requires one { specs.takes step.now ≡ 1 }
+    ensures { specs.OnOne step.now (specs.shown input) (specs.shown_result result) }
+    ensures long { elim result [ Ok it ↦ (specs.seen it).len ≡ (specs.seen input).len | Err _ ↦ ⊤ ] }
+{
+    let column = input.as_column();
+    match step {
+        Step::Cast(target) => {
+            if unary::has_type(column, *target) { return Ok(input); }
+            return own(unary::cast(column, *target));
+        }
+        Step::Bucket(period) => return own(unary::bucket(column, *period)),
+        Step::IsNull => return Ok(Held::Own(unary::nulls(column, true))),
+        Step::IsNotNull => return Ok(Held::Own(unary::nulls(column, false))),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// A step on two columns.
+fn on_two(left: &CompactColumn, right: &CompactColumn, step: &Step, n: usize) -> Result<CompactColumn, ExprError>
+    requires two { specs.takes step.now ≡ 2 }
+    requires spans { specs.Spans left.now.len n × specs.Spans right.now.len n }
+    ensures { specs.stood_for result ≡ specs.on_two step.now n (specs.stands_for left.now) (specs.stands_for right.now) }
+    ensures long { elim result [ Ok made ↦ made.len ≡ n | Err _ ↦ ⊤ ] }
+{
+    match step {
+        Step::Calculate(op) => return binary::calculate(left, right, *op, n),
+        Step::Compare(op) => return binary::compare(left, right, *op, n),
+        Step::FillNull => return binary::conditional(None, left, right, n),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// How many columns a step takes from the stack.
+fn takes(step: &Step) -> usize
+    ensures { result ≡ specs.takes step.now }
+{
+    match step {
+        Step::Name(_) => return 0,
+        Step::Literal(_) => return 0,
+        Step::IfElse => return 3,
+        Step::Calculate(_) => return 2,
+        Step::Compare(_) => return 2,
+        Step::FillNull => return 2,
+        _ => return 1,
+    }
+}
+
+fn fresh<'a>(batch: &'a CompactBatch, step: &Step) -> Result<Held<'a>, ExprError>
+    requires none { specs.takes step.now ≡ 0 }
+    requires fixed { specs.step_fixed step.now ≡ true }
+    ensures { specs.shown_result result ≡ specs.fresh (specs.unpacked_table batch.now.columns) (specs.stored_step step.now) }
+    ensures long { elim result [ Ok it ↦ specs.Spans (specs.seen it).len (specs.packed_rows batch.now.columns) | Err _ ↦ ⊤ ] }
+{
+    match step {
+        Step::Name(name) => return named(batch, name),
+        Step::Literal(column) => return literal(batch, column),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// Take what a step needs from the stack and give its result.
+fn next<'a>(batch: &'a CompactBatch, stack: &mut Vec<Held<'a>>, step: &Step) -> Result<Held<'a>, ExprError>
+    requires fixed { specs.step_fixed step.now ≡ true }
+    requires spans { specs.AllSpan (specs.packed_rows batch.now.columns) stack.old }
+    ensures {
+        specs.Gives (specs.unpacked_table batch.now.columns) (specs.stored_step step.now)
+          (map specs.shown stack.old) (map specs.shown stack.new) (specs.shown_result result)
+    }
+    ensures long {
+        elim result [
+            Ok it ↦ specs.AllSpan (specs.packed_rows batch.now.columns) stack.new × specs.Spans (specs.seen it).len (specs.packed_rows batch.now.columns)
+          | Err _ ↦ ⊤
+          ]
+    }
+{
+    let needs = takes(step);
+    if needs == 0 { return fresh(batch, step); }
+    let last = pop(stack)?;
+    if needs == 1 { return on_one(last, step); }
+    let left = pop(stack)?;
+    if needs == 2 { return own(on_two(left.as_column(), last.as_column(), step, batch.len())); }
+    let mask = pop(stack)?;
+    own(binary::conditional(Some(mask.as_column()), left.as_column(), last.as_column(), batch.len()))
+}
+
+fn run<'a>(batch: &'a CompactBatch, steps: &[Step]) -> Result<Held<'a>, ExprError>
+    requires fixed { specs.all_fixed steps.now ≡ true }
+    ensures { specs.Runs (specs.unpacked_table batch.now.columns) (map specs.stored_step steps.now) [] (specs.shown_result result) }
+{
+    let mut stack: Vec<Held<'a>> = Vec::new();
+    for i in 0..steps.len() {
+        let value = next(batch, &mut stack, &steps[i])?;
+        stack.push(value);
+    }
+    let last = pop(&mut stack)?;
+    if last.as_column().len() == batch.len() { return Ok(last); }
+    // Only a literal, or a step on a literal alone, is still a single row here.
+    own(binary::conditional(None, last.as_column(), last.as_column(), batch.len()))
+}
+
+/// Whether a step reads this column.
+fn reads(steps: &[Step], name: &str) -> bool
+    ensures { result ≡ specs.reads name.now steps.now }
+{
+    for i in 0..steps.len() {
+        if let Step::Name(other) = &steps[i] {
+            if other == name { return true; }
+        }
+    }
+    false
+}
+
+/// The first column, which has the number of rows, and the columns that the steps read.
+fn needed(batch: &CompactBatch, steps: &[Step]) -> CompactBatch
+    ensures { result.columns ≡ specs.needed steps.now 0 batch.now.columns }
+{
+    let columns = batch.columns();
+    let mut kept = Vec::new();
+    for i in 0..columns.len() {
+        let (name, column) = &columns[i];
+        if i == 0 || reads(steps, name) { kept.push((name.clone(), column.clone())); }
+    }
+    CompactBatch::from_columns(kept)
+}
+
+fn execute<'a>(batch: &'a CompactBatch, expr: &Expr) -> Result<Held<'a>, ExprError>
+    ensures { specs.PackedRuns (specs.unpacked_table batch.now.columns) expr.now.steps (specs.seen_result result) }
+{
+    let steps = expr.steps.as_slice();
+    if all_fixed(steps) { return run(batch, steps); }
+    match needed(batch, steps).to_batch().eval(expr) {
+        Ok(column) => {
+            match CompactColumn::pack(&column) {
+                Ok(made) => return Ok(Held::Own(made)),
+                Err(error) => return Err(fault(error)),
+            }
+        }
+        Err(error) => return Err(error),
+    }
+}
+
+/// Replace the column with this name, or add one at the end.
+fn place(columns: &mut Vec<(String, CompactColumn)>, name: String, column: CompactColumn)
+    ensures { columns.new ≡ specs.packed_placed name column columns.old }
+{
+    for i in 0..columns.len() {
+        if columns[i].0 == name {
+            columns[i].1 = column;
+            return;
+        }
+    }
+    columns.push((name, column));
+}
+
+fn filtered(columns: &[(String, CompactColumn)], mask: &CompactColumn) -> Result<Vec<(String, CompactColumn)>, ExprError>
+    ensures { result ≡ specs.filtered mask.now columns.now }
+{
+    let mut out = Vec::with_capacity(columns.len());
+    for i in 0..columns.len() {
+        let (name, column) = &columns[i];
+        match column.filter(mask) {
+            Ok(kept) => out.push((name.clone(), kept)),
+            Err(error) => return Err(fault(error)),
+        }
+    }
+    Ok(out)
+}
+
+fn checked(columns: Vec<(String, CompactColumn)>) -> Result<CompactBatch, ExprError>
+    ensures { specs.columns_of result ≡ specs.accepted_packed columns }
+{
+    match CompactBatch::new(columns) {
+        Ok(batch) => return Ok(batch),
+        Err(error) => return Err(fault(error)),
+    }
 }
 
 impl CompactBatch {
-    fn execute<'a>(&'a self, expr: &Expr) -> Result<Cow<'a, CompactColumn>, ExprError> {
-        // Variable-width literals can produce fixed-width results (e.g. lengths).
-        if expr.steps.iter().any(|s| matches!(s, Step::Literal(Column::Utf8(_)))) {
-            let names = expr.input_names();
-            let mut columns = Vec::new();
-            for (name, column) in self.columns() {
-                if names.contains(&name.as_str()) { columns.push((name.clone(), column.to_column())); }
-            }
-            // A literal-only expression still needs the original batch length.
-            if columns.is_empty() && let Some((name, column)) = self.columns().first() {
-                columns.push((name.clone(), column.to_column()));
-            }
-            let batch = RecordBatch::new(columns).map_err(ExprError::Batch)?;
-            return Ok(Cow::Owned(CompactColumn::pack(&batch.eval(expr)?).map_err(error)?));
-        }
-        let mut stack: Vec<Cow<'_, CompactColumn>> = Vec::new();
-        for step in &expr.steps {
-            let result = match step {
-                Step::Name(name) => {
-                    let column = self.column(name).ok_or_else(|| ExprError::UnknownColumn(name.clone()))?;
-                    unary::check_finite(column)?;
-                    Cow::Borrowed(column)
-                }
-                Step::Literal(column) if self.is_empty() => {
-                    Cow::Owned(build(column.data_type(), 0, Vec::new(), Vec::new()))
-                }
-                Step::Literal(column) => {
-                    check(column)?;
-                    Cow::Owned(CompactColumn::pack(column).map_err(error)?)
-                }
-                Step::Calculate(_) | Step::Compare(_) | Step::FillNull | Step::IfElse => {
-                    let y = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let x = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(match step {
-                        Step::Calculate(op) => binary::calculate(&x, &y, *op, self.len())?,
-                        Step::Compare(op) => binary::compare(&x, &y, *op, self.len())?,
-                        _ => {
-                            let mask = if matches!(step, Step::IfElse) {
-                                Some(stack.pop().ok_or(ExprError::TypeMismatch)?)
-                            } else { None };
-                            binary::conditional(mask.as_deref(), &x, &y, self.len())?
-                        }
-                    })
-                }
-                Step::IsNull | Step::IsNotNull => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(unary::nulls(&input, matches!(step, Step::IsNull)))
-                }
-                Step::Bucket(period) => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(unary::bucket(&input, *period)?)
-                }
-                Step::Cast(target) => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    if unary::has_type(&input, *target) { input } else { Cow::Owned(unary::cast(&input, *target)?) }
-                }
-                Step::Text(_) => return Err(ExprError::TypeMismatch),
-            };
-            stack.push(result);
-        }
-        let result = stack.pop().ok_or(ExprError::TypeMismatch)?;
-        if result.len() == self.len() { Ok(result) }
-        else { Ok(Cow::Owned(broadcast(&result, self.len())?)) }
-    }
-
     /// Evaluate a fixed-width result in expression order, with checked arithmetic.
-    pub fn eval(&self, expr: &Expr) -> Result<CompactColumn, ExprError> {
-        Ok(self.execute(expr)?.into_owned())
+    /// A literal takes part as the bytes that it packs to.
+    pub fn eval(&self, expr: &Expr) -> Result<CompactColumn, ExprError>
+        ensures { specs.PackedRuns (specs.unpacked_table self.now.columns) expr.now.steps result }
+    {
+        match execute(self, expr) {
+            Ok(value) => return Ok(value.into_column()),
+            Err(error) => return Err(error),
+        }
     }
 
     /// Keep rows whose predicate is true. Null and false both drop the row.
-    pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError> {
-        let mask = self.execute(expr)?;
-        if mask.data_type() != DataType::Boolean { return Err(ExprError::TypeMismatch); }
-        let mut columns = Vec::with_capacity(self.columns().len());
-        for (name, col) in self.columns() {
-            columns.push((name.clone(), col.filter(&mask).map_err(error)?));
+    pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError>
+        ensures { specs.FiltersPacked self.now.columns expr.now.steps (specs.columns_of result) }
+    {
+        let mask = execute(self, expr)?;
+        if mask.as_column().data_type() != DataType::Boolean { return Err(ExprError::TypeMismatch); }
+        match filtered(self.columns(), mask.as_column()) {
+            Ok(columns) => return checked(columns),
+            Err(error) => return Err(error),
         }
-        Self::new(columns).map_err(error)
     }
 
     /// Evaluate against the original columns, then replace in place or append.
-    pub fn with_expr(self, name: String, expr: &Expr) -> Result<Self, ExprError> {
-        let result = self.eval(expr)?;
+    pub fn with_expr(self, name: String, expr: &Expr) -> Result<Self, ExprError>
+        ensures { specs.AddsPacked self.columns name expr.now.steps (specs.columns_of result) }
+    {
+        let made = self.eval(expr)?;
         let mut columns = self.into_columns();
-        if let Some((_, old)) = columns.iter_mut().find(|(n, _)| *n == name) {
-            *old = result;
-        } else {
-            columns.push((name, result));
-        }
-        Self::new(columns).map_err(error)
+        place(&mut columns, name, made);
+        checked(columns)
     }
 }

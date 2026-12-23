@@ -1,0 +1,118 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.dataframe.specs.Columns use Table, cells, same_name, type_of
+from Rattle.dataframe.specs.Compact use Packed, packed_checked, packed_rows, type_code
+from Rattle.dataframe.specs.Kernels use Spans, stands_for
+from Rattle.dataframe.specs.Packing use packed_filter, packed_from, unpacked_table
+from Rattle.dataframe.specs.Running use Outcome, Runs
+from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactBatch, compact-CompactColumn, compact-CompactError, expr-ExprError, expr-Step, expr-packed-Held
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, [], false, true, ◌≡◌, ◌∷◌, ⊤
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use map
+from std.Logic use ◌⊎◌
+
+-- What an expression gives on packed columns. It is what the steps give on the columns that they stand for.
+
+abbrev pub seen : expr-packed-Held → compact-CompactColumn
+seen (expr-packed-Held.View it) = it.now
+seen (expr-packed-Held.Own it) = it
+
+abbrev pub shown : expr-packed-Held → batch-Column
+shown it = stands_for (seen it)
+
+abbrev pub shown_result : Result expr-packed-Held expr-ExprError → Outcome
+shown_result (Ok it) = Ok (shown it)
+shown_result (Err error) = Err error
+
+abbrev pub seen_result : Result expr-packed-Held expr-ExprError → Result compact-CompactColumn expr-ExprError
+seen_result (Ok it) = Ok (seen it)
+seen_result (Err error) = Err error
+
+abbrev pub owned : Result compact-CompactColumn expr-ExprError → Result expr-packed-Held expr-ExprError
+owned (Ok it) = Ok (expr-packed-Held.Own it)
+owned (Err error) = Err error
+
+abbrev pub AllSpan : ℕ → List expr-packed-Held → Type 0
+AllSpan _ [] = ⊤
+AllSpan n (first ∷ rest) = Spans (seen first).len n × AllSpan n rest
+
+abbrev pub fault_of : compact-CompactError → expr-ExprError
+fault_of (compact-CompactError.Batch error) = expr-ExprError.Batch error
+fault_of _ = expr-ExprError.TypeMismatch
+
+-- ---- Literals
+
+abbrev pub has_width : batch-Column → Bool
+has_width (batch-Column.Binary _) = false
+has_width (batch-Column.Utf8 _) = false
+has_width (batch-Column.Categorical _) = false
+has_width _ = true
+
+abbrev pub is_fixed : batch-Column → Bool
+is_fixed column = eqb (cells column) 1 && has_width column
+
+abbrev pub step_fixed : expr-Step → Bool
+step_fixed (expr-Step.Literal column) = is_fixed column
+step_fixed _ = true
+
+abbrev pub all_fixed : List expr-Step → Bool
+all_fixed [] = true
+all_fixed (step ∷ rest) = step_fixed step && all_fixed rest
+
+-- A literal as its bytes give it back.
+abbrev pub as_stored : batch-Column → batch-Column
+as_stored column = elim (packed_from column) [ Ok made ↦ stands_for made | Err _ ↦ column ]
+
+abbrev pub stored_step : expr-Step → expr-Step
+stored_step (expr-Step.Literal column) = expr-Step.Literal (as_stored column)
+stored_step step = step
+
+-- ---- Expressions
+
+-- The new column stands for the result, or it packs the result if a literal has no fixed width.
+abbrev pub PackedRuns : Table → List expr-Step → Result compact-CompactColumn expr-ExprError → Type 0
+PackedRuns table steps result = cond (all_fixed steps)
+  (Runs table (map stored_step steps) [] (elim result [ Ok made ↦ Ok (stands_for made) | Err error ↦ Err error ]))
+  ((value : Outcome) × Runs table steps [] value × (result ≡ elim value [
+      Err error ↦ Err error
+    | Ok column ↦ elim (packed_from column) [ Ok made ↦ Ok made | Err error ↦ Err (fault_of error) ]
+    ]))
+
+abbrev pub reads : List ℕ → List expr-Step → Bool
+reads _ [] = false
+reads name (expr-Step.Name other ∷ rest) = same_name other name || reads name rest
+reads name (_ ∷ rest) = reads name rest
+
+abbrev pub needed : List expr-Step → (at : ℕ) → Packed → Packed
+needed _ _ [] = []
+needed steps at (first ∷ rest) = cond (eqb at 0 || reads first.0 steps) (first ∷ needed steps (at + 1) rest) (needed steps (at + 1) rest)
+
+abbrev pub columns_of : Result compact-CompactBatch expr-ExprError → Result Packed expr-ExprError
+columns_of (Ok batch) = Ok batch.columns
+columns_of (Err error) = Err error
+
+abbrev pub accepted_packed : Packed → Result Packed expr-ExprError
+accepted_packed columns = elim (packed_checked columns) [ Ok all ↦ Ok all | Err error ↦ Err (fault_of error) ]
+
+abbrev pub filtered : compact-CompactColumn → Packed → Result Packed expr-ExprError
+filtered _ [] = Ok []
+filtered mask (first ∷ rest) = elim (packed_filter first.1 mask) [
+    Err error ↦ Err (fault_of error)
+  | Ok kept ↦ elim (filtered mask rest) [ Err error ↦ Err error | Ok more ↦ Ok ((first.0, kept) ∷ more) ]
+  ]
+
+abbrev pub FiltersPacked : Packed → List expr-Step → Result Packed expr-ExprError → Type 0
+FiltersPacked columns steps result = (value : Result compact-CompactColumn expr-ExprError) × PackedRuns (unpacked_table columns) steps value
+  × (result ≡ elim value [
+      Err error ↦ Err error
+    | Ok mask ↦ cond (eqb (type_code mask.ty) 5)
+        (elim (filtered mask columns) [ Err error ↦ Err error | Ok kept ↦ accepted_packed kept ]) (Err expr-ExprError.TypeMismatch)
+    ])
+
+abbrev pub packed_placed : List ℕ → compact-CompactColumn → Packed → Packed
+packed_placed name column [] = (name, column) ∷ []
+packed_placed name column (first ∷ rest) = cond (same_name first.0 name) ((first.0, column) ∷ rest) (first ∷ packed_placed name column rest)
+
+abbrev pub AddsPacked : Packed → List ℕ → List expr-Step → Result Packed expr-ExprError → Type 0
+AddsPacked columns name steps result = (value : Result compact-CompactColumn expr-ExprError) × PackedRuns (unpacked_table columns) steps value
+  × (result ≡ elim value [ Err error ↦ Err error | Ok made ↦ accepted_packed (packed_placed name made columns) ])
