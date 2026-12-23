@@ -3,11 +3,14 @@ from Prim.Native.Nat use suc, zero
 from Rattle.dataframe.specs.Categories use appended
 from Rattle.dataframe.specs.Columns use type_of
 from Rattle.dataframe.specs.Schemas use same_type
-from Rattle.dataframe.types use batch-Column, category-Categorical, expr-ExprError
+from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, float_cmp, float_eq, int_cmp, is_ge, is_gt, is_le, is_lt, list_eq, list_partial_cmp, nat_cmp, text_cmp, text_eq
+from Rattle.dataframe.specs.Labels use label_at
+from Rattle.dataframe.types use batch-Column, category-Categorical, expr-Comparison, expr-ExprError
 from RattleOwnership.References use RefValue
 from native.Bool use eqb
 from native.List use get_elem?
-from std.Bool use Bool, cond
+from RattleIntegers.Integer use eqb_ℤ
+from std.Bool use Bool, cond, not
 from std.List use ◌++◌
 
 -- What the steps of an expression compute.
@@ -71,3 +74,78 @@ branched condition left right n = elim (mask_of condition) [
     Err error ↦ Err error
   | Ok mask ↦ cond (same_type (type_of left) (type_of right)) (mixed_columns mask left right n) (Err expr-ExprError.TypeMismatch)
   ]
+
+-- ---- Comparisons. A null on either side gives a null.
+
+abbrev pub is_equal : expr-Comparison → Bool
+is_equal expr-Comparison.Eq = true
+is_equal _ = false
+
+abbrev pub is_equality : expr-Comparison → Bool
+is_equality expr-Comparison.Eq = true
+is_equality expr-Comparison.Ne = true
+is_equality _ = false
+
+abbrev pub tested : expr-Comparison → (same : Bool) (order : Option Ordering) → Bool
+tested expr-Comparison.Eq same _ = same
+tested expr-Comparison.Ne same _ = not same
+tested expr-Comparison.Lt _ order = is_lt order
+tested expr-Comparison.Le _ order = is_le order
+tested expr-Comparison.Gt _ order = is_gt order
+tested expr-Comparison.Ge _ order = is_ge order
+
+abbrev pub compared : {A : Type 0} → expr-Comparison → (A → A → Bool) → (A → A → Option Ordering) → Option A → Option A → Option Bool
+compared _ _ _ None _ = None
+compared _ _ _ (Some _) None = None
+compared op same order (Some a) (Some b) = Some (tested op (same a b) (order a b))
+
+abbrev pub compared_rows : {A : Type 0} → expr-Comparison → (A → A → Bool) → (A → A → Option Ordering)
+  → (left right : List (Option A)) → ℕ → batch-Column
+compared_rows op same order left right n =
+  batch-Column.Boolean (each_row n (λ row. compared op same order (cell row left) (cell row right)))
+
+abbrev pub label_in : ℕ → batch-Column → Option (List ℕ)
+label_in row (batch-Column.Categorical v) = label_at v.labels v.codes (cond (eqb (length v.codes) 1) 0 row)
+label_in row (batch-Column.Utf8 v) = cell row v
+label_in _ _ = None
+
+abbrev pub compared_text : expr-Comparison → (left right : Option (List ℕ)) → Option Bool
+compared_text _ None _ = None
+compared_text _ (Some _) None = None
+compared_text op (Some a) (Some b) = Some (cond (is_equal op) (text_eq a b) (not (text_eq a b)))
+
+abbrev pub compared_labels : expr-Comparison → (left right : batch-Column) → ℕ → batch-Column
+compared_labels op left right n =
+  batch-Column.Boolean (each_row n (λ row. compared_text op (label_in row left) (label_in row right)))
+
+abbrev pub same_bool : Bool → Bool → Bool
+same_bool true b = b
+same_bool false b = not b
+
+abbrev pub equality_rows : expr-Comparison → (left right : batch-Column) → ℕ → Result batch-Column expr-ExprError
+equality_rows op (batch-Column.Boolean x) (batch-Column.Boolean y) n =
+  Ok (compared_rows op same_bool (λ a b. Some (bool_cmp a b)) x y n)
+equality_rows op (batch-Column.Binary x) (batch-Column.Binary y) n =
+  Ok (compared_rows op (list_eq eqb) (list_partial_cmp (λ a b. Some (nat_cmp a b))) x y n)
+equality_rows op (batch-Column.Utf8 x) (batch-Column.Utf8 y) n =
+  Ok (compared_rows op text_eq (λ a b. Some (text_cmp a b)) x y n)
+equality_rows op (batch-Column.Utf8 x) (batch-Column.Categorical y) n =
+  Ok (compared_labels op (batch-Column.Utf8 x) (batch-Column.Categorical y) n)
+equality_rows op (batch-Column.Categorical x) (batch-Column.Utf8 y) n =
+  Ok (compared_labels op (batch-Column.Categorical x) (batch-Column.Utf8 y) n)
+equality_rows op (batch-Column.Categorical x) (batch-Column.Categorical y) n =
+  Ok (cond (list_eq text_eq x.labels y.labels)
+    (compared_rows op eqb (λ a b. Some (nat_cmp a b)) x.codes y.codes n)
+    (compared_labels op (batch-Column.Categorical x) (batch-Column.Categorical y) n))
+equality_rows _ _ _ _ = Err expr-ExprError.TypeMismatch
+
+abbrev pub compared_columns : expr-Comparison → (left right : batch-Column) → ℕ → Result batch-Column expr-ExprError
+compared_columns op (batch-Column.Int32 x) (batch-Column.Int32 y) n = Ok (compared_rows op eqb_ℤ (λ a b. Some (int_cmp a b)) x y n)
+compared_columns op (batch-Column.Int64 x) (batch-Column.Int64 y) n = Ok (compared_rows op eqb_ℤ (λ a b. Some (int_cmp a b)) x y n)
+compared_columns op (batch-Column.Date32 x) (batch-Column.Date32 y) n = Ok (compared_rows op eqb_ℤ (λ a b. Some (int_cmp a b)) x y n)
+compared_columns op (batch-Column.Timestamp u z x) (batch-Column.Timestamp v w y) n =
+  cond (same_type (type_of (batch-Column.Timestamp u z x)) (type_of (batch-Column.Timestamp v w y)))
+    (Ok (compared_rows op eqb_ℤ (λ a b. Some (int_cmp a b)) x y n)) (Err expr-ExprError.TypeMismatch)
+compared_columns op (batch-Column.Float32 x) (batch-Column.Float32 y) n = Ok (compared_rows op float_eq float_cmp x y n)
+compared_columns op (batch-Column.Float64 x) (batch-Column.Float64 y) n = Ok (compared_rows op float_eq float_cmp x y n)
+compared_columns op left right n = cond (is_equality op) (equality_rows op left right n) (Err expr-ExprError.TypeMismatch)

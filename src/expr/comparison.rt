@@ -1,64 +1,142 @@
 use super::{Column, Comparison, ExprError};
+use super::conditional::at;
 
-pub(super) fn test<T: Drop + PartialOrd>(a: &T, b: &T, op: Comparison) -> bool {
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from std.Path use ◌≡◌ };
+
+pub(super) fn test<T: Drop + PartialOrd>(a: &T, b: &T, op: Comparison) -> bool
+    ensures { result ≡ specs.tested op (T-PartialEq.eq a.now b.now) (T-PartialOrd.partial_cmp a.now b.now) }
+{
     match op {
-        Comparison::Eq => a == b,
-        Comparison::Ne => a != b,
-        Comparison::Lt => a < b,
-        Comparison::Le => a <= b,
-        Comparison::Gt => a > b,
-        Comparison::Ge => a >= b,
+        Comparison::Eq => return a == b,
+        Comparison::Ne => return a != b,
+        Comparison::Lt => return a < b,
+        Comparison::Le => return a <= b,
+        Comparison::Gt => return a > b,
+        Comparison::Ge => return a >= b,
     }
+}
+
+fn compare_one<T: Drop + PartialOrd>(a: Option<&T>, b: Option<&T>, op: Comparison) -> Option<bool>
+    ensures {
+        result ≡ specs.compared op T-PartialEq.eq T-PartialOrd.partial_cmp
+          (elim a [ None ↦ None | Some it ↦ Some it.now ]) (elim b [ None ↦ None | Some it ↦ Some it.now ])
+    }
+{
+    let Some(a) = a else { return None; };
+    let Some(b) = b else { return None; };
+    Some(test(a, b, op))
 }
 
 fn compare<T: Drop + PartialOrd>(
     xs: &[Option<T>], ys: &[Option<T>], op: Comparison, n: usize,
-) -> Column {
-    let pairs = xs.iter().cycle().zip(ys.iter().cycle()).take(n);
+) -> Column
+    ensures { result ≡ specs.compared_rows op T-PartialEq.eq T-PartialOrd.partial_cmp xs.now ys.now n }
+{
     let mut mask = Vec::with_capacity(n);
-    for (x, y) in pairs {
-        let value = match (x, y) {
-            (Some(a), Some(b)) => Some(test(a, b, op)),
-            _ => None,
-        };
-        mask.push(value);
-    }
+    for row in 0..n { mask.push(compare_one(at(xs, row), at(ys, row), op)); }
     Column::Boolean(mask)
 }
 
-fn label(column: &Column, row: usize) -> Option<&str> {
-    let i = if column.len() == 1 { 0 } else { row };
+fn label(column: &Column, row: usize) -> Option<&str>
+    ensures { specs.text_in result ≡ specs.label_in row column.now }
+{
     match column {
-        Column::Categorical(v) => v.get(i),
-        Column::Utf8(v) => match v.get(i) {
-            Some(Some(text)) => Some(text.as_str()),
-            _ => None,
+        Column::Categorical(v) => {
+            let row = if v.len() == 1 { 0 } else { row };
+            return v.get(row);
+        }
+        Column::Utf8(v) => match at(v, row) {
+            Some(text) => return Some(text.as_str()),
+            None => return None,
         },
-        _ => None,
+        _ => return None,
     }
 }
 
-pub(super) fn apply(left: &Column, right: &Column, op: Comparison, n: usize) -> Result<Column, ExprError> {
-    let equality = matches!(op, Comparison::Eq | Comparison::Ne);
-    Ok(match (left, right) {
-        (Column::Int32(x), Column::Int32(y)) => compare(x, y, op, n),
-        (Column::Int64(x), Column::Int64(y)) => compare(x, y, op, n),
-        (Column::Date32(x), Column::Date32(y)) => compare(x, y, op, n),
-        (Column::Timestamp(u, z, x), Column::Timestamp(v, w, y)) if u == v && z == w => compare(x, y, op, n),
-        (Column::Float32(x), Column::Float32(y)) => compare(x, y, op, n),
-        (Column::Float64(x), Column::Float64(y)) => compare(x, y, op, n),
-        (Column::Boolean(x), Column::Boolean(y)) if equality => compare(x, y, op, n),
-        (Column::Utf8(x), Column::Utf8(y)) if equality => compare(x, y, op, n),
-        (Column::Categorical(x), Column::Categorical(y)) if equality && x.labels() == y.labels() =>
-            compare(x.codes(), y.codes(), op, n),
-        (Column::Categorical(_), Column::Utf8(_) | Column::Categorical(_)) |
-        (Column::Utf8(_), Column::Categorical(_)) if equality => {
-            Column::Boolean((0..n).map(|i| {
-                let same = label(left, i)? == label(right, i)?;
-                Some(if matches!(op, Comparison::Eq) { same } else { !same })
-            }).collect())
-        }
-        (Column::Binary(x), Column::Binary(y)) if equality => compare(x, y, op, n),
+fn compare_text(a: Option<&str>, b: Option<&str>, op: Comparison) -> Option<bool>
+    ensures { result ≡ specs.compared_text op (specs.text_in a) (specs.text_in b) }
+{
+    let Some(a) = a else { return None; };
+    let Some(b) = b else { return None; };
+    let same = crate::batch::same_name(a, b);
+    if is_equal(op) { return Some(same); }
+    Some(!same)
+}
+
+fn compare_labels(left: &Column, right: &Column, op: Comparison, n: usize) -> Column
+    ensures { result ≡ specs.compared_labels op left.now right.now n }
+{
+    let mut mask = Vec::with_capacity(n);
+    for row in 0..n { mask.push(compare_text(label(left, row), label(right, row), op)); }
+    Column::Boolean(mask)
+}
+
+fn is_equal(op: Comparison) -> bool
+    ensures { result ≡ specs.is_equal op }
+{
+    match op {
+        Comparison::Eq => return true,
+        _ => return false,
+    }
+}
+
+fn is_equality(op: Comparison) -> bool
+    ensures { result ≡ specs.is_equality op }
+{
+    match op {
+        Comparison::Eq => return true,
+        Comparison::Ne => return true,
+        _ => return false,
+    }
+}
+
+/// Text and bytes are only equal or not. They have no order here.
+fn equality(left: &Column, right: &Column, op: Comparison, n: usize) -> Result<Column, ExprError>
+    ensures { result ≡ specs.equality_rows op left.now right.now n }
+{
+    match left {
+        Column::Boolean(x) => match right {
+            Column::Boolean(y) => return Ok(compare(x, y, op, n)),
+            _ => return Err(ExprError::TypeMismatch),
+        },
+        Column::Binary(x) => match right {
+            Column::Binary(y) => return Ok(compare(x, y, op, n)),
+            _ => return Err(ExprError::TypeMismatch),
+        },
+        Column::Utf8(x) => match right {
+            Column::Utf8(y) => return Ok(compare(x, y, op, n)),
+            Column::Categorical(_) => return Ok(compare_labels(left, right, op, n)),
+            _ => return Err(ExprError::TypeMismatch),
+        },
+        Column::Categorical(x) => match right {
+            Column::Categorical(y) => {
+                if x.labels() == y.labels() { return Ok(compare(x.codes(), y.codes(), op, n)); }
+                return Ok(compare_labels(left, right, op, n));
+            }
+            Column::Utf8(_) => return Ok(compare_labels(left, right, op, n)),
+            _ => return Err(ExprError::TypeMismatch),
+        },
         _ => return Err(ExprError::TypeMismatch),
-    })
+    }
+}
+
+pub(super) fn apply(left: &Column, right: &Column, op: Comparison, n: usize) -> Result<Column, ExprError>
+    ensures { result ≡ specs.compared_columns op left.now right.now n }
+{
+    match (left, right) {
+        (Column::Int32(x), Column::Int32(y)) => return Ok(compare(x, y, op, n)),
+        (Column::Int64(x), Column::Int64(y)) => return Ok(compare(x, y, op, n)),
+        (Column::Date32(x), Column::Date32(y)) => return Ok(compare(x, y, op, n)),
+        (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => {
+            if !crate::batch::same_type(left.data_type(), right.data_type()) { return Err(ExprError::TypeMismatch); }
+            return Ok(compare(x, y, op, n));
+        }
+        (Column::Float32(x), Column::Float32(y)) => return Ok(compare(x, y, op, n)),
+        (Column::Float64(x), Column::Float64(y)) => return Ok(compare(x, y, op, n)),
+        _ => {
+            if !is_equality(op) { return Err(ExprError::TypeMismatch); }
+            return equality(left, right, op, n);
+        }
+    }
 }
