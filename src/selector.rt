@@ -1,7 +1,14 @@
+use crate::batch::same_name;
+use crate::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
 
-use crate::{BatchError, DataType, RecordBatch};
+ghost { use Rattle.texts.specs as text_specs };
+ghost { from Rattle.dataframe.types use batch-DataType as Kind };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from std.Bool use not, true, ◌&&◌, ◌||◌ };
+ghost { from std.List use map, reverse };
+ghost { from std.Path use ◌≡◌ };
 
-#[derive(Clone, Debug, Drop)]
+#[derive(Debug, Drop)]
 enum Rule {
     All,
     Named(String),
@@ -13,65 +20,225 @@ enum Rule {
     And, Or, Exclude,
 }
 
+impl Clone for Rule {
+    ghost is_clone = { λ rule clone. clone ≡ rule };
+
+    fn clone(&self) -> Self {
+        match self {
+            Rule::All => return Rule::All,
+            Rule::Named(it) => return Rule::Named(it.clone()),
+            Rule::Prefix(it) => return Rule::Prefix(it.clone()),
+            Rule::Suffix(it) => return Rule::Suffix(it.clone()),
+            Rule::Contains(it) => return Rule::Contains(it.clone()),
+            Rule::Type(it) => return Rule::Type(*it),
+            Rule::Temporal => return Rule::Temporal,
+            Rule::And => return Rule::And,
+            Rule::Or => return Rule::Or,
+            Rule::Exclude => return Rule::Exclude,
+        }
+    }
+}
+
 /// A set of columns resolved in schema order. Explicit names must exist.
 #[derive(Clone, Debug, Drop)]
 pub struct Selector {
+    // Each set comes before the operation that joins it, as on a pocket calculator.
     rules: Vec<Rule>,
+    ghost whole: { specs.Whole rules },
+}
+
+/// A number for each type.
+fn code(kind: DataType) -> u8
+    ensures { result ≡ specs.code kind }
+{
+    match kind {
+        DataType::Int32 => return 0,
+        DataType::Int64 => return 1,
+        DataType::Date32 => return 2,
+        DataType::Float32 => return 3,
+        DataType::Float64 => return 4,
+        DataType::Boolean => return 5,
+        DataType::Binary => return 6,
+        DataType::Utf8 => return 7,
+        DataType::Categorical => return 8,
+        DataType::Timestamp(TimeUnit::Second, TimeZone::Naive) => return 9,
+        DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Naive) => return 10,
+        DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Naive) => return 11,
+        DataType::Timestamp(TimeUnit::Nanosecond, TimeZone::Naive) => return 12,
+        DataType::Timestamp(TimeUnit::Second, TimeZone::Utc) => return 13,
+        DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Utc) => return 14,
+        DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Utc) => return 15,
+        DataType::Timestamp(TimeUnit::Nanosecond, TimeZone::Utc) => return 16,
+    }
+}
+
+/// Take the last answer, or no if there is none.
+fn pop(stack: &mut Vec<bool>) -> bool
+    ensures { (all : _) → stack.old ≡ reverse all → (result ≡ specs.top all) × (stack.new ≡ reverse (specs.under all)) }
+{
+    match stack.pop() {
+        Some(it) => return it,
+        None => return false,
+    }
+}
+
+/// Whether a column holds dates or timestamps.
+fn temporal(column: &Column) -> bool
+    ensures { result ≡ specs.temporal column.now }
+{
+    match column {
+        Column::Date32(_) => return true,
+        Column::Timestamp(_, _, _) => return true,
+        Column::Int32(_) => return false,
+        Column::Int64(_) => return false,
+        Column::Float32(_) => return false,
+        Column::Float64(_) => return false,
+        Column::Boolean(_) => return false,
+        Column::Binary(_) => return false,
+        Column::Utf8(_) => return false,
+        Column::Categorical(_) => return false,
+    }
+}
+
+/// Answer one rule, from the answers before it.
+fn answer(rule: &Rule, name: &str, column: &Column, stack: &mut Vec<bool>)
+    ensures { (all : _) → stack.old ≡ reverse all → stack.new ≡ reverse (specs.ruled rule.now name.now column.now all) }
+{
+    match rule {
+        Rule::All => { stack.push(true); return; }
+        Rule::Named(it) => { stack.push(same_name(name, it)); return; }
+        Rule::Prefix(it) => { stack.push(texts::starts(name, it)); return; }
+        Rule::Suffix(it) => { stack.push(texts::ends(name, it)); return; }
+        Rule::Contains(it) => { stack.push(texts::holds(name, it)); return; }
+        Rule::Type(it) => { stack.push(code(column.data_type()) == code(*it)); return; }
+        Rule::Temporal => { stack.push(temporal(column)); return; }
+        Rule::And => { let right = pop(stack); let left = pop(stack); stack.push(left & right); return; }
+        Rule::Or => { let right = pop(stack); let left = pop(stack); stack.push(left | right); return; }
+        Rule::Exclude => { let right = pop(stack); let left = pop(stack); stack.push(left & !right); return; }
+    }
+}
+
+/// Whether the rules take a column.
+fn picked(rules: &[Rule], name: &str, column: &Column) -> bool
+    ensures { result ≡ specs.picks rules.now name.now column.now }
+{
+    let mut stack: Vec<bool> = Vec::new();
+    for rule in rules { answer(rule, name, column, &mut stack); }
+    pop(&mut stack)
+}
+
+/// The first name that a rule asks for and the batch doesn't have.
+fn missing<'a>(rules: &'a [Rule], batch: &RecordBatch) -> Option<&'a String>
+    ensures { elim result [ None ↦ None | Some it ↦ Some it.now ] ≡ specs.unknown rules.now batch.now.columns }
+{
+    for rule in rules {
+        if let Rule::Named(name) = rule {
+            if batch.column(name).is_none() { return Some(name); }
+        }
+    }
+    None
 }
 
 impl Selector {
-    fn one(rule: Rule) -> Self { Self { rules: vec![rule] } }
+    /// Every column.
+    pub fn all() -> Self
+        ensures { specs.Means result.rules (λ _ _. true) }
+    { Self { rules: vec![Rule::All] } }
 
-    pub fn all() -> Self { Self::one(Rule::All) }
-    pub fn named(name: &str) -> Self { Self::one(Rule::Named(name.to_string())) }
-    pub fn starts_with(prefix: &str) -> Self { Self::one(Rule::Prefix(prefix.to_string())) }
-    pub fn ends_with(suffix: &str) -> Self { Self::one(Rule::Suffix(suffix.to_string())) }
-    pub fn contains(part: &str) -> Self { Self::one(Rule::Contains(part.to_string())) }
-    pub fn of_type(ty: DataType) -> Self { Self::one(Rule::Type(ty)) }
-    pub fn temporal() -> Self { Self::one(Rule::Temporal) }
-    pub fn integer() -> Self { Self::of_type(DataType::Int32).or(Self::of_type(DataType::Int64)) }
-    pub fn float() -> Self { Self::of_type(DataType::Float32).or(Self::of_type(DataType::Float64)) }
-    pub fn numeric() -> Self { Self::integer().or(Self::float()) }
-    pub fn text() -> Self { Self::of_type(DataType::Utf8).or(Self::of_type(DataType::Categorical)) }
+    /// The column with this name. Resolving fails if there is none.
+    pub fn named(wanted: &str) -> Self
+        ensures { specs.Means result.rules (λ name column. specs.same_name name wanted.now) }
+    { Self { rules: vec![Rule::Named(wanted.to_string())] } }
 
-    fn combine(mut self, rhs: Self, op: Rule) -> Self {
-        self.rules.extend(rhs.rules);
-        self.rules.push(op);
-        self
+    /// Columns whose name begins with a text.
+    pub fn starts_with(prefix: &str) -> Self
+        ensures { specs.Means result.rules (λ name column. text_specs.starts name prefix.now) }
+    { Self { rules: vec![Rule::Prefix(prefix.to_string())] } }
+
+    /// Columns whose name ends with a text.
+    pub fn ends_with(suffix: &str) -> Self
+        ensures { specs.Means result.rules (λ name column. text_specs.ends name suffix.now) }
+    { Self { rules: vec![Rule::Suffix(suffix.to_string())] } }
+
+    /// Columns whose name holds a text.
+    pub fn contains(part: &str) -> Self
+        ensures { specs.Means result.rules (λ name column. text_specs.holds name part.now) }
+    { Self { rules: vec![Rule::Contains(part.to_string())] } }
+
+    /// Columns of one type.
+    pub fn of_type(ty: DataType) -> Self
+        ensures { specs.Means result.rules (λ name column. specs.typed ty column) }
+    { Self { rules: vec![Rule::Type(ty)] } }
+
+    /// Dates and timestamps.
+    pub fn temporal() -> Self
+        ensures { specs.Means result.rules (λ name column. specs.temporal column) }
+    { Self { rules: vec![Rule::Temporal] } }
+
+    /// Columns of whole numbers.
+    pub fn integer() -> Self
+        ensures { specs.Means result.rules (λ name column. specs.typed Kind.Int32 column || specs.typed Kind.Int64 column) }
+    { Self::of_type(DataType::Int32).or(Self::of_type(DataType::Int64)) }
+
+    /// Columns of floats.
+    pub fn float() -> Self
+        ensures { specs.Means result.rules (λ name column. specs.typed Kind.Float32 column || specs.typed Kind.Float64 column) }
+    { Self::of_type(DataType::Float32).or(Self::of_type(DataType::Float64)) }
+
+    /// Columns of numbers.
+    pub fn numeric() -> Self
+        ensures { specs.Means result.rules (λ name column. (specs.typed Kind.Int32 column || specs.typed Kind.Int64 column) || (specs.typed Kind.Float32 column || specs.typed Kind.Float64 column)) }
+    { Self::integer().or(Self::float()) }
+
+    /// Columns of text.
+    pub fn text() -> Self
+        ensures { specs.Means result.rules (λ name column. specs.typed Kind.Utf8 column || specs.typed Kind.Categorical column) }
+    { Self::of_type(DataType::Utf8).or(Self::of_type(DataType::Categorical)) }
+
+    /// Columns in both sets.
+    pub fn and(self, other: Self) -> Self
+        ensures { specs.Means result.rules (λ name column. specs.picks self.rules name column && specs.picks other.rules name column) }
+    {
+        let mut rules = self.rules;
+        let mut more = other.rules;
+        rules.append(&mut more);
+        rules.push(Rule::And);
+        Self { rules }
     }
 
-    pub fn and(self, other: Self) -> Self { self.combine(other, Rule::And) }
-    pub fn or(self, other: Self) -> Self { self.combine(other, Rule::Or) }
-    pub fn exclude(self, other: Self) -> Self { self.combine(other, Rule::Exclude) }
+    /// Columns in either set.
+    pub fn or(self, other: Self) -> Self
+        ensures { specs.Means result.rules (λ name column. specs.picks self.rules name column || specs.picks other.rules name column) }
+    {
+        let mut rules = self.rules;
+        let mut more = other.rules;
+        rules.append(&mut more);
+        rules.push(Rule::Or);
+        Self { rules }
+    }
+
+    /// Columns in this set and not in the other.
+    pub fn exclude(self, other: Self) -> Self
+        ensures { specs.Means result.rules (λ name column. specs.picks self.rules name column && not (specs.picks other.rules name column)) }
+    {
+        let mut rules = self.rules;
+        let mut more = other.rules;
+        rules.append(&mut more);
+        rules.push(Rule::Exclude);
+        Self { rules }
+    }
 
     /// Resolve the schema without copying any data columns.
-    pub fn names<'a>(&self, batch: &'a RecordBatch) -> Result<Vec<&'a str>, BatchError> {
-        for rule in &self.rules {
-            if let Rule::Named(name) = rule {
-                if batch.column(name).is_none() { return Err(BatchError::UnknownColumn(name.clone())); }
-            }
+    pub fn names<'a>(&self, batch: &'a RecordBatch) -> Result<Vec<&'a str>, BatchError>
+        ensures {
+            elim result [ Ok names ↦ Ok (map (λ it. it.now) names) | Err error ↦ Err error ]
+              ≡ specs.resolved self.now.rules batch.now.columns
         }
-        let mut out = Vec::new();
-        let mut stack: Vec<bool> = Vec::new();
+    {
+        if let Some(name) = missing(&self.rules, batch) { return Err(BatchError::UnknownColumn(name.clone())); }
+        let mut out: Vec<&'a str> = Vec::new();
         for (name, column) in batch.columns() {
-            for rule in &self.rules {
-                let hit = match rule {
-                    Rule::All => true,
-                    Rule::Named(n) => name == n,
-                    Rule::Prefix(s) => name.starts_with(s.as_str()),
-                    Rule::Suffix(s) => name.ends_with(s.as_str()),
-                    Rule::Contains(s) => name.contains(s.as_str()),
-                    Rule::Type(t) => column.data_type() == *t,
-                    Rule::Temporal => matches!(column.data_type(), DataType::Date32 | DataType::Timestamp(_, _)),
-                    Rule::And | Rule::Or | Rule::Exclude => {
-                        let rhs = stack.pop().unwrap();
-                        let lhs = stack.pop().unwrap();
-                        match rule { Rule::And => lhs && rhs, Rule::Or => lhs || rhs, _ => lhs && !rhs }
-                    }
-                };
-                stack.push(hit);
-            }
-            if stack.pop().unwrap() { out.push(name.as_str()); }
+            if picked(&self.rules, name, column) { out.push(name.as_str()); }
         }
         if out.is_empty() { return Err(BatchError::NoColumns); }
         Ok(out)
@@ -79,7 +246,14 @@ impl Selector {
 }
 
 impl RecordBatch {
-    pub fn select_by(&self, selector: &Selector) -> Result<Self, BatchError> {
-        self.project(&selector.names(self)?)
+    /// Copy only the columns that a selector takes.
+    pub fn select_by(&self, selector: &Selector) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.selection selector.now.rules self.now.columns
+        }
+    {
+        let names = match selector.names(self) { Ok(it) => it, Err(error) => return Err(error) };
+        self.project(&names)
     }
 }

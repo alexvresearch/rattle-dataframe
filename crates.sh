@@ -3,6 +3,7 @@ crates='lz4
 zstd
 calendar
 floats
+texts
 frame floats'
 
 names=$(echo "$crates" | cut -d' ' -f1)

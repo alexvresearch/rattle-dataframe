@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.dataframe.specs.Columns use Table, column_of, projection, same_name, type_of
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, selector-Rule
+from Rattle.texts.specs use ends, holds, starts
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use map
+
+-- Which columns a selector takes. Rules run from the first to the last on a
+-- list of answers, with the newest answer in front.
+
+-- Each type has its own number.
+abbrev pub code : batch-DataType → ℕ
+code batch-DataType.Int32 = 0
+code batch-DataType.Int64 = 1
+code batch-DataType.Date32 = 2
+code batch-DataType.Float32 = 3
+code batch-DataType.Float64 = 4
+code batch-DataType.Boolean = 5
+code batch-DataType.Binary = 6
+code batch-DataType.Utf8 = 7
+code batch-DataType.Categorical = 8
+code (batch-DataType.Timestamp TimeUnit.Second TimeZone.Naive) = 9
+code (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Naive) = 10
+code (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Naive) = 11
+code (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Naive) = 12
+code (batch-DataType.Timestamp TimeUnit.Second TimeZone.Utc) = 13
+code (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Utc) = 14
+code (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Utc) = 15
+code (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Utc) = 16
+
+abbrev pub typed : batch-DataType → batch-Column → Bool
+typed kind column = eqb (code (type_of column)) (code kind)
+
+abbrev pub temporal : batch-Column → Bool
+temporal (batch-Column.Date32 _) = true
+temporal (batch-Column.Timestamp _ _ _) = true
+temporal _ = false
+
+abbrev pub top : List Bool → Bool
+top [] = false
+top (first ∷ _) = first
+
+abbrev pub under : List Bool → List Bool
+under [] = []
+under (_ ∷ rest) = rest
+
+abbrev pub ruled : selector-Rule → (name : List ℕ) → batch-Column → List Bool → List Bool
+ruled selector-Rule.All name column all = true ∷ all
+ruled (selector-Rule.Named it) name column all = same_name name it ∷ all
+ruled (selector-Rule.Prefix it) name column all = starts name it ∷ all
+ruled (selector-Rule.Suffix it) name column all = ends name it ∷ all
+ruled (selector-Rule.Contains it) name column all = holds name it ∷ all
+ruled (selector-Rule.Type it) name column all = typed it column ∷ all
+ruled selector-Rule.Temporal name column all = temporal column ∷ all
+ruled selector-Rule.And name column all = (top (under all) && top all) ∷ under (under all)
+ruled selector-Rule.Or name column all = (top (under all) || top all) ∷ under (under all)
+ruled selector-Rule.Exclude name column all = (top (under all) && not (top all)) ∷ under (under all)
+
+abbrev pub ran : List selector-Rule → (name : List ℕ) → batch-Column → List Bool → List Bool
+ran [] name column all = all
+ran (rule ∷ rules) name column all = ran rules name column (ruled rule name column all)
+
+abbrev pub picks : List selector-Rule → (name : List ℕ) → batch-Column → Bool
+picks rules name column = top (ran rules name column [])
+
+-- The rules leave one new answer and don't touch the ones before it.
+abbrev pub Whole : List selector-Rule → Type 0
+Whole rules = (name : List ℕ) (column : batch-Column) (all : List Bool) → ran rules name column all ≡ picks rules name column ∷ all
+
+abbrev pub Means : List selector-Rule → ((name : List ℕ) → batch-Column → Bool) → Type 0
+Means rules takes = (name : List ℕ) (column : batch-Column) → picks rules name column ≡ takes name column
+
+-- The first name that a rule asks for and the table doesn't have.
+abbrev pub unknown : List selector-Rule → Table → Option (List ℕ)
+unknown [] columns = None
+unknown (selector-Rule.Named it ∷ rules) columns = elim (column_of it columns) [ None ↦ Some it | Some _ ↦ unknown rules columns ]
+unknown (_ ∷ rules) columns = unknown rules columns
+
+abbrev pub taken : List selector-Rule → Table → List (List ℕ)
+taken rules [] = []
+taken rules (first ∷ rest) = cond (picks rules first.0 first.1) (first.0 ∷ taken rules rest) (taken rules rest)
+
+abbrev pub some-names : List (List ℕ) → Result (List (List ℕ)) batch-BatchError
+some-names [] = Err batch-BatchError.NoColumns
+some-names (first ∷ rest) = Ok (first ∷ rest)
+
+abbrev pub resolved : List selector-Rule → Table → Result (List (List ℕ)) batch-BatchError
+resolved rules columns = elim (unknown rules columns) [
+    Some name ↦ Err (batch-BatchError.UnknownColumn name)
+  | None ↦ some-names (taken rules columns)
+  ]
+
+abbrev pub selection : List selector-Rule → Table → Result Table batch-BatchError
+selection rules columns = elim (resolved rules columns) [
+    Err error ↦ Err error
+  | Ok names ↦ projection (map (λ it. record { now = it }) names) columns
+  ]
