@@ -5,6 +5,7 @@ ghost { from Prim.Native.Nat use ◌≤◌ };
 ghost { from native.Bool use eqb };
 ghost { from native.List use length, take };
 ghost { from std.List use List, ◌++◌ };
+ghost { from std.Logic use ◌⊎◌ };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened };
 
@@ -387,26 +388,6 @@ fn lane<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(row: &Option
     match row { Some(it) => bytes(*it), None => [0u8; W] }
 }
 
-/// A bitmap byte, and the words of its eight rows.
-#[inline(always)]
-fn block<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(group: &[Option<T>; 8], bytes: &F) -> (u8, [[u8; W]; 8])
-    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
-    ensures mask { result.0 ≡ specs.byte_of group.now }
-    ensures words {
-        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
-          flattened result.1 ≡ specs.lanes write W group.now
-    }
-{
-    let [a, b, c, d, e, f, g, h] = group;
-    let low = bit_of(a) + 2 * bit_of(b) + 4 * bit_of(c) + 8 * bit_of(d);
-    let high = bit_of(e) + 2 * bit_of(f) + 4 * bit_of(g) + 8 * bit_of(h);
-    let words = [
-        lane(a, bytes), lane(b, bytes), lane(c, bytes), lane(d, bytes),
-        lane(e, bytes), lane(f, bytes), lane(g, bytes), lane(h, bytes),
-    ];
-    (low + 16 * high, words)
-}
-
 /// Fewer than eight rows: add their words to `values`, and give their bits.
 fn remainder<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     tail: &[Option<T>], bytes: &F, values: &mut Vec<u8>,
@@ -428,6 +409,41 @@ fn remainder<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     mask
 }
 
+/// One row of a bitmap byte: its value, or none.
+#[inline(always)]
+fn pick<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + std::marker::Unconditional>(
+    mask: u8, place: usize, word: &[u8; W], read: &F,
+) -> Option<T>
+    requires inside { place < 8 }
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read.now it made → made ≡ value it) →
+          result ≡ specs.unmasked value mask place word.now
+    }
+{
+    if mask & (1u8 << place) != 0 { Some(read(*word)) } else { None }
+}
+
+/// The eight rows of a bitmap byte.
+#[inline(always)]
+fn spread<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + std::marker::Unconditional>(
+    mask: u8, group: &[[u8; W]; 8], read: &F, out: &mut Vec<Option<T>>,
+)
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read.now it made → made ≡ value it) →
+          out.new ≡ out.old ++ specs.unmask value mask 0 group.now
+    }
+{
+    let [a, b, c, d, e, f, g, h] = group;
+    out.push(pick(mask, 0, a, read));
+    out.push(pick(mask, 1, b, read));
+    out.push(pick(mask, 2, c, read));
+    out.push(pick(mask, 3, d, read));
+    out.push(pick(mask, 4, e, read));
+    out.push(pick(mask, 5, f, read));
+    out.push(pick(mask, 6, g, read));
+    out.push(pick(mask, 7, h, read));
+}
+
 // Null payloads are zeroed. Keep no validity buffer for dense inputs.
 fn encode<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     ty: DataType, input: &[Option<T>], bytes: F,
@@ -447,7 +463,14 @@ fn encode<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     // at once, leaving zero bytes in every absent lane.
     let (groups, tail) = input.as_chunks::<8>();
     for group in groups {
-        let (mask, words) = block(group, &bytes);
+        let mut mask = 0u8;
+        let mut words = [[0u8; W]; 8];
+        for j in 0..8usize {
+            if let Some(it) = group[j] {
+                mask |= 1u8 << j;
+                words[j] = bytes(it);
+            }
+        }
         dense &= mask == 255;
         values.extend_from_slice(words.as_flattened());
         validity.push(mask);
@@ -490,6 +513,11 @@ impl CompactColumn {
         &self, out: &mut Vec<Option<T>>, read: F,
     )
         requires width { (0 < W) × (length self.now.values ≡ self.now.len * W) }
+        requires marks { (length self.now.validity ≡ 0) ⊎ (length self.now.validity ≡ specs.bitmap_len self.now.len) }
+        ensures {
+            (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
+              out.new ≡ specs.readings (λ row. value (specs.word W self.now.values row)) self.now.validity 0 self.now.len
+        }
     {
         let words = self.values.as_chunks::<W>().0;
         out.clear();
@@ -499,17 +527,9 @@ impl CompactColumn {
             return;
         }
         let (groups, tail) = words.as_chunks::<8>();
-        for (group, &mask) in groups.iter().zip(&self.validity) {
-            for j in 0..8usize {
-                out.push(if mask & (1u8 << j) != 0 { Some(read(group[j])) } else { None });
-            }
-        }
+        for (group, &mask) in groups.iter().zip(&self.validity) { spread(mask, group, &read, out); }
         if let Some(&mask) = self.validity.get(groups.len()) {
-            let mut left = mask;
-            for word in tail {
-                out.push(if left & 1 != 0 { Some(read(*word)) } else { None });
-                left >>= 1;
-            }
+            for (place, word) in tail.iter().enumerate() { out.push(pick(mask, place, word, &read)); }
         }
     }
 
