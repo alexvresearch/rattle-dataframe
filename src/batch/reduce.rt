@@ -82,10 +82,49 @@ fn at<T: Drop + Copy>(values: &[Option<T>], row: usize) -> Option<T>
     }
 }
 
+/// One more value of a group of integers.
+#[inline(always)]
+fn add(state: &mut (i128, usize), value: Option<i64>, row: usize, name: &str, mean: bool) -> Result<(), BatchError>
+    ensures { specs.Steps (specs.sum_step mean name.now value state.old row) state.new result }
+{
+    let Some(n) = value else { return Ok(()); };
+    // Neither the total nor the count can leave its type before memory runs out.
+    let Some(sum) = state.0.checked_add(n as i128) else {
+        return Err(BatchError::SumOverflow { name: name.to_string(), row });
+    };
+    if !mean && i64::try_from(sum).is_err() {
+        return Err(BatchError::SumOverflow { name: name.to_string(), row });
+    }
+    *state = (sum, state.1.saturating_add(1));
+    Ok(())
+}
+
+/// One more value of a group of floats.
+#[inline(always)]
+fn add_float(state: &mut (Float, Float, usize), value: Option<f64>) -> Result<(), BatchError>
+    ensures { specs.Steps (specs.float_step (specs.number_cell value) state.old) state.new result }
+{
+    let Some(n) = value else { return Ok(()); };
+    let item = float(n);
+    let (sum, correction, seen) = *state;
+    let next = sum + item;
+    // Neumaier compensation preserves small terms across cancellation.
+    let correction = correction + if plain(sum).abs() >= n.abs() {
+        (sum - next) + item
+    } else {
+        (item - next) + sum
+    };
+    if !plain(next + correction).is_finite() {
+        let error = if n.is_finite() { FloatError::Overflow } else { FloatError::NonFinite };
+        return Err(BatchError::Float(error));
+    }
+    *state = (next, correction, seen.saturating_add(1));
+    Ok(())
+}
+
 // Every sum was checked when it grew.
 fn totals(states: Vec<(i128, usize)>) -> Vec<Option<i64>>
-    requires { Each (λ it. specs.in_range 64 it.0 ≡ true) states }
-    ensures { result ≡ map specs.total_of states }
+    ensures { Each (λ it. specs.in_range 64 it.0 ≡ true) states → result ≡ map specs.total_of states }
 {
     let mut results = Vec::with_capacity(states.len());
     for (sum, n) in states {
@@ -171,22 +210,10 @@ impl<'a> Reduction<'a> {
         ensures {
             (cells : List (Option ℤ)) → ((row : ℕ) (out : _) → F-Fn.post value row out → out ≡ specs.row_value row cells)
             → specs.Reads (specs.parted (specs.integer_values self.now.mean)
-                (specs.grouped (specs.key_cmp K-Ord.cmp) (specs.sum_step self.now.mean self.now.name.now cells) (pos 0, 0) keys.now 0 [])) result
+                (specs.grouped (specs.key_cmp K-Ord.cmp) (λ state row. specs.sum_step self.now.mean self.now.name.now (specs.row_value row cells) state row) (pos 0, 0) keys.now 0 [])) result
         }
     {
-        let (labels, states) = accumulate(keys, (0i128, 0usize), |state, row| {
-            if let Some(n) = value(row) {
-                // Neither the total nor the count can leave its type before memory runs out.
-                let Some(sum) = state.0.checked_add(n as i128) else {
-                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
-                };
-                if !self.mean && i64::try_from(sum).is_err() {
-                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
-                }
-                *state = (sum, state.1.saturating_add(1));
-            }
-            Ok(())
-        })?;
+        let (labels, states) = accumulate(keys, (0i128, 0usize), |state, row| add(state, value(row), row, self.name, self.mean))?;
         Ok((labels, if self.mean { Column::Float64(means(states)) } else { Column::Int64(totals(states)) }))
     }
 
@@ -198,27 +225,10 @@ impl<'a> Reduction<'a> {
         ensures {
             (cells : List (Option Float)) → ((row : ℕ) (out : _) → F-Fn.post value row out → specs.number_cell out ≡ specs.row_value row cells)
             → specs.Reads (specs.parted (λ states. types.batch-Column.Float64 (map (specs.float_out self.now.mean) states))
-                (specs.grouped (specs.key_cmp K-Ord.cmp) (specs.float_step cells) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys.now 0 [])) result
+                (specs.grouped (specs.key_cmp K-Ord.cmp) (λ state row. specs.float_step (specs.row_value row cells) state) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys.now 0 [])) result
         }
     {
-        let (labels, states) = accumulate(keys, (float(0.0), float(0.0), 0usize), |state, row| {
-            let Some(n) = value(row) else { return Ok(()); };
-            let item = float(n);
-            let (sum, correction, seen) = *state;
-            let next = sum + item;
-            // Neumaier compensation preserves small terms across cancellation.
-            let correction = correction + if plain(sum).abs() >= n.abs() {
-                (sum - next) + item
-            } else {
-                (item - next) + sum
-            };
-            if !plain(next + correction).is_finite() {
-                let error = if n.is_finite() { FloatError::Overflow } else { FloatError::NonFinite };
-                return Err(BatchError::Float(error));
-            }
-            *state = (next, correction, seen.saturating_add(1));
-            Ok(())
-        })?;
+        let (labels, states) = accumulate(keys, (float(0.0), float(0.0), 0usize), |state, row| add_float(state, value(row)))?;
         Ok((labels, Column::Float64(float_results(states, self.mean))))
     }
 }

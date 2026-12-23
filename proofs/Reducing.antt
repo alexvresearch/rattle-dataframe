@@ -1,0 +1,243 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reducing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.contracts use option-Option-impl-Ord-members
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Cmp use Ordering, is_eq
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-integer-returns-in_err-labels-goal
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-integer-returns-goal
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-floating-returns-in_err-labels-goal
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-floating-returns-goal
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-by-returns-in_err-labels-goal
+from Rattle.dataframe.crate.needs use batch-reduce-impl-Reduction-a-by-returns-goal
+from Rattle.dataframe.specs use Gathered, Reads, Steps, float_out, float_step, grouped, in_range, integer_values, key_cmp, labelled, mean_of, number_cell, paired, parted, plain_column, reduction, row_value, sum_step, total_of, touched, widened_cell
+from Rattle.dataframe.types use batch-BatchError, batch-Column
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What holds of every group's state
+
+mod _ {K S E : Type 0} (cmp : K → K → Ordering) (step : S → ℕ → Result S E) (empty : S) (Good : S → Type 0)
+    (start : Good empty) (keeps : (state : S) (row : ℕ) (next : S) → Good state → step state row ≡ Ok next → Good next) where
+  touched-keeps : (key : K) (row : ℕ) (groups after : List (K × S)) → Each (λ it. Good it.1) groups → touched cmp step empty key row groups ≡ Ok after → Each (λ it. Good it.1) after
+  touched-keeps key row [] after _ is = first (step empty row) refl
+    where
+      first : (made : Result S E) → step empty row ≡ made → Each (λ it. Good it.1) after
+      first (Err _) p = absurd (grind only (p, is))
+      first (Ok next) p = let same : (key, next) ∷ [] ≡ after = grind only (p, is) in subst (Each (λ it. Good it.1)) same (keeps empty row next start p, tt)
+  touched-keeps key row (group ∷ rest) after (here, others) is =
+    cases (is_eq (cmp key group.0)) refl (step group.1 row) refl (touched cmp step empty key row rest) refl (λ more found. touched-keeps key row rest more others found)
+    where
+      cases : (same : Bool) → is_eq (cmp key group.0) ≡ same → (made : Result S E) → step group.1 row ≡ made
+        → (later : Result (List (K × S)) E) → touched cmp step empty key row rest ≡ later
+        → ((more : List (K × S)) → touched cmp step empty key row rest ≡ Ok more → Each (λ it. Good it.1) more) → Each (λ it. Good it.1) after
+      cases true p (Err _) q _ _ _ = absurd (grind only (p, q, is))
+      cases true p (Ok next) q _ _ _ = let same : (group.0, next) ∷ rest ≡ after = grind only (p, q, is) in subst (Each (λ it. Good it.1)) same (keeps group.1 row next here q, others)
+      cases false p _ _ (Err _) r _ = absurd (grind only (p, r, is))
+      cases false p _ _ (Ok more) r found = let same : group ∷ more ≡ after = grind only (p, r, is) in subst (Each (λ it. Good it.1)) same (here, found more r)
+
+  grouped-keeps : (keys : List K) (row : ℕ) (groups after : List (K × S)) → Each (λ it. Good it.1) groups → grouped cmp step empty keys row groups ≡ Ok after → Each Good (map (λ it. it.1) after)
+  grouped-keeps [] _ groups after all is = states after (subst (Each (λ it. Good it.1)) (let same : groups ≡ after = grind only is in same) all)
+    where
+      states : (list : List (K × S)) → Each (λ it. Good it.1) list → Each Good (map (λ it. it.1) list)
+      states [] _ = tt
+      states (_ ∷ rest) (here, others) = (here, states rest others)
+  grouped-keeps (key ∷ rest) row groups after all is = cases (touched cmp step empty key row groups) refl (λ next good more. grouped-keeps rest (row + 1) next after good more)
+    where
+      cases : (made : Result (List (K × S)) E) → touched cmp step empty key row groups ≡ made
+        → ((next : List (K × S)) → Each (λ it. Good it.1) next → grouped cmp step empty rest (row + 1) next ≡ Ok after → Each Good (map (λ it. it.1) after)) → Each Good (map (λ it. it.1) after)
+      cases (Err _) p _ = absurd (grind only (p, is))
+      cases (Ok next) p more = more next (touched-keeps key row groups next all p) (sym (ap (λ it. elim it [ Err error ↦ Err error | Ok next ↦ grouped cmp step empty rest (row + 1) next ]) p) ∙ is)
+
+-- A sum that was taken fits.
+sum-fits : (mean : Bool) → mean ≡ false → (name : List ℕ) (value : Option ℤ) (state : ℤ × ℕ) (row : ℕ) (next : ℤ × ℕ)
+  → in_range 64 state.0 ≡ true → sum_step mean name value state row ≡ Ok next → in_range 64 next.0 ≡ true
+sum-fits _ _ _ none state _ next good is = let same : state ≡ next = grind only is in subst (λ it. in_range 64 it.0 ≡ true) same good
+sum-fits mean off name (some x) state row next _ is = cases (in_range 128 (state.0 +ℤ x)) refl (in_range 64 (state.0 +ℤ x)) refl
+  where
+    cases : (wide : Bool) → in_range 128 (state.0 +ℤ x) ≡ wide → (small : Bool) → in_range 64 (state.0 +ℤ x) ≡ small → in_range 64 next.0 ≡ true
+    cases false p _ _ = absurd (grind only (p, is))
+    cases true p false q = absurd (grind only (p, q, off, is))
+    cases true p true q = let same : state.0 +ℤ x ≡ next.0 = grind only (p, q, off, is) in ap (in_range 64) (sym same) ∙ q
+
+row-mapped : {A B : Type 0} (change : Option A → Option B) → change none ≡ none → (cells : List (Option A)) (row : ℕ) → row_value row (map change cells) ≡ change (row_value row cells)
+row-mapped _ blank [] _ = sym blank
+row-mapped _ _ (_ ∷ _) zero = refl
+row-mapped change blank (_ ∷ rest) (suc row) = row-mapped change blank rest row
+
+no-value : {K S E : Type 0} (make : List S → batch-Column) (found : Result (List (K × S)) E) (result : Result (List K × List S) E) (error : E)
+  → Gathered found result → result ≡ Err error → parted make found ≡ Err error
+no-value make found result error gathered is = ap (parted make) (subst (Gathered found) is gathered)
+
+pub batch-reduce-impl-Reduction-a-integer-returns-in_err-labels {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-integer-returns-in_err-labels-goal {𝓁}
+batch-reduce-impl-Reduction-a-integer-returns-in_err-labels generics known cells exact =
+  let mean = known.args.self.now.mean in
+  let name = known.args.self.now.name.now in
+  let step = λ (state : ℤ × ℕ) (row : ℕ). sum_step mean name (row_value row cells) state row in
+  let gathered = known.accumulate-labels.ensures.value step (λ state row out gave.
+    let call = gave.lower in
+    subst (λ it. Steps (sum_step mean name (row_value row cells) state.old row) state.new it) (sym call.self-returns)
+      (subst (λ it. Steps (sum_step mean name it state.old row) state.new call.add.result) (exact row call.value.result call.value.ensures) call.add.ensures)) in
+  let order : (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp ≡ key_cmp generics.K-Ord.cmp = λ i a b. (elim a as (λ a. (b : Option generics.K.Value) → (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp a b ≡ key_cmp generics.K-Ord.cmp a b) [
+      none ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp none b ≡ key_cmp generics.K-Ord.cmp none b) [ none ↦ refl | some _ ↦ refl ])
+    | some x ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp (some x) b ≡ key_cmp generics.K-Ord.cmp (some x) b) [ none ↦ refl | some _ ↦ refl ]) ]) b i in
+  let gathered = subst (λ cmp. Gathered (grouped cmp step (pos 0, 0) known.args.keys.now 0 []) known.accumulate-labels.result) order gathered in
+  let found = grouped (key_cmp generics.K-Ord.cmp) step (pos 0, 0) known.args.keys.now 0 [] in
+  no-value (integer_values mean) found known.accumulate-labels.result known.in_err-labels.field-0 gathered known.in_err-labels.is
+
+pub batch-reduce-impl-Reduction-a-integer-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-integer-returns-goal {𝓁}
+batch-reduce-impl-Reduction-a-integer-returns generics known cells exact =
+  let mean = known.args.self.now.mean in
+  let name = known.args.self.now.name.now in
+  let step = λ (state : ℤ × ℕ) (row : ℕ). sum_step mean name (row_value row cells) state row in
+  let gathered = known.accumulate-labels.ensures.value step (λ state row out gave.
+    let call = gave.lower in
+    subst (λ it. Steps (sum_step mean name (row_value row cells) state.old row) state.new it) (sym call.self-returns)
+      (subst (λ it. Steps (sum_step mean name it state.old row) state.new call.add.result) (exact row call.value.result call.value.ensures) call.add.ensures)) in
+  let order : (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp ≡ key_cmp generics.K-Ord.cmp = λ i a b. (elim a as (λ a. (b : Option generics.K.Value) → (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp a b ≡ key_cmp generics.K-Ord.cmp a b) [
+      none ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp none b ≡ key_cmp generics.K-Ord.cmp none b) [ none ↦ refl | some _ ↦ refl ])
+    | some x ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp (some x) b ≡ key_cmp generics.K-Ord.cmp (some x) b) [ none ↦ refl | some _ ↦ refl ]) ]) b i in
+  let gathered = subst (λ cmp. Gathered (grouped cmp step (pos 0, 0) known.args.keys.now 0 []) known.accumulate-labels.result) order gathered in
+  let found = grouped (key_cmp generics.K-Ord.cmp) step (pos 0, 0) known.args.keys.now 0 [] in
+  let it = known.in_ok-labels.field-0 in
+  let (groups, is, labels-are, states-are) = subst (Gathered found) known.in_ok-labels.is gathered in
+  let values : plain_column known.if-mean.value ≡ integer_values mean (map (λ it. it.1) groups) = elim known.if-mean.branch [
+      inl way ↦ ap plain_column way.value-is ∙ ap batch-Column.Float64 (way.means.ensures.value ∙ ap (map mean_of) states-are) ∙ sym (ap (λ on. integer_values on (map (λ it. it.1) groups)) way.if-mean.is)
+    | inr way ↦
+        let fit = grouped-keeps (key_cmp generics.K-Ord.cmp) step (pos 0, 0) (λ it. in_range 64 it.0 ≡ true) refl
+          (λ state row next good made. sum-fits mean way.if-mean.is name (row_value row cells) state row next good made) known.args.keys.now 0 [] groups tt is in
+        ap plain_column way.value-is ∙ ap batch-Column.Int64 (way.totals.ensures.value (subst (Each (λ it. in_range 64 it.0 ≡ true)) (sym states-are) fit) ∙ ap (map total_of) states-are)
+          ∙ sym (ap (λ on. integer_values on (map (λ it. it.1) groups)) way.if-mean.is)
+    ] in
+  ap (parted (integer_values mean)) is ∙ (λ i. Ok (sym labels-are i, sym values i))
+
+pub batch-reduce-impl-Reduction-a-floating-returns-in_err-labels {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-floating-returns-in_err-labels-goal {𝓁}
+batch-reduce-impl-Reduction-a-floating-returns-in_err-labels generics known cells exact =
+  let mean = known.args.self.now.mean in
+  let step = λ (state : Float × Float × ℕ) (row : ℕ). float_step (row_value row cells) state in
+  let gathered = known.accumulate-labels.ensures.value step (λ state row out gave.
+    let call = gave.lower in
+    subst (λ it. Steps (float_step (row_value row cells) state.old) state.new it) (sym call.self-returns)
+      (subst (λ it. Steps (float_step it state.old) state.new call.add_float.result) (exact row call.value.result call.value.ensures) call.add_float.ensures)) in
+  let start : (known.float.result, known.float-2.result, 0) ≡ (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) = λ i. (known.float.ensures.value i, known.float-2.ensures.value i, 0) in
+  let order : (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp ≡ key_cmp generics.K-Ord.cmp = λ i a b. (elim a as (λ a. (b : Option generics.K.Value) → (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp a b ≡ key_cmp generics.K-Ord.cmp a b) [
+      none ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp none b ≡ key_cmp generics.K-Ord.cmp none b) [ none ↦ refl | some _ ↦ refl ])
+    | some x ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp (some x) b ≡ key_cmp generics.K-Ord.cmp (some x) b) [ none ↦ refl | some _ ↦ refl ]) ]) b i in
+  let gathered = subst (λ cmp. Gathered (grouped cmp step (known.float.result, known.float-2.result, 0) known.args.keys.now 0 []) known.accumulate-labels.result) order gathered in
+  let gathered = subst (λ it. Gathered (grouped (key_cmp generics.K-Ord.cmp) step it known.args.keys.now 0 []) known.accumulate-labels.result) start gathered in
+  let found = grouped (key_cmp generics.K-Ord.cmp) step (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) known.args.keys.now 0 [] in
+  no-value (λ states. batch-Column.Float64 (map (float_out mean) states)) found known.accumulate-labels.result known.in_err-labels.field-0 gathered known.in_err-labels.is
+
+pub batch-reduce-impl-Reduction-a-floating-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-floating-returns-goal {𝓁}
+batch-reduce-impl-Reduction-a-floating-returns generics known cells exact =
+  let mean = known.args.self.now.mean in
+  let step = λ (state : Float × Float × ℕ) (row : ℕ). float_step (row_value row cells) state in
+  let gathered = known.accumulate-labels.ensures.value step (λ state row out gave.
+    let call = gave.lower in
+    subst (λ it. Steps (float_step (row_value row cells) state.old) state.new it) (sym call.self-returns)
+      (subst (λ it. Steps (float_step it state.old) state.new call.add_float.result) (exact row call.value.result call.value.ensures) call.add_float.ensures)) in
+  let start : (known.float.result, known.float-2.result, 0) ≡ (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) = λ i. (known.float.ensures.value i, known.float-2.ensures.value i, 0) in
+  let order : (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp ≡ key_cmp generics.K-Ord.cmp = λ i a b. (elim a as (λ a. (b : Option generics.K.Value) → (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp a b ≡ key_cmp generics.K-Ord.cmp a b) [
+      none ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp none b ≡ key_cmp generics.K-Ord.cmp none b) [ none ↦ refl | some _ ↦ refl ])
+    | some x ↦ (λ b. elim b as (λ b. (option-Option-impl-Ord-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord).cmp (some x) b ≡ key_cmp generics.K-Ord.cmp (some x) b) [ none ↦ refl | some _ ↦ refl ]) ]) b i in
+  let gathered = subst (λ cmp. Gathered (grouped cmp step (known.float.result, known.float-2.result, 0) known.args.keys.now 0 []) known.accumulate-labels.result) order gathered in
+  let gathered = subst (λ it. Gathered (grouped (key_cmp generics.K-Ord.cmp) step it known.args.keys.now 0 []) known.accumulate-labels.result) start gathered in
+  let found = grouped (key_cmp generics.K-Ord.cmp) step (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) known.args.keys.now 0 [] in
+  let (groups, is, labels-are, states-are) = subst (Gathered found) known.in_ok-labels.is gathered in
+  let values = known.float_results.ensures.value ∙ ap (map (float_out mean)) states-are in
+  ap (parted (λ states. batch-Column.Float64 (map (float_out mean) states))) is ∙ (λ i. Ok (sym labels-are i, batch-Column.Float64 (sym values i)))
+
+pointed : {A E : Type 0} (all : batch-Column → Result (A × batch-Column) E) {values column : batch-Column} {result value : Result (A × batch-Column) E}
+  → values ≡ column → result ≡ value → Reads (all column) result → Reads (all values) value
+pointed all is same reads = subst (Reads (all _)) same (subst (λ it. Reads (all it) _) (sym is) reads)
+
+pub batch-reduce-impl-Reduction-a-by-returns-in_err-labels {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-by-returns-in_err-labels-goal {𝓁}
+batch-reduce-impl-Reduction-a-by-returns-in_err-labels generics known make exact =
+  let mean = known.args.self.now.mean in
+  let name = known.args.self.now.name.now in
+  let cmp = key_cmp generics.K-Ord.cmp in
+  let keys = known.args.keys.now in
+  let all : batch-Column → Result (List (Option generics.K.Value) × batch-Column) batch-BatchError = λ values. reduction mean name values cmp keys in
+  let reads : Reads (all known.args.self.now.values.now) known.match-values.value = elim known.match-values.branch [
+      inl way ↦
+        let cells = way.in-Int32.field-0 in
+        pointed all (way.in-Int32.is) (sym way.value-is) (way.integer-labels.ensures.value cells (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          call.self-returns ∙ (elim call.match-at.branch [ inl it ↦ it.value-is ∙ sym it.in-Some.is | inr it ↦ it.value-is ∙ sym it.in-None.is ]) ∙ call.at.ensures ∙ ap (row_value row) held))
+    | inr (inl way) ↦
+        let cells = way.in-Int64.field-0 in
+        pointed all (way.in-Int64.is) (sym way.value-is) (way.integer-labels-in-Int64.ensures.value cells (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          call.self-returns ∙ call.at.ensures ∙ ap (row_value row) held))
+    | inr (inr (inl way)) ↦
+        let cells = way.in-Float32.field-0 in
+        pointed all (way.in-Float32.is) (sym way.value-is) (way.floating-labels.ensures.value (map widened_cell cells) (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          let wide : number_cell call.match-at.value ≡ widened_cell call.at.result = elim call.match-at.branch [
+              inl it ↦ ap number_cell it.value-is ∙ ap some it.cast.ensures.value ∙ sym (ap widened_cell it.in-Some.is)
+            | inr it ↦ ap number_cell it.value-is ∙ sym (ap widened_cell it.in-None.is) ] in
+          ap number_cell call.self-returns ∙ wide ∙ ap widened_cell (call.at.ensures ∙ ap (row_value row) held) ∙ sym (row-mapped widened_cell refl cells row)))
+    | inr (inr (inr (inl way))) ↦
+        let cells = way.in-Float64.field-0 in
+        pointed all (way.in-Float64.is) (sym way.value-is) (way.floating-labels-in-Float64.ensures.value (map number_cell cells) (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          ap number_cell (call.self-returns ∙ call.at.ensures ∙ ap (row_value row) held) ∙ sym (row-mapped number_cell refl cells row)))
+    | inr (inr (inr (inr way))) ↦ subst (Reads (all known.args.self.now.values.now)) (sym way.value-is) (grind auto)
+    ] in
+  ap (labelled make) (subst (Reads (all known.args.self.now.values.now)) known.in_err-labels.is reads)
+
+pub batch-reduce-impl-Reduction-a-by-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-impl-Reduction-a-by-returns-goal {𝓁}
+batch-reduce-impl-Reduction-a-by-returns generics known make exact =
+  let mean = known.args.self.now.mean in
+  let name = known.args.self.now.name.now in
+  let cmp = key_cmp generics.K-Ord.cmp in
+  let keys = known.args.keys.now in
+  let all : batch-Column → Result (List (Option generics.K.Value) × batch-Column) batch-BatchError = λ values. reduction mean name values cmp keys in
+  let reads : Reads (all known.args.self.now.values.now) known.match-values.value = elim known.match-values.branch [
+      inl way ↦
+        let cells = way.in-Int32.field-0 in
+        pointed all (way.in-Int32.is) (sym way.value-is) (way.integer-labels.ensures.value cells (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          call.self-returns ∙ (elim call.match-at.branch [ inl it ↦ it.value-is ∙ sym it.in-Some.is | inr it ↦ it.value-is ∙ sym it.in-None.is ]) ∙ call.at.ensures ∙ ap (row_value row) held))
+    | inr (inl way) ↦
+        let cells = way.in-Int64.field-0 in
+        pointed all (way.in-Int64.is) (sym way.value-is) (way.integer-labels-in-Int64.ensures.value cells (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          call.self-returns ∙ call.at.ensures ∙ ap (row_value row) held))
+    | inr (inr (inl way)) ↦
+        let cells = way.in-Float32.field-0 in
+        pointed all (way.in-Float32.is) (sym way.value-is) (way.floating-labels.ensures.value (map widened_cell cells) (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          let wide : number_cell call.match-at.value ≡ widened_cell call.at.result = elim call.match-at.branch [
+              inl it ↦ ap number_cell it.value-is ∙ ap some it.cast.ensures.value ∙ sym (ap widened_cell it.in-Some.is)
+            | inr it ↦ ap number_cell it.value-is ∙ sym (ap widened_cell it.in-None.is) ] in
+          ap number_cell call.self-returns ∙ wide ∙ ap widened_cell (call.at.ensures ∙ ap (row_value row) held) ∙ sym (row-mapped widened_cell refl cells row)))
+    | inr (inr (inr (inl way))) ↦
+        let cells = way.in-Float64.field-0 in
+        pointed all (way.in-Float64.is) (sym way.value-is) (way.floating-labels-in-Float64.ensures.value (map number_cell cells) (λ row out gave.
+          let call = gave.lower in
+          let held : call.deref.result.now ≡ cells = grind auto in
+          ap number_cell (call.self-returns ∙ call.at.ensures ∙ ap (row_value row) held) ∙ sym (row-mapped number_cell refl cells row)))
+    | inr (inr (inr (inr way))) ↦ subst (Reads (all known.args.self.now.values.now)) (sym way.value-is) (grind auto)
+    ] in
+  let it = known.in_ok-labels.field-0 in
+  ap (labelled make) (subst (Reads (all known.args.self.now.values.now)) known.in_ok-labels.is reads)
+    ∙ ap (λ labels. Ok (labels, plain_column it.1)) (sym (exact it.0 known.build.result known.build.ensures.value))

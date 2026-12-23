@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
 from Prim.Native.Nat use suc, zero, ◌+◌
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
-from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, int_cmp, is_eq, list_cmp, nat_cmp, text_cmp
+from Rattle.core.specs.Traits.Cmp use Ordering, as_list, bool_cmp, int_cmp, is_eq, list_cmp, nat_cmp, text_cmp
 from Rattle.dataframe.specs.Columns use Table, checked, column_of, same_name
 from Rattle.dataframe.specs.Expressions use in_range, widened
 from Rattle.dataframe.types use batch-BatchError, batch-Column, category-Categorical
@@ -47,7 +47,7 @@ row_value row cells = elim (get_elem? cells row) [ None ↦ None | Some it ↦ i
 
 -- A null is a key of its own.
 abbrev pub key_cmp : {K : Type 0} → (K → K → Ordering) → Option K → Option K → Ordering
-key_cmp cmp = λ a b. list_cmp cmp (elim a [ None ↦ [] | Some it ↦ [ it ] ]) (elim b [ None ↦ [] | Some it ↦ [ it ] ])
+key_cmp cmp = λ a b. list_cmp cmp (as_list a) (as_list b)
 
 -- One more, up to the largest number that a `usize` holds. No table has as many rows.
 abbrev pub counted_up : ℕ → ℕ
@@ -55,8 +55,8 @@ counted_up n = cond (ltb (n + 1) 18446744073709551616) (n + 1) n
 
 -- The exact total and the number of values. A sum has to fit 64 bits after every
 -- row. For a mean, 128 bits are enough.
-abbrev pub sum_step : (mean : Bool) → (name : List ℕ) → List (Option ℤ) → ℤ × ℕ → ℕ → Result (ℤ × ℕ) batch-BatchError
-sum_step mean name cells state row = elim (row_value row cells) [
+abbrev pub sum_step : (mean : Bool) → (name : List ℕ) → Option ℤ → ℤ × ℕ → (row : ℕ) → Result (ℤ × ℕ) batch-BatchError
+sum_step mean name value state row = elim value [
     None ↦ Ok state
   | Some x ↦ cond (in_range 128 (state.0 +ℤ x) && (mean || in_range 64 (state.0 +ℤ x)))
       (Ok (state.0 +ℤ x, counted_up state.1)) (Err (batch-BatchError.SumOverflow name row))
@@ -72,8 +72,8 @@ mean_of (_, zero) = None
 mean_of (sum, suc n) = Some (over (of_int binary64 sum) (whole (suc n)))
 
 -- Neumaier's sum: the total, what rounding took from it, and the number of values.
-abbrev pub float_step : List (Option Float) → Float × Float × ℕ → ℕ → Result (Float × Float × ℕ) batch-BatchError
-float_step cells state row = elim (row_value row cells) [
+abbrev pub float_step : Option Float → Float × Float × ℕ → Result (Float × Float × ℕ) batch-BatchError
+float_step value state = elim value [
     None ↦ Ok state
   | Some x ↦
       let next = plus state.0 x in
@@ -113,14 +113,14 @@ key_label = [ 110, 111, 110, 45, 102, 108, 111, 97, 116, 105, 110, 103, 32, 107,
 -- The distinct keys and what each one's values reduce to.
 abbrev pub reduction : (mean : Bool) → (name : List ℕ) → batch-Column → {K : Type 0} → (K → K → Ordering) → List K
   → Result (List K × batch-Column) batch-BatchError
-reduction mean name (batch-Column.Int32 cells) cmp keys = parted (integer_values mean) (grouped cmp (sum_step mean name cells) (pos 0, 0) keys 0 [])
-reduction mean name (batch-Column.Int64 cells) cmp keys = parted (integer_values mean) (grouped cmp (sum_step mean name cells) (pos 0, 0) keys 0 [])
+reduction mean name (batch-Column.Int32 cells) cmp keys = parted (integer_values mean) (grouped cmp (λ state row. sum_step mean name (row_value row cells) state row) (pos 0, 0) keys 0 [])
+reduction mean name (batch-Column.Int64 cells) cmp keys = parted (integer_values mean) (grouped cmp (λ state row. sum_step mean name (row_value row cells) state row) (pos 0, 0) keys 0 [])
 reduction mean _ (batch-Column.Float32 cells) cmp keys =
   parted (λ states. batch-Column.Float64 (map (float_out mean) states))
-    (grouped cmp (float_step (map widened_cell cells)) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys 0 [])
+    (grouped cmp (λ state row. float_step (row_value row (map widened_cell cells)) state) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys 0 [])
 reduction mean _ (batch-Column.Float64 cells) cmp keys =
   parted (λ states. batch-Column.Float64 (map (float_out mean) states))
-    (grouped cmp (float_step (map number_cell cells)) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys 0 [])
+    (grouped cmp (λ state row. float_step (row_value row (map number_cell cells)) state) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys 0 [])
 reduction _ name _ _ _ = Err (batch-BatchError.TypeMismatch name (record { now = numeric_label }))
 
 abbrev pub labelled : {K : Type 0} → (List K → batch-Column) → Result (List K × batch-Column) batch-BatchError → Result (batch-Column × batch-Column) batch-BatchError
