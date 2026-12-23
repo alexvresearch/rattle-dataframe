@@ -1,0 +1,104 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use list_eq, text_cmp, text_eq
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.types use batch-BatchError, category-Categorical
+from Rattle.std.specs.Collections.BTree use BTreeMap, lookup
+from RattleOwnership.References use RefValue
+from native.List use get_elem?
+from native.Bool use ltb
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+
+-- Rows of text as codes into a list of distinct labels.
+
+abbrev pub Words : Type 0
+Words = List (List ℕ)
+
+abbrev pub Codes : Type 0
+Codes = List (Option ℕ)
+
+-- Where a label stands first.
+abbrev pub spot : ℕ → List ℕ → Words → Option ℕ
+spot _ _ [] = None
+spot at label (first ∷ rest) = cond (same_name label first) (Some at) (spot (at + 1) label rest)
+
+abbrev pub Distinct : Words → Type 0
+Distinct [] = Unit
+Distinct (first ∷ rest) = (spot 0 first rest ≡ None) × Distinct rest
+
+abbrev pub Indexed : BTreeMap (RefValue (List ℕ)) ℕ → Words → Type 0
+Indexed index labels = (label : List ℕ) → lookup (λ it. text_cmp label it.now) index ≡ spot 0 label labels
+
+-- The code of a label, and the labels after it is there. A new one goes last.
+-- A code has 32 bits.
+abbrev pub interned : List ℕ → Words → Result (ℕ × Words) batch-BatchError
+interned label labels = elim (spot 0 label labels) [
+    Some code ↦ Ok (code, labels)
+  | None ↦ cond (ltb (length labels) 4294967296) (Ok (length labels, labels ++ [ label ]))
+      (Err batch-BatchError.TooManyCategories)
+  ]
+
+abbrev pub Interned : List ℕ → (old new : Words) → Result ℕ batch-BatchError → Type 0
+Interned label old new (Ok code) = interned label old ≡ Ok (code, new)
+Interned label old new (Err error) = interned label old ≡ Err error
+
+abbrev pub coded : List (Option (List ℕ)) → Words → Result (Words × Codes) batch-BatchError
+coded [] labels = Ok (labels, [])
+coded (None ∷ rest) labels = elim (coded rest labels) [
+    Ok it ↦ Ok (it.0, None ∷ it.1)
+  | Err error ↦ Err error
+  ]
+coded (Some label ∷ rest) labels = elim (interned label labels) [
+    Ok it ↦ elim (coded rest it.1) [
+        Ok more ↦ Ok (more.0, Some it.0 ∷ more.1)
+      | Err error ↦ Err error
+      ]
+  | Err error ↦ Err error
+  ]
+
+-- Words get their codes in the order in which they appear.
+abbrev pub encoded : List (Option (List ℕ)) → Result category-Categorical batch-BatchError
+encoded rows = elim (coded rows []) [
+    Ok it ↦ Ok (record { labels = it.0; codes = it.1 })
+  | Err error ↦ Err error
+  ]
+
+abbrev pub label_of : Words → Option ℕ → Option (List ℕ)
+label_of _ None = None
+label_of labels (Some code) = get_elem? labels code
+
+-- The labels with more of them, and the code of each of those.
+abbrev pub taught : (more labels : Words) → Result (Words × List ℕ) batch-BatchError
+taught [] labels = Ok (labels, [])
+taught (label ∷ rest) labels = elim (interned label labels) [
+    Ok it ↦ elim (taught rest it.1) [
+        Ok more ↦ Ok (more.0, it.0 ∷ more.1)
+      | Err error ↦ Err error
+      ]
+  | Err error ↦ Err error
+  ]
+
+abbrev pub outside : ℕ → Codes → Option ℕ
+outside _ [] = None
+outside len (None ∷ rest) = outside len rest
+outside len (Some code ∷ rest) = cond (ltb code len) (outside len rest) (Some code)
+
+abbrev pub translated : List ℕ → Option ℕ → Option ℕ
+translated _ None = None
+translated remap (Some code) = get_elem? remap code
+
+-- More rows, with a dictionary of their own.
+abbrev pub extended : Words → Codes → category-Categorical → Result category-Categorical batch-BatchError
+extended labels codes old = elim (taught labels old.labels) [
+    Err error ↦ Err error
+  | Ok it ↦ elim (outside (length labels) codes) [
+        Some code ↦ Err (batch-BatchError.IndexOutOfBounds code (length labels))
+      | None ↦ Ok (record { labels = it.0; codes = old.codes ++ map (translated it.1) codes })
+      ]
+  ]
+
+abbrev pub appended : (old other : category-Categorical) → Result category-Categorical batch-BatchError
+appended old other = cond (list_eq text_eq old.labels other.labels)
+  (Ok (record { labels = old.labels; codes = old.codes ++ other.codes }))
+  (extended other.labels other.codes old)
