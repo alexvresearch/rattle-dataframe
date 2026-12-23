@@ -1,0 +1,154 @@
+//! Rows of fixed-width columns: one word each, and one bit each in the bitmaps.
+
+use super::{CompactColumn, DataType};
+use super::super::arithmetic::Number;
+use crate::compact::{bit, bitmap_len, ones};
+use std::marker::Unconditional;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, List, ℕ };
+ghost { from native.List use length };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Bool use Bool, ◌&&◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// A number with its bytes in a column. What is written reads back as the same number.
+pub(super) trait Cell<const W: usize>: Number {
+    ghost read: { List ℕ → Self };
+
+    fn from_word(word: [u8; W]) -> Self
+        ensures { result ≡ read word };
+
+    fn into_word(self) -> [u8; W]
+        ensures { Self-Number.holds self → read result ≡ self };
+}
+
+impl Cell<4> for i32 {
+    ghost read = { specs.read_i32 };
+
+    #[inline(always)]
+    fn from_word(word: [u8; 4]) -> i32 { i32::from_le_bytes(word) }
+    #[inline(always)]
+    fn into_word(self) -> [u8; 4] { self.to_le_bytes() }
+}
+
+impl Cell<8> for i64 {
+    ghost read = { specs.read_i64 };
+
+    #[inline(always)]
+    fn from_word(word: [u8; 8]) -> i64 { i64::from_le_bytes(word) }
+    #[inline(always)]
+    fn into_word(self) -> [u8; 8] { self.to_le_bytes() }
+}
+
+impl Cell<4> for f32 {
+    ghost read = { specs.read_f32 };
+
+    #[inline(always)]
+    fn from_word(word: [u8; 4]) -> f32 { f32::from_le_bytes(word) }
+    #[inline(always)]
+    fn into_word(self) -> [u8; 4] { self.to_le_bytes() }
+}
+
+impl Cell<8> for f64 {
+    ghost read = { specs.read_f64 };
+
+    #[inline(always)]
+    fn from_word(word: [u8; 8]) -> f64 { f64::from_le_bytes(word) }
+    #[inline(always)]
+    fn into_word(self) -> [u8; 8] { self.to_le_bytes() }
+}
+
+/// Eight rows of a bitmap. The bit of a single row stands for every row, and no bitmap for all ones.
+#[inline(always)]
+pub(super) fn byte(bits: &[u8], len: usize, i: usize) -> u8
+    ensures { (place : ℕ) → place < 8 → specs.bit_at result place ≡ specs.lit bits.now len (i * 8 + place) }
+{
+    if bits.is_empty() { return 255; }
+    if len == 1 { return if bit(bits, 0) { 255 } else { 0 }; }
+    match bits.get(i) {
+        Some(found) => *found,
+        None => 0,
+    }
+}
+
+/// The bytes for `n` rows, each from its number.
+#[inline(always)]
+pub(super) fn bits<F: Drop + Fn(usize) -> u8 + Unconditional>(n: usize, f: F) -> Vec<u8>
+    ensures sized { length result ≡ specs.bitmap_len n }
+    ensures rows {
+        (chosen : ℕ → _) → ((i out place : ℕ) → place < 8 → F-Fn.post f i out → i < specs.bitmap_len n → specs.bit_at out place ≡ chosen (i * 8 + place)) →
+          (row : ℕ) → row < n → specs.flag result row ≡ chosen row
+    }
+{
+    let bytes = bitmap_len(n);
+    let mut out = Vec::with_capacity(bytes);
+    for i in 0..bytes { out.push(f(i)); }
+    out
+}
+
+/// Whether a row's bit is set. No bitmap stands for all ones.
+#[inline(always)]
+pub(super) fn valid(mask: &[u8], row: usize) -> bool
+    ensures { result ≡ specs.present mask.now row }
+{
+    mask.is_empty() || bit(mask, row)
+}
+
+/// The word of a row. A single word stands for every row.
+#[inline(always)]
+pub(super) fn word<const W: usize>(words: &[[u8; W]], row: usize) -> [u8; W]
+    ensures { result ≡ specs.row_word W words.now row }
+{
+    match words.get(if words.len() == 1 { 0 } else { row }) {
+        Some(found) => *found,
+        None => [0u8; W],
+    }
+}
+
+/// Clear the bits past the last row.
+fn trim(bytes: &mut [u8], n: usize)
+    requires sized { (length bytes.old ≡ 0) ⊎ (length bytes.old ≡ specs.bitmap_len n) }
+    ensures sized { length bytes.new ≡ length bytes.old }
+    ensures rows { (row : ℕ) → row < n → specs.flag bytes.new row ≡ specs.flag bytes.old row }
+{
+    let end = bytes.len();
+    if end == 0 { return; }
+    let last = bytes[end - 1];
+    bytes[end - 1] = if n % 8 == 0 { last } else { last & ((1u8 << (n % 8)) - 1) };
+}
+
+/// Clear the values of absent rows.
+fn clear(values: &mut [u8], validity: &[u8])
+    requires sized { length validity.now ≤ length values.old }
+    ensures sized { length values.new ≡ length values.old }
+    ensures rows {
+        (row : ℕ) → row / 8 < length validity.now →
+          specs.flag values.new row ≡ (specs.flag values.old row && specs.flag validity.now row)
+    }
+    ensures rest { (row : ℕ) → length validity.now ≤ row / 8 → specs.flag values.new row ≡ specs.flag values.old row }
+{
+    for i in 0..validity.len() { values[i] &= validity[i]; }
+}
+
+/// A column of these bits and bytes. The bits past the last row are cleared, and so are the
+/// values of absent Boolean rows. No bitmap is kept if every row is present.
+pub(super) fn build(ty: DataType, n: usize, mut validity: Vec<u8>, mut values: Vec<u8>) -> CompactColumn
+    requires sized { specs.Sized ty n validity values }
+    ensures shape { (result.ty ≡ ty) × (result.len ≡ n) }
+    ensures present { (row : ℕ) → row < n → specs.present result.validity row ≡ specs.present validity row }
+    ensures words { (specs.type_code ty ≡ 5) ⊎ (result.values ≡ values) }
+    ensures flags {
+        specs.type_code ty ≡ 5 → (row : ℕ) → row < n → specs.present validity row ≡ Bool.true →
+          specs.flag result.values row ≡ specs.flag values row
+    }
+{
+    // These bytes are the ones that CompactColumn::pack writes.
+    trim(&mut validity, n);
+    if matches!(ty, DataType::Boolean) {
+        clear(&mut values, &validity);
+        trim(&mut values, n);
+    }
+    if ones(&validity, n) == n { validity = Vec::new(); }
+    CompactColumn::assemble(ty, n, validity, values)
+}
