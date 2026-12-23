@@ -1,12 +1,12 @@
 from Prim.Native.Nat use ℕ, suc, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Int use signed, unsigned
 from Rattle.dataframe.specs.Expressions use in_range
-from Rattle.dataframe.specs.Joins use counts_bytes, is_filled, map_some, missing, pairs_match, part_of, same_part
+from Rattle.dataframe.specs.Joins use counts_bytes, is_filled, map_some, missing, pairs_match, part_of, same_part, same_parts
 from Rattle.dataframe.specs.Columns use same_name
 from Rattle.dataframe.types use batch-Column, keys-codes-Codes, keys-names-Names, keys-numbers-Numbers
 from Rattle.std.specs.Collections.Hashed use value_of
-from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ◌≡◌, ⊤
-from RattleIntegers.Integer use ℤ, ◌-ℤ◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ◌∷◌, ◌≡◌, ⊤
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, ◌&&◌
@@ -44,9 +44,13 @@ number_in side base near far key =
 abbrev pub number_of : keys-numbers-Numbers → Two → Option ℕ
 number_of numbers = number_in numbers.side numbers.base numbers.near numbers.far
 
+abbrev pub is_short_part : Option ℤ → Bool
+is_short_part None = true
+is_short_part (Some x) = in_range 64 x
+
 -- Every pair that is read has 64-bit integers.
 abbrev pub is_short : Two → Bool
-is_short key = elim key.0 [ None ↦ true | Some x ↦ in_range 64 x ] && elim key.1 [ None ↦ true | Some y ↦ in_range 64 y ]
+is_short key = is_short_part key.0 && is_short_part key.1
 
 -- Every number is below the count, and no two pairs have the same one.
 abbrev pub Sound : (count side : ℕ) → ℤ × ℤ → (near : List ℕ) → (far : List (Two × ℕ)) → Type 0
@@ -106,6 +110,14 @@ code_in (keys-codes-Codes.Bytes names) (Some (inr name)) = name_code names name
 code_in (keys-codes-Codes.Labels names _) (Some (inr name)) = name_code names name
 code_in _ _ = None
 
+-- No two values have the same code, and a code has 64 bits.
+abbrev pub OneToOne : {X : Type 0} → (X → Option (Option ℤ)) → Type 0
+OneToOne {X = X} code_of = ((one other : X) (code : Option ℤ) → code_of one ≡ Some code → code_of other ≡ Some code → one ≡ other)
+  × ((one : X) (code : Option ℤ) → code_of one ≡ Some code → is_short_part code ≡ true)
+
+abbrev pub Settled : keys-codes-Codes → Type 0
+Settled codes = OneToOne (code_in codes)
+
 -- Columns whose parts these codes are for.
 abbrev pub suits : keys-codes-Codes → batch-Column → Bool
 suits keys-codes-Codes.Bits column = counts_bits column
@@ -133,3 +145,88 @@ CodeEntered old _ None _ = name_count old ≡ missing
 CodeEntered old part (Some code) new = ((had : Option ℤ) → code_in old part ≡ Some had → had ≡ code)
   × ((other : Part) → code_in new other ≡ cond (same_part part other) (Some code) (code_in old other))
   × (name_count new ≤ suc (name_count old))
+
+-- ---- Keys of several columns
+
+abbrev pub zero_code : Option (Option ℤ)
+zero_code = Some (Some (pos 0))
+
+abbrev pub pair_number : keys-numbers-Numbers → Option (Option ℤ) → Option (Option ℤ) → Option ℕ
+pair_number numbers (Some a) (Some b) = number_of numbers (a, b)
+pair_number _ _ _ = None
+
+-- What stands for the columns after the first one: zero if there are none, the code
+-- of a single one, and the number of a longer key.
+abbrev pub rest_code : List keys-codes-Codes → List Part → (number : Option ℕ) → Option (Option ℤ)
+rest_code [] [] _ = zero_code
+rest_code (one ∷ []) (part ∷ []) _ = code_in one part
+rest_code (_ ∷ _ ∷ _) _ number = map_some code_from number
+rest_code _ _ _ = None
+
+abbrev pub key_number : List keys-codes-Codes → List keys-numbers-Numbers → List Part → Option ℕ
+key_number [] (link ∷ _) [] = pair_number link zero_code zero_code
+key_number (one ∷ rest) (link ∷ links) (part ∷ parts) = pair_number link (code_in one part) (rest_code rest parts (key_number rest links parts))
+key_number _ _ _ = None
+
+abbrev pub rest_number : List keys-codes-Codes → List keys-numbers-Numbers → List Part → Option (Option ℤ)
+rest_number codes links key = rest_code codes key (key_number codes links key)
+
+-- Every pair with a number is one of codes that were given out.
+abbrev pub Held : {X Y : Type 0} → keys-numbers-Numbers → (X → Option (Option ℤ)) → (Y → Option (Option ℤ)) → Type 0
+Held {X = X} {Y = Y} numbers one other = (a b : Option ℤ) (id : ℕ) → is_short (a, b) ≡ true → number_of numbers (a, b) ≡ Some id
+  → ((x : X) × (one x ≡ Some a)) × ((y : Y) × (other y ≡ Some b))
+
+abbrev pub IfLonger : List keys-codes-Codes → Type 0 → Type 0
+IfLonger (_ ∷ _ ∷ _) Rest = Rest
+IfLonger _ _ = ⊤
+
+abbrev pub Linked : List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+Linked _ [] = ⊥
+Linked [] (link ∷ _) = Held {X = Unit} {Y = Unit} link (λ _. zero_code) (λ _. zero_code)
+Linked (one ∷ rest) (link ∷ links) = Held link (code_in one) (rest_number rest links) × IfLonger rest (Linked rest links)
+
+abbrev pub AllFit : List keys-codes-Codes → List batch-Column → Type 0
+AllFit [] [] = ⊤
+AllFit (codes ∷ rest) (column ∷ columns) = Fits codes column × AllFit rest columns
+AllFit _ _ = ⊥
+
+abbrev pub key_at : List batch-Column → (row : ℕ) → List Part
+key_at [] _ = []
+key_at (column ∷ rest) row = part_at column row ∷ key_at rest row
+
+abbrev pub EachOf : {A : Type 0} → (A → Type 0) → List A → Type 0
+EachOf _ [] = ⊤
+EachOf Good (one ∷ rest) = Good one × EachOf Good rest
+
+abbrev pub IsSound : keys-numbers-Numbers → Type 0
+IsSound link = Sound link.count link.side link.base link.near link.far
+
+abbrev pub AllSettled : List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+AllSettled codes links = EachOf Settled codes × EachOf IsSound links
+
+-- No number that was given out is above the limit.
+abbrev pub Below : (limit : ℕ) → List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+Below limit codes links = EachOf (λ one. name_count one ≤ limit) codes × EachOf (λ link. link.count ≤ limit) links
+
+abbrev pub key_count : List keys-numbers-Numbers → ℕ
+key_count [] = 0
+key_count (link ∷ _) = link.count
+
+-- After a row's key came: it has this number, and every other key keeps what it had.
+-- There is always a number while fewer than 2^64 - 1 rows came.
+abbrev pub KeyEntered : List keys-codes-Codes → List keys-numbers-Numbers → List Part → Option ℕ → List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+KeyEntered codes links _ None _ _ = (limit : ℕ) → Below limit codes links → limit < missing → ⊥
+KeyEntered codes links key (Some id) new more =
+  (elim (key_number codes links key) [ None ↦ (id ≡ key_count links) × (key_count more ≡ suc (key_count links)) | Some found ↦ (id ≡ found) × (key_count more ≡ key_count links) ])
+    × ((other : List Part) → key_number new more other ≡ cond (same_parts key other) (Some id) (key_number codes links other))
+    × Linked new more
+    × ((limit : ℕ) → Below limit codes links → Below (suc limit) new more)
+
+-- The same for the columns after the first one.
+abbrev pub RestEntered : List keys-codes-Codes → List keys-numbers-Numbers → List Part → Option (Option ℤ) → List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+RestEntered codes links _ None _ _ = (limit : ℕ) → Below limit codes links → limit < missing → ⊥
+RestEntered codes links key (Some code) new more =
+  ((had : Option ℤ) → rest_number codes links key ≡ Some had → had ≡ code)
+    × ((other : List Part) → rest_number new more other ≡ cond (same_parts key other) (Some code) (rest_number codes links other))
+    × IfLonger new (Linked new more)
+    × ((limit : ℕ) → Below limit codes links → Below (suc limit) new more)
