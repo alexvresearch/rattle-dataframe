@@ -1,0 +1,294 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Bitmaps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.crate.needs use compact-set_bit-returns-clause-bit-goal, compact-impl-CompactColumn-2-pack-loop-i-init-goal
+from Rattle.dataframe.crate.needs use compact-impl-CompactColumn-2-pack-loop-i-preserved-goal, compact-impl-CompactColumn-2-pack-returns-goal
+from Rattle.dataframe.crate.proofs.Fixed use found-or, shifted-one
+from Rattle.dataframe.crate.proofs.Packing use bit-more, few-bits, next-of, no-bits, no-more, or-more, pad-absent, pad-all, past-end
+from Rattle.dataframe.specs use bitmap, bitmap_len, byte_of, dense, from_buffers, packed_as, packed_from, padded, true_rows, type_of, with_flag
+from Rattle.core.specs.Numbers.Bits use little_endian, of_f32
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactColumn, compact-CompactError
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Target use address_space
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub compact-set_bit-returns-clause-bit {𝓁} : compact-set_bit-returns-clause-bit-goal {𝓁}
+compact-set_bit-returns-clause-bit known less =
+  let bytes = known.args.bytes.old in
+  let at = known.args.row / 8 in
+  let place = known.args.row % 8 in
+  known.end-bytes ∙ elim known.after-match-get_mut.branch [
+    inl way ↦
+      let (there, put) : (get_elem? bytes at ≡ some way.in-Some.field-0.old) × (known.borrow-get_mut.new ≡ set bytes at way.in-Some.field-0.new) = grind auto in
+      put ∙ ap (set bytes at) (way.end-byte ∙ (λ i. bit_or (sym (found-or bytes at way.in-Some.field-0.old there) i) (shifted-one place 8 omega i)))
+  | inr way ↦ absurd (grind (auto, less))
+  ]
+
+-- ---- The first rows of a part
+
+pad-take : {A : Type 0} (n i : ℕ) (rows : List (Option A)) → take n (padded i rows) ≡ padded i (take n rows)
+pad-take zero _ [] = refl
+pad-take zero _ (_ ∷ _) = grind only []
+pad-take (suc _) _ [] = refl
+pad-take (suc n) zero (_ ∷ rest) = ap (λ it. none ∷ it) (pad-take n zero rest)
+pad-take (suc n) (suc i) (row ∷ rest) = ap (λ it. row ∷ it) (pad-take n i rest)
+
+pad-drop : {A : Type 0} (n i : ℕ) (rows : List (Option A)) → drop n (padded (n + i) rows) ≡ padded i (drop n rows)
+pad-drop zero i rows = let same : 0 + i ≡ i = omega in ap (λ it. padded it rows) same
+pad-drop (suc _) _ [] = refl
+pad-drop (suc n) i (row ∷ rest) = let same : suc n + i ≡ suc (n + i) = omega in ap (λ it. drop (suc n) (padded it (row ∷ rest))) same ∙ pad-drop n i rest
+
+pad-past : {A : Type 0} (n i : ℕ) (rows : List (Option A)) → i ≤ n → drop n (padded i rows) ≡ padded 0 (drop n rows)
+pad-past zero zero _ _ = refl
+pad-past zero (suc _) _ never = absurd omega
+pad-past (suc _) _ [] _ = refl
+pad-past (suc n) zero (_ ∷ rest) _ = pad-past n zero rest omega
+pad-past (suc n) (suc i) (_ ∷ rest) less = pad-past n i rest omega
+
+later : {A : Type 0} (n i : ℕ) (rows : List A) → get_elem? (drop n rows) i ≡ get_elem? rows (n + i)
+later zero i rows = let same : i ≡ 0 + i = omega in ap (get_elem? rows) same
+later (suc _) _ [] = grind only []
+later (suc n) i (row ∷ rest) = let same : suc (n + i) ≡ suc n + i = omega in later n i rest ∙ ap (get_elem? (row ∷ rest)) same
+
+sooner : {A : Type 0} (n i : ℕ) (rows : List A) → i < n → get_elem? (take n rows) i ≡ get_elem? rows i
+sooner zero _ _ never = absurd omega
+sooner (suc _) _ [] _ = refl
+sooner (suc _) zero (_ ∷ _) _ = refl
+sooner (suc n) (suc i) (_ ∷ rest) less = sooner n i rest omega
+
+few-taken : {A : Type 0} (n : ℕ) (rows : List A) → length (take n rows) ≤ n
+few-taken zero [] = omega
+few-taken zero (_ ∷ _) = omega
+few-taken (suc _) [] = omega
+few-taken (suc n) (_ ∷ rest) = let less = few-taken n rest in omega less
+
+-- ---- A bitmap that is built row by row
+
+bitmap-blank : {A : Type 0} (n : ℕ) (rows : List (Option A)) → replicate n 0 ≡ bitmap n (padded 0 rows)
+unfolding replicate
+bitmap-blank zero _ = refl
+bitmap-blank (suc n) rows =
+  λ i. (sym (no-bits (take 8 rows)) ∙ sym (ap byte_of (pad-take 8 0 rows))) i ∷ (bitmap-blank n (drop 8 rows) ∙ sym (ap (bitmap n) (pad-past 8 0 rows omega))) i
+
+bitmap-more : {A : Type 0} (n q r : ℕ) (rows : List (Option A)) (it : A) → r < 8 → q < n → get_elem? rows (q * 8 + r) ≡ some (some it)
+  → bitmap n (padded (suc (q * 8 + r)) rows)
+    ≡ set (bitmap n (padded (q * 8 + r) rows)) q (bit_or (get_or (bitmap n (padded (q * 8 + r) rows)) q 0) (2 ^ r))
+bitmap-more zero _ _ _ _ _ never _ = absurd omega
+bitmap-more (suc n) zero r rows it less _ is =
+  let start : 0 * 8 + r ≡ r = omega in
+  let front = take 8 rows in
+  let here : get_elem? front r ≡ some (some it) = sooner 8 r rows less ∙ sym (ap (get_elem? rows) start) ∙ is in
+  let byte : byte_of (take 8 (padded (suc r) rows)) ≡ bit_or (byte_of (take 8 (padded r rows))) (2 ^ r) =
+    ap byte_of (pad-take 8 (suc r) rows) ∙ bit-more front r it here ∙ sym (or-more (byte_of (padded r front)) r (few-bits front r))
+      ∙ sym (ap (λ it. bit_or (byte_of it) (2 ^ r)) (pad-take 8 r rows)) in
+  let others : drop 8 (padded (suc r) rows) ≡ drop 8 (padded r rows) = pad-past 8 (suc r) rows omega ∙ sym (pad-past 8 r rows omega) in
+  ap (λ it. bitmap (suc n) (padded (suc it) rows)) start ∙ (λ i. byte i ∷ bitmap n (others i))
+    ∙ sym (ap (λ it. set (bitmap (suc n) (padded it rows)) 0 (bit_or (get_or (bitmap (suc n) (padded it rows)) 0 0) (2 ^ r))) start)
+bitmap-more (suc n) (suc q) r rows it less inside is =
+  let place : suc q * 8 + r ≡ 8 + (q * 8 + r) = omega in
+  let after : suc (8 + (q * 8 + r)) ≡ 8 + suc (q * 8 + r) = omega in
+  let whole = take 8 rows in
+  let full = λ (m : ℕ). pad-take 8 (8 + m) rows ∙ pad-all whole (8 + m) (let few = few-taken 8 rows in omega few) in
+  let more = bitmap-more n q r (drop 8 rows) it less omega (later 8 (q * 8 + r) rows ∙ sym (ap (get_elem? rows) place) ∙ is) in
+  ap (λ it. bitmap (suc n) (padded (suc it) rows)) place ∙ ap (λ it. bitmap (suc n) (padded it rows)) after
+    ∙ (λ i. byte_of (full (suc (q * 8 + r)) i) ∷ (ap (bitmap n) (pad-drop 8 (suc (q * 8 + r)) rows) ∙ more
+        ∙ sym (ap (λ it. set (bitmap n it) q (bit_or (get_or (bitmap n it) q 0) (2 ^ r))) (pad-drop 8 (q * 8 + r) rows))) i)
+    ∙ sym (λ i. byte_of (full (q * 8 + r) i) ∷ set (bitmap n (drop 8 (padded (8 + (q * 8 + r)) rows))) q (bit_or (get_or (bitmap n (drop 8 (padded (8 + (q * 8 + r)) rows))) q 0) (2 ^ r)))
+    ∙ sym (ap (λ it. set (bitmap (suc n) (padded it rows)) (suc q) (bit_or (get_or (bitmap (suc n) (padded it rows)) (suc q) 0) (2 ^ r))) place)
+
+pub bitmap-flag : {A : Type 0} (n row : ℕ) (rows : List (Option A)) (it : A) → row / 8 < n → get_elem? rows row ≡ some (some it)
+  → bitmap n (padded (suc row) rows) ≡ with_flag (bitmap n (padded row rows)) row
+bitmap-flag n row rows it inside is =
+  let same : row / 8 * 8 + row % 8 ≡ row = omega in
+  sym (ap (λ it. bitmap n (padded (suc it) rows)) same) ∙ bitmap-more n (row / 8) (row % 8) rows it omega inside (ap (get_elem? rows) same ∙ is)
+    ∙ ap (λ it. set (bitmap n (padded it rows)) (row / 8) (bit_or (get_or (bitmap n (padded it rows)) (row / 8) 0) (2 ^ (row % 8)))) same
+
+pub bitmap-length : {A : Type 0} (n : ℕ) (rows : List (Option A)) → length (bitmap n rows) ≡ n
+bitmap-length zero _ = refl
+bitmap-length (suc n) rows = ap suc (bitmap-length n (drop 8 rows))
+
+-- ---- Packing Booleans
+
+true-at : (rows : List (Option Bool)) (i : ℕ) → get_elem? rows i ≡ some (some true) → get_elem? (true_rows rows) i ≡ some (some true)
+true-at [] _ never = absurd (grind only never)
+true-at (some true ∷ _) zero _ = refl
+true-at (some false ∷ _) zero never = absurd (grind only never)
+true-at (none ∷ _) zero never = absurd (grind only never)
+true-at (some true ∷ rest) (suc i) is = true-at rest i is
+true-at (some false ∷ rest) (suc i) is = true-at rest i is
+true-at (none ∷ rest) (suc i) is = true-at rest i is
+
+not-true-at : (rows : List (Option Bool)) (i : ℕ) (row : Option Bool) → get_elem? rows i ≡ some row → (row ≡ some true → ⊥) → get_elem? (true_rows rows) i ≡ some none
+not-true-at [] _ _ never _ = absurd (grind only never)
+not-true-at (some true ∷ _) zero _ is other = absurd (other (grind only is))
+not-true-at (some false ∷ _) zero _ _ _ = refl
+not-true-at (none ∷ _) zero _ _ _ = refl
+not-true-at (some true ∷ rest) (suc i) row is other = not-true-at rest i row is other
+not-true-at (some false ∷ rest) (suc i) row is other = not-true-at rest i row is other
+not-true-at (none ∷ rest) (suc i) row is other = not-true-at rest i row is other
+
+same-size : (rows : List (Option Bool)) → length (true_rows rows) ≡ length rows
+same-size [] = refl
+same-size (some true ∷ rest) = ap suc (same-size rest)
+same-size (some false ∷ rest) = ap suc (same-size rest)
+same-size (none ∷ rest) = ap suc (same-size rest)
+
+no-true : some false ≡ some true → ⊥
+no-true never = grind only never
+
+none-true : none ≡ some true → ⊥
+none-true never = grind only never
+
+inside-of : (row n : ℕ) → row < n → row / 8 < bitmap_len n
+inside-of row n less = grind auto
+
+pub compact-impl-CompactColumn-2-pack-loop-i-init {𝓁} : compact-impl-CompactColumn-2-pack-loop-i-init-goal {𝓁}
+compact-impl-CompactColumn-2-pack-loop-i-init known =
+  let rows = known.in-Boolean.field-0 in
+  let bytes = bitmap_len (length rows) in
+  let size : known.vec!bitmap_len.result ≡ bytes = known.vec!bitmap_len.ensures.value ∙ ap bitmap_len known.vec!len.ensures.value in
+  let again : known.vec!len-in-Boolean.result ≡ bytes = known.vec!len-in-Boolean.ensures.value ∙ known.vec!from_zero-values.ensures.len ∙ size in
+  ( known.vec!from_zero-values.ensures.elements ∙ ap (λ n. replicate n 0) size ∙ bitmap-blank bytes (true_rows rows)
+  , known.vec!from_zero-validity.ensures.elements ∙ ap (λ n. replicate n 0) again ∙ bitmap-blank bytes rows
+  , refl )
+
+pub compact-impl-CompactColumn-2-pack-loop-i-preserved {𝓁} : compact-impl-CompactColumn-2-pack-loop-i-preserved-goal {𝓁}
+compact-impl-CompactColumn-2-pack-loop-i-preserved known =
+  let rows = known.in-Boolean.field-0 in
+  let bytes = bitmap_len (length rows) in
+  let i = known.loop-i.i in
+  let (values, validity, full) = known.loop-i.invariant in
+  let below : i < length rows = grind auto in
+  let inside = inside-of i (length rows) below in
+  let next : (i + 1) % address_space known.target ≡ suc i = grind (auto, below) in
+  let at : get_elem? rows i ≡ some known.element-value.value = grind auto in
+  let split = next-of rows i known.element-value.value at in
+  let after = known.after-match-deref in
+  let (one, two, three) : (after.values ≡ bitmap bytes (padded (suc i) (true_rows rows))) × (after.validity ≡ bitmap bytes (padded (suc i) rows))
+      × ((after.dense && dense (drop (suc i) rows)) ≡ dense rows) = elim after.branch [
+    inl way ↦
+      let x = way.in-Some.field-0 in
+      let here : get_elem? rows i ≡ some (some x) = at ∙ ap some way.in-Some.is in
+      let old : way.deref_mut.result.old ≡ known.loop-i.validity = grind auto in
+      let new : known.after-match-deref.validity ≡ way.deref_mut.result.new = grind auto in
+      let size : length way.deref_mut.result.old ≡ bytes = ap length (old ∙ validity) ∙ bitmap-length bytes (padded i rows) in
+      ( way.values-is ∙ elim way.if-x.branch [
+            inl on ↦
+              let it-is : get_elem? rows i ≡ some (some true) = here ∙ ap (λ it. some (some it)) on.if-x.is in
+              let old : on.deref_mut-then-x.result.old ≡ known.loop-i.values = grind auto in
+              let new : way.if-x.values ≡ on.deref_mut-then-x.result.new = grind auto in
+              let size : length on.deref_mut-then-x.result.old ≡ bytes = ap length (old ∙ values) ∙ bitmap-length bytes (padded i (true_rows rows)) in
+              new ∙ on.set_bit-then-x.ensures.bit (subst (λ it. i / 8 < it) (sym size) inside) ∙ ap (λ it. with_flag it i) (old ∙ values)
+                ∙ sym (bitmap-flag bytes i (true_rows rows) true inside (true-at rows i it-is))
+          | inr off ↦
+              let it-is : get_elem? rows i ≡ some (some false) = here ∙ ap (λ it. some (some it)) off.if-x.is in
+              off.values-is ∙ values ∙ sym (ap (bitmap bytes) (pad-absent (true_rows rows) i (not-true-at rows i (some false) it-is no-true)))
+          ]
+      , new ∙ way.set_bit.ensures.bit (subst (λ it. i / 8 < it) (sym size) inside) ∙ ap (λ it. with_flag it i) (old ∙ validity)
+          ∙ sym (bitmap-flag bytes i rows x inside here)
+      , ap (λ it. it && dense (drop (suc i) rows)) way.dense-is
+          ∙ sym (ap (λ it. known.loop-i.dense && dense (it ∷ drop (suc i) rows)) way.in-Some.is) ∙ sym (ap (λ it. known.loop-i.dense && dense it) split) ∙ full )
+  | inr way ↦
+      let here : get_elem? rows i ≡ some none = at ∙ ap some way.in-None.is in
+      let broken : false ≡ dense rows = sym (and-false known.loop-i.dense) ∙ sym (ap (λ it. known.loop-i.dense && dense (it ∷ drop (suc i) rows)) way.in-None.is)
+        ∙ sym (ap (λ it. known.loop-i.dense && dense it) split) ∙ full in
+      ( way.values-is ∙ values ∙ sym (ap (bitmap bytes) (pad-absent (true_rows rows) i (not-true-at rows i none here none-true)))
+      , way.validity-is ∙ validity ∙ sym (ap (bitmap bytes) (pad-absent rows i here))
+      , ap (λ it. it && dense (drop (suc i) rows)) way.dense-is ∙ broken )
+  ] in
+  ( one ∙ sym (ap (λ it. bitmap bytes (padded it (true_rows rows))) next)
+  , two ∙ sym (ap (λ it. bitmap bytes (padded it rows)) next)
+  , ap (λ it. after.dense && dense (drop it rows)) next ∙ three ) where
+  and-false : (it : Bool) → (it && false) ≡ false
+  and-false true = refl
+  and-false false = refl
+
+-- The parts have the right sizes, so they make a column.
+made-of : (rows : List (Option Bool)) (len : ℕ) (kind : batch-DataType) (validity : List ℕ) → len ≡ length rows → kind ≡ batch-DataType.Boolean
+  → validity ≡ cond (dense rows) [] (bitmap (bitmap_len (length rows)) rows)
+  → from_buffers kind len validity (bitmap (bitmap_len (length rows)) (true_rows rows)) ≡ packed_from (batch-Column.Boolean rows)
+made-of rows len kind validity len-is kind-is validity-is =
+  let bytes = bitmap_len (length rows) in
+  let values = bitmap bytes (true_rows rows) in
+  let mask = cond (dense rows) [] (bitmap bytes rows) in
+  let sized : eqb (length values) bytes ≡ true = let is = bitmap-length bytes (true_rows rows) in grind only is in
+  let marked : (eqb (length mask) 0 || eqb (length mask) bytes) ≡ true = marks (dense rows) (bitmap bytes rows) bytes (bitmap-length bytes rows) in
+  let column = Ok (record { ty = batch-DataType.Boolean; len = length rows; validity = mask; values = values }) in
+  (λ i. from_buffers (kind-is i) (len-is i) (validity-is i) values)
+    ∙ ap (λ it. cond it (cond (eqb (length mask) 0 || eqb (length mask) bytes) column (Err (compact-CompactError.ValidityLength bytes (length mask)))) (Err (compact-CompactError.ValuesLength bytes (length values)))) sized
+    ∙ ap (λ it. cond it column (Err (compact-CompactError.ValidityLength bytes (length mask)))) marked where
+  marks : (all : Bool) (list : List ℕ) (bytes : ℕ) → length list ≡ bytes → (eqb (length (cond all [] list)) 0 || eqb (length (cond all [] list)) bytes) ≡ true
+  marks true _ _ _ = grind only []
+  marks false list bytes is = grind only is
+
+pub compact-impl-CompactColumn-2-pack-returns {𝓁} : compact-impl-CompactColumn-2-pack-returns-goal {𝓁}
+compact-impl-CompactColumn-2-pack-returns known =
+  let column = known.args.column.now in
+  let ty : known.data_type-ty.result ≡ type_of column = known.data_type-ty.ensures.value in
+  elim known.after-match-column.branch [
+    inl way ↦ elim way.after-match-column-in-Int32-2.branch [
+        inl it ↦
+          let input : way.deref.result.now ≡ it.in-Int32-column.field-0 = grind auto in
+          way.value-is ∙ way.encode.ensures.value (λ it. little_endian 4 (unsigned 32 it)) (λ _ _ made. grind (auto, made))
+            ∙ (λ i. packed_as ((ty ∙ ap type_of it.in-Int32-column.is) i) (λ it. little_endian 4 (unsigned 32 it)) 4 (input i)) ∙ sym (ap packed_from it.in-Int32-column.is)
+      | inr it ↦
+          let input : way.deref.result.now ≡ it.in-Date32.field-0 = grind auto in
+          way.value-is ∙ way.encode.ensures.value (λ it. little_endian 4 (unsigned 32 it)) (λ _ _ made. grind (auto, made))
+            ∙ (λ i. packed_as ((ty ∙ ap type_of it.in-Date32.is) i) (λ it. little_endian 4 (unsigned 32 it)) 4 (input i)) ∙ sym (ap packed_from it.in-Date32.is) ]
+  | inr (inl way) ↦ elim way.after-match-column-in-Int64-2.branch [
+        inl it ↦
+          let input : way.deref-in-Int64.result.now ≡ it.in-Int64-column.field-0 = grind auto in
+          way.value-is ∙ way.encode-in-Int64.ensures.value (λ it. little_endian 8 (unsigned 64 it)) (λ _ _ made. grind (auto, made))
+            ∙ (λ i. packed_as ((ty ∙ ap type_of it.in-Int64-column.is) i) (λ it. little_endian 8 (unsigned 64 it)) 8 (input i)) ∙ sym (ap packed_from it.in-Int64-column.is)
+      | inr it ↦
+          let input : way.deref-in-Int64.result.now ≡ it.in-Timestamp.field-2 = grind auto in
+          way.value-is ∙ way.encode-in-Int64.ensures.value (λ it. little_endian 8 (unsigned 64 it)) (λ _ _ made. grind (auto, made))
+            ∙ (λ i. packed_as ((ty ∙ ap type_of it.in-Timestamp.is) i) (λ it. little_endian 8 (unsigned 64 it)) 8 (input i)) ∙ sym (ap packed_from it.in-Timestamp.is) ]
+  | inr (inr (inl way)) ↦
+      let input : way.deref-in-Float32.result.now ≡ way.in-Float32.field-0 = grind auto in
+      way.value-is ∙ way.encode-in-Float32.ensures.value (λ it. little_endian 4 (of_f32 it)) (λ _ _ made. grind (auto, made))
+        ∙ (λ i. packed_as ((ty ∙ ap type_of way.in-Float32.is) i) (λ it. little_endian 4 (of_f32 it)) 4 (input i)) ∙ sym (ap packed_from way.in-Float32.is)
+  | inr (inr (inr (inl way))) ↦
+      let input : way.deref-in-Float64.result.now ≡ way.in-Float64.field-0 = grind auto in
+      way.value-is ∙ way.encode-in-Float64.ensures.value (λ it. little_endian 8 (to_bits it)) (λ _ _ made. grind (auto, made))
+        ∙ (λ i. packed_as ((ty ∙ ap type_of way.in-Float64.is) i) (λ it. little_endian 8 (to_bits it)) 8 (input i)) ∙ sym (ap packed_from way.in-Float64.is)
+  | inr (inr (inr (inr (inl way)))) ↦
+      let rows = way.in-Boolean.field-0 in
+      let bytes = bitmap_len (length rows) in
+      let (values, validity, full) = way.loop-i.invariant in
+      let past : length rows ≤ way.loop-i.i = grind auto in
+      let values-now = values ∙ ap (bitmap bytes) (pad-all (true_rows rows) way.loop-i.i (let size = same-size rows in omega (size, past))) in
+      let validity-now = validity ∙ ap (bitmap bytes) (pad-all rows way.loop-i.i past) in
+      let dense-now : way.loop-i.dense ≡ dense rows = sym (and-true way.loop-i.dense) ∙ sym (ap (λ it. way.loop-i.dense && dense it) (past-end rows way.loop-i.i past)) ∙ full in
+      let mask : way.if-dense.validity ≡ cond (dense rows) [] (bitmap bytes rows) = elim way.if-dense.branch [
+          inl it ↦ it.validity-is ∙ it.new-validity.ensures.value ∙ ap (λ all. cond all [] (bitmap bytes rows)) (sym (sym dense-now ∙ it.if-dense.is))
+        | inr it ↦ it.validity-is ∙ validity-now ∙ ap (λ all. cond all [] (bitmap bytes rows)) (sym (sym dense-now ∙ it.if-dense.is))
+        ] in
+      way.value-is ∙ way.from_buffers.ensures.value ∙ ap (from_buffers known.data_type-ty.result way.len-in-Boolean.result way.if-dense.validity) values-now
+        ∙ made-of rows way.len-in-Boolean.result known.data_type-ty.result way.if-dense.validity way.len-in-Boolean.ensures.value (ty ∙ ap type_of way.in-Boolean.is) mask
+        ∙ sym (ap packed_from way.in-Boolean.is)
+  | inr (inr (inr (inr (inr way)))) ↦ way.value-is ∙ ap (λ it. Err (compact-CompactError.UnsupportedType it)) ty ∙ elim way.match-column.branch [
+        inl it ↦ absurd (grind (auto, it.in-Int32.is, it.in_default.is))
+      | inr (inl it) ↦ absurd (grind (auto, it.in-Int64.is, it.in_default-column.is))
+      | inr (inr it) ↦ elim it.in_default-column-2.is [
+            inl kind ↦ unfit kind.is refl
+          | inr (inl kind) ↦ unfit kind.is refl
+          | inr (inr kind) ↦ unfit kind.is refl ]
+      ]
+  ] where
+  and-true : (it : Bool) → (it && true) ≡ it
+  and-true true = refl
+  and-true false = refl
+  unfit : {column kind : batch-Column} → column ≡ kind → Err (compact-CompactError.UnsupportedType (type_of kind)) ≡ packed_from kind
+    → Err (compact-CompactError.UnsupportedType (type_of column)) ≡ packed_from column
+  unfit is same = ap (λ it. Err (compact-CompactError.UnsupportedType (type_of it))) is ∙ same ∙ sym (ap packed_from is)
