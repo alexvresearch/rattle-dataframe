@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 ghost { from Prim.Native.Nat use ◌≤◌ };
 ghost { from native.Bool use eqb };
+ghost { from native.List use length, take };
 
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum Value {
@@ -28,12 +29,24 @@ pub enum CompactError {
     Batch(BatchError),
 }
 
-/// How many of the first `rows` bits are set.
-pub(crate) fn ones(bytes: &[u8], rows: usize) -> usize {
+/// The bytes that the first `rows` bits fill, or all of them if there are fewer.
+#[inline(always)]
+fn filled(bytes: &[u8], rows: usize) -> &[u8]
+    ensures { (result.now ≡ take (rows / 8) bytes.now) × (length result.now * 8 ≤ rows) }
+{
+    let full = rows / 8;
+    if full < bytes.len() { &bytes[..full] } else { bytes }
+}
+
+/// How many of the first `rows` bits are set. Bits past the last byte are not.
+pub(crate) fn ones(bytes: &[u8], rows: usize) -> usize
+    ensures { result ≡ specs.marks bytes.now rows }
+{
+    let full = filled(bytes, rows);
     let mut count = 0usize;
-    for byte in bytes.get(..rows / 8).unwrap_or(&[]) { count = count.wrapping_add(byte.count_ones() as usize); }
+    for byte in full { count = count.wrapping_add(byte.count_ones() as usize); }
     if let Some(last) = bytes.get(rows / 8) {
-        count = count.wrapping_add((*last & !(255u8 << (rows % 8))).count_ones() as usize);
+        count = count.wrapping_add((*last & ((1u8 << (rows % 8)) - 1)).count_ones() as usize);
     }
     count
 }
@@ -213,14 +226,11 @@ impl CompactColumn {
         ensures { result ≡ specs.column_bytes self.now }
     { self.validity.len().saturating_add(self.values.len()) }
 
-    pub fn null_count(&self) -> usize {
-        let Some((last, full)) = self.validity.split_last() else { return 0 };
-        let mut present = 0usize;
-        for b in full { present = present.wrapping_add(b.count_ones() as usize); }
-        // The last byte may have unused high bits.
-        let rows = self.len.saturating_sub(full.len().saturating_mul(8));
-        let used = if rows < 8 { *last & ((1u8 << rows) - 1) } else { *last };
-        self.len.saturating_sub(present.wrapping_add(used.count_ones() as usize))
+    pub fn null_count(&self) -> usize
+        ensures { result ≡ specs.missing_rows self.now.validity self.now.len }
+    {
+        if self.validity.is_empty() { return 0; }
+        self.len.saturating_sub(ones(&self.validity, self.len))
     }
 
     #[inline(always)]

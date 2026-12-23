@@ -1,0 +1,188 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Marks ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use count_ones
+from Rattle.dataframe.specs use missing_rows, flag, marks, one_if, ones_of, present
+from Rattle.dataframe.crate.needs use compact-ones-loop-byte-init-goal, compact-ones-returns-goal, compact-filled-returns-goal
+from Rattle.dataframe.crate.needs use compact-impl-CompactColumn-null_count-returns-then-is_empty-goal, compact-impl-CompactColumn-null_count-returns-goal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.crate.proofs.Batches use missing-none
+from Rattle.dataframe.crate.proofs.Fixed use found-or, missing-or, shifted-one
+from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit, test_bit-mod-two-pow, test_bit_def, two-pow-pos
+from native.Bool use eqb, ltb
+from native.List use get_or, length, length-take, take, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One byte
+
+parity : (n : ℕ) → n % 2 ≡ one_if (eqb (n % 2) 1)
+parity n =
+  let either : (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1) = omega in
+  elim either [ inl is ↦ grind only is | inr is ↦ grind only is ]
+
+digit : (n at : ℕ) → n / 2 ^ at % 2 ≡ one_if (test_bit n at)
+digit n at = parity (n / 2 ^ at) ∙ ap one_if (sym (test_bit_def n at))
+
+marked : (n at : ℕ) → not (eqb (bit_and n (2 ^ at)) 0) ≡ test_bit n at
+marked n at = ap (λ it. not (eqb it 0)) (bit_and-two-pow at n) ∙ chosen (test_bit n at) (2 ^ at) (two-pow-pos at) where
+  chosen : (it : Bool) (unit : ℕ) → 0 < unit → not (eqb (cond it unit 0) 0) ≡ it
+  chosen true zero large = absurd omega
+  chosen true (suc _) _ = grind only
+  chosen false _ _ = refl
+
+-- The low bits of a byte are counted alone once the others are cleared.
+cleared : (low width n : ℕ) → count_ones (low + width) (n % 2 ^ width) ≡ count_ones width n
+cleared zero width n =
+  let same : 0 + width ≡ width = omega in
+  ap (λ it. count_ones it (n % 2 ^ width)) same ∙ kept width width n (le width) where
+  le : (n : ℕ) → n ≤ n
+  le n = omega
+  kept : (at width n : ℕ) → at ≤ width → count_ones at (n % 2 ^ width) ≡ count_ones at n
+  kept zero _ _ _ = refl
+  kept (suc at) width n less =
+    let below : ltb at width ≡ true = grind only less in
+    let here = digit (n % 2 ^ width) at ∙ ap one_if (test_bit-mod-two-pow width n at ∙ ap (λ it. it && test_bit n at) below) ∙ sym (digit n at) in
+    λ i. here i + kept at width n omega i
+cleared (suc low) width n =
+  let above : ltb (low + width) width ≡ false = grind only in
+  let here = digit (n % 2 ^ width) (low + width) ∙ ap one_if (test_bit-mod-two-pow width n (low + width) ∙ ap (λ it. it && test_bit n (low + width)) above) in
+  let same : suc low + width ≡ suc (low + width) = omega in
+  ap (λ it. count_ones it (n % 2 ^ width)) same ∙ (let more = cleared low width n in let nothing : n % 2 ^ width / 2 ^ (low + width) % 2 ≡ 0 = here in omega (more, nothing))
+
+pub masked-ones : (width n : ℕ) → width ≤ 8 → count_ones 8 (bit_and n (2 ^ width - 1)) ≡ count_ones width n
+masked-ones width n less =
+  let all : (8 - width) + width ≡ 8 = omega in
+  ap (count_ones 8) (bit_and-two-pow-sub-one width n)
+    ∙ subst (λ it. count_ones it (n % 2 ^ width) ≡ count_ones width n) all (cleared (8 - width) width n)
+
+pub few-ones : (width n : ℕ) → count_ones width n ≤ width
+few-ones zero _ = omega
+few-ones (suc width) n =
+  let more = few-ones width n in
+  let first : n / 2 ^ width % 2 < 2 = omega in
+  omega (more, first)
+
+no-ones : (width : ℕ) → count_ones width 0 ≡ 0
+no-ones zero = refl
+no-ones (suc width) = let more = no-ones width in let first : 0 / 2 ^ width % 2 ≡ 0 = grind only in omega (more, first)
+
+-- ---- Rows
+
+flag-in : (bytes : List ℕ) (byte at : ℕ) → at < 8 → flag bytes (byte * 8 + at) ≡ test_bit (get_or bytes byte 0) at
+flag-in bytes byte at less =
+  let which : (byte * 8 + at) / 8 ≡ byte = omega in
+  let place : (byte * 8 + at) % 8 ≡ at = omega in
+  (λ i. not (eqb (bit_and (get_or bytes (which i) 0) (2 ^ place i)) 0)) ∙ marked (get_or bytes byte 0) at
+
+-- Rows of one byte on top of whole bytes.
+marks-in : (bytes : List ℕ) (byte at : ℕ) → at ≤ 8
+  → marks bytes (byte * 8 + at) ≡ count_ones at (get_or bytes byte 0) + marks bytes (byte * 8)
+marks-in bytes byte zero _ = let same : byte * 8 + 0 ≡ byte * 8 = omega in
+  let more = ap (marks bytes) same in omega more
+marks-in bytes byte (suc at) less =
+  let same : byte * 8 + suc at ≡ suc (byte * 8 + at) = omega in
+  let here = ap one_if (flag-in bytes byte at omega) ∙ sym (digit (get_or bytes byte 0) at) in
+  let more = marks-in bytes byte at omega in
+  ap (marks bytes) same ∙ omega (here, more)
+
+ones-take : (bytes : List ℕ) (n : ℕ) → ones_of (take (suc n) bytes) ≡ count_ones 8 (get_or bytes n 0) + ones_of (take n bytes)
+ones-take [] zero = refl
+ones-take [] (suc _) = refl
+ones-take (_ ∷ _) zero = refl
+ones-take (byte ∷ rest) (suc n) = let more = ones-take rest n in omega more
+
+marks-whole : (bytes : List ℕ) (n : ℕ) → marks bytes (n * 8) ≡ ones_of (take n bytes)
+marks-whole _ zero = refl
+marks-whole bytes (suc n) =
+  let same : suc n * 8 ≡ n * 8 + 8 = omega in
+  ap (marks bytes) same ∙ marks-in bytes n 8 omega ∙ ap (λ it. count_ones 8 (get_or bytes n 0) + it) (marks-whole bytes n) ∙ sym (ones-take bytes n)
+
+pub marks-split : (bytes : List ℕ) (rows : ℕ)
+  → marks bytes rows ≡ count_ones (rows % 8) (get_or bytes (rows / 8) 0) + ones_of (take (rows / 8) bytes)
+marks-split bytes rows =
+  let same : rows ≡ rows / 8 * 8 + rows % 8 = omega in
+  let less : rows % 8 ≤ 8 = omega in
+  ap (marks bytes) same ∙ marks-in bytes (rows / 8) (rows % 8) less
+    ∙ ap (λ it. count_ones (rows % 8) (get_or bytes (rows / 8) 0) + it) (marks-whole bytes (rows / 8))
+
+pub ones-few : (bytes : List ℕ) → ones_of bytes ≤ 8 * length bytes
+ones-few [] = omega
+ones-few (byte ∷ rest) = omega (few-ones 8 byte, ones-few rest)
+
+pub marks-few : (bytes : List ℕ) (rows : ℕ) → marks bytes rows ≤ rows
+marks-few _ zero = omega
+marks-few bytes (suc rows) = one (flag bytes rows) (marks-few bytes rows) where
+  one : (it : Bool) → {a n : ℕ} → a ≤ n → one_if it + a ≤ suc n
+  one true more = omega more
+  one false more = omega more
+
+pub absent-none : (rows : ℕ) → missing_rows [] rows ≡ 0
+absent-none zero = refl
+absent-none (suc rows) = let more = absent-none rows in omega more
+
+pub absent-rest : (validity : List ℕ) (rows : ℕ) → 0 < length validity → missing_rows validity rows + marks validity rows ≡ rows
+absent-rest [] _ some = absurd omega
+absent-rest (_ ∷ _) zero _ = refl
+absent-rest (byte ∷ rest) (suc rows) some =
+  let more = absent-rest (byte ∷ rest) rows some in
+  (λ i. (one_if (not (open-at i)) + missing_rows (byte ∷ rest) rows) + (one_if (flag (byte ∷ rest) rows) + marks (byte ∷ rest) rows))
+    ∙ each (flag (byte ∷ rest) rows) more where
+  open-at : present (byte ∷ rest) rows ≡ flag (byte ∷ rest) rows
+  open-at = grind only
+  each : (it : Bool) → {a b n : ℕ} → a + b ≡ n → (one_if (not it) + a) + (one_if it + b) ≡ suc n
+  each true more = omega more
+  each false more = omega more
+
+-- ---- The functions
+
+pub compact-filled-returns {𝓁} : compact-filled-returns-goal {𝓁}
+compact-filled-returns known =
+  let rows = known.args.rows in
+  let bytes = known.args.bytes.now in
+  let either : (rows / 8 < length bytes) ⊎ (length bytes ≤ rows / 8) = grind only in
+  elim either [
+    inl less ↦ grind (auto, less)
+  | inr few ↦ grind (auto, few, take_of_length-le bytes few)
+  ]
+
+pub compact-ones-loop-byte-init {𝓁} : compact-ones-loop-byte-init-goal {𝓁}
+compact-ones-loop-byte-init known = grind (auto, ones-few known.filled-full.result.now)
+
+pub compact-ones-returns {𝓁} : compact-ones-returns-goal {𝓁}
+compact-ones-returns known =
+  let rows = known.args.rows in
+  let bytes = known.args.bytes.now in
+  let done : known.loop-byte.byte-iterator ≡ [] = grind auto in
+  let whole : known.loop-byte.count ≡ ones_of (take (rows / 8) bytes) = grind (auto, done, known.loop-byte.invariant, known.filled-full.ensures.value) in
+  let split = marks-split bytes rows in
+  let one = shifted-one (rows % 8) 8 omega in
+  let bound = few-ones (rows % 8) (get_or bytes (rows / 8) 0) in
+  let few = length-take (rows / 8) bytes in
+  let small : ones_of (take (rows / 8) bytes) ≤ rows / 8 * 8 = grind only (ones-few (take (rows / 8) bytes), few) in
+  elim known.after-match-get.branch [
+    inl way ↦
+      let byte = found-or bytes (rows / 8) way.in-Some-get.field-0.now (grind auto) in
+      let last : way.count_ones-in-Some.result ≡ count_ones (rows % 8) (get_or bytes (rows / 8) 0) =
+        way.count_ones-in-Some.ensures.value.0
+          ∙ (λ i. count_ones 8 (bit_and (sym byte i) (one i - 1))) ∙ masked-ones (rows % 8) (get_or bytes (rows / 8) 0) omega in
+      grind (auto, way.count-is, last, whole, split, bound, small)
+  | inr way ↦
+      let byte = missing-or bytes (rows / 8) (missing-none bytes (rows / 8) (λ less. grind (auto, less))) in
+      let zero-ones : count_ones (rows % 8) (get_or bytes (rows / 8) 0) ≡ 0 = ap (count_ones (rows % 8)) byte ∙ no-ones (rows % 8) in
+      way.count-is ∙ whole ∙ omega (split, zero-ones)
+  ]
+
+pub compact-impl-CompactColumn-null_count-returns-then-is_empty {𝓁} : compact-impl-CompactColumn-null_count-returns-then-is_empty-goal {𝓁}
+compact-impl-CompactColumn-null_count-returns-then-is_empty known =
+  let blank : known.args.self.now.validity ≡ [] = grind auto in
+  sym (ap (λ it. missing_rows it known.args.self.now.len) blank ∙ absent-none known.args.self.now.len)
+
+pub compact-impl-CompactColumn-null_count-returns {𝓁} : compact-impl-CompactColumn-null_count-returns-goal {𝓁}
+compact-impl-CompactColumn-null_count-returns known =
+  let some : 0 < length known.args.self.now.validity = grind auto in
+  let all = absent-rest known.args.self.now.validity known.args.self.now.len some in
+  grind (auto, all)
