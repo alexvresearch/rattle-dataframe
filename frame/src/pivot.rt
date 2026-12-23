@@ -12,7 +12,44 @@ pub struct PivotTable<R, C, V> {
     rows: Vec<(R, Vec<Option<V>>)>,
 }
 
+/// The columns' values in order. Each is taken out of the cells.
+fn taken<C: Drop + Ord, V: Drop>(columns: &[C], mut cells: BTreeMap<C, V>) -> Vec<Option<V>>
+    ensures { result ≡ specs.taken C-Ord.cmp columns.now cells }
+{
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns {
+        values.push(cells.remove(column));
+    }
+    values
+}
+
 impl<T: Drop> DataFrame<T> {
+    /// The observed columns, and the cells of each row by column.
+    fn cells<R: Drop + Ord + Clone, C: Drop + Ord + Clone, V: Drop,
+             F: Drop + Fn(&T) -> R, G: Drop + Fn(&T) -> C, H: Drop + Fn(&T) -> V>(
+        &self, row_key: F, column_key: G, value: H,
+    ) -> Result<(BTreeSet<C>, BTreeMap<R, BTreeMap<C, V>>), DuplicateCell<R, C>>
+        requires row_key_fits { (arguments : _) → F-Fn.pre row_key arguments }
+        requires column_key_fits { (arguments : _) → G-Fn.pre column_key arguments }
+        requires value_fits { (arguments : _) → H-Fn.pre value arguments }
+        ensures {
+            specs.CellsFrom R-Ord.cmp C-Ord.cmp R-Clone.is_clone C-Clone.is_clone
+              (F-Fn.post row_key) (G-Fn.post column_key) (H-Fn.post value) self.now.rows [] [] result
+        }
+    {
+        let mut columns = BTreeSet::new();
+        let mut rows: BTreeMap<R, BTreeMap<C, V>> = BTreeMap::new();
+        for item in self.rows() {
+            let row = row_key(item);
+            let column = column_key(item);
+            let cells = rows.entry(row.clone()).or_default();
+            if cells.contains_key(&column) { return Err(DuplicateCell(row, column)); }
+            columns.insert(column.clone());
+            cells.insert(column, value(item));
+        }
+        Ok((columns, rows))
+    }
+
     /// Reshape observations into a dense table. Missing cells are None.
     /// Repeated coordinates return an error, even when their values agree.
     pub fn pivot<R: Drop + Ord + Clone, C: Drop + Ord + Clone, V: Drop,
@@ -22,30 +59,28 @@ impl<T: Drop> DataFrame<T> {
         requires row_key_fits { (arguments : _) → F-Fn.pre row_key arguments }
         requires column_key_fits { (arguments : _) → G-Fn.pre column_key arguments }
         requires value_fits { (arguments : _) → H-Fn.pre value arguments }
+        ensures {
+            specs.PivotOf R-Ord.cmp C-Ord.cmp R-Clone.is_clone C-Clone.is_clone
+              (F-Fn.post row_key) (G-Fn.post column_key) (H-Fn.post value) self.now.rows result
+        }
     {
-        let mut columns = BTreeSet::new();
-        let mut groups: BTreeMap<R, BTreeMap<C, V>> = BTreeMap::new();
-        for item in self.rows() {
-            let row = row_key(item);
-            let col = column_key(item);
-            let cells = groups.entry(row.clone()).or_default();
-            if cells.contains_key(&col) {
-                return Err(DuplicateCell(row, col));
-            }
-            columns.insert(col.clone());
-            cells.insert(col, value(item));
+        match self.cells(row_key, column_key, value) {
+            Ok((columns, rows)) => Ok(dense(columns, rows)),
+            Err(error) => Err(error),
         }
-        let columns: Vec<C> = columns.into_iter().collect();
-        let mut rows = Vec::with_capacity(groups.len());
-        for (key, mut cells) in groups {
-            let mut values = Vec::with_capacity(columns.len());
-            for col in &columns {
-                values.push(cells.remove(col));
-            }
-            rows.push((key, values));
-        }
-        Ok(PivotTable { columns, rows })
     }
+}
+
+fn dense<R: Drop + Ord, C: Drop + Ord, V: Drop>(names: BTreeSet<C>, cells: BTreeMap<R, BTreeMap<C, V>>) -> PivotTable<R, C, V>
+    ensures { result ≡ specs.dense C-Ord.cmp names cells }
+{
+    let mut columns = Vec::with_capacity(names.len());
+    for column in names { columns.push(column); }
+    let mut rows = Vec::with_capacity(cells.len());
+    for (key, row) in cells {
+        rows.push((key, taken(&columns, row)));
+    }
+    PivotTable { columns, rows }
 }
 
 impl<R: Drop, C: Drop, V: Drop> PivotTable<R, C, V> {
