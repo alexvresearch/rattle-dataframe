@@ -1,85 +1,136 @@
 use super::Column;
+use super::index::encoded::{part, Part};
+use super::index::pair::wide;
 use crate::batch::cell;
 use std::cmp::Ordering;
 use std::cmp::Ordering::Equal;
 
-// A strict direction proves uniqueness. Refuse nulls even in null-equal
-// mode so that all null and NaN policy stays in the general index.
-fn scalar<T: Drop + Copy + PartialOrd>(left: &[Option<T>], right: &[Option<T>]) -> bool {
-    let Some(mut previous) = cell(left, 0) else { return false; };
-    if cell(right, 0) != Some(previous) { return false; }
-    if left.len() == 1 { return true; }
-    let ascending = cell(left, 0) < cell(left, 1);
-    for (a, b) in left.iter().zip(right).skip(1) {
-        let Some(value) = *a else { return false; };
-        if *b != Some(value) { return false; }
-        if ascending {
-            if previous >= value { return false; }
-        } else if previous <= value { return false; }
+ghost { from RattleIntegers.Integer use ℤ };
+ghost { from Rattle.core.specs.Traits.Cmp use text_cmp };
+
+// Keys in a strict order are all different. A null or a NaN is refused, even
+// where nulls match each other: the general index holds that rule.
+fn scalar<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usize) -> Option<i64> + Unconditional>(
+    n: usize, left: L, right: R,
+) -> bool
+    ensures {
+        (one other : ℕ → Option ℤ)
+          → ((row : ℕ) (out : _) → row < n → L-Fn.post left row out → out ≡ one row)
+          → ((row : ℕ) (out : _) → row < n → R-Fn.post right row out → out ≡ other row)
+          → result ≡ true → specs.Paired n one other
+    }
+{
+    let mut previous = 0;
+    let mut ascending = false;
+    let mut i = 0;
+    while i < n {
+        let (Some(value), Some(beside)) = (left(i), right(i)) else { return false; };
+        if value != beside { return false; }
+        if i == 1 { ascending = previous < value; }
+        if i > 0 {
+            if ascending {
+                if previous >= value { return false; }
+            } else if previous <= value { return false; }
+        }
         previous = value;
+        i += 1;
     }
     true
 }
 
-fn text(column: &Column, i: usize) -> Option<&str> {
+/// A number that puts the bits of a value in the order of the values.
+fn sort_word(column: &Column, bits: u64) -> u64
+    ensures { result ≡ specs.sort_word column.now bits }
+{
     match column {
-        Column::Utf8(v) => match v.get(i) { Some(Some(text)) => Some(text.as_str()), _ => None },
-        Column::Categorical(v) => v.get(i),
+        Column::Boolean(_) => bits,
+        Column::Float32(_) => if bits < 0x8000_0000 { bits + 0x8000_0000 } else { u64::MAX - bits },
+        Column::Float64(_) => if bits < 0x8000_0000_0000_0000 { bits + 0x8000_0000_0000_0000 } else { u64::MAX - bits },
+        _ => bits.wrapping_add(0x8000_0000_0000_0000),
+    }
+}
+
+/// How a row compares with the one before it, if it matches the row beside it.
+fn step(left: &Column, right: &Column, i: usize) -> Option<Ordering>
+    ensures {
+        elim result [
+            None ↦ ⊤
+          | Some order ↦ (specs.parts_match false (specs.part_of left.now i) (specs.part_of right.now i) ≡ true)
+              × (order ≡ specs.step_cmp (λ i j. text_cmp (specs.sort_key left.now i) (specs.sort_key left.now j)) i) ]
+    }
+{
+    match (part(left, i), part(right, i)) {
+        (Part::Bits(value), Part::Bits(beside)) => {
+            if value != beside { return None; }
+            if i == 0 { return Some(Equal); }
+            match part(left, i - 1) {
+                Part::Bits(before) => Some(sort_word(left, before).cmp(&sort_word(left, value))),
+                _ => None,
+            }
+        }
+        (Part::Bytes(value), Part::Bytes(beside)) => {
+            if value != beside { return None; }
+            if i == 0 { return Some(Equal); }
+            match part(left, i - 1) {
+                Part::Bytes(before) => Some(before.cmp(value)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
-fn step<T: Drop + PartialOrd>(a: &[Option<T>], b: &[Option<T>], i: usize) -> Option<Ordering> {
-    let value = a.get(i)?.as_ref()?;
-    if b.get(i)?.as_ref() != Some(value) { return None; }
-    if i == 0 { Some(Equal) } else { a.get(i - 1)?.as_ref()?.partial_cmp(value) }
-}
-
-fn compare(a: &Column, b: &Column, i: usize) -> Option<Ordering> {
-    match (a,b) {
-        (Column::Int64(x), Column::Int64(y)) |
-        (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => step(x, y, i),
-        (Column::Int32(x), Column::Int32(y)) |
-        (Column::Date32(x), Column::Date32(y)) => step(x, y, i),
-        (Column::Float32(x), Column::Float32(y)) => step(x, y, i),
-        (Column::Float64(x), Column::Float64(y)) => step(x, y, i),
-        (Column::Boolean(x), Column::Boolean(y)) => step(x, y, i),
-        (Column::Binary(x), Column::Binary(y)) => step(x, y, i),
-        _ => {
-            let value = text(a, i)?;
-            if value != text(b, i)? { return None; }
-            if i == 0 { Some(Equal) } else { text(a, i - 1)?.partial_cmp(value) }
-        }
+/// The same for all columns, where the first difference decides.
+fn turn(columns: &[(&Column, &Column)], i: usize) -> Option<Ordering>
+    ensures {
+        elim result [
+            None ↦ ⊤
+          | Some order ↦ (specs.keys_match false columns.now i i ≡ true)
+              × (order ≡ specs.step_cmp (specs.row_cmp columns.now) i) ]
     }
+{
+    let mut change = Equal;
+    for &(left, right) in columns {
+        let Some(order) = step(left, right, i) else { return None; };
+        change = change.then(order);
+    }
+    Some(change)
 }
 
-pub(super) fn unique(columns: &[(&Column, &Column)]) -> bool {
+fn ordered(columns: &[(&Column, &Column)], n: usize) -> bool
+    ensures { result ≡ true → (nulls : Bool) → specs.Aligned nulls columns.now n }
+{
+    let mut direction = Equal;
+    let mut i = 0;
+    while i < n {
+        let Some(change) = turn(columns, i) else { return false; };
+        if i > 0 {
+            if change == Equal { return false; }
+            if i > 1 && change != direction { return false; }
+            direction = change;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each row matches the row beside it and no other.
+pub(super) fn unique(columns: &[(&Column, &Column)]) -> bool
+    ensures { result ≡ true → (nulls : Bool) → specs.IsAligned nulls columns.now }
+{
     let Some(&(left, right)) = columns.first() else { return false; };
     let n = left.len();
     if n != right.len() { return false; }
-    if n == 0 { return true; }
     if columns.len() == 1 {
         match (left, right) {
             (Column::Int64(x), Column::Int64(y)) |
-            (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) => return scalar(x, y),
+            (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) =>
+                return scalar(n, |i| cell(x, i), |i| cell(y, i)),
             (Column::Int32(x), Column::Int32(y)) |
-            (Column::Date32(x), Column::Date32(y)) => return scalar(x, y),
+            (Column::Date32(x), Column::Date32(y)) =>
+                return scalar(n, |i| wide(x, i), |i| wide(y, i)),
             _ => {}
         }
     }
-    // The first different component sets the lexicographic direction.
-    // Every remaining component must still agree across the two inputs.
-    let mut direction = Equal;
-    for i in 0..n {
-        let mut change = Equal;
-        for &(left, right) in columns {
-            let Some(order) = compare(left, right, i) else { return false; };
-            if change == Equal { change = order; }
-        }
-        if i != 0 {
-            if change == Equal || (direction != Equal && change != direction) { return false; }
-            direction = change;
-        }
-    }
-    true
+    ordered(columns, n)
 }

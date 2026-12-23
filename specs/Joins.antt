@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], 
 from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Int use magnitude, unsigned, wrapped
 from Rattle.std.specs.Collections.Hashed use value_of
-from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, text_cmp
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from Rattle.dataframe.types use batch-Column, named_join-index-integer-Integers, named_join-index-encoded-Part, named_join-index-pair-Axis, named_join-index-pair-Integer, named_join-index-pair-Table, named_join-JoinOptions, named_join-JoinError, named_join-NamedJoin, named_join-Pairs
 from native.Bool use eqb, ltb
 from native.List use get_or, replicate, set, take
@@ -335,3 +336,49 @@ abbrev pub IsJoin : named_join-JoinOptions → List (RefValue batch-Column × Re
 IsJoin _ [] result = result ≡ Err named_join-JoinError.NoKeys
 IsJoin options (first ∷ rest) result =
   Joined options (is_membership options.kind) (cells first.0.now) (cells first.1.now) (keys_match options.nulls_equal (first ∷ rest)) result
+
+-- ---- Tables whose rows already match one to one
+
+-- Each left row matches the right row beside it and no other.
+abbrev pub Aligned : (nulls_equal : Bool) → List (RefValue batch-Column × RefValue batch-Column) → (rows : ℕ) → Type 0
+Aligned nulls_equal pairs rows = (i j : ℕ) → i < rows → j < rows → keys_match nulls_equal pairs i j ≡ eqb i j
+
+abbrev pub IsAligned : (nulls_equal : Bool) → List (RefValue batch-Column × RefValue batch-Column) → Type 0
+IsAligned _ [] = ⊥
+IsAligned nulls_equal (first ∷ rest) = (cells first.0.now ≡ cells first.1.now) × Aligned nulls_equal (first ∷ rest) (cells first.0.now)
+
+-- Both sides have the same integer in each row, and no two rows have the same one.
+abbrev pub Paired : (rows : ℕ) → (one other : ℕ → Option ℤ) → Type 0
+Paired rows one other =
+  ((i : ℕ) → i < rows → (n : ℤ) × (one i ≡ Some n) × (other i ≡ Some n))
+    × ((i j : ℕ) (n : ℤ) → i < j → j < rows → one i ≡ Some n → one j ≡ Some n → ⊥)
+
+-- A number that puts the bits of a value in the order of the values. The
+-- bits of a negative float run backwards.
+abbrev pub sort_word : batch-Column → ℕ → ℕ
+sort_word (batch-Column.Boolean _) bits = bits
+sort_word (batch-Column.Float32 _) bits = cond (ltb bits 2147483648) (bits + 2147483648) (18446744073709551615 - bits)
+sort_word (batch-Column.Float64 _) bits = cond (ltb bits 9223372036854775808) (bits + 9223372036854775808) (18446744073709551615 - bits)
+sort_word _ bits = (bits + 9223372036854775808) % 18446744073709551616
+
+-- A row's part of a key, as text that sorts like the values do.
+abbrev pub sort_key : batch-Column → (row : ℕ) → List ℕ
+sort_key column row = elim (part_of column row) [
+    None ↦ []
+  | Some None ↦ []
+  | Some (Some (inl bits)) ↦ [ sort_word column bits ]
+  | Some (Some (inr bytes)) ↦ bytes
+  ]
+
+abbrev pub row_cmp : List (RefValue batch-Column × RefValue batch-Column) → (i j : ℕ) → Ordering
+row_cmp [] _ _ = Equal
+row_cmp (pair ∷ rest) i j = and_then (text_cmp (sort_key pair.0.now i) (sort_key pair.0.now j)) (row_cmp rest i j)
+
+-- How a row compares with the one before it. The first row has none.
+abbrev pub step_cmp : (ℕ → ℕ → Ordering) → (row : ℕ) → Ordering
+step_cmp _ zero = Equal
+step_cmp cmp (suc before) = cmp before (suc before)
+
+abbrev pub Beyond : (ascending : Bool) → (n last : ℤ) → Type 0
+Beyond true n last = n <ℤ last
+Beyond false n last = last <ℤ n
