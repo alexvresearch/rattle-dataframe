@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::cmp::Ordering::Equal;
 
 ghost { from RattleIntegers.Integer use ℤ };
+ghost { from std.Logic use ◌⊎◌ };
 ghost { from Rattle.core.specs.Traits.Cmp use text_cmp };
 
 // Keys in a strict order are all different. A null or a NaN is refused, even
@@ -20,13 +21,13 @@ fn scalar<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usize
           → result ≡ true → specs.Paired n one other
     }
 {
+    // Only a guess at the direction: every row is still checked against it.
+    let ascending = left(0) < left(1);
     let mut previous = 0;
-    let mut ascending = false;
     let mut i = 0;
     while i < n {
         let (Some(value), Some(beside)) = (left(i), right(i)) else { return false; };
         if value != beside { return false; }
-        if i == 1 { ascending = previous < value; }
         if i > 0 {
             if ascending {
                 if previous >= value { return false; }
@@ -50,8 +51,46 @@ fn sort_word(column: &Column, bits: u64) -> u64
     }
 }
 
+/// The same as `step` for a number, the one beside it and the one before it.
+#[inline(always)]
+fn whole_step(value: Option<i64>, beside: Option<i64>, before: Option<i64>, i: usize) -> Option<Ordering>
+    ensures {
+        elim result [
+            None ↦ ⊤
+          | Some order ↦ (n : ℤ) × (value ≡ Some n) × (beside ≡ Some n)
+              × (((i ≡ 0) × (order ≡ specs.level_order)) ⊎ ((i ≡ 0 → ⊥) × (m : ℤ) × (before ≡ Some m) × (order ≡ specs.whole_cmp m n))) ]
+    }
+{
+    let (Some(value), Some(beside)) = (value, beside) else { return None; };
+    if value != beside { return None; }
+    if i == 0 { return Some(Equal); }
+    let Some(before) = before else { return None; };
+    if before < value { Some(Ordering::Less) } else if before == value { Some(Equal) } else { Some(Ordering::Greater) }
+}
+
 /// How a row compares with the one before it, if it matches the row beside it.
+#[inline(always)]
 fn step(left: &Column, right: &Column, i: usize) -> Option<Ordering>
+    ensures {
+        elim result [
+            None ↦ ⊤
+          | Some order ↦ (specs.parts_match false (specs.part_of left.now i) (specs.part_of right.now i) ≡ true)
+              × (order ≡ specs.step_cmp (λ i j. text_cmp (specs.sort_key left.now i) (specs.sort_key left.now j)) i) ]
+    }
+{
+    let last = i.wrapping_sub(1);
+    match (left, right) {
+        (Column::Int64(x), Column::Int64(y)) |
+        (Column::Timestamp(_, _, x), Column::Timestamp(_, _, y)) =>
+            whole_step(cell(x, i), cell(y, i), cell(x, last), i),
+        (Column::Int32(x), Column::Int32(y)) |
+        (Column::Date32(x), Column::Date32(y)) =>
+            whole_step(wide(x, i), wide(y, i), wide(x, last), i),
+        _ => mixed_step(left, right, i),
+    }
+}
+
+fn mixed_step(left: &Column, right: &Column, i: usize) -> Option<Ordering>
     ensures {
         elim result [
             None ↦ ⊤
@@ -80,7 +119,8 @@ fn step(left: &Column, right: &Column, i: usize) -> Option<Ordering>
     }
 }
 
-/// The same for all columns, where the first difference decides.
+/// The order of a row after the one before it, over all columns, where the first difference decides.
+#[inline(always)]
 fn turn(columns: &[(&Column, &Column)], i: usize) -> Option<Ordering>
     ensures {
         elim result [

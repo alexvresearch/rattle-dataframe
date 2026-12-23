@@ -4,16 +4,17 @@ pub(super) mod pair;
 mod lookup;
 
 pub use lookup::JoinIndex;
-use encoded::{composite, encode, find};
+use encoded::{bytes, composite, encode, find};
 use integer::Integers;
 use pair::wide;
 
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
 use crate::batch::cell;
+use std::collections::HashMap;
 use std::marker::Unconditional;
 
 ghost { from RattleIntegers.Integer use ℤ };
-ghost { from RattleOwnership.References use MutValue };
+ghost { from RattleOwnership.References use MutValue, RefValue };
 ghost { from native.List use get_or, set, take };
 ghost { from std.List use map };
 
@@ -146,6 +147,43 @@ fn integers<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usi
     table.probe(&links, len, options.kind, options.max_rows, usize::MAX, left)
 }
 
+/// Index the right rows by one column of text. The keys are borrowed as they are.
+fn texts<'a, R: Drop + Fn(usize) -> Option<&'a [u8]> + Unconditional>(
+    links: &mut Links, nulls_equal: bool, right: R,
+) -> (HashMap<&'a [u8], usize>, usize)
+    requires { links.old.next ≡ [] }
+    ensures {
+        (key : ℕ → Option (List ℕ)) → ((row : ℕ) (out : _) → row < links.old.rows → R-Fn.post right row out → specs.plain out ≡ key row)
+          → (sought : Option (List ℕ)) → specs.Heads links.old.membership links.new.next (specs.text_seat result.0 result.1 sought)
+              (specs.found_in (λ row. specs.texts_match nulls_equal sought (key row)) 0 links.old.rows)
+    }
+    ensures { (links.new.rows ≡ links.old.rows) × (links.new.membership ≡ links.old.membership) }
+{
+    let mut null = MISSING;
+    let mut slots = HashMap::with_capacity(links.rows);
+    let mut j = links.rows;
+    while j > 0 {
+        j -= 1;
+        if let Some(text) = right(j) {
+            let previous = match slots.insert(text, j) { Some(row) => row, None => MISSING };
+            links.add(j, previous);
+        } else if nulls_equal {
+            links.add(j, null);
+            null = j;
+        }
+    }
+    (slots, null)
+}
+
+/// The first row that has this text.
+#[inline(always)]
+fn text_row(slots: &HashMap<&[u8], usize>, null: usize, text: Option<&[u8]>) -> usize
+    ensures { result ≡ specs.text_seat slots.now null (specs.plain text) }
+{
+    let Some(text) = text else { return null; };
+    match slots.get(&text) { Some(&row) => row, None => MISSING }
+}
+
 /// The left columns and the right columns.
 fn sides<'a>(columns: &[(&'a Column, &'a Column)]) -> (Vec<&'a Column>, Vec<&'a Column>)
     ensures { (result.0 ≡ map (λ it. it.0) columns.now) × (result.1 ≡ map (λ it. it.1) columns.now) }
@@ -180,6 +218,11 @@ pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Res
             (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
                 return integers(len, links, options,
                     |i| wide(l, i), |j| wide(r, j)),
+            (Column::Utf8(_) | Column::Categorical(_) | Column::Binary(_),
+             Column::Utf8(_) | Column::Categorical(_) | Column::Binary(_)) => {
+                let (slots, null) = texts(&mut links, options.nulls_equal, |j| bytes(right, j));
+                return links.probe(len, options, (), |_, i| text_row(&slots, null, bytes(left, i)));
+            }
             _ => {}
         }
     }
