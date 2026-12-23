@@ -4,9 +4,12 @@ use edits::{Transform, edit};
 use super::{Column, Expr, ExprError, Step};
 use crate::Categorical;
 
-ghost { from Rattle.dataframe.types use expr-Step as Op, expr-text-Output as Out, expr-text-edits-Transform as Edit };
-ghost { from RattleGenerated.Prelude use [] };
-ghost { from std.List use ◌++◌ };
+ghost { from Rattle.dataframe.types use batch-Column as Kind, expr-Step as Op, expr-text-Output as Out, expr-text-edits-Transform as Edit };
+ghost { from RattleGenerated.Prelude use [], ◌<◌ };
+ghost { from RattleIntegers.Integer use pos };
+ghost { from native.List use length };
+ghost { use Rattle.texts.specs as texts };
+ghost { from std.List use map, ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
 #[derive(Clone, Debug, Drop)]
@@ -164,86 +167,316 @@ impl Expr {
     { self.transform(Transform::Replace(pattern.to_string(), replacement.to_string())) }
 }
 
-fn map<T: Drop + Clone, F: Drop + FnMut(&str) -> T + Unconditional>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
-    match input {
-        Column::Categorical(v) => {
-            let evaluated: Vec<T> = v.labels().iter().map(|s| f(s)).collect();
-            Ok(v.codes().iter().map(|code| code.and_then(|k| evaluated.get(k as usize).cloned())).collect())
-        }
-        Column::Utf8(v) => Ok(v.iter().map(|x| x.as_deref().map(|s| f(s))).collect()),
-        _ => Err(ExprError::TypeMismatch),
+/// What a text step finds in one text.
+trait Reader {
+    type Out: Drop;
+
+    ghost reads: { Self → List ℕ → Self-Out → Type 0 };
+
+    fn read(&self, text: &str, scratch: &mut String) -> Self::Out
+        ensures { reads self.now text.now result };
+}
+
+#[derive(Drop)]
+struct Characters {}
+
+impl Reader for Characters {
+    type Out = i64;
+
+    ghost reads = { λ _ text out. out ≡ pos (texts.characters text) };
+
+    #[inline(always)]
+    fn read(&self, text: &str, _scratch: &mut String) -> i64 {
+        let _size = text.len();
+        count(texts::characters(text))
     }
 }
 
-fn count(n: usize) -> i64 { (n as u64).cast_signed() }
+#[derive(Drop)]
+struct Bytes {}
 
-fn measure<T: Drop + Clone, F: Drop + Fn(&str) -> T + Unconditional>(
-    input: &Column, edits: &[Transform], f: F,
-) -> Result<Vec<Option<T>>, ExprError> {
-    if edits.is_empty() { return map(input, f); }
-    let mut scratch = String::new();
-    map(input, |s| {
-        let edited = edit(s, edits, &mut scratch);
-        let result = f(edited.as_str());
-        scratch = edited.into_buffer(std::mem::take(&mut scratch));
-        result
-    })
+impl Reader for Bytes {
+    type Out = i64;
+
+    ghost reads = { λ _ text out. out ≡ pos (length text) };
+
+    #[inline(always)]
+    fn read(&self, text: &str, _scratch: &mut String) -> i64 { count(text.len()) }
+}
+
+#[derive(Drop)]
+struct Contains<'a> { pattern: &'a str }
+
+impl<'a> Reader for Contains<'a> {
+    type Out = bool;
+
+    ghost reads = { λ self text out. specs.Contained self.pattern.now text out };
+
+    #[inline(always)]
+    fn read(&self, text: &str, _scratch: &mut String) -> bool { text.contains(self.pattern) }
+}
+
+/// Whether a text starts with a pattern, or ends with it.
+#[derive(Drop)]
+struct Edge<'a> { pattern: &'a str, front: bool }
+
+impl<'a> Reader for Edge<'a> {
+    type Out = bool;
+
+    ghost reads = { λ self text out. out ≡ specs.at_edge self.front self.pattern.now text };
+
+    #[inline(always)]
+    fn read(&self, text: &str, _scratch: &mut String) -> bool {
+        if self.front { return texts::starts(text, self.pattern); }
+        texts::ends(text, self.pattern)
+    }
+}
+
+/// The text itself.
+#[derive(Drop)]
+struct Edits<'a> { steps: &'a [Transform] }
+
+impl<'a> Reader for Edits<'a> {
+    type Out = String;
+
+    ghost reads = { λ self text out. specs.EditsAll self.steps.now text out };
+
+    #[inline(always)]
+    fn read(&self, text: &str, scratch: &mut String) -> String { edit(text, self.steps, scratch).into_string() }
+}
+
+/// Edit a text and read the result.
+#[derive(Drop)]
+struct After<'a, R: Drop> { steps: &'a [Transform], reader: R }
+
+impl<'a, R: Reader + Drop> Reader for After<'a, R> {
+    type Out = R::Out;
+
+    ghost reads = { λ self text out. specs.ReadAfter self.steps.now (R-Reader.reads self.reader) text out };
+
+    #[inline(always)]
+    fn read(&self, text: &str, scratch: &mut String) -> R::Out {
+        let edited = edit(text, self.steps, scratch);
+        let out = self.reader.read(edited.as_str(), scratch);
+        let buffer = std::mem::take(scratch);
+        *scratch = edited.into_buffer(buffer);
+        out
+    }
 }
 
 // Case conversion can expand Unicode text. An ASCII edge, however, can
 // be compared in place without copying or converting the rest of the label.
-fn affix(input: &Column, edits: &[Transform], pattern: &str, prefix: bool)
-    -> Result<Vec<Option<bool>>, ExprError>
+#[derive(Drop)]
+struct CasedEdge<'a> { pattern: &'a str, front: bool, trim: bool, upper: bool }
+
+fn case_step(upper: bool) -> Transform
+    ensures { result ≡ specs.case_step upper }
 {
-    let matches = |s: &str| if prefix { s.starts_with(pattern) } else { s.ends_with(pattern) };
-    let (trim, upper) = match edits {
-        [Transform::Lowercase] => (false, false),
-        [Transform::Uppercase] => (false, true),
-        [Transform::Trim, Transform::Lowercase] => (true, false),
-        [Transform::Trim, Transform::Uppercase] => (true, true),
-        _ => return measure(input, edits, matches),
-    };
-    let canonical = pattern.bytes().all(|b| if upper { !b.is_ascii_lowercase() } else { !b.is_ascii_uppercase() });
-    let n = pattern.len();
-    map(input, |s| {
-        let s = if trim { s.trim() } else { s };
-        let bytes = s.as_bytes();
-        let edge = if prefix { &bytes[..n.min(bytes.len())] }
-            else { &bytes[bytes.len().saturating_sub(n)..] };
-        if edge.is_ascii() {
-            canonical && edge.eq_ignore_ascii_case(pattern.as_bytes())
-        } else if upper {
-            matches(&s.to_uppercase())
-        } else {
-            matches(&s.to_lowercase())
-        }
-    })
+    if upper { return Transform::Uppercase; }
+    Transform::Lowercase
 }
 
-pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
-    Ok(match &op.output {
-        Output::LenChars => Column::Int64(measure(input, &op.edits, |s| count(s.chars().count()))?),
-        Output::LenBytes => Column::Int64(measure(input, &op.edits, |s| count(s.len()))?),
-        Output::StartsWith(p) => Column::Boolean(affix(input, &op.edits, p, true)?),
-        Output::Contains(p) => Column::Boolean(measure(input, &op.edits, |s| s.contains(p.as_str()))?),
-        Output::EndsWith(p) => Column::Boolean(affix(input, &op.edits, p, false)?),
-        Output::Categorize => match input {
-            Column::Utf8(v) => Column::Categorical(Categorical::try_encode(v).map_err(ExprError::Batch)?),
-            Column::Categorical(_) => input.clone(),
-            _ => return Err(ExprError::TypeMismatch),
+/// Whether the bytes that a pattern would take are ASCII.
+#[inline(always)]
+fn ascii_edge(text: &str, size: usize, front: bool) -> bool {
+    let bytes = text.as_bytes();
+    if size >= bytes.len() { return bytes.is_ascii(); }
+    if front { return bytes[..size].is_ascii(); }
+    bytes[bytes.len() - size..].is_ascii()
+}
+
+#[inline(always)]
+fn cased_edge(text: &str, pattern: &str, front: bool, upper: bool) -> bool
+    ensures { specs.ReadAfter [ specs.case_step upper ] (λ new out. out ≡ specs.at_edge front pattern.now new) text.now result }
+{
+    if ascii_edge(text, pattern.len(), front) {
+        if front { return texts::starts_cased(text, pattern, upper); }
+        return texts::ends_cased(text, pattern, upper);
+    }
+    let steps = [case_step(upper)];
+    After { steps: &steps, reader: Edge { pattern, front } }.read(text, &mut String::new())
+}
+
+impl<'a> Reader for CasedEdge<'a> {
+    type Out = bool;
+
+    ghost reads = {
+        λ self text out. specs.ReadAfter (specs.edge_steps self.trim self.upper)
+          (λ new it. it ≡ specs.at_edge self.front self.pattern.now new) text out
+    };
+
+    #[inline(always)]
+    fn read(&self, text: &str, _scratch: &mut String) -> bool {
+        if self.trim { return cased_edge(text.trim(), self.pattern, self.front, self.upper); }
+        cased_edge(text, self.pattern, self.front, self.upper)
+    }
+}
+
+fn count(n: usize) -> i64
+    requires { n < 9223372036854775808 }
+    ensures { result ≡ pos n }
+{
+    n as i64
+}
+
+/// Read each text. A null stays null.
+fn read_rows<R: Reader>(cells: &[Option<String>], reader: &R) -> Vec<Option<R::Out>>
+    ensures { specs.Each2 (specs.ReadCell (R-Reader.reads reader.now)) cells.now result }
+{
+    let mut scratch = String::new();
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let Some(text) = cell else { out.push(None); continue; };
+        out.push(Some(reader.read(text, &mut scratch)));
+    }
+    out
+}
+
+fn read_labels<R: Reader>(labels: &[String], reader: &R) -> Vec<R::Out>
+    ensures { specs.Each2 (R-Reader.reads reader.now) labels.now result }
+{
+    let mut scratch = String::new();
+    let mut out = Vec::with_capacity(labels.len());
+    for label in labels { out.push(reader.read(label, &mut scratch)); }
+    out
+}
+
+fn picked<T: Drop + Copy>(values: &[T], code: Option<u32>) -> Option<T>
+    ensures { result ≡ specs.picked values.now code }
+{
+    let Some(code) = code else { return None; };
+    match values.get(code as usize) {
+        Some(value) => return Some(*value),
+        None => return None,
+    }
+}
+
+fn spread<T: Drop + Copy>(values: &[T], codes: &[Option<u32>]) -> Vec<Option<T>>
+    ensures { result ≡ map (specs.picked values.now) codes.now }
+{
+    let mut out = Vec::with_capacity(codes.len());
+    for code in codes { out.push(picked(values, *code)); }
+    out
+}
+
+/// Read a text column. A category is read once for all its rows.
+fn measure<R: Reader>(input: &Column, reader: &R) -> Result<Vec<Option<R::Out>>, ExprError>
+where
+    R::Out: Copy,
+    ensures { specs.ReadColumn (R-Reader.reads reader.now) input.now result }
+{
+    match input {
+        Column::Categorical(v) => return Ok(spread(&read_labels(v.labels(), reader), v.codes())),
+        Column::Utf8(v) => return Ok(read_rows(v, reader)),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn numbers<R: Reader<Out = i64>>(input: &Column, reader: &R) -> Result<Column, ExprError>
+    ensures { specs.ReadInto Kind.Int64 (R-Reader.reads reader.now) input.now result }
+{
+    match measure(input, reader) {
+        Ok(cells) => return Ok(Column::Int64(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+fn truths<R: Reader<Out = bool>>(input: &Column, reader: &R) -> Result<Column, ExprError>
+    ensures { specs.ReadInto Kind.Boolean (R-Reader.reads reader.now) input.now result }
+{
+    match measure(input, reader) {
+        Ok(cells) => return Ok(Column::Boolean(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+/// Whether to trim, and whether to use upper case, if the steps do only that.
+fn case_only(steps: &[Transform]) -> Option<(bool, bool)>
+    ensures { specs.CaseOnly steps.now result }
+{
+    match steps {
+        [Transform::Lowercase] => return Some((false, false)),
+        [Transform::Uppercase] => return Some((false, true)),
+        [Transform::Trim, Transform::Lowercase] => return Some((true, false)),
+        [Transform::Trim, Transform::Uppercase] => return Some((true, true)),
+        _ => return None,
+    }
+}
+
+fn edge(input: &Column, steps: &[Transform], pattern: &str, front: bool) -> Result<Column, ExprError>
+    ensures {
+        specs.ReadInto Kind.Boolean (specs.ReadAfter steps.now (λ new it. it ≡ specs.at_edge front pattern.now new)) input.now result
+    }
+{
+    if let Some((trim, upper)) = case_only(steps) {
+        return truths(input, &CasedEdge { pattern, front, trim, upper });
+    }
+    truths(input, &After { steps, reader: Edge { pattern, front } })
+}
+
+fn categorize(input: &Column) -> Result<Column, ExprError>
+    ensures { result ≡ specs.categorized input.now }
+{
+    match input {
+        Column::Utf8(v) => match Categorical::try_encode(v) {
+            Ok(new) => return Ok(Column::Categorical(new)),
+            Err(error) => return Err(ExprError::Batch(error)),
         },
-        Output::ToUtf8 => match input {
-            Column::Categorical(v) => Column::Utf8(v.decode()),
-            Column::Utf8(_) => input.clone(),
-            _ => return Err(ExprError::TypeMismatch),
-        },
-        Output::Text => match input {
-            Column::Categorical(v) => {
-                // Different labels may become equal after trimming or case conversion.
-                let labels = v.labels().iter().map(|s| edit(s, &op.edits, &mut String::new()).into_string()).collect();
-                Column::Categorical(Categorical::from_codes(labels, v.codes().to_vec()).map_err(ExprError::Batch)?)
+        Column::Categorical(v) => return Ok(Column::Categorical(v.clone())),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn copied(cells: &[Option<String>]) -> Vec<Option<String>>
+    ensures { result ≡ cells.now }
+{
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let Some(text) = cell else { out.push(None); continue; };
+        out.push(Some(text.clone()));
+    }
+    out
+}
+
+fn to_text(input: &Column) -> Result<Column, ExprError>
+    ensures { result ≡ specs.to_text input.now }
+{
+    match input {
+        Column::Categorical(v) => return Ok(Column::Utf8(v.decode())),
+        Column::Utf8(v) => return Ok(Column::Utf8(copied(v))),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn rewrite(input: &Column, steps: &[Transform]) -> Result<Column, ExprError>
+    ensures { specs.Rewritten steps.now input.now result }
+{
+    match input {
+        Column::Categorical(v) => {
+            // Different labels may become equal after trimming or case conversion.
+            let labels = read_labels(v.labels(), &Edits { steps });
+            match Categorical::from_codes(labels, v.codes().to_vec()) {
+                Ok(new) => return Ok(Column::Categorical(new)),
+                Err(error) => return Err(ExprError::Batch(error)),
             }
-            _ => Column::Utf8(map(input, |s| edit(s, &op.edits, &mut String::new()).into_string())?),
-        },
-    })
+        }
+        Column::Utf8(v) => return Ok(Column::Utf8(read_rows(v, &Edits { steps }))),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError>
+    ensures { specs.TextStep op.now input.now result }
+{
+    let steps = op.edits.as_slice();
+    match &op.output {
+        Output::Text => return rewrite(input, steps),
+        Output::Categorize => return categorize(input),
+        Output::ToUtf8 => return to_text(input),
+        Output::LenChars => return numbers(input, &After { steps, reader: Characters {} }),
+        Output::LenBytes => return numbers(input, &After { steps, reader: Bytes {} }),
+        Output::StartsWith(pattern) => return edge(input, steps, pattern, true),
+        Output::EndsWith(pattern) => return edge(input, steps, pattern, false),
+        Output::Contains(pattern) => return truths(input, &After { steps, reader: Contains { pattern } }),
+    }
 }

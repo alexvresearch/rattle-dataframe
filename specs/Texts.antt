@@ -1,14 +1,16 @@
-from RattleGenerated.Prelude use List, Option, Some, None, [], ◌∷◌, ◌≡◌, ◌-◌, length, ℕ
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ◌≡◌, ◌-◌, ◌+◌, length, ℕ
 from Rattle.core.specs.Text.Str use IsAscii, in_lowercase, in_uppercase
 use Rattle.core.specs.Text.Str.Pattern as pattern
 use Rattle.core.specs.Text.Char as char
 use Rattle.std.specs.text as text
 use Rattle.core.specs.Text.Str.Split as split
-from Rattle.dataframe.types use expr-Step, expr-text-Op, expr-text-Output, expr-text-edits-Edited, expr-text-edits-Transform
+from Rattle.dataframe.specs.Categories use encoded, extended, label_of
+from RattleIntegers.Integer use pos
+from Rattle.dataframe.types use batch-Column, expr-ExprError, expr-Step, expr-text-Op, expr-text-Output, expr-text-edits-Edited, expr-text-edits-Transform
 from RattleOwnership.References use RefValue
-from native.List use drop, take
+from native.List use drop, get_elem?, take
 from std.Bool use Bool, cond, false, true
-from std.List use ◌++◌
+from std.List use map, ◌++◌
 use Rattle.texts.specs as texts
 
 -- What each edit makes of a text.
@@ -87,3 +89,102 @@ with_edit edit steps = joined (edited edit) (expr-Step.Text (record { edits = [ 
 -- What is read belongs to the edits right before it.
 abbrev pub with_output : expr-text-Output → List expr-Step → List expr-Step
 with_output output steps = joined (read_by output) (expr-Step.Text (record { edits = []; output = output })) steps
+
+-- ---- Reading texts
+
+-- Two lists of one length, whose items belong together in order.
+abbrev pub Each2 : {A B : Type 0} → (A → B → Type 0) → List A → List B → Type 0
+Each2 _ [] [] = Unit
+Each2 Belongs (x ∷ xs) (y ∷ ys) = Belongs x y × Each2 Belongs xs ys
+Each2 _ _ _ = ⊥
+
+-- A null stays null.
+abbrev pub ReadCell : {B : Type 0} → (List ℕ → B → Type 0) → Option (List ℕ) → Option B → Type 0
+ReadCell _ None None = Unit
+ReadCell Reads (Some text) (Some out) = Reads text out
+ReadCell _ _ _ = ⊥
+
+abbrev pub ReadAfter : {B : Type 0} → List expr-text-edits-Transform → (List ℕ → B → Type 0) → List ℕ → B → Type 0
+ReadAfter steps Reads text out = (new : List ℕ) × EditsAll steps text new × Reads new out
+
+abbrev pub picked : {B : Type 0} → List B → Option ℕ → Option B
+picked _ None = None
+picked values (Some code) = get_elem? values code
+
+-- Each label is read once, and its rows share what was found.
+abbrev pub ReadColumn : {B : Type 0} → (List ℕ → B → Type 0) → batch-Column → Result (List (Option B)) expr-ExprError → Type 0
+ReadColumn Reads (batch-Column.Utf8 cells) result =
+  (out : _) × (result ≡ Ok out) × Each2 (ReadCell Reads) cells out
+ReadColumn Reads (batch-Column.Categorical it) result =
+  (values : _) × Each2 Reads it.labels values × (result ≡ Ok (map (picked values) it.codes))
+ReadColumn _ _ result = result ≡ Err expr-ExprError.TypeMismatch
+
+abbrev pub Contained : (part text : List ℕ) → Bool → Type 0
+Contained part text out = elim out [
+    true ↦ (before : List ℕ) × (match : List ℕ) × (after : List ℕ)
+      × pattern.IsFirstMatch (pattern.StartsWith part) text 0 before match after
+  | false ↦ pattern.NoneStarts (pattern.StartsWith part) text 0 (length text + 1)
+  ]
+
+abbrev pub at_edge : (front : Bool) → (part text : List ℕ) → Bool
+at_edge front part text = cond front (texts.starts text part) (texts.ends text part)
+
+abbrev pub case_step : (upper : Bool) → expr-text-edits-Transform
+case_step upper = cond upper expr-text-edits-Transform.Uppercase expr-text-edits-Transform.Lowercase
+
+abbrev pub edge_steps : (trim upper : Bool) → List expr-text-edits-Transform
+edge_steps trim upper = cond trim [ expr-text-edits-Transform.Trim, case_step upper ] [ case_step upper ]
+
+abbrev pub is_text : batch-Column → Bool
+is_text (batch-Column.Utf8 _) = true
+is_text (batch-Column.Categorical _) = true
+is_text _ = false
+
+abbrev pub ReadInto : {B : Type 0} → (List (Option B) → batch-Column) → (List ℕ → B → Type 0)
+  → batch-Column → Result batch-Column expr-ExprError → Type 0
+ReadInto _ _ input (Err error) = (is_text input ≡ false) × (error ≡ expr-ExprError.TypeMismatch)
+ReadInto make Reads input (Ok column) = (cells : _) × ReadColumn Reads input (Ok cells) × (column ≡ make cells)
+
+abbrev pub CaseOnly : List expr-text-edits-Transform → Option (Bool × Bool) → Type 0
+CaseOnly _ None = Unit
+CaseOnly steps (Some it) = steps ≡ edge_steps it.0 it.1
+
+-- ---- Whole text steps
+
+abbrev pub categorized : batch-Column → Result batch-Column expr-ExprError
+categorized (batch-Column.Utf8 cells) =
+  elim (encoded cells) [ Err error ↦ Err (expr-ExprError.Batch error) | Ok it ↦ Ok (batch-Column.Categorical it) ]
+categorized (batch-Column.Categorical it) = Ok (batch-Column.Categorical it)
+categorized _ = Err expr-ExprError.TypeMismatch
+
+abbrev pub to_text : batch-Column → Result batch-Column expr-ExprError
+to_text (batch-Column.Categorical it) = Ok (batch-Column.Utf8 (map (label_of it.labels) it.codes))
+to_text (batch-Column.Utf8 cells) = Ok (batch-Column.Utf8 cells)
+to_text _ = Err expr-ExprError.TypeMismatch
+
+-- Labels that become equal are merged, and the codes follow them.
+abbrev pub Rewritten : List expr-text-edits-Transform → batch-Column → Result batch-Column expr-ExprError → Type 0
+Rewritten steps (batch-Column.Utf8 cells) result =
+  (out : _) × Each2 (ReadCell (EditsAll steps)) cells out × (result ≡ Ok (batch-Column.Utf8 out))
+Rewritten steps (batch-Column.Categorical it) result =
+  (labels : _) × Each2 (EditsAll steps) it.labels labels
+    × (result ≡ elim (extended labels it.codes (record { labels = []; codes = [] })) [
+        Err error ↦ Err (expr-ExprError.Batch error)
+      | Ok new ↦ Ok (batch-Column.Categorical new)
+      ])
+Rewritten _ _ result = result ≡ Err expr-ExprError.TypeMismatch
+
+abbrev pub TextStep : expr-text-Op → batch-Column → Result batch-Column expr-ExprError → Type 0
+TextStep (record { edits = steps; output = expr-text-Output.Text }) input result = Rewritten steps input result
+TextStep (record { edits = _; output = expr-text-Output.Categorize }) input result = result ≡ categorized input
+TextStep (record { edits = _; output = expr-text-Output.ToUtf8 }) input result = result ≡ to_text input
+TextStep (record { edits = steps; output = expr-text-Output.LenChars }) input result =
+  ReadInto batch-Column.Int64 (ReadAfter steps (λ new it. it ≡ pos (texts.characters new))) input result
+TextStep (record { edits = steps; output = expr-text-Output.LenBytes }) input result =
+  ReadInto batch-Column.Int64 (ReadAfter steps (λ new it. it ≡ pos (length new))) input result
+TextStep (record { edits = steps; output = expr-text-Output.StartsWith part }) input result =
+  ReadInto batch-Column.Boolean (ReadAfter steps (λ new it. it ≡ at_edge true part new)) input result
+TextStep (record { edits = steps; output = expr-text-Output.EndsWith part }) input result =
+  ReadInto batch-Column.Boolean (ReadAfter steps (λ new it. it ≡ at_edge false part new)) input result
+TextStep (record { edits = steps; output = expr-text-Output.Contains part }) input result =
+  ReadInto batch-Column.Boolean (ReadAfter steps (Contained part)) input result
