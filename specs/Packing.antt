@@ -1,5 +1,5 @@
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌+◌, ◌*◌, ◌^◌
-from Rattle.dataframe.specs.Compact use Packed, bitmap_len, bytes_for, one_if, unpacked
+from Rattle.dataframe.specs.Compact use Packed, bitmap_len, bytes_for, flag, one_if, present, type_code, unpacked, width, word
 from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactColumn, compact-CompactError
 from RattleGenerated.Prelude use Err, Ok, Result
 from Rattle.core.specs.Numbers.Bits use little_endian
@@ -8,7 +8,7 @@ from Rattle.core.specs.Numbers.Bits use of_f32 as f32_bits
 from Rattle.core.specs.Numbers.Int use unsigned
 from Rattle.dataframe.specs.Columns use Table, type_of
 from Rattle.dataframe.specs.Schemas use blank
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use drop, length, replicate, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -110,3 +110,46 @@ packed_onto before (Ok rest) = Ok (before ++ rest)
 abbrev pub unpacked_table : Packed → Table
 unpacked_table [] = []
 unpacked_table (first ∷ rest) = (first.0, unpacked (blank first.1.ty 0) first.1) ∷ unpacked_table rest
+
+-- ---- Rows chosen by a mask
+
+abbrev pub bit_at : ℕ → (place : ℕ) → Bool
+bit_at n place = not (eqb (bit_and n (2 ^ place)) 0)
+
+-- A mask chooses a row that it holds, that is present, and that is true.
+abbrev pub row_chosen : compact-CompactColumn → ℕ → Bool
+row_chosen mask row = ltb row mask.len && (present mask.validity row && flag mask.values row)
+
+abbrev pub rows_where : (ℕ → Bool) → (at count : ℕ) → List ℕ
+rows_where _ _ zero = []
+rows_where chosen at (suc count) = cond (chosen at) (at ∷ rows_where chosen (at + 1) count) (rows_where chosen (at + 1) count)
+
+-- The words of these rows, where present.
+abbrev pub words_at : compact-CompactColumn → List ℕ → List (Option (List ℕ))
+words_at _ [] = []
+words_at column (row ∷ rest) =
+  cond (present column.validity row) (some (word (width column.ty) column.values row)) none ∷ words_at column rest
+
+-- The rows of these that are present and true.
+abbrev pub trues_at : compact-CompactColumn → List ℕ → List (Option Bool)
+trues_at _ [] = []
+trues_at column (row ∷ rest) = cond (present column.validity row && flag column.values row) (some true) none ∷ trues_at column rest
+
+-- A column of these rows alone, in this order.
+abbrev pub rows_taken : compact-CompactColumn → List ℕ → compact-CompactColumn
+rows_taken column rows =
+  let cells = words_at column rows in
+  let bytes = bitmap_len (length rows) in
+  record {
+    ty = column.ty;
+    len = length rows;
+    validity = cond (dense cells) [] (bitmap bytes cells);
+    values = cond (eqb (width column.ty) 0) (bitmap bytes (trues_at column rows)) (lanes (λ it. it) (width column.ty) cells)
+  }
+
+abbrev pub packed_filter : compact-CompactColumn → (mask : compact-CompactColumn) → Result compact-CompactColumn compact-CompactError
+packed_filter column mask =
+  cond (eqb (type_code mask.ty) 5)
+    (cond (eqb mask.len column.len) (Ok (rows_taken column (rows_where (row_chosen mask) 0 column.len)))
+      (Err (compact-CompactError.MaskLength column.len mask.len)))
+    (Err compact-CompactError.TypeMismatch)
