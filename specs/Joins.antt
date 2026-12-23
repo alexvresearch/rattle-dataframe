@@ -1,6 +1,6 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
 from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.core.specs.Numbers.Int use magnitude, unsigned
+from Rattle.core.specs.Numbers.Int use magnitude, unsigned, wrapped
 from Rattle.std.specs.Collections.Hashed use value_of
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
 from Rattle.dataframe.types use batch-Column, named_join-index-integer-Integers, named_join-index-encoded-Part, named_join-index-pair-Axis, named_join-index-pair-Integer, named_join-index-pair-Table, named_join-JoinOptions, named_join-JoinError, named_join-NamedJoin, named_join-Pairs
@@ -8,6 +8,8 @@ from native.Bool use eqb, ltb
 from native.List use get_or, replicate, set, take
 from std.Bool use Bool, cond, ◌&&◌, ◌||◌
 from std.List use map, ◌++◌
+from RattleOwnership.References use RefValue
+from Rattle.dataframe.specs.Columns use cells
 from std.Logic use inl, inr, ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_f32 as f32_bits
 from Rattle.core.specs.Numbers.F64 use to_bits
@@ -209,8 +211,13 @@ PairGrounded (named_join-index-pair-Table.Sparse _) = ⊤
 
 -- ---- The columns of a key
 
+abbrev pub map_some : {A B : Type 0} → (A → B) → Option A → Option B
+map_some _ None = None
+map_some f (Some x) = Some (f x)
+
+-- An integer in 64 bits. Every cell that is read is itself.
 abbrev pub cell_of : List (Option ℤ) → (row : ℕ) → Option ℤ
-cell_of cells row = get_or cells row None
+cell_of cells row = map_some (wrapped 64) (get_or cells row None)
 
 abbrev pub left_cells : named_join-index-pair-Integer → List (Option ℤ)
 left_cells (named_join-index-pair-Integer.Narrow left _) = left.now
@@ -231,10 +238,6 @@ whole_cells _ = None
 -- The 64 bits of an integer.
 abbrev pub word_of : ℤ → ℕ
 word_of = unsigned 64
-
-abbrev pub map_some : {A B : Type 0} → (A → B) → Option A → Option B
-map_some _ None = None
-map_some f (Some x) = Some (f x)
 
 abbrev pub float_part : (bits : Float → ℕ) → Option Float → Option (Option (ℕ ⊎ List ℕ))
 float_part _ None = Some None
@@ -312,3 +315,23 @@ all_fit (part ∷ rest) = fits_word part && all_fit rest
 
 abbrev pub encoded_seat : (slots : List (List ℕ × ℕ)) → List (Option (ℕ ⊎ List ℕ)) → ℕ
 encoded_seat slots sought = cond (all_fit sought) (row_of (value_of (same_name (key_bytes sought)) slots)) missing
+
+-- ---- Matching rows by all their keys
+
+-- Two parts of a key match. A NaN is no part, and nulls match only if they are asked to.
+abbrev pub parts_match : (nulls_equal : Bool) → Option (Option (ℕ ⊎ List ℕ)) → Option (Option (ℕ ⊎ List ℕ)) → Bool
+parts_match nulls_equal (Some None) (Some None) = nulls_equal
+parts_match _ (Some (Some a)) (Some (Some b)) = same_part (Some a) (Some b)
+parts_match _ _ _ = false
+
+-- A left row and a right row match in every pair of columns.
+abbrev pub keys_match : (nulls_equal : Bool) → List (RefValue batch-Column × RefValue batch-Column) → (left right : ℕ) → Bool
+keys_match _ [] _ _ = true
+keys_match nulls_equal (pair ∷ rest) left right =
+  parts_match nulls_equal (part_of pair.0.now left) (part_of pair.1.now right) && keys_match nulls_equal rest left right
+
+-- What joining on these columns gives.
+abbrev pub IsJoin : named_join-JoinOptions → List (RefValue batch-Column × RefValue batch-Column) → Result named_join-Pairs named_join-JoinError → Type 0
+IsJoin _ [] result = result ≡ Err named_join-JoinError.NoKeys
+IsJoin options (first ∷ rest) result =
+  Joined options (is_membership options.kind) (cells first.0.now) (cells first.1.now) (keys_match options.nulls_equal (first ∷ rest)) result

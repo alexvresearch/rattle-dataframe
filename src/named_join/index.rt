@@ -6,6 +6,7 @@ mod lookup;
 pub use lookup::JoinIndex;
 use encoded::{composite, encode, find};
 use integer::Integers;
+use pair::wide;
 
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
 use crate::batch::cell;
@@ -14,6 +15,7 @@ use std::marker::Unconditional;
 ghost { from RattleIntegers.Integer use ℤ };
 ghost { from RattleOwnership.References use MutValue };
 ghost { from native.List use get_or, set, take };
+ghost { from std.List use map };
 
 /// Replace the item at `i`, if there is one.
 #[inline(always)]
@@ -144,7 +146,26 @@ fn integers<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usi
     table.probe(&links, len, options.kind, options.max_rows, usize::MAX, left)
 }
 
-pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Result<Pairs, JoinError> {
+/// The left columns and the right columns.
+fn sides<'a>(columns: &[(&'a Column, &'a Column)]) -> (Vec<&'a Column>, Vec<&'a Column>)
+    ensures { (result.0 ≡ map (λ it. it.0) columns.now) × (result.1 ≡ map (λ it. it.1) columns.now) }
+{
+    let mut lefts = Vec::with_capacity(columns.len());
+    let mut rights = Vec::with_capacity(columns.len());
+    let mut i = 0;
+    while i < columns.len() {
+        lefts.push(columns[i].0);
+        rights.push(columns[i].1);
+        i += 1;
+    }
+    (lefts, rights)
+}
+
+pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Result<Pairs, JoinError>
+    ensures {
+        specs.IsJoin options.now columns.now result
+    }
+{
     let Some(&(left, right)) = columns.first() else { return Err(JoinError::NoKeys); };
     let len = left.len();
     let mut links = Links {
@@ -158,7 +179,7 @@ pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Res
                 return integers(len, links, options, |i| cell(l, i), |j| cell(r, j)),
             (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
                 return integers(len, links, options,
-                    |i| cell(l, i).map(|x| x as i64), |j| cell(r, j).map(|x| x as i64)),
+                    |i| wide(l, i), |j| wide(r, j)),
             _ => {}
         }
     }
@@ -167,12 +188,7 @@ pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Res
             return pair::join(a, b, links, options);
         }
     }
-    let mut lefts = Vec::with_capacity(columns.len());
-    let mut rights = Vec::with_capacity(columns.len());
-    for &(a, b) in columns {
-        lefts.push(a);
-        rights.push(b);
-    }
+    let (lefts, rights) = sides(columns);
     let slots = composite(&mut links, &rights, options.nulls_equal);
     links.probe(len, options, Vec::new(), |key, i| {
         if encode(key, &lefts, i, options.nulls_equal) { find(&slots, key) } else { MISSING }
