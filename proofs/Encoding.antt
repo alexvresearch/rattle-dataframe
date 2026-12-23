@@ -1,0 +1,168 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Encoding ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe.crate.needs use batch-cell-returns-goal
+from Rattle.dataframe.crate.needs use named_join-index-encoded-binary-returns-goal
+from Rattle.dataframe.crate.needs use named_join-index-encoded-text-returns-goal
+from Rattle.dataframe.specs use all_fit, encoded_part, encoded_seat, fits_word, is_allowed, key_bytes, key_is, key_with, map_some, missing, part_of, row_key, row_of, same_name, same_part, same_parts, shown_part
+from Rattle.dataframe.types use batch-Column
+from Rattle.dataframe.crate.proofs.PairKeys use Moves
+from Rattle.std.specs.Collections.Hashed use value_of
+from Rattle.std.contracts use string-String-read-Hidden
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, get_or-eq_default, length, take
+from native.Nat use div-add-mod, div-lt_iff_lt-mul, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Part : Type 0
+Part = Option (ℕ ⊎ List ℕ)
+
+-- ---- Reading one cell
+
+at-row : {A : Type 0} (list : List A) (row : ℕ) (default it : A) → get_elem? list row ≡ some it → get_or list row default ≡ it
+at-row [] _ _ _ is = absurd (grind only is)
+at-row (_ ∷ _) zero _ _ is = grind only is
+at-row (_ ∷ rest) (suc row) default it is = at-row rest row default it is
+
+pub batch-cell-returns {𝓁} : batch-cell-returns-goal {𝓁}
+batch-cell-returns _ known = elim known.if-row-len.branch [
+    inl way ↦ way.value-is ∙ sym (at-row known.args.values.now known.args.row none _ way.element-values.is)
+  | inr way ↦ way.value-is ∙ sym (get_or-eq_default known.args.values.now none (subst (λ it. it ≤ known.args.row) known.len.ensures.value way.if-row-len.is))
+  ]
+
+pub named_join-index-encoded-binary-returns {𝓁} : named_join-index-encoded-binary-returns-goal {𝓁}
+named_join-index-encoded-binary-returns known = elim known.if-row-len.branch [
+    inl way ↦
+      (let cell = at-row known.args.values.now known.args.row none _ way.element-values.is in
+       grind (auto, cell, way.match-values.branch, way.value-is))
+  | inr way ↦
+      (let cell = get_or-eq_default known.args.values.now none (subst (λ it. it ≤ known.args.row) known.len.ensures.value way.if-row-len.is) in
+       grind (auto, cell, way.value-is))
+  ]
+
+pub named_join-index-encoded-text-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → named_join-index-encoded-text-returns-goal {𝓁}
+named_join-index-encoded-text-returns known = elim known.if-row-len.branch [
+    inl way ↦
+      (let cell = at-row known.args.values.now known.args.row none _ way.element-values.is in
+       grind (auto, cell, way.match-values.branch, way.value-is))
+  | inr way ↦
+      (let cell = get_or-eq_default known.args.values.now none (subst (λ it. it ≤ known.args.row) known.len.ensures.value way.if-row-len.is) in
+       grind (auto, cell, way.value-is))
+  ]
+
+-- ---- Bytes can be read back in one way
+
+number_of : List ℕ → ℕ
+number_of [] = 0
+number_of (byte ∷ rest) = byte + 256 * number_of rest
+
+limit : ℕ → ℕ
+limit zero = 1
+limit (suc count) = 256 * limit count
+
+read-back : (count n : ℕ) → n < limit count → number_of (little_endian count n) ≡ n
+unfolding limit number_of
+read-back zero n below = omega below
+read-back (suc count) n below =
+  let less : n / 256 < limit count = (div-lt_iff_lt-mul {k = 256} omega).1 (subst (λ it. n < it) (mul_comm 256 (limit count)) below) in
+  ap (λ it. n % 256 + 256 * it) (read-back count (n / 256) less) ∙ omega (div-add-mod n 256)
+
+words-same : (a b : ℕ) → a < 18446744073709551616 → b < 18446744073709551616 → little_endian 8 a ≡ little_endian 8 b → a ≡ b
+unfolding limit
+words-same a b less-a less-b is = sym (read-back 8 a less-a) ∙ ap number_of is ∙ read-back 8 b less-b
+
+word-size : (count n : ℕ) → length (little_endian count n) ≡ count
+word-size zero _ = refl
+word-size (suc count) n = ap suc (word-size count (n / 256))
+
+head-same : (a b : ℕ) (r s : List ℕ) → a ∷ r ≡ b ∷ s → a ≡ b
+head-same _ _ _ _ is = grind only is
+
+tail-same : (a b : ℕ) (r s : List ℕ) → a ∷ r ≡ b ∷ s → r ≡ s
+tail-same _ _ _ _ is = grind only is
+
+fronts : (a b r s : List ℕ) → length a ≡ length b → a ++ r ≡ b ++ s → (a ≡ b) × (r ≡ s)
+fronts [] [] _ _ _ is = (refl, is)
+fronts [] (_ ∷ _) _ _ size _ = absurd (omega size)
+fronts (_ ∷ _) [] _ _ size _ = absurd (omega size)
+fronts (x ∷ a) (y ∷ b) r s size is =
+  let (front, back) = fronts a b r s (omega size) (tail-same x y (a ++ r) (b ++ s) is) in
+  (ap (λ it. it ∷ a) (head-same x y (a ++ r) (b ++ s) is) ∙ ap (λ it. y ∷ it) front, back)
+
+regroup : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+regroup [] _ _ = refl
+regroup (x ∷ a) b c = ap (λ it. x ∷ it) (regroup a b c)
+
+parts-apart : (p q : Part) (r s : List ℕ) → fits_word p ≡ true → fits_word q ≡ true → encoded_part p ++ r ≡ encoded_part q ++ s → (p ≡ q) × (r ≡ s)
+parts-apart none none r s _ _ is = (refl, tail-same 0 0 r s is)
+parts-apart none (some (inl m)) r s _ _ is = absurd (let never = head-same 0 1 r (little_endian 8 m ++ s) is in omega never)
+parts-apart none (some (inr y)) r s _ _ is = absurd (let never = head-same 0 2 r ((little_endian 8 (length y) ++ y) ++ s) is in omega never)
+parts-apart (some (inl n)) none r s _ _ is = absurd (let never = head-same 1 0 (little_endian 8 n ++ r) s is in omega never)
+parts-apart (some (inr x)) none r s _ _ is = absurd (let never = head-same 2 0 ((little_endian 8 (length x) ++ x) ++ r) s is in omega never)
+parts-apart (some (inl n)) (some (inr y)) r s _ _ is = absurd (let never = head-same 1 2 (little_endian 8 n ++ r) ((little_endian 8 (length y) ++ y) ++ s) is in omega never)
+parts-apart (some (inr x)) (some (inl m)) r s _ _ is = absurd (let never = head-same 2 1 ((little_endian 8 (length x) ++ x) ++ r) (little_endian 8 m ++ s) is in omega never)
+parts-apart (some (inl n)) (some (inl m)) r s fit-n fit-m is =
+  let (word, rest) = fronts (little_endian 8 n) (little_endian 8 m) r s (word-size 8 n ∙ sym (word-size 8 m)) (tail-same 1 1 (little_endian 8 n ++ r) (little_endian 8 m ++ s) is) in
+  (ap (λ it. some (inl it)) (words-same n m (grind only fit-n) (grind only fit-m) word), rest)
+parts-apart (some (inr x)) (some (inr y)) r s fit-x fit-y is =
+  let later = sym (regroup (little_endian 8 (length x)) x r) ∙ tail-same 2 2 ((little_endian 8 (length x) ++ x) ++ r) ((little_endian 8 (length y) ++ y) ++ s) is ∙ regroup (little_endian 8 (length y)) y s in
+  let (word, more) = fronts (little_endian 8 (length x)) (little_endian 8 (length y)) (x ++ r) (y ++ s) (word-size 8 (length x) ∙ sym (word-size 8 (length y))) later in
+  let size = words-same (length x) (length y) (grind only fit-x) (grind only fit-y) word in
+  let (bytes, rest) = fronts x y r s size more in
+  (ap (λ it. some (inr it)) bytes, rest)
+
+both : (one other : Bool) → (one && other) ≡ true → (one ≡ true) × (other ≡ true)
+both one other is = grind only is
+
+starts : (p : Part) (r : List ℕ) → encoded_part p ++ r ≡ [] → ⊥
+starts none _ is = absurd (grind only is)
+starts (some (inl _)) _ is = absurd (grind only is)
+starts (some (inr _)) _ is = absurd (grind only is)
+
+keys-apart : (a b : List Part) → all_fit a ≡ true → all_fit b ≡ true → key_bytes a ≡ key_bytes b → a ≡ b
+keys-apart [] [] _ _ _ = refl
+keys-apart [] (p ∷ b) _ _ is = absurd (starts p (key_bytes b) (sym is))
+keys-apart (p ∷ a) [] _ _ is = absurd (starts p (key_bytes a) is)
+keys-apart (p ∷ a) (q ∷ b) fit-a fit-b is =
+  let (fit-p, more-a) = both (fits_word p) (all_fit a) fit-a in
+  let (fit-q, more-b) = both (fits_word q) (all_fit b) fit-b in
+  let (first, rest) = parts-apart p q (key_bytes a) (key_bytes b) fit-p fit-q is in
+  ap (λ it. it ∷ a) first ∙ ap (λ it. q ∷ it) (keys-apart a b more-a more-b rest)
+
+-- ---- Equal keys
+
+part-same : (p q : Part) → same_part p q ≡ true → p ≡ q
+part-same none none _ = refl
+part-same none (some (inl _)) is = absurd (grind is)
+part-same none (some (inr _)) is = absurd (grind is)
+part-same (some (inl _)) none is = absurd (grind is)
+part-same (some (inr _)) none is = absurd (grind is)
+part-same (some (inl _)) (some (inr _)) is = absurd (grind is)
+part-same (some (inr _)) (some (inl _)) is = absurd (grind is)
+part-same (some (inl a)) (some (inl b)) is = ap (λ it. some (inl it)) (let same : a ≡ b = grind only is in same)
+part-same (some (inr a)) (some (inr b)) is = ap (λ it. some (inr it)) ((text_eq-eq a b).0 is)
+
+part-self : (p : Part) → same_part p p ≡ true
+part-self none = refl
+part-self (some (inl _)) = grind
+part-self (some (inr a)) = (text_eq-eq a a).1 refl
+
+pub parts-same : (a b : List Part) → same_parts a b ≡ true → a ≡ b
+parts-same [] [] _ = refl
+parts-same [] (_ ∷ _) is = absurd (grind is)
+parts-same (_ ∷ _) [] is = absurd (grind is)
+parts-same (p ∷ a) (q ∷ b) is =
+  let (first, rest) = both (same_part p q) (same_parts a b) is in
+  ap (λ it. it ∷ a) (part-same p q first) ∙ ap (λ it. q ∷ it) (parts-same a b rest)
+
+pub parts-self : (a : List Part) → same_parts a a ≡ true
+parts-self [] = refl
+parts-self (p ∷ a) = ap (λ it. it && same_parts a a) (part-self p) ∙ parts-self a

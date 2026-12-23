@@ -1,0 +1,159 @@
+use super::{pair::wide, Column, Links, MISSING};
+use crate::batch::cell;
+use std::collections::HashMap;
+
+ghost { from Rattle.std.specs.Collections.Hashed use value_of };
+ghost { from Rattle.core.specs.Numbers.Bits use of_f32 };
+ghost { from Rattle.core.specs.Numbers.F64 use to_bits };
+ghost { from native.List use get_or };
+ghost { from std.Logic use inl, inr };
+ghost { from std.List use ◌++◌, map };
+
+/// One column's part of a key. A NaN matches nothing, not even a NaN.
+#[derive(Drop)]
+enum Part<'a> { Never, Null, Bits(u64), Bytes(&'a [u8]) }
+
+fn whole(value: Option<i64>) -> Part<'static>
+    ensures { specs.shown_part result ≡ Some (specs.map_some (λ x. inl (specs.word_of x)) value) }
+{
+    match value { Some(x) => Part::Bits(x.cast_unsigned()), None => Part::Null }
+}
+
+fn single(value: Option<f32>) -> Part<'static>
+    ensures { specs.shown_part result ≡ specs.float_part of_f32 value }
+{
+    match value {
+        Some(x) => if x.is_nan() { Part::Never } else if x == 0.0 { Part::Bits(0) } else { Part::Bits(x.to_bits() as u64) },
+        None => Part::Null,
+    }
+}
+
+fn double(value: Option<f64>) -> Part<'static>
+    ensures { specs.shown_part result ≡ specs.float_part to_bits value }
+{
+    match value {
+        Some(x) => if x.is_nan() { Part::Never } else if x == 0.0 { Part::Bits(0) } else { Part::Bits(x.to_bits()) },
+        None => Part::Null,
+    }
+}
+
+fn binary(values: &[Option<Vec<u8>>], row: usize) -> Part<'_>
+    ensures { specs.shown_part result ≡ Some (specs.map_some inr (get_or values.now row None)) }
+{
+    if row < values.len() {
+        match &values[row] { Some(x) => Part::Bytes(x.as_slice()), None => Part::Null }
+    } else {
+        Part::Null
+    }
+}
+
+fn text(values: &[Option<String>], row: usize) -> Part<'_>
+    ensures { specs.shown_part result ≡ Some (specs.map_some inr (get_or values.now row None)) }
+{
+    if row < values.len() {
+        match &values[row] { Some(x) => Part::Bytes(x.as_bytes()), None => Part::Null }
+    } else {
+        Part::Null
+    }
+}
+
+fn part(column: &Column, row: usize) -> Part<'_>
+    ensures { specs.shown_part result ≡ specs.part_of column.now row }
+{
+    match column {
+        Column::Int32(v) => whole(wide(v, row)),
+        Column::Date32(v) => whole(wide(v, row)),
+        Column::Int64(v) => whole(cell(v, row)),
+        Column::Timestamp(_, _, v) => whole(cell(v, row)),
+        Column::Boolean(v) => match cell(v, row) {
+            Some(x) => Part::Bits(if x { 1 } else { 0 }),
+            None => Part::Null,
+        },
+        Column::Float32(v) => single(cell(v, row)),
+        Column::Float64(v) => double(cell(v, row)),
+        Column::Binary(v) => binary(v, row),
+        Column::Utf8(v) => text(v, row),
+        Column::Categorical(v) => match v.get(row) { Some(x) => Part::Bytes(x.as_bytes()), None => Part::Null },
+    }
+}
+
+/// Add one part to a key. The first byte tells the kinds apart and a length
+/// comes before the bytes, so two keys share an encoding only if they are equal.
+fn write(key: &mut Vec<u8>, part: Part<'_>, nulls_equal: bool) -> bool
+    ensures {
+        elim (specs.shown_part part) [
+            None ↦ result ≡ false
+          | Some it ↦ (result ≡ specs.is_allowed nulls_equal it)
+              × (result ≡ true → (key.new ≡ key.old ++ specs.encoded_part it) × (specs.fits_word it ≡ true)) ]
+    }
+{
+    match part {
+        Part::Never => return false,
+        Part::Null => {
+            if !nulls_equal { return false; }
+            key.push(0);
+        }
+        Part::Bits(n) => {
+            key.push(1);
+            key.extend_from_slice(&n.to_le_bytes());
+        }
+        Part::Bytes(bytes) => {
+            key.push(2);
+            key.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            key.extend_from_slice(bytes);
+        }
+    }
+    true
+}
+
+/// Encode a row's key. A row that can match nothing has none.
+pub(super) fn encode(key: &mut Vec<u8>, columns: &[&Column], row: usize, nulls_equal: bool) -> bool
+    ensures {
+        elim (specs.row_key nulls_equal (map (λ it. it.now) columns.now) row) [
+            None ↦ result ≡ false
+          | Some parts ↦ (result ≡ true) × (key.new ≡ specs.key_bytes parts) × (specs.all_fit parts ≡ true) ]
+    }
+{
+    key.clear();
+    let mut i = 0;
+    while i < columns.len() {
+        if !write(key, part(columns[i], row), nulls_equal) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// The first row that has an encoded key.
+#[inline(always)]
+pub(super) fn find(slots: &HashMap<Vec<u8>, usize>, key: &[u8]) -> usize
+    ensures { result ≡ specs.row_of (value_of (specs.same_name key.now) slots.now) }
+{
+    match slots.get(key) { Some(&row) => row, None => MISSING }
+}
+
+/// Index the right rows by their encoded keys. Only distinct keys are stored.
+pub(super) fn composite(links: &mut Links, columns: &[&Column], nulls_equal: bool) -> HashMap<Vec<u8>, usize>
+    requires { links.old.next ≡ [] }
+    ensures {
+        (sought : _) → specs.Heads links.old.membership links.new.next (specs.encoded_seat result sought)
+          (specs.found_in (λ row. specs.key_is sought (specs.row_key nulls_equal (map (λ it. it.now) columns.now) row)) 0 links.old.rows)
+    }
+    ensures { (links.new.rows ≡ links.old.rows) × (links.new.membership ≡ links.old.membership) }
+{
+    let mut slots = HashMap::new();
+    let mut key = Vec::new();
+    let mut j = links.rows;
+    while j > 0 {
+        j -= 1;
+        if !encode(&mut key, columns, j, nulls_equal) { continue; }
+        let mut previous = MISSING;
+        if let Some(head) = slots.get_mut(&key) {
+            previous = *head;
+            *head = j;
+        } else {
+            slots.insert(key.clone(), j);
+        }
+        links.add(j, previous);
+    }
+    slots
+}

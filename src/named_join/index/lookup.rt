@@ -1,4 +1,4 @@
-use super::{part, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, Part, MISSING};
+use super::{composite, encode, find, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, MISSING};
 use crate::batch::cell;
 use crate::named_join::{gather, validate_names, Input, RecordBatch};
 use std::collections::HashMap;
@@ -92,50 +92,10 @@ impl JoinIndex {
             Slots::Composite(slots) => {
                 let keys: Vec<_> = columns.iter().map(|&(a, _)| a).collect();
                 self.links.probe_limit(left.len(), kind, max, limit, Vec::new(), |key, i| {
-                    if !encode(key, &keys, i, options.nulls_equal) { return MISSING; }
-                    slots.get(&*key).copied().unwrap_or(MISSING)
+                    if encode(key, &keys, i, options.nulls_equal) { find(slots, key) } else { MISSING }
                 })
             }
         }?);
         gather::materialize(Input::Owned(left), Input::Borrowed(&self.right), plan).map_err(JoinError::Batch)
     }
-}
-
-fn composite(links: &mut Links, columns: &[&Column], nulls_equal: bool) -> HashMap<Vec<u8>, usize> {
-    let mut slots = HashMap::new();
-    let mut key = Vec::new();
-    for j in (0..links.rows).rev() {
-        if !encode(&mut key, columns, j, nulls_equal) { continue; }
-        if let Some(head) = slots.get_mut(&key) {
-            links.add(j, *head);
-            *head = j;
-        } else {
-            slots.insert(key.clone(), j);
-        }
-    }
-    slots
-}
-
-// Wire types are checked per key position. A presence byte and lengths for
-// variable-width parts distinguish null, empty, and every tuple boundary.
-// Only distinct right keys need owned storage; probes reuse one scratch buffer.
-fn encode(key: &mut Vec<u8>, columns: &[&Column], row: usize, nulls_equal: bool) -> bool {
-    key.clear();
-    for &column in columns {
-        match part(column, row) {
-            None => return false,
-            Some(Part::Null) if !nulls_equal => return false,
-            Some(Part::Null) => key.push(0),
-            Some(Part::Bits(n)) => {
-                key.push(1);
-                key.extend_from_slice(&n.to_le_bytes());
-            }
-            Some(Part::Bytes(bytes)) => {
-                key.push(1);
-                key.extend_from_slice(&bytes.len().to_le_bytes());
-                key.extend_from_slice(bytes);
-            }
-        }
-    }
-    true
 }

@@ -1,15 +1,17 @@
+mod encoded;
 mod integer;
 mod pair;
 mod lookup;
 
 pub use lookup::JoinIndex;
+use encoded::{composite, encode, find};
 use integer::Integers;
 
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, MISSING};
 use crate::batch::cell;
-use std::collections::HashMap;
 use std::marker::Unconditional;
 
+ghost { from RattleIntegers.Integer use ℤ };
 ghost { from RattleOwnership.References use MutValue };
 ghost { from native.List use get_or, set, take };
 
@@ -127,49 +129,19 @@ impl Links {
 
 fn integers<L: Drop + Fn(usize) -> Option<i64> + Unconditional, R: Drop + Fn(usize) -> Option<i64> + Unconditional>(
     len: usize, mut links: Links, options: &JoinOptions, left: L, right: R,
-) -> Result<Pairs, JoinError> {
+) -> Result<Pairs, JoinError>
+    requires { links.membership ≡ specs.is_membership options.now.kind }
+    requires { links.next ≡ [] }
+    ensures {
+        (one other : ℕ → Option ℤ)
+          → ((row : ℕ) (out : _) → row < len → L-Fn.post left row out → out ≡ one row)
+          → ((row : ℕ) (out : _) → row < links.rows → R-Fn.post right row out → out ≡ other row)
+          → specs.Joined options.now links.membership len links.rows
+              (λ i j. specs.integers_match options.now.nulls_equal (one i) (other j)) result
+    }
+{
     let table = Integers::build(&mut links, options.nulls_equal, right);
     table.probe(&links, len, options.kind, options.max_rows, usize::MAX, left)
-}
-
-// Key positions have compatible types. Byte slices compare by length and
-// contents, so composite keys never need delimiters or temporary strings.
-#[derive(Clone, Hash, PartialEq, Eq, Drop)]
-enum Part<'a> { Null, Bits(u64), Bytes(&'a [u8]) }
-
-fn part(column: &Column, row: usize) -> Option<Part<'_>> {
-    let value = match column {
-        Column::Int32(v) | Column::Date32(v) => cell(v, row).map(|x| Part::Bits((x as i64).cast_unsigned())),
-        Column::Int64(v) | Column::Timestamp(_, _, v) => cell(v, row).map(|x| Part::Bits(x.cast_unsigned())),
-        Column::Boolean(v) => cell(v, row).map(|x| Part::Bits(x as u64)),
-        Column::Float32(v) => match cell(v, row) {
-            Some(x) if x.is_nan() => return None,
-            x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() as u64 })),
-        },
-        Column::Float64(v) => match cell(v, row) {
-            Some(x) if x.is_nan() => return None,
-            x => x.map(|n| Part::Bits(if n == 0.0 { 0 } else { n.to_bits() })),
-        },
-        Column::Binary(v) => match v.get(row) { Some(Some(x)) => Some(Part::Bytes(x.as_slice())), _ => None },
-        Column::Utf8(v) => match v.get(row) { Some(Some(x)) => Some(Part::Bytes(x.as_bytes())), _ => None },
-        Column::Categorical(v) => v.get(row).map(|x| Part::Bytes(x.as_bytes())),
-    };
-    Some(value.unwrap_or(Part::Null))
-}
-
-fn key<'a>(
-    result: &mut Vec<Part<'a>>, columns: &[(&'a Column, &'a Column)],
-    row: usize, left: bool, nulls_equal: bool,
-) -> bool {
-    result.clear();
-    for &(a, b) in columns {
-        match part(if left { a } else { b }, row) {
-            None => return false,
-            Some(Part::Null) if !nulls_equal => return false,
-            Some(value) => result.push(value),
-        }
-    }
-    true
 }
 
 pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Result<Pairs, JoinError> {
@@ -195,19 +167,14 @@ pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Res
             return pair::join(a, b, links, options);
         }
     }
-    let mut slots = HashMap::new();
-    let mut probe = Vec::with_capacity(columns.len());
-    for j in (0..links.rows).rev() {
-        if !key(&mut probe, columns, j, false, options.nulls_equal) { continue; }
-        if let Some(head) = slots.get_mut(&probe) {
-            links.add(j, *head);
-            *head = j;
-        } else {
-            slots.insert(probe.clone(), j);
-        }
+    let mut lefts = Vec::with_capacity(columns.len());
+    let mut rights = Vec::with_capacity(columns.len());
+    for &(a, b) in columns {
+        lefts.push(a);
+        rights.push(b);
     }
-    links.probe(len, options, probe, |probe, i| {
-        if !key(probe, columns, i, true, options.nulls_equal) { return MISSING; }
-        slots.get(&*probe).copied().unwrap_or(MISSING)
+    let slots = composite(&mut links, &rights, options.nulls_equal);
+    links.probe(len, options, Vec::new(), |key, i| {
+        if encode(key, &lefts, i, options.nulls_equal) { find(&slots, key) } else { MISSING }
     })
 }

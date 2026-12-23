@@ -1,7 +1,14 @@
-use super::{Column, JoinError, JoinOptions, Links, Pairs, MISSING};
+use super::{place, put, Column, JoinError, JoinOptions, Links, Pairs, MISSING};
 use crate::batch::cell;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::marker::Unconditional;
+
+ghost { from RattleIntegers.Integer use ℤ };
+ghost { from native.List use length };
+ghost { from Rattle.std.specs.Collections.Hashed use value_of };
+
+/// Two integer keys of a row.
+type Two = (Option<i64>, Option<i64>);
 
 #[derive(Drop)]
 pub(super) enum Integer<'a> {
@@ -9,7 +16,13 @@ pub(super) enum Integer<'a> {
     Wide(&'a [Option<i64>], &'a [Option<i64>]),
 }
 
-pub(super) fn integer<'a>(pair: (&'a Column, &'a Column)) -> Option<Integer<'a>> {
+pub(super) fn integer<'a>(pair: (&'a Column, &'a Column)) -> Option<Integer<'a>>
+    ensures {
+        elim result [
+            Some it ↦ (specs.whole_cells pair.0.now ≡ Some (specs.left_cells it)) × (specs.whole_cells pair.1.now ≡ Some (specs.right_cells it))
+          | None ↦ ⊤ ]
+    }
+{
     match pair {
         (Column::Int32(l), Column::Int32(r)) | (Column::Date32(l), Column::Date32(r)) =>
             Some(Integer::Narrow(l, r)),
@@ -19,27 +32,68 @@ pub(super) fn integer<'a>(pair: (&'a Column, &'a Column)) -> Option<Integer<'a>>
     }
 }
 
+#[inline(always)]
+pub(super) fn wide(values: &[Option<i32>], row: usize) -> Option<i64>
+    ensures { result ≡ specs.cell_of values.now row }
+{
+    match cell(values, row) { Some(n) => Some(n as i64), None => None }
+}
+
 pub(super) fn join(
     a: Integer<'_>, b: Integer<'_>, links: Links, options: &JoinOptions,
-) -> Result<Pairs, JoinError> {
+) -> Result<Pairs, JoinError>
+    requires { links.membership ≡ specs.is_membership options.now.kind }
+    requires { links.next ≡ [] }
+    ensures {
+        specs.Joined options.now links.membership (length (specs.left_cells a)) links.rows
+          (λ i j. specs.pairs_match options.now.nulls_equal
+            (specs.cell_of (specs.left_cells a) i, specs.cell_of (specs.left_cells b) i)
+            (specs.cell_of (specs.right_cells a) j, specs.cell_of (specs.right_cells b) j)) result
+    }
+{
     use Integer::{Narrow, Wide};
     match (a, b) {
-        (Wide(x, u), Wide(y, v)) => pairs(x, y, u, v, links, options),
-        (Wide(x, u), Narrow(y, v)) => pairs(x, y, u, v, links, options),
-        (Narrow(x, u), Wide(y, v)) => pairs(x, y, u, v, links, options),
-        (Narrow(x, u), Narrow(y, v)) => pairs(x, y, u, v, links, options),
+        (Wide(x, u), Wide(y, v)) =>
+            pairs(x.len(), links, options, |i| (cell(x, i), cell(y, i)), |j| (cell(u, j), cell(v, j))),
+        (Wide(x, u), Narrow(y, v)) =>
+            pairs(x.len(), links, options, |i| (cell(x, i), wide(y, i)), |j| (cell(u, j), wide(v, j))),
+        (Narrow(x, u), Wide(y, v)) =>
+            pairs(x.len(), links, options, |i| (wide(x, i), cell(y, i)), |j| (wide(u, j), cell(v, j))),
+        (Narrow(x, u), Narrow(y, v)) =>
+            pairs(x.len(), links, options, |i| (wide(x, i), wide(y, i)), |j| (wide(u, j), wide(v, j))),
     }
 }
 
-// Reserve a separate digit for null only if it occurs in a matchable key.
-// A full-width signed domain cannot be represented by a dense array.
+fn pairs<L: Drop + Fn(usize) -> Two + Unconditional, R: Drop + Fn(usize) -> Two + Unconditional>(
+    len: usize, mut links: Links, options: &JoinOptions, left: L, right: R,
+) -> Result<Pairs, JoinError>
+    requires { links.membership ≡ specs.is_membership options.now.kind }
+    requires { links.next ≡ [] }
+    ensures {
+        (one other : ℕ → Option ℤ × Option ℤ)
+          → ((row : ℕ) (out : _) → row < len → L-Fn.post left row out → out ≡ one row)
+          → ((row : ℕ) (out : _) → row < links.rows → R-Fn.post right row out → out ≡ other row)
+          → specs.Joined options.now links.membership len links.rows
+              (λ i j. specs.pairs_match options.now.nulls_equal (one i) (other j)) result
+    }
+{
+    let table = Table::build(&mut links, options.nulls_equal, right);
+    table.probe(&links, len, options, left)
+}
+
+// The smallest and the largest key. Zero is the digit of a null, if a key
+// that can match has one.
 #[derive(Drop)]
 struct Axis { low: i64, high: i64, null: bool }
 
 impl Axis {
-    fn new() -> Self { Self { low: i64::MAX, high: i64::MIN, null: false } }
-
-    fn add(&mut self, value: Option<i64>) {
+    fn add(&mut self, value: Option<i64>)
+        ensures {
+            ((sought : Option ℤ) → specs.on_axis self.old sought ≡ true → specs.on_axis self.new sought ≡ true)
+              × (specs.on_axis self.new value ≡ true)
+              × (value ≢ None → self.new.null ≡ self.old.null)
+        }
+    {
         if let Some(n) = value {
             self.low = self.low.min(n);
             self.high = self.high.max(n);
@@ -48,68 +102,175 @@ impl Axis {
         }
     }
 
-    fn width(&self) -> Option<usize> {
-        if self.low > self.high { return Some(self.null as usize); }
-        let span = usize::try_from(self.high.abs_diff(self.low)).ok()?;
-        span.checked_add(1 + self.null as usize)
+    /// How many digits there are. A range that is too wide to count has none.
+    fn width(&self) -> Option<usize>
+        ensures {
+            elim result [ Some width ↦ specs.IsWide self.now width | None ↦ ⊤ ]
+        }
+    {
+        if self.low > self.high { return Some(if self.null { 1 } else { 0 }); }
+        let span = self.high.abs_diff(self.low);
+        if span >= 1 << 62 { return None; }
+        Some(span as usize + 1 + if self.null { 1 } else { 0 })
     }
 
     #[inline(always)]
-    fn digit(&self, value: Option<i64>) -> Option<usize> {
+    fn digit(&self, value: Option<i64>) -> Option<usize>
+        ensures {
+            (specs.on_axis self.now value ≡ true → specs.digit self.now value < 18446744073709551616)
+              → result ≡ cond (specs.on_axis self.now value) (Some (specs.digit self.now value)) None
+        }
+    {
         match value {
-            Some(n) if self.low <= n && n <= self.high =>
-                Some((n.wrapping_sub(self.low).cast_unsigned() as usize).wrapping_add(self.null as usize)),
-            None if self.null => Some(0),
-            _ => None,
+            Some(n) => {
+                if n < self.low || self.high < n { return None; }
+                Some((n.abs_diff(self.low) as usize).wrapping_add(if self.null { 1 } else { 0 }))
+            }
+            None => if self.null { Some(0) } else { None },
         }
     }
 }
 
-fn pairs<A: Drop + Copy + Eq + Hash + Into<i64>, B: Drop + Copy + Eq + Hash + Into<i64>>(
-    x: &[Option<A>], y: &[Option<B>], u: &[Option<A>], v: &[Option<B>],
-    mut links: Links, options: &JoinOptions,
-) -> Result<Pairs, JoinError> {
-    let left = |i: usize| (cell(x, i).map(Into::into), cell(y, i).map(Into::into));
-    let right = |j: usize| (cell(u, j).map(Into::into), cell(v, j).map(Into::into));
-    let mut first = Axis::new();
-    let mut second = Axis::new();
-    for j in 0..links.rows {
-        let (a, b) = right(j);
-        if options.nulls_equal || (a.is_some() && b.is_some()) {
-            first.add(a);
-            second.add(b);
+#[derive(Drop)]
+enum Table {
+    Dense { first: Axis, second: Axis, radix: usize, slots: Vec<usize> },
+    Sparse { slots: HashMap<Two, usize> },
+}
+
+/// Whether a row can match: a null only counts if nulls match each other.
+#[inline(always)]
+fn counts(nulls_equal: bool, key: Two) -> bool
+    ensures { result ≡ specs.can_match nulls_equal key }
+{
+    nulls_equal || (key.0.is_some() && key.1.is_some())
+}
+
+/// The ranges of both keys, over the rows that can match.
+fn axes<F: Drop + Fn(usize) -> Two + Unconditional>(rows: usize, nulls_equal: bool, right: &F) -> (Axis, Axis)
+    ensures {
+        (key : ℕ → Option ℤ × Option ℤ) → ((row : ℕ) (out : _) → row < rows → F-Fn.post right.now row out → out ≡ key row)
+          → (row : ℕ) → row < rows → specs.can_match nulls_equal (key row) ≡ true
+          → (specs.on_axis result.0 (key row).0 ≡ true) × (specs.on_axis result.1 (key row).1 ≡ true)
+    }
+{
+    let mut first = Axis { low: i64::MAX, high: i64::MIN, null: false };
+    let mut second = Axis { low: i64::MAX, high: i64::MIN, null: false };
+    for j in 0..rows {
+        let key = right(j);
+        if counts(nulls_equal, key) {
+            first.add(key.0);
+            second.add(key.1);
         }
     }
-    if let (Some(width), Some(radix)) = (first.width(), second.width()) {
-        if let Some(size) = width.checked_mul(radix) {
-            if size <= links.rows.saturating_mul(2) {
-                // Both digits are range checked independently before combining.
-                // The checked product above bounds the multiply and addition,
-                // so neither wraps.
-                let slot = |(a, b)| Some(first.digit(a)?.wrapping_mul(radix).wrapping_add(second.digit(b)?));
-                let mut slots = vec![MISSING; size];
-                for j in (0..links.rows).rev() {
-                    if let Some(k) = slot(right(j)) && let Some(head) = slots.get_mut(k) {
-                        links.add(j, *head);
-                        *head = j;
-                    }
+    (first, second)
+}
+
+/// Where two keys have their slot. The digits are checked before they are
+/// combined, and the table's size bounds the result.
+#[inline(always)]
+fn slot(first: &Axis, second: &Axis, radix: usize, key: Two) -> Option<usize>
+    ensures {
+        (size : ℕ) → specs.Spanned first.now second.now radix size
+          → result ≡ specs.pair_slot first.now second.now radix key
+    }
+{
+    let one = match first.digit(key.0) { Some(digit) => digit, None => return None };
+    let other = match second.digit(key.1) { Some(digit) => digit, None => return None };
+    Some(one.wrapping_mul(radix).wrapping_add(other))
+}
+
+/// The first row that has both keys.
+#[inline(always)]
+fn dense(first: &Axis, second: &Axis, radix: usize, slots: &[usize], key: Two) -> usize
+    ensures {
+        specs.Spanned first.now second.now radix (length slots.now)
+          → result ≡ specs.seat_at slots.now (specs.pair_slot first.now second.now radix key)
+    }
+{
+    match slot(first, second, radix, key) { Some(at) => place(slots, at), None => MISSING }
+}
+
+#[inline(always)]
+fn sparse(slots: &HashMap<Two, usize>, key: Two) -> usize
+    ensures { result ≡ specs.row_of (value_of (specs.pairs_match true key) slots.now) }
+{
+    match slots.get(&key) { Some(&row) => row, None => MISSING }
+}
+
+/// How many slots a dense table has, if it is small enough to be worth it.
+fn size(rows: usize, width: Option<usize>, radix: Option<usize>) -> Option<(usize, usize)>
+    ensures {
+        elim result [
+            Some it ↦ (w : ℕ) × (width ≡ Some w) × (radix ≡ Some it.0) × (it.1 ≡ w * it.0) × (it.1 < 18446744073709551616)
+          | None ↦ ⊤ ]
+    }
+{
+    let (Some(width), Some(radix)) = (width, radix) else { return None; };
+    let size = width.checked_mul(radix)?;
+    if size <= rows.saturating_mul(2) { Some((radix, size)) } else { None }
+}
+
+impl Table {
+    fn build<F: Drop + Fn(usize) -> Two + Unconditional>(links: &mut Links, nulls_equal: bool, right: F) -> Self
+        requires { links.old.next ≡ [] }
+        ensures {
+            (key : ℕ → Option ℤ × Option ℤ) → ((row : ℕ) (out : _) → row < links.old.rows → F-Fn.post right row out → out ≡ key row)
+              → (sought : Option ℤ × Option ℤ)
+              → specs.Heads links.old.membership links.new.next (specs.pair_seat nulls_equal result sought)
+                  (specs.found_in (λ row. specs.pairs_match nulls_equal sought (key row)) 0 links.old.rows)
+        }
+        ensures { specs.PairGrounded result }
+        ensures { (links.new.rows ≡ links.old.rows) × (links.new.membership ≡ links.old.membership) }
+    {
+        let (first, second) = axes(links.rows, nulls_equal, &right);
+        let mut j = links.rows;
+        if let Some((radix, size)) = size(links.rows, first.width(), second.width()) {
+            let mut slots = vec![MISSING; size];
+            while j > 0 {
+                j -= 1;
+                let key = right(j);
+                if !counts(nulls_equal, key) { continue; }
+                if let Some(at) = slot(&first, &second, radix, key) {
+                    links.add(j, place(&slots, at));
+                    put(&mut slots, at, j);
                 }
-                return links.probe(x.len(), options, (), |_, i| {
-                    slot(left(i)).and_then(|k| slots.get(k).copied()).unwrap_or(MISSING)
-                });
             }
+            return Self::Dense { first, second, radix, slots };
+        }
+        // Sparse keys keep both values and both nulls in the hash table.
+        let mut slots = HashMap::with_capacity(links.rows);
+        while j > 0 {
+            j -= 1;
+            let key = right(j);
+            if !counts(nulls_equal, key) { continue; }
+            let previous = match slots.insert(key, j) { Some(row) => row, None => MISSING };
+            links.add(j, previous);
+        }
+        Self::Sparse { slots }
+    }
+
+    fn probe<F: Drop + Fn(usize) -> Two + Unconditional>(
+        &self, links: &Links, len: usize, options: &JoinOptions, left: F,
+    ) -> Result<Pairs, JoinError>
+        requires { links.now.membership ≡ specs.is_membership options.now.kind }
+        requires { specs.PairGrounded self.now }
+        ensures {
+            (hits : ℕ → List ℕ) → (key : ℕ → Option ℤ × Option ℤ)
+              → ((row : ℕ) (out : _) → row < len → F-Fn.post left row out → out ≡ key row)
+              → ((row : ℕ) → row < len → specs.Heads links.now.membership links.now.next (specs.pair_seat options.now.nulls_equal self.now (key row)) (hits row))
+              → specs.JoinedBy options.now links.now.membership len links.now.rows hits result
+        }
+    {
+        let nulls_equal = options.nulls_equal;
+        match self {
+            Self::Dense { first, second, radix, slots } => links.probe(len, options, (), |_, i| {
+                let key = left(i);
+                if counts(nulls_equal, key) { dense(first, second, *radix, slots, key) } else { MISSING }
+            }),
+            Self::Sparse { slots } => links.probe(len, options, (), |_, i| {
+                let key = left(i);
+                if counts(nulls_equal, key) { sparse(slots, key) } else { MISSING }
+            }),
         }
     }
-    // Sparse keys keep both native widths and both null tags in the hash table.
-    let mut slots = HashMap::with_capacity(links.rows);
-    for j in (0..links.rows).rev() {
-        let (Some(&a), Some(&b)) = (u.get(j), v.get(j)) else { continue; };
-        let key = (a, b);
-        if !options.nulls_equal && (key.0.is_none() || key.1.is_none()) { continue; }
-        if let Some(prev) = slots.insert(key, j) { links.add(j, prev); }
-    }
-    links.probe(x.len(), options, (), |_, i| match (x.get(i), y.get(i)) {
-        (Some(&a), Some(&b)) => slots.get(&(a, b)).copied().unwrap_or(MISSING),
-        _ => MISSING,
-    })
 }

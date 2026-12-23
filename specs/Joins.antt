@@ -1,14 +1,20 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
-from Prim.Native.Nat use suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.core.specs.Numbers.Int use magnitude
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use magnitude, unsigned
 from Rattle.std.specs.Collections.Hashed use value_of
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
-from Rattle.dataframe.types use named_join-index-integer-Integers, named_join-JoinError, named_join-NamedJoin, named_join-Pairs
+from Rattle.dataframe.types use batch-Column, named_join-index-integer-Integers, named_join-index-encoded-Part, named_join-index-pair-Axis, named_join-index-pair-Integer, named_join-index-pair-Table, named_join-JoinOptions, named_join-JoinError, named_join-NamedJoin, named_join-Pairs
 from native.Bool use eqb, ltb
 from native.List use get_or, replicate, set, take
 from std.Bool use Bool, cond, ◌&&◌, ◌||◌
 from std.List use map, ◌++◌
-from std.Logic use ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_f32 as f32_bits
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.dataframe.specs.Labels use label_at
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.specs.Expressions use is_zero
+from RattleIeee.Float use Float, is_nan
 
 -- A row of a join: a left row, a right row, or both.
 abbrev pub Match : Type 0
@@ -130,7 +136,7 @@ integer_seat (named_join-index-integer-Integers.Sparse slots _) (Some n) = row_o
 abbrev pub IsGrid : (rows : ℕ) → (key : ℕ → Option ℤ) → Option (ℤ × ℕ × ℕ) → Type 0
 IsGrid _ _ None = ⊤
 IsGrid rows key (Some (low, step, size)) =
-  (0 < step) × (eqb step 1 ≡ true → pos size +ℤ low ≤ℤ pos 9223372036854775808)
+  (0 < step)
     × ((row : ℕ) (n : ℤ) → row < rows → key row ≡ Some n
         → (low ≤ℤ n) × (magnitude (n -ℤ low) % step ≡ 0) × (magnitude (n -ℤ low) / step < size))
 
@@ -145,3 +151,164 @@ abbrev pub Built : {K : Type 0} → (membership : Bool) → (rows : ℕ) → (hi
 Built membership rows hit head next row =
   ((sought : _) → Heads membership next (head sought) (found_in (hit sought) row (rows - row)))
     × (row ≤ rows) × ((next ≡ []) ⊎ (length next ≡ rows)) × ((at : ℕ) → at < row → get_or next at missing ≡ missing)
+
+-- What a join makes of the right rows that each left row matches.
+abbrev pub JoinedBy : named_join-JoinOptions → (membership : Bool) → (left right : ℕ) → (hits : ℕ → List ℕ) → Result named_join-Pairs named_join-JoinError → Type 0
+JoinedBy options membership left right hits =
+  IsPairs membership (length (take missing (left_matches options.kind hits 0 left)))
+    (within options.max_rows missing (all_matches options.kind hits left right))
+
+-- The same, for a test of a left and a right row.
+abbrev pub Joined : named_join-JoinOptions → (membership : Bool) → (left right : ℕ) → (hit : ℕ → ℕ → Bool) → Result named_join-Pairs named_join-JoinError → Type 0
+Joined options membership left right hit = JoinedBy options membership left right (λ row. found_in (hit row) 0 right)
+
+-- ---- Two integer keys
+
+abbrev pub pairs_match : (nulls_equal : Bool) → Option ℤ × Option ℤ → Option ℤ × Option ℤ → Bool
+pairs_match nulls_equal one other = integers_match nulls_equal one.0 other.0 && integers_match nulls_equal one.1 other.1
+
+abbrev pub is_filled : Option ℤ → Bool
+is_filled None = false
+is_filled (Some _) = true
+
+-- A key with a null matches nothing, unless nulls match each other.
+abbrev pub can_match : (nulls_equal : Bool) → Option ℤ × Option ℤ → Bool
+can_match nulls_equal key = nulls_equal || (is_filled key.0 && is_filled key.1)
+
+abbrev pub on_axis : named_join-index-pair-Axis → Option ℤ → Bool
+on_axis axis None = axis.null
+on_axis axis (Some n) = leb_ℤ axis.low n && leb_ℤ n axis.high
+
+-- Zero is the digit of a null, if there is one.
+abbrev pub digit : named_join-index-pair-Axis → Option ℤ → ℕ
+digit _ None = 0
+digit axis (Some n) = magnitude (n -ℤ axis.low) + cond axis.null 1 0
+
+abbrev pub IsWide : named_join-index-pair-Axis → (width : ℕ) → Type 0
+IsWide axis width = (width ≤ 4611686018427387905) × ((sought : Option ℤ) → on_axis axis sought ≡ true → digit axis sought < width)
+
+-- A table with a slot for each pair of digits.
+abbrev pub Spanned : (first second : named_join-index-pair-Axis) → (radix size : ℕ) → Type 0
+Spanned first second radix size = (width : ℕ) × IsWide first width × IsWide second radix × (size ≡ width * radix) × (size < 18446744073709551616)
+
+abbrev pub pair_slot : (first second : named_join-index-pair-Axis) → (radix : ℕ) → Option ℤ × Option ℤ → Option ℕ
+pair_slot first second radix key =
+  cond (on_axis first key.0 && on_axis second key.1) (Some (digit first key.0 * radix + digit second key.1)) None
+
+abbrev pub seat_at : (slots : List ℕ) → Option ℕ → ℕ
+seat_at _ None = missing
+seat_at slots (Some at) = get_or slots at missing
+
+abbrev pub pair_seat : (nulls_equal : Bool) → named_join-index-pair-Table → Option ℤ × Option ℤ → ℕ
+pair_seat nulls_equal (named_join-index-pair-Table.Dense first second radix slots) key = cond (can_match nulls_equal key) (seat_at slots (pair_slot first second radix key)) missing
+pair_seat nulls_equal (named_join-index-pair-Table.Sparse slots) key = cond (can_match nulls_equal key) (row_of (value_of (pairs_match true key) slots)) missing
+
+abbrev pub PairGrounded : named_join-index-pair-Table → Type 0
+PairGrounded (named_join-index-pair-Table.Dense first second radix slots) = Spanned first second radix (length slots)
+PairGrounded (named_join-index-pair-Table.Sparse _) = ⊤
+
+-- ---- The columns of a key
+
+abbrev pub cell_of : List (Option ℤ) → (row : ℕ) → Option ℤ
+cell_of cells row = get_or cells row None
+
+abbrev pub left_cells : named_join-index-pair-Integer → List (Option ℤ)
+left_cells (named_join-index-pair-Integer.Narrow left _) = left.now
+left_cells (named_join-index-pair-Integer.Wide left _) = left.now
+
+abbrev pub right_cells : named_join-index-pair-Integer → List (Option ℤ)
+right_cells (named_join-index-pair-Integer.Narrow _ right) = right.now
+right_cells (named_join-index-pair-Integer.Wide _ right) = right.now
+
+-- The cells of a column of integers, dates or timestamps.
+abbrev pub whole_cells : batch-Column → Option (List (Option ℤ))
+whole_cells (batch-Column.Int32 cells) = Some cells
+whole_cells (batch-Column.Date32 cells) = Some cells
+whole_cells (batch-Column.Int64 cells) = Some cells
+whole_cells (batch-Column.Timestamp _ _ cells) = Some cells
+whole_cells _ = None
+
+-- The 64 bits of an integer.
+abbrev pub word_of : ℤ → ℕ
+word_of = unsigned 64
+
+abbrev pub map_some : {A B : Type 0} → (A → B) → Option A → Option B
+map_some _ None = None
+map_some f (Some x) = Some (f x)
+
+abbrev pub float_part : (bits : Float → ℕ) → Option Float → Option (Option (ℕ ⊎ List ℕ))
+float_part _ None = Some None
+float_part bits (Some x) = cond (is_nan x) None (Some (Some (inl (cond (is_zero x) 0 (bits x)))))
+
+-- One column's part of a key, or nothing for a NaN, which matches no other value.
+-- A null is `None`. Integers, booleans and floats count by their bits, where both
+-- zeros of a float are the same. Text and binary values count by their bytes.
+abbrev pub part_of : batch-Column → (row : ℕ) → Option (Option (ℕ ⊎ List ℕ))
+part_of (batch-Column.Int32 cells) row = Some (map_some (λ x. inl (word_of x)) (get_or cells row None))
+part_of (batch-Column.Date32 cells) row = Some (map_some (λ x. inl (word_of x)) (get_or cells row None))
+part_of (batch-Column.Int64 cells) row = Some (map_some (λ x. inl (word_of x)) (get_or cells row None))
+part_of (batch-Column.Timestamp _ _ cells) row = Some (map_some (λ x. inl (word_of x)) (get_or cells row None))
+part_of (batch-Column.Boolean cells) row = Some (map_some (λ x. inl (cond x 1 0)) (get_or cells row None))
+part_of (batch-Column.Float32 cells) row = float_part f32_bits (get_or cells row None)
+part_of (batch-Column.Float64 cells) row = float_part to_bits (get_or cells row None)
+part_of (batch-Column.Binary cells) row = Some (map_some inr (get_or cells row None))
+part_of (batch-Column.Utf8 cells) row = Some (map_some inr (get_or cells row None))
+part_of (batch-Column.Categorical cells) row = Some (map_some inr (label_at cells.labels cells.codes row))
+
+abbrev pub shown_part : named_join-index-encoded-Part → Option (Option (ℕ ⊎ List ℕ))
+shown_part named_join-index-encoded-Part.Never = None
+shown_part named_join-index-encoded-Part.Null = Some None
+shown_part (named_join-index-encoded-Part.Bits n) = Some (Some (inl n))
+shown_part (named_join-index-encoded-Part.Bytes bytes) = Some (Some (inr bytes.now))
+
+-- Nulls only count if they match each other.
+abbrev pub is_allowed : (nulls_equal : Bool) → Option (ℕ ⊎ List ℕ) → Bool
+is_allowed nulls_equal None = nulls_equal
+is_allowed _ (Some _) = true
+
+abbrev pub key_with : (nulls_equal : Bool) → Option (Option (ℕ ⊎ List ℕ)) → Option (List (Option (ℕ ⊎ List ℕ))) → Option (List (Option (ℕ ⊎ List ℕ)))
+key_with _ None _ = None
+key_with nulls_equal (Some part) rest = cond (is_allowed nulls_equal part) (map_some (λ more. part ∷ more) rest) None
+
+abbrev pub row_key : (nulls_equal : Bool) → List batch-Column → (row : ℕ) → Option (List (Option (ℕ ⊎ List ℕ)))
+row_key _ [] _ = Some []
+row_key nulls_equal (column ∷ rest) row = key_with nulls_equal (part_of column row) (row_key nulls_equal rest row)
+
+abbrev pub same_part : Option (ℕ ⊎ List ℕ) → Option (ℕ ⊎ List ℕ) → Bool
+same_part None None = true
+same_part (Some (inl a)) (Some (inl b)) = eqb a b
+same_part (Some (inr a)) (Some (inr b)) = same_name a b
+same_part _ _ = false
+
+abbrev pub same_parts : List (Option (ℕ ⊎ List ℕ)) → List (Option (ℕ ⊎ List ℕ)) → Bool
+same_parts [] [] = true
+same_parts (a ∷ more) (b ∷ others) = same_part a b && same_parts more others
+same_parts _ _ = false
+
+abbrev pub key_is : List (Option (ℕ ⊎ List ℕ)) → Option (List (Option (ℕ ⊎ List ℕ))) → Bool
+key_is _ None = false
+key_is sought (Some key) = same_parts sought key
+
+-- ---- How a key is written
+
+abbrev pub encoded_part : Option (ℕ ⊎ List ℕ) → List ℕ
+encoded_part None = [ 0 ]
+encoded_part (Some (inl n)) = 1 ∷ little_endian 8 n
+encoded_part (Some (inr bytes)) = 2 ∷ (little_endian 8 (length bytes) ++ bytes)
+
+abbrev pub key_bytes : List (Option (ℕ ⊎ List ℕ)) → List ℕ
+key_bytes [] = []
+key_bytes (part ∷ rest) = encoded_part part ++ key_bytes rest
+
+-- A number or a length of 64 bits.
+abbrev pub fits_word : Option (ℕ ⊎ List ℕ) → Bool
+fits_word None = true
+fits_word (Some (inl n)) = ltb n 18446744073709551616
+fits_word (Some (inr bytes)) = ltb (length bytes) 18446744073709551616
+
+abbrev pub all_fit : List (Option (ℕ ⊎ List ℕ)) → Bool
+all_fit [] = true
+all_fit (part ∷ rest) = fits_word part && all_fit rest
+
+abbrev pub encoded_seat : (slots : List (List ℕ × ℕ)) → List (Option (ℕ ⊎ List ℕ)) → ℕ
+encoded_seat slots sought = cond (all_fit sought) (row_of (value_of (same_name (key_bytes sought)) slots)) missing
