@@ -1,19 +1,20 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc, zero, ◌-◌
 from Rattle.dataframe.specs.Categories use appended
 from Rattle.dataframe.specs.Columns use type_of
 from Rattle.dataframe.specs.Schemas use same_type
 from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, float_cmp, float_eq, int_cmp, is_ge, is_gt, is_le, is_lt, list_eq, list_partial_cmp, nat_cmp, text_cmp, text_eq
 from Rattle.dataframe.specs.Labels use label_at
-from Rattle.dataframe.types use batch-Column, category-Categorical, expr-Arithmetic, expr-Comparison, expr-ExprError
+from Rattle.dataframe.types use batch-Column, category-Categorical, expr-Arithmetic, expr-Comparison, expr-ExprError, expr-NumericType
 from RattleOwnership.References use RefValue
 from native.Bool use eqb
 from native.List use get_elem?
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
-from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.F64.Plain use is_finite, to_whole, toward_zero
 from Rattle.core.specs.Numbers.Int use greatest, least, quotient
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
 from RattleIeee.Arithmetic use add, div, mul, sub
-from RattleIeee.Convert use of_int
+from RattleIeee.Convert use of_int, rounded
 from RattleIeee.Float use Float, Format, binary32, binary64, canonicalize, fin
 from std.Bool use Bool, cond, not, ◌&&◌
 from std.List use ◌++◌
@@ -238,3 +239,54 @@ promoted_columns op (batch-Column.Int32 a) (batch-Column.Int64 b) n = promoted o
 promoted_columns op (batch-Column.Int64 a) (batch-Column.Int32 b) n = promoted op a b n
 promoted_columns op (batch-Column.Int64 a) (batch-Column.Int64 b) n = promoted op a b n
 promoted_columns _ _ _ _ = None
+
+-- ---- Casts between numeric types
+
+abbrev pub if_in_range : (bits : ℕ) → ℤ → Option ℤ
+if_in_range bits n = cond (in_range bits n) (Some n) None
+
+-- 2 ^ (bits - 1), with a sign.
+abbrev pub bound : (negative : Bool) → (bits : ℕ) → Float
+bound negative bits = fin negative 1 (pos (bits - 1))
+
+-- The whole part of a float, rounded toward zero, where an integer of `bits` bits holds it.
+abbrev pub whole_part : (bits : ℕ) → Float → Option ℤ
+whole_part bits x =
+  let whole = to_whole toward_zero binary64 x in
+  cond (is_ge (float_cmp whole (bound true bits)) && is_lt (float_cmp whole (bound false bits)))
+    (Some (float_as_signed bits whole)) None
+
+abbrev pub widened : Float → Float
+widened = rounded binary64
+
+abbrev pub nearest_finite : Format → Float → Option Float
+nearest_finite f x = cond (is_finite (rounded f x)) (Some (rounded f x)) None
+
+abbrev pub cast_cell : {A B : Type 0} → (A → Option B) → Option A → (row : ℕ) → Result (Option B) expr-ExprError
+cast_cell _ None _ = Ok None
+cast_cell convert (Some it) row = elim (convert it) [ None ↦ Err (expr-ExprError.CastOutOfRange row) | Some new ↦ Ok (Some new) ]
+
+abbrev pub cast_rows : {A B : Type 0} → (A → Option B) → List (Option A) → Result (List (Option B)) expr-ExprError
+cast_rows convert cells = try_rows (length cells) (λ row. cast_cell convert (elim (get_elem? cells row) [ None ↦ None | Some it ↦ it ]) row)
+
+abbrev pub has_type : expr-NumericType → batch-Column → Bool
+has_type expr-NumericType.Int32 (batch-Column.Int32 _) = true
+has_type expr-NumericType.Int64 (batch-Column.Int64 _) = true
+has_type expr-NumericType.Float32 (batch-Column.Float32 _) = true
+has_type expr-NumericType.Float64 (batch-Column.Float64 _) = true
+has_type _ _ = false
+
+abbrev pub cast_column : expr-NumericType → batch-Column → Result batch-Column expr-ExprError
+cast_column expr-NumericType.Int64 (batch-Column.Int32 cells) = filled batch-Column.Int64 (cast_rows (λ it. Some it) cells)
+cast_column expr-NumericType.Float32 (batch-Column.Int32 cells) = filled batch-Column.Float32 (cast_rows (λ it. Some (of_int binary32 it)) cells)
+cast_column expr-NumericType.Float64 (batch-Column.Int32 cells) = filled batch-Column.Float64 (cast_rows (λ it. Some (of_int binary64 it)) cells)
+cast_column expr-NumericType.Int32 (batch-Column.Int64 cells) = filled batch-Column.Int32 (cast_rows (if_in_range 32) cells)
+cast_column expr-NumericType.Float32 (batch-Column.Int64 cells) = filled batch-Column.Float32 (cast_rows (λ it. Some (of_int binary32 it)) cells)
+cast_column expr-NumericType.Float64 (batch-Column.Int64 cells) = filled batch-Column.Float64 (cast_rows (λ it. Some (of_int binary64 it)) cells)
+cast_column expr-NumericType.Int32 (batch-Column.Float32 cells) = filled batch-Column.Int32 (cast_rows (λ it. whole_part 32 (widened it)) cells)
+cast_column expr-NumericType.Int64 (batch-Column.Float32 cells) = filled batch-Column.Int64 (cast_rows (λ it. whole_part 64 (widened it)) cells)
+cast_column expr-NumericType.Float64 (batch-Column.Float32 cells) = filled batch-Column.Float64 (cast_rows (nearest_finite binary64) cells)
+cast_column expr-NumericType.Int32 (batch-Column.Float64 cells) = filled batch-Column.Int32 (cast_rows (whole_part 32) cells)
+cast_column expr-NumericType.Int64 (batch-Column.Float64 cells) = filled batch-Column.Int64 (cast_rows (whole_part 64) cells)
+cast_column expr-NumericType.Float32 (batch-Column.Float64 cells) = filled batch-Column.Float32 (cast_rows (nearest_finite binary32) cells)
+cast_column _ _ = Err expr-ExprError.TypeMismatch

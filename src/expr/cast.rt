@@ -1,60 +1,242 @@
 use super::{Column, ExprError, NumericType};
 use floats::{double, single};
-use std::borrow::Cow;
-use std::marker::Unconditional;
 use std::num::casts::FloatCast;
 
-fn convert<T: Drop + Copy, U: Drop, F: Drop + Fn(T) -> Option<U> + Unconditional>(
-    values: &[Option<T>], cast: F,
-) -> Result<Vec<Option<U>>, ExprError> {
-    let mut result = Vec::with_capacity(values.len());
-    for (i, x) in values.iter().enumerate() {
-        result.push(match *x {
-            Some(value) => Some(cast(value).ok_or(ExprError::CastOutOfRange(i))?),
-            None => None,
-        });
+ghost { from Rattle.dataframe.types use batch-Column as Kind };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Option, Some, false };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use binary32, binary64 };
+ghost { from std.Path use ◌≡◌ };
+
+/// A number that may have a value of type `To`.
+trait Convert<To: Drop>: Drop + Copy {
+    ghost converted: { Self → Option To };
+
+    fn convert(self) -> Option<To>
+        ensures { result ≡ converted self };
+}
+
+impl Convert<i64> for i32 {
+    ghost converted = { λ it. Some it };
+
+    #[inline(always)]
+    fn convert(self) -> Option<i64> { Some(i64::from(self)) }
+}
+
+impl Convert<f32> for i32 {
+    ghost converted = { λ it. Some (of_int binary32 it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f32> { Some(single(i64::from(self))) }
+}
+
+impl Convert<f64> for i32 {
+    ghost converted = { λ it. Some (of_int binary64 it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f64> { Some(double(i64::from(self))) }
+}
+
+impl Convert<i32> for i64 {
+    ghost converted = { specs.if_in_range 32 };
+
+    #[inline(always)]
+    fn convert(self) -> Option<i32> {
+        if self < -2147483648 { return None; }
+        if self > 2147483647 { return None; }
+        Some(self as i32)
     }
-    Ok(result)
 }
 
-// Positive bounds are exclusive. In particular, i64::MAX as f64 rounds to 2^63.
-pub(super) fn int64(x: f64) -> Option<i64> {
-    let n = x.trunc();
-    if n < -9223372036854775808.0 || n >= 9223372036854775808.0 { None } else { Some(FloatCast::cast(n)) }
+impl Convert<f32> for i64 {
+    ghost converted = { λ it. Some (of_int binary32 it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f32> { Some(single(self)) }
 }
 
-pub(super) fn int32(x: f64) -> Option<i32> {
-    let n = x.trunc();
-    if n < -2147483648.0 || n >= 2147483648.0 { None } else { Some(FloatCast::cast(n)) }
+impl Convert<f64> for i64 {
+    ghost converted = { λ it. Some (of_int binary64 it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f64> { Some(double(self)) }
 }
 
-pub(super) fn apply<'a>(
-    input: Cow<'a, Column>, target: NumericType,
-) -> Result<Cow<'a, Column>, ExprError> {
-    use NumericType::{Int32, Int64, Float32, Float64};
-    let result = match (&*input, target) {
-        (Column::Int32(_), Int32) | (Column::Int64(_), Int64)
-        | (Column::Float32(_), Float32) | (Column::Float64(_), Float64) => return Ok(input),
+impl Convert<i32> for f64 {
+    ghost converted = { specs.whole_part 32 };
 
-        (Column::Int32(v), Int64) => Column::Int64(convert(v, |x| Some(x as i64))?),
-        (Column::Int32(v), Float32) => Column::Float32(convert(v, |x| Some(single(x as i64)))?),
-        (Column::Int32(v), Float64) => Column::Float64(convert(v, |x| Some(x as f64))?),
+    #[inline(always)]
+    fn convert(self) -> Option<i32> {
+        let whole = self.trunc();
+        // The upper bound is the first value that is too large.
+        if whole >= -2147483648.0 && whole < 2147483648.0 { return Some(FloatCast::cast(whole)); }
+        None
+    }
+}
 
-        (Column::Int64(v), Int32) => Column::Int32(convert(v, |x| i32::try_from(x).ok())?),
-        (Column::Int64(v), Float32) => Column::Float32(convert(v, |x| Some(single(x)))?),
-        (Column::Int64(v), Float64) => Column::Float64(convert(v, |x| Some(double(x)))?),
+impl Convert<i64> for f64 {
+    ghost converted = { specs.whole_part 64 };
 
-        (Column::Float32(v), Int32) => Column::Int32(convert(v, |x| int32(FloatCast::cast(x)))?),
-        (Column::Float32(v), Int64) => Column::Int64(convert(v, |x| int64(FloatCast::cast(x)))?),
-        (Column::Float32(v), Float64) => Column::Float64(convert(v, |x| Some(FloatCast::cast(x)))?),
+    #[inline(always)]
+    fn convert(self) -> Option<i64> {
+        let whole = self.trunc();
+        // i64::MAX itself would round up to this bound.
+        if whole >= -9223372036854775808.0 && whole < 9223372036854775808.0 { return Some(FloatCast::cast(whole)); }
+        None
+    }
+}
 
-        (Column::Float64(v), Int32) => Column::Int32(convert(v, int32)?),
-        (Column::Float64(v), Int64) => Column::Int64(convert(v, int64)?),
-        (Column::Float64(v), Float32) => Column::Float32(convert(v, |x| {
-            let n: f32 = FloatCast::cast(x);
-            if n.is_finite() { Some(n) } else { None }
-        })?),
+impl Convert<f32> for f64 {
+    ghost converted = { specs.nearest_finite binary32 };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f32> {
+        let near: f32 = FloatCast::cast(self);
+        if near.is_finite() { return Some(near); }
+        None
+    }
+}
+
+impl Convert<f64> for f32 {
+    ghost converted = { specs.nearest_finite binary64 };
+
+    #[inline(always)]
+    fn convert(self) -> Option<f64> {
+        let near: f64 = FloatCast::cast(self);
+        if near.is_finite() { return Some(near); }
+        None
+    }
+}
+
+impl Convert<i32> for f32 {
+    ghost converted = { λ it. specs.whole_part 32 (specs.widened it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<i32> {
+        let wide: f64 = FloatCast::cast(self);
+        wide.convert()
+    }
+}
+
+impl Convert<i64> for f32 {
+    ghost converted = { λ it. specs.whole_part 64 (specs.widened it) };
+
+    #[inline(always)]
+    fn convert(self) -> Option<i64> {
+        let wide: f64 = FloatCast::cast(self);
+        wide.convert()
+    }
+}
+
+#[inline(always)]
+fn cast_cell<T: Convert<U>, U: Drop>(cell: Option<T>, row: usize) -> Result<Option<U>, ExprError>
+    ensures { result ≡ specs.cast_cell T-Convert.converted cell row }
+{
+    let Some(value) = cell else { return Ok(None); };
+    match value.convert() {
+        Some(value) => return Ok(Some(value)),
+        None => return Err(ExprError::CastOutOfRange(row)),
+    }
+}
+
+#[inline(always)]
+fn cast_rows<T: Convert<U>, U: Drop>(cells: &[Option<T>]) -> Result<Vec<Option<U>>, ExprError>
+    ensures { result ≡ specs.cast_rows T-Convert.converted cells.now }
+{
+    let n = cells.len();
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        match cast_cell(cells[row], row) {
+            Ok(value) => out.push(value),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
+}
+
+fn int32s<T: Convert<i32>>(cells: &[Option<T>]) -> Result<Column, ExprError>
+    ensures { result ≡ specs.filled Kind.Int32 (specs.cast_rows T-Convert.converted cells.now) }
+{
+    match cast_rows(cells) {
+        Ok(cells) => return Ok(Column::Int32(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+fn int64s<T: Convert<i64>>(cells: &[Option<T>]) -> Result<Column, ExprError>
+    ensures { result ≡ specs.filled Kind.Int64 (specs.cast_rows T-Convert.converted cells.now) }
+{
+    match cast_rows(cells) {
+        Ok(cells) => return Ok(Column::Int64(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+fn float32s<T: Convert<f32>>(cells: &[Option<T>]) -> Result<Column, ExprError>
+    ensures { result ≡ specs.filled Kind.Float32 (specs.cast_rows T-Convert.converted cells.now) }
+{
+    match cast_rows(cells) {
+        Ok(cells) => return Ok(Column::Float32(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+fn float64s<T: Convert<f64>>(cells: &[Option<T>]) -> Result<Column, ExprError>
+    ensures { result ≡ specs.filled Kind.Float64 (specs.cast_rows T-Convert.converted cells.now) }
+{
+    match cast_rows(cells) {
+        Ok(cells) => return Ok(Column::Float64(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+/// The whole part of a float, where it fits.
+#[inline(always)]
+pub(super) fn int32(value: f64) -> Option<i32>
+    ensures { result ≡ specs.whole_part 32 value }
+{
+    value.convert()
+}
+
+/// The whole part of a float, where it fits.
+#[inline(always)]
+pub(super) fn int64(value: f64) -> Option<i64>
+    ensures { result ≡ specs.whole_part 64 value }
+{
+    value.convert()
+}
+
+/// Whether a column already has the type.
+pub(super) fn has_type(column: &Column, target: NumericType) -> bool
+    ensures { result ≡ specs.has_type target column.now }
+{
+    match (column, target) {
+        (Column::Int32(_), NumericType::Int32) => return true,
+        (Column::Int64(_), NumericType::Int64) => return true,
+        (Column::Float32(_), NumericType::Float32) => return true,
+        (Column::Float64(_), NumericType::Float64) => return true,
+        _ => return false,
+    }
+}
+
+/// Cast a column to another numeric type.
+pub(super) fn apply(column: &Column, target: NumericType) -> Result<Column, ExprError>
+    requires other { specs.has_type target column.now ≡ false }
+    ensures { result ≡ specs.cast_column target column.now }
+{
+    match (column, target) {
+        (Column::Int32(v), NumericType::Int64) => return int64s(v),
+        (Column::Int32(v), NumericType::Float32) => return float32s(v),
+        (Column::Int32(v), NumericType::Float64) => return float64s(v),
+        (Column::Int64(v), NumericType::Int32) => return int32s(v),
+        (Column::Int64(v), NumericType::Float32) => return float32s(v),
+        (Column::Int64(v), NumericType::Float64) => return float64s(v),
+        (Column::Float32(v), NumericType::Int32) => return int32s(v),
+        (Column::Float32(v), NumericType::Int64) => return int64s(v),
+        (Column::Float32(v), NumericType::Float64) => return float64s(v),
+        (Column::Float64(v), NumericType::Int32) => return int32s(v),
+        (Column::Float64(v), NumericType::Int64) => return int64s(v),
+        (Column::Float64(v), NumericType::Float32) => return float32s(v),
         _ => return Err(ExprError::TypeMismatch),
-    };
-    Ok(Cow::Owned(result))
+    }
 }
