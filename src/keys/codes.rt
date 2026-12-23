@@ -1,0 +1,65 @@
+//! A 64-bit code for each part of a key.
+
+use super::names::Names;
+use crate::Column;
+use crate::batch::cell;
+use crate::named_join::{part, Part};
+
+ghost { from RattleGenerated.Prelude use None, Some, ⊤ };
+ghost { from std.Bool use Bool };
+
+/// How the values of one key column get their codes. A null has no code, and it
+/// isn't the same as a value that is not known yet.
+#[derive(Clone, Debug, Drop)]
+pub(super) enum Codes {
+    /// The 64 bits of a value are its code.
+    Bits,
+    Bytes(Names),
+    /// `known` holds the codes of the labels of the current column that came already.
+    Labels { names: Names, known: Vec<Option<i64>> },
+}
+
+impl Codes {
+    /// The code of a row's part, or nothing for one that hasn't come.
+    pub(super) fn get(&self, column: &Column, row: usize) -> Option<Option<i64>>
+        requires suits { specs.suits self.now column.now ≡ Bool.true }
+        ensures { result ≡ specs.code_in self.now (specs.part_at column.now row) }
+    {
+        match part(column, row) {
+            Part::Never => None,
+            Part::Null => Some(None),
+            Part::Bits(n) => match self { Self::Bits => Some(Some(n.cast_signed())), _ => None },
+            Part::Bytes(name) => match self {
+                Self::Bits => None,
+                Self::Bytes(names) | Self::Labels { names, .. } => match names.get(name) { Some(id) => Some(Some((id as u64).cast_signed())), None => None },
+            },
+        }
+    }
+
+    /// The code of a row's part. A new name takes a code, if there is one.
+    #[inline(always)]
+    pub(super) fn enter(&mut self, column: &Column, row: usize) -> Option<Option<i64>>
+        requires fits { specs.Fits self.old column.now }
+        ensures fits { elim result [ None ↦ ⊤ | Some _ ↦ specs.Fits self.new column.now ] }
+        ensures { specs.CodeEntered self.old (specs.part_at column.now row) result self.new }
+    {
+        if let Self::Labels { names, known } = self && let Column::Categorical(v) = column {
+            let Some(k) = cell(v.codes(), row) else { return Some(None); };
+            let i = k as usize;
+            if let Some(Some(code)) = known.get(i) { return Some(Some(*code)); }
+            let Some(label) = v.labels().get(i) else { return Some(None); };
+            let code = (names.enter(label.as_bytes())? as u64).cast_signed();
+            if i < known.len() { known[i] = Some(code); }
+            return Some(Some(code));
+        }
+        match part(column, row) {
+            Part::Never => None,
+            Part::Null => Some(None),
+            Part::Bits(n) => match self { Self::Bits => Some(Some(n.cast_signed())), _ => None },
+            Part::Bytes(name) => match self {
+                Self::Bits => None,
+                Self::Bytes(names) | Self::Labels { names, .. } => match names.enter(name) { Some(id) => Some(Some((id as u64).cast_signed())), None => None },
+            },
+        }
+    }
+}

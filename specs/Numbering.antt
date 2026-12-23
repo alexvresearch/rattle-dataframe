@@ -1,17 +1,22 @@
-from Prim.Native.Nat use ℕ, suc, ◌*◌, ◌+◌, ◌<◌
-from Rattle.core.specs.Numbers.Int use unsigned
+from Prim.Native.Nat use ℕ, suc, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
 from Rattle.dataframe.specs.Expressions use in_range
-from Rattle.dataframe.specs.Joins use is_filled, missing, pairs_match
-from Rattle.dataframe.types use keys-numbers-Numbers
+from Rattle.dataframe.specs.Joins use counts_bytes, is_filled, map_some, missing, pairs_match, part_of, same_part
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.types use batch-Column, keys-codes-Codes, keys-names-Names, keys-numbers-Numbers
 from Rattle.std.specs.Collections.Hashed use value_of
 from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ◌≡◌, ⊤
 from RattleIntegers.Integer use ℤ, ◌-ℤ◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, ◌&&◌
-from std.Logic use ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
 
 -- Numbers for the keys of rows.
+
+-- One column's part of a key: nothing for a null, a number of 64 bits, or bytes.
+abbrev pub Part : Type 0
+Part = Option (ℕ ⊎ List ℕ)
 
 -- ---- Pairs of integers
 
@@ -49,9 +54,82 @@ Sound count side base near far = ((side ≡ 1) ⊎ (side ≡ 128)) × ((near ≡
   × (near ≡ [] → (key : Two) → (is_filled key.0 && is_filled key.1) ≡ true → value_of (pairs_match true key) far ≡ None)
   × ((key : Two) (id : ℕ) → number_in side base near far key ≡ Some id → id < count)
   × ((one other : Two) (id : ℕ) → is_short one ≡ true → is_short other ≡ true → number_in side base near far one ≡ Some id → number_in side base near far other ≡ Some id → one ≡ other)
+  × (count ≤ missing)
 
 -- After a pair came: it has this number, and every other pair keeps what it had.
 abbrev pub Entered : (old : keys-numbers-Numbers) → Two → (id : ℕ) → (new : keys-numbers-Numbers) → Type 0
 Entered old key id new =
   (elim (number_of old key) [ None ↦ (id ≡ old.count) × (new.count ≡ suc old.count) | Some found ↦ (id ≡ found) × (new.count ≡ old.count) ])
     × ((other : Two) → is_short other ≡ true → number_of new other ≡ cond (pairs_match true key other) (Some id) (number_of old other))
+
+-- ---- Byte strings
+
+-- Every number is below the count, and no two names have the same one.
+abbrev pub Told : (count : ℕ) → (List ℕ → Option ℕ) → Type 0
+Told count number = ((name : List ℕ) (id : ℕ) → number name ≡ Some id → id < count)
+  × ((one other : List ℕ) (id : ℕ) → number one ≡ Some id → number other ≡ Some id → one ≡ other) × (count ≤ missing)
+
+abbrev pub name_number : keys-names-Names → List ℕ → Option ℕ
+name_number names name = value_of (same_name name) names.numbers
+
+abbrev pub NameEntered : (old : keys-names-Names) → List ℕ → (id : ℕ) → (new : keys-names-Names) → Type 0
+NameEntered old name id new =
+  (elim (name_number old name) [ None ↦ (id ≡ old.count) × (new.count ≡ suc old.count) | Some found ↦ (id ≡ found) × (new.count ≡ old.count) ])
+    × ((other : List ℕ) → name_number new other ≡ cond (same_name name other) (Some id) (name_number old other))
+
+-- ---- The codes of a column
+
+-- A row's part of a key. Columns of floats have no use as keys here, so a NaN doesn't come up.
+abbrev pub part_at : batch-Column → (row : ℕ) → Part
+part_at column row = elim (part_of column row) [ None ↦ None | Some part ↦ part ]
+
+abbrev pub counts_bits : batch-Column → Bool
+counts_bits (batch-Column.Int32 _) = true
+counts_bits (batch-Column.Date32 _) = true
+counts_bits (batch-Column.Int64 _) = true
+counts_bits (batch-Column.Timestamp _ _ _) = true
+counts_bits (batch-Column.Boolean _) = true
+counts_bits _ = false
+
+-- A number as the 64 bits of a signed integer.
+abbrev pub code_from : ℕ → Option ℤ
+code_from n = Some (signed 64 n)
+
+abbrev pub name_code : keys-names-Names → List ℕ → Option (Option ℤ)
+name_code names name = map_some code_from (name_number names name)
+
+-- The code of a part, or nothing for one that hasn't come. A null's code is `None`.
+abbrev pub code_in : keys-codes-Codes → Part → Option (Option ℤ)
+code_in _ None = Some None
+code_in keys-codes-Codes.Bits (Some (inl word)) = cond (ltb word 18446744073709551616) (Some (code_from word)) None
+code_in (keys-codes-Codes.Bytes names) (Some (inr name)) = name_code names name
+code_in (keys-codes-Codes.Labels names _) (Some (inr name)) = name_code names name
+code_in _ _ = None
+
+-- Columns whose parts these codes are for.
+abbrev pub suits : keys-codes-Codes → batch-Column → Bool
+suits keys-codes-Codes.Bits column = counts_bits column
+suits _ column = counts_bytes column
+
+-- What is known of a label is the code of that label.
+abbrev pub KnowsLabels : keys-names-Names → List (Option ℤ) → (labels : List (List ℕ)) → Type 0
+KnowsLabels names known labels = (at : ℕ) (code : ℤ) → get_elem? known at ≡ Some (Some code)
+  → (label : List ℕ) × (get_elem? labels at ≡ Some label) × (name_code names label ≡ Some (Some code))
+
+abbrev pub Fits : keys-codes-Codes → batch-Column → Type 0
+Fits (keys-codes-Codes.Labels names known) (batch-Column.Categorical column) = KnowsLabels names known column.labels
+Fits (keys-codes-Codes.Labels _ _) _ = ⊥
+Fits codes column = suits codes column ≡ true
+
+-- How many names have a code.
+abbrev pub name_count : keys-codes-Codes → ℕ
+name_count keys-codes-Codes.Bits = 0
+name_count (keys-codes-Codes.Bytes names) = names.count
+name_count (keys-codes-Codes.Labels names _) = names.count
+
+-- After a part came: it has this code, and every other part keeps what it had.
+abbrev pub CodeEntered : (old : keys-codes-Codes) → Part → Option (Option ℤ) → (new : keys-codes-Codes) → Type 0
+CodeEntered old _ None _ = name_count old ≡ missing
+CodeEntered old part (Some code) new = ((had : Option ℤ) → code_in old part ≡ Some had → had ≡ code)
+  × ((other : Part) → code_in new other ≡ cond (same_part part other) (Some code) (code_in old other))
+  × (name_count new ≤ suc (name_count old))
