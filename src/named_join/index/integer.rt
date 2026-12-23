@@ -1,6 +1,10 @@
-use super::{JoinError, Links, NamedJoin, Pairs, MISSING};
+use super::{place, put, JoinError, Links, NamedJoin, Pairs, MISSING};
 use std::collections::HashMap;
 use std::marker::Unconditional;
+
+ghost { from RattleIntegers.Integer use ℤ };
+ghost { from native.Gcd use gcd };
+ghost { from native.List use take };
 
 #[derive(Clone, Debug, Drop)]
 pub(super) enum Integers {
@@ -11,7 +15,13 @@ pub(super) enum Integers {
 // Preserve a compact direct table for keys on a regular grid, including
 // gaps and duplicates. A later difference can only reduce the GCD, so
 // stop as soon as the table would exceed twice the number of right rows.
-fn grid<F: Drop + Fn(usize) -> Option<i64> + Unconditional>(rows: usize, right: &F) -> Option<(i64, u64, usize)> {
+fn grid<F: Drop + Fn(usize) -> Option<i64> + Unconditional>(rows: usize, right: &F) -> Option<(i64, u64, usize)>
+    ensures {
+        (key : ℕ → Option ℤ) → ((row : ℕ) (out : _) → row < rows → F-Fn.post right.now row out → out ≡ key row)
+          → specs.IsGrid rows key result
+    }
+    ensures { elim result [ Some it ↦ 0 < it.1 | None ↦ ⊤ ] }
+{
     let mut low = i64::MAX;
     let mut high = i64::MIN;
     for j in 0..rows {
@@ -28,47 +38,75 @@ fn grid<F: Drop + Fn(usize) -> Option<i64> + Unconditional>(rows: usize, right: 
     let mut step = span;
     for j in 0..rows {
         if let Some(n) = right(j) {
-            let mut distance = n.abs_diff(low).checked_rem(step).unwrap_or(0);
+            let distance = n.abs_diff(low) % step;
             if distance == 0 { continue; }
-            // Greatest common divisor. No remainder by zero, so it ends there.
-            while let Some(remainder) = step.checked_rem(distance) {
-                step = distance;
-                distance = remainder;
-            }
-            if span.checked_div(step).unwrap_or(0) >= cap { return None; }
+            step = common(step, distance);
+            if span / step >= cap { return None; }
         }
     }
-    Some((low, step, (span.checked_div(step).unwrap_or(0) as usize).saturating_add(1)))
+    Some((low, step, (span / step) as usize + 1))
 }
 
-fn slot(slots: &[usize], index: u64) -> usize {
-    slots.get(index as usize).copied().unwrap_or(MISSING)
+/// The greatest common divisor.
+fn common(a: u64, b: u64) -> u64
+    ensures { result ≡ gcd a b }
+{
+    let mut one = a;
+    let mut other = b;
+    while other != 0 {
+        let rest = one % other;
+        one = other;
+        other = rest;
+    }
+    one
+}
+
+/// Where an offset from the lowest key has its slot.
+#[inline(always)]
+fn spot(offset: u64, step: u64) -> usize
+    requires { 0 < step }
+    ensures { result ≡ offset / step % 18446744073709551616 }
+{
+    if step == 1 { offset as usize } else { (offset / step) as usize }
 }
 
 impl Integers {
     pub(super) fn build<F: Drop + Fn(usize) -> Option<i64> + Unconditional>(
         links: &mut Links, nulls_equal: bool, right: F,
-    ) -> Self {
+    ) -> Self
+        requires { links.old.next ≡ [] }
+        ensures {
+            (key : ℕ → Option ℤ) → ((row : ℕ) (out : _) → row < links.old.rows → F-Fn.post right row out → out ≡ key row)
+              → ((sought : Option ℤ) → specs.Heads links.old.membership links.new.next (specs.integer_seat result sought)
+                    (specs.found_in (λ row. specs.integers_match nulls_equal sought (key row)) 0 links.old.rows))
+                × specs.Grounded result
+        }
+        ensures { (links.new.rows ≡ links.old.rows) × (links.new.membership ≡ links.old.membership) }
+    {
         let mut null = MISSING;
         if let Some((low, step, size)) = grid(links.rows, &right) {
             let mut slots = vec![MISSING; size];
-            for j in (0..links.rows).rev() {
-                let place = match right(j) {
-                    Some(n) if step == 1 => slots.get_mut(n.abs_diff(low) as usize),
-                    Some(n) => slots.get_mut(n.abs_diff(low).checked_div(step).unwrap_or(0) as usize),
-                    None if nulls_equal => Some(&mut null),
-                    None => None,
-                };
-                let Some(head) = place else { continue; };
-                links.add(j, *head);
-                *head = j;
+            let mut j = links.rows;
+            while j > 0 {
+                j -= 1;
+                if let Some(n) = right(j) {
+                    let at = spot(n.abs_diff(low), step);
+                    links.add(j, place(&slots, at));
+                    put(&mut slots, at, j);
+                } else if nulls_equal {
+                    links.add(j, null);
+                    null = j;
+                }
             }
             Self::Direct { low, step, slots, null }
         } else {
             let mut slots = HashMap::with_capacity(links.rows);
-            for j in (0..links.rows).rev() {
+            let mut j = links.rows;
+            while j > 0 {
+                j -= 1;
                 if let Some(n) = right(j) {
-                    if let Some(prev) = slots.insert(n, j) { links.add(j, prev); }
+                    let previous = match slots.insert(n, j) { Some(row) => row, None => MISSING };
+                    links.add(j, previous);
                 } else if nulls_equal {
                     links.add(j, null);
                     null = j;
@@ -80,14 +118,22 @@ impl Integers {
 
     pub(super) fn probe<F: Drop + Fn(usize) -> Option<i64> + Unconditional>(
         &self, links: &Links, len: usize, kind: NamedJoin, max: usize, limit: usize, left: F,
-    ) -> Result<Pairs, JoinError> {
+    ) -> Result<Pairs, JoinError>
+        requires { links.now.membership ≡ specs.is_membership kind }
+        requires { specs.Grounded self.now }
+        ensures {
+            (hits : ℕ → List ℕ) → (key : ℕ → Option ℤ)
+              → ((row : ℕ) (out : _) → row < len → F-Fn.post left row out → out ≡ key row)
+              → ((row : ℕ) → row < len → specs.Heads links.now.membership links.now.next (specs.integer_seat self.now (key row)) (hits row))
+              → specs.IsPairs links.now.membership (length (take limit (specs.left_matches kind hits 0 len)))
+                  (specs.within max limit (specs.all_matches kind hits len links.now.rows)) result
+        }
+    {
         match self {
             Self::Direct { low, step: 1, slots, null } => {
+                // An offset below zero wraps to one past every slot.
                 links.probe_limit(len, kind, max, limit, (), |_, i| match left(i) {
-                    Some(n) => {
-                        let k = n.wrapping_sub(*low).cast_unsigned();
-                        slot(slots, k)
-                    }
+                    Some(n) => place(slots, n.wrapping_sub(*low).cast_unsigned() as usize),
                     None => *null,
                 })
             }
@@ -95,8 +141,10 @@ impl Integers {
                 links.probe_limit(len, kind, max, limit, (), |_, i| match left(i) {
                     Some(n) if n >= *low => {
                         let offset = n.abs_diff(*low);
-                        if offset.checked_rem(*step) != Some(0) { return MISSING; }
-                        slot(slots, offset.checked_div(*step).unwrap_or(u64::MAX))
+                        match (offset.checked_rem(*step), offset.checked_div(*step)) {
+                            (Some(0), Some(at)) => place(slots, at as usize),
+                            _ => MISSING,
+                        }
                     }
                     Some(_) => MISSING,
                     None => *null,
@@ -104,7 +152,7 @@ impl Integers {
             }
             Self::Sparse { slots, null } => {
                 links.probe_limit(len, kind, max, limit, (), |_, i| match left(i) {
-                    Some(n) => slots.get(&n).copied().unwrap_or(MISSING),
+                    Some(n) => match slots.get(&n) { Some(&row) => row, None => MISSING },
                     None => *null,
                 })
             }
