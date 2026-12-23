@@ -1,6 +1,6 @@
 
 use super::pick::project;
-use super::{same_name, BatchError, Column, RecordBatch, Selection};
+use super::{same_name, same_type, BatchError, Column, RecordBatch, Selection};
 
 ghost { from Prim.Native.Nat use ◌≤◌ };
 
@@ -102,34 +102,41 @@ impl RecordBatch {
     }
 
     /// Append rows from a batch with the same names, order and exact column types.
-    pub fn concat(mut self, other: Self) -> Result<Self, BatchError> {
-        if self.columns.len() != other.columns.len() {
-            return Err(BatchError::SchemaMismatch);
+    pub fn concat(self, other: Self) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.concatenated self.columns other.columns
         }
-        for ((name, left), (next, right)) in self.columns.iter_mut().zip(other.columns) {
-            if *name != next {
-                return Err(BatchError::SchemaMismatch);
-            }
-            left.append(right)?;
+    {
+        if self.columns.len() != other.columns.len() { return Err(BatchError::SchemaMismatch); }
+        let mut columns = Vec::with_capacity(self.columns.len());
+        let mut others = other.columns.into_iter();
+        for (name, column) in self.columns {
+            let Some((next, more)) = others.next() else { return Err(BatchError::SchemaMismatch); };
+            if !same_name(&name, &next) { return Err(BatchError::SchemaMismatch); }
+            let mut column = column;
+            column.append(more)?;
+            columns.push((name, column));
         }
-        Ok(self)
+        Ok(Self { columns })
     }
 }
 
 impl Column {
-    pub(crate) fn append(&mut self, other: Self) -> Result<(), BatchError> {
+    pub(crate) fn append(&mut self, other: Self) -> Result<(), BatchError>
+        ensures { elim result [ Ok _ ↦ Ok self.new | Err error ↦ Err error ] ≡ specs.joined_columns self.old other }
+    {
+        if !same_type(self.data_type(), other.data_type()) { return Err(BatchError::SchemaMismatch); }
         match (self, other) {
-            (Column::Int32(v), Column::Int32(mut more)) => v.append(&mut more),
-            (Column::Int64(v), Column::Int64(mut more)) => v.append(&mut more),
-            (Column::Date32(v), Column::Date32(mut more)) => v.append(&mut more),
-            (Column::Timestamp(u, z, v), Column::Timestamp(unit, zone, mut more))
-                if *u == unit && *z == zone => v.append(&mut more),
-            (Column::Float32(v), Column::Float32(mut more)) => v.append(&mut more),
-            (Column::Float64(v), Column::Float64(mut more)) => v.append(&mut more),
-            (Column::Boolean(v), Column::Boolean(mut more)) => v.append(&mut more),
-            (Column::Binary(v), Column::Binary(mut more)) => v.append(&mut more),
-            (Column::Categorical(v), Column::Categorical(more)) => v.append(more)?,
-            (Column::Utf8(v), Column::Utf8(mut more)) => v.append(&mut more),
+            (Column::Int32(cells), Column::Int32(mut more)) => cells.append(&mut more),
+            (Column::Int64(cells), Column::Int64(mut more)) => cells.append(&mut more),
+            (Column::Date32(cells), Column::Date32(mut more)) => cells.append(&mut more),
+            (Column::Timestamp(_, _, cells), Column::Timestamp(_, _, mut more)) => cells.append(&mut more),
+            (Column::Float32(cells), Column::Float32(mut more)) => cells.append(&mut more),
+            (Column::Float64(cells), Column::Float64(mut more)) => cells.append(&mut more),
+            (Column::Boolean(cells), Column::Boolean(mut more)) => cells.append(&mut more),
+            (Column::Binary(cells), Column::Binary(mut more)) => cells.append(&mut more),
+            (Column::Utf8(cells), Column::Utf8(mut more)) => cells.append(&mut more),
+            (Column::Categorical(cells), Column::Categorical(more)) => return cells.append(more),
             _ => return Err(BatchError::SchemaMismatch),
         }
         Ok(())

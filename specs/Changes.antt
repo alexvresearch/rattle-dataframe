@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.dataframe.specs.Categories use appended, encoded
+from Rattle.dataframe.specs.Columns use Table, column_of, filtering, placement, same_name, type_of, utf8_label
+from Rattle.dataframe.specs.Running use Outcome
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use batch-BatchError, batch-Column, expr-ExprError
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use ◌++◌
+
+-- ---- Rows of one table after those of another
+
+abbrev pub joined_columns : (left right : batch-Column) → Result batch-Column batch-BatchError
+joined_columns (batch-Column.Int32 a) (batch-Column.Int32 b) = Ok (batch-Column.Int32 (a ++ b))
+joined_columns (batch-Column.Int64 a) (batch-Column.Int64 b) = Ok (batch-Column.Int64 (a ++ b))
+joined_columns (batch-Column.Date32 a) (batch-Column.Date32 b) = Ok (batch-Column.Date32 (a ++ b))
+joined_columns (batch-Column.Timestamp u z a) (batch-Column.Timestamp v w b) =
+  cond (same_type (type_of (batch-Column.Timestamp u z a)) (type_of (batch-Column.Timestamp v w b)))
+    (Ok (batch-Column.Timestamp u z (a ++ b))) (Err batch-BatchError.SchemaMismatch)
+joined_columns (batch-Column.Float32 a) (batch-Column.Float32 b) = Ok (batch-Column.Float32 (a ++ b))
+joined_columns (batch-Column.Float64 a) (batch-Column.Float64 b) = Ok (batch-Column.Float64 (a ++ b))
+joined_columns (batch-Column.Boolean a) (batch-Column.Boolean b) = Ok (batch-Column.Boolean (a ++ b))
+joined_columns (batch-Column.Binary a) (batch-Column.Binary b) = Ok (batch-Column.Binary (a ++ b))
+joined_columns (batch-Column.Utf8 a) (batch-Column.Utf8 b) = Ok (batch-Column.Utf8 (a ++ b))
+joined_columns (batch-Column.Categorical a) (batch-Column.Categorical b) = elim (appended a b) [
+    Err error ↦ Err error
+  | Ok all ↦ Ok (batch-Column.Categorical all)
+  ]
+joined_columns _ _ = Err batch-BatchError.SchemaMismatch
+
+abbrev pub joined_tables : (left right : Table) → Result Table batch-BatchError
+joined_tables [] _ = Ok []
+joined_tables (_ ∷ _) [] = Err batch-BatchError.SchemaMismatch
+joined_tables (first ∷ rest) (next ∷ others) = cond (same_name first.0 next.0)
+  (elim (joined_columns first.1 next.1) [
+      Err error ↦ Err error
+    | Ok column ↦ elim (joined_tables rest others) [ Err error ↦ Err error | Ok more ↦ Ok ((first.0, column) ∷ more) ]
+    ])
+  (Err batch-BatchError.SchemaMismatch)
+
+abbrev pub concatenated : (left right : Table) → Result Table batch-BatchError
+concatenated left right = cond (eqb (length left) (length right)) (joined_tables left right) (Err batch-BatchError.SchemaMismatch)
+
+-- ---- Text to categories
+
+abbrev pub categorizing : List ℕ → Table → Result Table batch-BatchError
+categorizing name table = elim (column_of name table) [
+    None ↦ Err (batch-BatchError.UnknownColumn name)
+  | Some column ↦ categorized column
+  ]
+  where
+    categorized : batch-Column → Result Table batch-BatchError
+    categorized (batch-Column.Categorical _) = Ok table
+    categorized (batch-Column.Utf8 cells) = elim (encoded cells) [
+        Err error ↦ Err error
+      | Ok new ↦ placement name (batch-Column.Categorical new) table
+      ]
+    categorized _ = Err (batch-BatchError.TypeMismatch name (record { now = utf8_label }))
+
+-- ---- A value for each row number
+
+abbrev pub EachIndex {𝓁} : {A : Type 0} → (ℕ → A → Type 𝓁) → ℕ → List A → Type 𝓁
+EachIndex _ _ [] = Unit {𝓁}
+EachIndex Gives at (first ∷ rest) = Gives at first × EachIndex Gives (at + 1) rest
+
+-- ---- Expressions on a table
+
+abbrev pub Changed : Type 0
+Changed = Result Table expr-ExprError
+
+abbrev pub in_batch : Result Table batch-BatchError → Changed
+in_batch (Ok table) = Ok table
+in_batch (Err error) = Err (expr-ExprError.Batch error)
+
+abbrev pub filtered_by : Table → Outcome → Changed
+filtered_by _ (Err error) = Err error
+filtered_by table (Ok (batch-Column.Boolean mask)) = in_batch (filtering mask table)
+filtered_by _ (Ok _) = Err expr-ExprError.TypeMismatch
+
+abbrev pub placed_by : List ℕ → Table → Outcome → Changed
+placed_by _ _ (Err error) = Err error
+placed_by name table (Ok column) = in_batch (placement name column table)
