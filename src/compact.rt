@@ -6,6 +6,7 @@ ghost { from native.Bool use eqb };
 ghost { from native.List use length, take };
 ghost { from std.List use List, ◌++◌ };
 ghost { from std.Logic use ◌⊎◌ };
+ghost { from RattleIntegers.Integer use pos };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened };
 
@@ -534,7 +535,15 @@ impl CompactColumn {
     }
 
     /// Replace a column of the same logical type. Retain capacity across batches.
-    pub fn unpack_into(&self, column: &mut Column) -> Result<(), CompactError> {
+    pub fn unpack_into(&self, column: &mut Column) -> Result<(), CompactError>
+        ensures returns {
+            result ≡ cond (eqb (specs.type_code self.now.ty) (specs.type_code (specs.type_of column.old))) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
+        }
+        ensures cells {
+            column.new ≡ cond (eqb (specs.type_code self.now.ty) (specs.type_code (specs.type_of column.old)))
+              (specs.unpacked column.old self.now) column.old
+        }
+    {
         if code(self.ty) != code(column.data_type()) { return Err(CompactError::TypeMismatch); }
         match column {
             Column::Int32(v) | Column::Date32(v) => self.decode(v, i32::from_le_bytes),
@@ -553,7 +562,9 @@ impl CompactColumn {
         Ok(())
     }
 
-    pub fn to_column(&self) -> Column {
+    pub fn to_column(&self) -> Column
+        ensures { result ≡ specs.unpacked (specs.blank self.now.ty 0) self.now }
+    {
         let mut column = self.ty.empty();
         // The new column has this one's type, which always unpacks.
         let _ = self.unpack_into(&mut column);
@@ -581,6 +592,10 @@ impl CompactColumn {
     fn sum<const W: usize, F: Drop + Fn([u8; W]) -> i64>(&self, read: F) -> Result<Option<i64>, CompactError>
         requires read_fits { (arguments : _) → F-Fn.pre read arguments }
         requires width { (0 < W) × (length self.now.values ≡ self.now.len * W) }
+        ensures {
+            (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
+              result ≡ specs.summed 0 (specs.readings (λ row. value (specs.word W self.now.values row)) self.now.validity 0 self.now.len) (pos 0) false
+        }
     {
         let mut total = 0i64;
         let mut any = false;
@@ -607,7 +622,9 @@ impl CompactColumn {
     }
 
     /// Sum present integer values in row order, reporting the first overflowing row.
-    pub fn sum_i64(&self) -> Result<Option<i64>, CompactError> {
+    pub fn sum_i64(&self) -> Result<Option<i64>, CompactError>
+        ensures { result ≡ specs.packed_sum self.now }
+    {
         match self.ty {
             DataType::Int32 => self.sum(|word| i32::from_le_bytes(word) as i64),
             DataType::Int64 => self.sum(i64::from_le_bytes),
