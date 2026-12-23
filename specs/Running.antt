@@ -1,0 +1,164 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+from Rattle.calendar.specs use EachPresent, StartsPeriod, StartsPeriodOfTick
+from Rattle.calendar.types use CalendarUnit
+from Rattle.core.specs.Numbers.F64.Plain use is_finite as finite_number
+from Rattle.dataframe.specs.Columns use Table, absent, cells, column_of, height, of_cells, type_of
+from Rattle.dataframe.specs.Expressions use branched, calculated_columns, cast_column, cell, compared_columns, each_row, has_type
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.Texts use TextStep
+from Rattle.dataframe.types use batch-Column, category-Categorical, expr-ExprError, expr-NumericType, expr-Step, expr-run-Held
+from RattleIeee.Float use Float
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, not
+from std.List use map, ◌++◌
+
+-- What an expression gives on a batch. Its steps run in order on a stack of columns.
+
+abbrev pub held : expr-run-Held → batch-Column
+held (expr-run-Held.View it) = it.now
+held (expr-run-Held.Own it) = it
+
+abbrev pub Outcome : Type 0
+Outcome = Result batch-Column expr-ExprError
+
+abbrev pub held_result : Result expr-run-Held expr-ExprError → Outcome
+held_result (Ok it) = Ok (held it)
+held_result (Err error) = Err error
+
+abbrev pub is_finite : Float → Bool
+is_finite = finite_number
+
+abbrev pub is_bad : {A : Type 0} → (A → Bool) → Option A → Bool
+is_bad _ None = false
+is_bad finite (Some it) = not (finite it)
+
+-- The first row whose number isn't finite.
+abbrev pub first_bad : {A : Type 0} → (A → Bool) → (row : ℕ) → List (Option A) → Option ℕ
+first_bad _ _ [] = None
+first_bad finite row (it ∷ rest) = cond (is_bad finite it) (Some row) (first_bad finite (row + 1) rest)
+
+abbrev pub bad_row : batch-Column → Option ℕ
+bad_row (batch-Column.Float32 v) = first_bad is_finite 0 v
+bad_row (batch-Column.Float64 v) = first_bad is_finite 0 v
+bad_row _ = None
+
+abbrev pub loaded : batch-Column → Outcome
+loaded column = elim (bad_row column) [ None ↦ Ok column | Some row ↦ Err (expr-ExprError.NonFinite row) ]
+
+abbrev pub named : Table → List ℕ → Outcome
+named table name = elim (column_of name table) [ None ↦ Err (expr-ExprError.UnknownColumn name) | Some it ↦ loaded it ]
+
+abbrev pub literal : Table → batch-Column → Outcome
+literal table column = cond (eqb (height table) 0) (Ok (blank (type_of column) 0)) (loaded column)
+
+-- ---- Steps
+
+abbrev pub takes : expr-Step → ℕ
+takes (expr-Step.Name _) = 0
+takes (expr-Step.Literal _) = 0
+takes expr-Step.IfElse = 3
+takes (expr-Step.Calculate _) = 2
+takes (expr-Step.Compare _) = 2
+takes expr-Step.FillNull = 2
+takes _ = 1
+
+abbrev pub fresh : Table → expr-Step → Outcome
+fresh table (expr-Step.Name name) = named table name
+fresh table (expr-Step.Literal column) = literal table column
+fresh _ _ = Err expr-ExprError.TypeMismatch
+
+abbrev pub Bucketed : CalendarUnit → batch-Column → Outcome → Type 0
+Bucketed period (batch-Column.Date32 v) result =
+  (keys : _) × EachPresent (StartsPeriod period) v keys × (result ≡ Ok (batch-Column.Int64 keys))
+Bucketed period (batch-Column.Timestamp unit _ v) result =
+  (keys : _) × EachPresent (StartsPeriodOfTick unit period) v keys × (result ≡ Ok (batch-Column.Int64 keys))
+Bucketed _ _ result = result ≡ Err expr-ExprError.TypeMismatch
+
+abbrev pub converted : expr-NumericType → batch-Column → Outcome
+converted target column = cond (has_type target column) (Ok column) (cast_column target column)
+
+abbrev pub null_flags : (missing : Bool) → batch-Column → batch-Column
+null_flags missing column =
+  batch-Column.Boolean (of_cells (λ _. map (λ it. Some (cond missing (absent it) (not (absent it))))) column)
+
+abbrev pub OnOne : expr-Step → batch-Column → Outcome → Type 0
+OnOne (expr-Step.Cast target) input result = result ≡ converted target input
+OnOne (expr-Step.Bucket period) input result = Bucketed period input result
+OnOne (expr-Step.Text op) input result = TextStep op input result
+OnOne expr-Step.IsNull input result = result ≡ Ok (null_flags true input)
+OnOne expr-Step.IsNotNull input result = result ≡ Ok (null_flags false input)
+OnOne _ _ result = result ≡ Err expr-ExprError.TypeMismatch
+
+abbrev pub on_two : expr-Step → (rows : ℕ) → (left right : batch-Column) → Outcome
+on_two (expr-Step.Calculate op) rows left right = calculated_columns op left right rows
+on_two (expr-Step.Compare op) rows left right = compared_columns op left right rows
+on_two expr-Step.FillNull rows left right = branched None left right rows
+on_two _ _ _ _ = Err expr-ExprError.TypeMismatch
+
+abbrev pub Stack : Type 0
+Stack = List batch-Column
+
+-- The last column and the ones before it.
+abbrev pub last_of : Stack → Option (Stack × batch-Column)
+last_of [] = None
+last_of (first ∷ rest) = elim (last_of rest) [ None ↦ Some ([], first) | Some it ↦ Some (first ∷ it.0, it.1) ]
+
+abbrev pub Popped : (old new : Stack) → Outcome → Type 0
+Popped old new result = elim (last_of old) [
+    None ↦ result ≡ Err expr-ExprError.TypeMismatch
+  | Some it ↦ (new ≡ it.0) × (result ≡ Ok it.1)
+  ]
+
+-- What a step takes from the end of the stack, and its result. An empty stack is a type error.
+abbrev pub Gives : Table → expr-Step → (old new : Stack) → Outcome → Type 0
+Gives table step old new result =
+  cond (eqb (takes step) 0) ((new ≡ old) × (result ≡ fresh table step))
+    (elim (last_of old) [
+        None ↦ result ≡ Err expr-ExprError.TypeMismatch
+      | Some last ↦ cond (eqb (takes step) 1) ((new ≡ last.0) × OnOne step last.1 result)
+          (elim (last_of last.0) [
+              None ↦ result ≡ Err expr-ExprError.TypeMismatch
+            | Some left ↦ cond (eqb (takes step) 2)
+                ((new ≡ left.0) × (result ≡ on_two step (height table) left.1 last.1))
+                (elim (last_of left.0) [
+                    None ↦ result ≡ Err expr-ExprError.TypeMismatch
+                  | Some mask ↦ (new ≡ mask.0) × (result ≡ branched (Some mask.1) left.1 last.1 (height table))
+                  ])
+            ])
+      ])
+
+abbrev pub sized_cells : {A : Type 0} → ℕ → List (Option A) → List (Option A)
+sized_cells n cells = each_row n (λ row. cell row cells)
+
+abbrev pub sized : ℕ → batch-Column → batch-Column
+sized n (batch-Column.Int32 v) = batch-Column.Int32 (sized_cells n v)
+sized n (batch-Column.Int64 v) = batch-Column.Int64 (sized_cells n v)
+sized n (batch-Column.Date32 v) = batch-Column.Date32 (sized_cells n v)
+sized n (batch-Column.Timestamp unit zone v) = batch-Column.Timestamp unit zone (sized_cells n v)
+sized n (batch-Column.Float32 v) = batch-Column.Float32 (sized_cells n v)
+sized n (batch-Column.Float64 v) = batch-Column.Float64 (sized_cells n v)
+sized n (batch-Column.Boolean v) = batch-Column.Boolean (sized_cells n v)
+sized n (batch-Column.Binary v) = batch-Column.Binary (sized_cells n v)
+sized n (batch-Column.Utf8 v) = batch-Column.Utf8 (sized_cells n v)
+sized n (batch-Column.Categorical v) = batch-Column.Categorical (record { labels = v.labels; codes = sized_cells n v.codes })
+
+-- A single cell stands for every row of the batch.
+abbrev pub fitted : ℕ → batch-Column → batch-Column
+fitted n column = cond (eqb (cells column) n) column (sized n column)
+
+abbrev pub Runs : Table → List expr-Step → Stack → Outcome → Type 0
+Runs table [] stack result = elim (last_of stack) [
+    None ↦ result ≡ Err expr-ExprError.TypeMismatch
+  | Some it ↦ result ≡ Ok (fitted (height table) it.1)
+  ]
+Runs table (step ∷ rest) stack result =
+  (left : Stack) × (value : Outcome) × Gives table step stack left value
+    × elim value [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table rest (left ++ [ column ]) result ]
+
+-- Five steps with one result.
+abbrev pub Fused : Table → List expr-Step → Outcome → Type 0
+Fused table steps value = (5 ≤ length steps) × ((stack : Stack) (result : Outcome)
+  → elim value [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table (drop 5 steps) (stack ++ [ column ]) result ]
+  → Runs table steps stack result)

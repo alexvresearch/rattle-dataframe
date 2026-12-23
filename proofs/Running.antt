@@ -1,0 +1,321 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Running ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.contracts use option-Option-impl-Clone-members
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Clone use IsEquality, all_equal
+from Rattle.dataframe.crate.needs use
+    batch-copy_cells-returns-goal, expr-run-fused-returns-goal, expr-run-pop-returns-in-Some-goal,
+    expr-run-run-loop-i-preserved-2-goal, expr-run-run-loop-i-preserved-goal, expr-run-run-returns-goal,
+    expr-run-run-returns-in_err-value-2-goal, expr-run-run-returns-then-len-len-goal
+from Rattle.dataframe.crate.proofs.Places use got, past
+from Rattle.dataframe.specs use
+    Fused, Gives, OnOne, Outcome, Popped, Runs, Stack, Table, calculated_cell, calculated_columns, calculated_rows, cast_cell,
+    cast_column, cell, column_of, fitted, float_result, fresh, height, held, held_result, last_of, on_two, promoted_columns, takes, try_rows,
+    wide_cell, wide_rows
+from Rattle.dataframe.types use
+    batch-Column, expr-Arithmetic, expr-ExprError, expr-NumericType, expr-Step, expr-run-Held
+from RattleGenerated.Prelude use Err, None, Ok, Result, Some
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use drop, drop-drop, drop_of_length-le, get_elem?, length, length-append, take, take_of_length-le
+from std.Bool use cond
+from std.List use List, [], map, ◌∷◌, ◌++◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub batch-copy_cells-returns {𝓁} : batch-copy_cells-returns-goal {𝓁}
+batch-copy_cells-returns generics known = all_equal law _ _ known.clone.ensures.value
+  where
+    law : IsEquality (option-Option-impl-Clone-members {𝓁} _ generics.T-Clone).is_clone
+    law None None _ = refl
+    law (Some x) (Some y) is = let same = known.requires x y (grind only is) in grind only same
+    law None (Some _) is = grind only is
+    law (Some _) None is = grind only is
+
+-- ---- The end of a stack
+
+pub ends-with : (stack : Stack) (last : batch-Column) → last_of (stack ++ [ last ]) ≡ Some (stack, last)
+ends-with [] last = refl
+ends-with (first ∷ rest) last = let more = ends-with rest last in grind only more
+
+last-held : (stack : List expr-run-Held) (top : expr-run-Held) → get_elem? stack (length stack - 1) ≡ Some top
+  → last_of (map held stack) ≡ Some (map held (take (length stack - 1) stack), held top)
+last-held [] top is = grind only is
+last-held (first ∷ []) top is = grind only is
+last-held (first ∷ next ∷ rest) top is =
+  let more = last-held (next ∷ rest) top in
+  let long : length (first ∷ next ∷ rest) - 1 ≡ suc (length (next ∷ rest) - 1) = omega in
+  grind only (more, long, is)
+
+pub expr-run-pop-returns-in-Some {𝓁} : expr-run-pop-returns-in-Some-goal {𝓁}
+expr-run-pop-returns-in-Some known =
+  let last = last-held known.args.stack.old known.in-Some.field-0 in
+  grind (auto, last)
+
+pushed : (stack : List expr-run-Held) (top : expr-run-Held) → map held (stack ++ [ top ]) ≡ map held stack ++ [ held top ]
+pushed [] top = refl
+pushed (first ∷ rest) top = ap (λ it. held first ∷ it) (pushed rest top)
+
+from-here : (steps : List expr-Step) (i : ℕ) (step : expr-Step) → get_elem? steps i ≡ Some step
+  → drop i steps ≡ step ∷ drop (suc i) steps
+from-here [] i step is = grind only is
+from-here (first ∷ rest) zero step is = grind only is
+from-here (first ∷ rest) (suc i) step is = from-here rest i step is
+
+-- ---- One pass over two integer columns gives what five steps give
+
+abbrev widen : Option ℤ → Option Float
+widen None = None
+widen (Some it) = Some (of_int binary64 it)
+
+read-widened : (cells : List (Option ℤ)) (row : ℕ) → get_elem? (map widen cells) row ≡ elim (get_elem? cells row) [ None ↦ None | Some it ↦ Some (widen it) ]
+read-widened [] row = refl
+read-widened (first ∷ rest) zero = refl
+read-widened (first ∷ rest) (suc row) = read-widened rest row
+
+as-long : (cells : List (Option ℤ)) → length (map widen cells) ≡ length cells
+as-long [] = refl
+as-long (first ∷ rest) = ap suc (as-long rest)
+
+abbrev each : Option (Option ℤ) → Option (Option Float)
+each found = elim found [ None ↦ None | Some it ↦ Some (widen it) ]
+
+abbrev Flat : Option (Option Float) → Option ℤ → Type 0
+Flat found it = elim found [ None ↦ None | Some it ↦ it ] ≡ elim it [ None ↦ None | Some it ↦ Some (of_int binary64 it) ]
+
+cell-widened : (cells : List (Option ℤ)) (row : ℕ) → cell row (map widen cells) ≡ wide_cell (of_int binary64) row cells
+cell-widened cells row =
+  let place : ℕ → ℕ = λ long. cond (eqb long 1) 0 row in
+  ap (λ long. elim (get_elem? (map widen cells) (place long)) [ None ↦ None | Some it ↦ it ]) (as-long cells)
+    ∙ ap (λ found. elim found [ None ↦ None | Some it ↦ it ]) (read-widened cells (place (length cells)))
+    ∙ joined (get_elem? cells (place (length cells)))
+  where
+    joined : (found : Option (Option ℤ)) → Flat (each found) (elim found [ None ↦ None | Some it ↦ it ])
+    joined None = refl
+    joined (Some None) = refl
+    joined (Some (Some _)) = refl
+
+same-rows : {A : Type 0} (n : ℕ) (f g : ℕ → Result A expr-ExprError) → ((row : ℕ) → f row ≡ g row) → try_rows n f ≡ try_rows n g
+same-rows zero f g same = refl
+same-rows (suc n) f g same = let before = same-rows n f g same in let here = same n in grind only (before, here)
+
+abbrev Reads : List (Option ℤ) → ℕ → Result (Option Float) expr-ExprError
+Reads cells row = cast_cell (λ it. Some (of_int binary64 it)) (elim (get_elem? cells row) [ None ↦ None | Some it ↦ it ]) row
+
+lost-at : (cells : List (Option ℤ)) (n : ℕ) → get_elem? cells n ≡ None → length cells ≤ n
+lost-at [] n _ = omega
+lost-at (first ∷ rest) zero is = absurd (grind is)
+lost-at (first ∷ rest) (suc n) is = let more = lost-at rest n is in omega more
+
+one-longer : (cells : List (Option Float)) (n : ℕ) (it : Option Float) → get_elem? cells n ≡ Some it → take (suc n) cells ≡ take n cells ++ [ it ]
+one-longer [] n it is = absurd (grind is)
+one-longer (first ∷ rest) zero it is = grind only is
+one-longer (first ∷ rest) (suc n) it is = ap (λ more. first ∷ more) (one-longer rest n it is)
+
+casts-one : (it : Option ℤ) (row : ℕ) → cast_cell (λ it. Some (of_int binary64 it)) it row ≡ Ok (widen it)
+casts-one None row = refl
+casts-one (Some _) row = refl
+
+casts-first : (cells : List (Option ℤ)) (n : ℕ) → n ≤ length cells → try_rows n (Reads cells) ≡ Ok (take n (map widen cells))
+casts-first cells zero _ = refl
+casts-first cells (suc n) fits = step (casts-first cells n (omega fits)) (get_elem? cells n) refl
+  where
+    step : try_rows n (Reads cells) ≡ Ok (take n (map widen cells)) → (found : Option (Option ℤ)) → get_elem? cells n ≡ found → try_rows (suc n) (Reads cells) ≡ Ok (take (suc n) (map widen cells))
+    step _ None p = let far = lost-at cells n p in absurd (omega (far, fits))
+    step before (Some it) p =
+      let there : get_elem? (map widen cells) n ≡ Some (widen it) = grind only (p, read-widened cells n) in
+      let longer = one-longer (map widen cells) n (widen it) there in
+      let here = casts-one it n in
+      grind only (before, longer, here, p)
+
+casts-all : (cells : List (Option ℤ)) → try_rows (length cells) (Reads cells) ≡ Ok (map widen cells)
+casts-all cells = casts-first cells (length cells) (omega) ∙ ap (λ it. Ok it) (take_of_length-le (map widen cells) (omega (as-long cells)))
+
+wide-same : (op : expr-Arithmetic) (a b : List (Option ℤ)) (n : ℕ)
+  → calculated_rows (float_result binary64 op) (map widen a) (map widen b) n ≡ wide_rows op (of_int binary64) (of_int binary64) a b n
+wide-same op a b n = same-rows n _ _ (λ row. let x = cell-widened a row in let y = cell-widened b row in grind only (x, y))
+
+-- The two casts, and what the last step makes of them.
+abbrev Split : expr-Arithmetic → (left right : batch-Column) → ℕ → Outcome → Type 0
+Split op left right n value = (x y : batch-Column)
+  × (cast_column expr-NumericType.Float64 left ≡ Ok x) × (cast_column expr-NumericType.Float64 right ≡ Ok y)
+  × (calculated_columns op x y n ≡ value)
+
+split-whole : (op : expr-Arithmetic) (left right : batch-Column) (n : ℕ) (value : Outcome)
+  → promoted_columns op left right n ≡ Some value → Split op left right n value
+split-whole op (batch-Column.Int32 a) (batch-Column.Int32 b) n value is =
+  (batch-Column.Float64 (map widen a), batch-Column.Float64 (map widen b),
+    grind (auto, casts-all a), grind (auto, casts-all b), grind (auto, wide-same op a b n, is))
+split-whole op (batch-Column.Int32 a) (batch-Column.Int64 b) n value is =
+  (batch-Column.Float64 (map widen a), batch-Column.Float64 (map widen b),
+    grind (auto, casts-all a), grind (auto, casts-all b), grind (auto, wide-same op a b n, is))
+split-whole op (batch-Column.Int64 a) (batch-Column.Int32 b) n value is =
+  (batch-Column.Float64 (map widen a), batch-Column.Float64 (map widen b),
+    grind (auto, casts-all a), grind (auto, casts-all b), grind (auto, wide-same op a b n, is))
+split-whole op (batch-Column.Int64 a) (batch-Column.Int64 b) n value is =
+  (batch-Column.Float64 (map widen a), batch-Column.Float64 (map widen b),
+    grind (auto, casts-all a), grind (auto, casts-all b), grind (auto, wide-same op a b n, is))
+split-whole _ _ _ _ _ is = absurd (grind is)
+
+gives-none : (table : Table) (step : expr-Step) (stack : Stack) → takes step ≡ 0 → Gives table step stack stack (fresh table step)
+gives-none table step stack none = grind (auto, none)
+
+gives-one : (table : Table) (step : expr-Step) (before : Stack) (last : batch-Column) (value : Outcome)
+  → takes step ≡ 1 → OnOne step last value → Gives table step (before ++ [ last ]) before value
+gives-one table step before last value one is = grind (auto, one, is, ends-with before last)
+
+gives-two : (table : Table) (step : expr-Step) (before : Stack) (left right : batch-Column)
+  → takes step ≡ 2 → Gives table step ((before ++ [ left ]) ++ [ right ]) before (on_two step (height table) left right)
+gives-two table step before left right two =
+  grind (auto, two, ends-with (before ++ [ left ]) right, ends-with before left)
+
+one-step : (table : Table) (step : expr-Step) (rest : List expr-Step) (old new : Stack) (seen value result : Outcome)
+  → Gives table step old new seen → seen ≡ value
+  → elim value [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table rest (new ++ [ column ]) result ]
+  → Runs table (step ∷ rest) old result
+one-step table step rest old new seen value result gives same after =
+  (new, seen, gives, subst (λ it. elim it [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table rest (new ++ [ column ]) result ]) (sym same) after)
+
+five : (table : Table) (x y : List ℕ) (op : expr-Arithmetic) (left right : batch-Column) (value : Outcome)
+  → column_of x table ≡ Some left → column_of y table ≡ Some right
+  → promoted_columns op left right (height table) ≡ Some value
+  → (rest : List expr-Step) (stack : Stack) (result : Outcome)
+  → elim value [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table rest (stack ++ [ column ]) result ]
+  → Runs table (expr-Step.Name x ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Name y
+      ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Calculate op ∷ rest) stack result
+five table x y op left right value at-x at-y is rest stack result after =
+  let whole = split-whole op left right (height table) value is in
+  let a = whole.0 in
+  let b = whole.1 in
+  let cast = expr-Step.Cast expr-NumericType.Float64 in
+  let load-x : fresh table (expr-Step.Name x) ≡ Ok left = grind (auto, at-x, is) in
+  let load-y : fresh table (expr-Step.Name y) ≡ Ok right = grind (auto, at-y, is) in
+  let cast-x : OnOne cast left (Ok a) = grind (auto, is, whole.2) in
+  let cast-y : OnOne cast right (Ok b) = grind (auto, is, whole.3) in
+  let name-x = expr-Step.Name x in
+  let name-y = expr-Step.Name y in
+  let last = expr-Step.Calculate op in
+  let left-2 = last ∷ rest in
+  let left-3 = cast ∷ left-2 in
+  let left-4 = name-y ∷ left-3 in
+  let with-a = stack ++ [ a ] in
+  let run-5 : Runs table left-2 (with-a ++ [ b ]) result =
+    one-step table last rest (with-a ++ [ b ]) stack (on_two last (height table) a b) value result
+      (gives-two table last stack a b refl) whole.4 after in
+  let run-4 : Runs table left-3 (with-a ++ [ right ]) result =
+    one-step table cast left-2 (with-a ++ [ right ]) with-a (Ok b) (Ok b) result (gives-one table cast with-a right (Ok b) refl cast-y) refl run-5 in
+  let run-3 : Runs table left-4 with-a result =
+    one-step table name-y left-3 with-a with-a (fresh table name-y) (Ok right) result (gives-none table name-y with-a refl) load-y run-4 in
+  let run-2 : Runs table (cast ∷ left-4) (stack ++ [ left ]) result =
+    one-step table cast left-4 (stack ++ [ left ]) stack (Ok a) (Ok a) result (gives-one table cast stack left (Ok a) refl cast-x) refl run-3 in
+  one-step table name-x (cast ∷ left-4) stack stack (fresh table name-x) (Ok left) result (gives-none table name-x stack refl) load-x run-2
+
+fused-by : (table : Table) (steps : List expr-Step) (x y : List ℕ) (op : expr-Arithmetic) (left right : batch-Column)
+  → column_of x table ≡ Some left → column_of y table ≡ Some right
+  → steps ≡ expr-Step.Name x ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Name y
+      ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Calculate op ∷ drop 5 steps
+  → 5 ≤ length steps → (found : Option Outcome) → found ≡ promoted_columns op left right (height table)
+  → elim found [ None ↦ Unit | Some it ↦ Fused table steps it ]
+fused-by _ _ _ _ _ _ _ _ _ _ _ None _ = _
+fused-by table steps x y op left right at-x at-y shape long (Some value) is = (long, λ stack result after.
+  subst (λ all. Runs table all stack result) (sym shape)
+    (five table x y op left right value at-x at-y (sym is) (drop 5 steps) stack result after))
+
+pub expr-run-fused-returns {𝓁} : expr-run-fused-returns-goal {𝓁}
+expr-run-fused-returns known =
+  let table = known.args.batch.now.columns in
+  let steps = known.args.steps.now in
+  let x = known.in-Name.field-0 in
+  let y = known.in-Name-steps.field-0 in
+  let left = known.in-Some.field-0.now in
+  let right = known.in-Some-column.field-0.now in
+  let at-x : column_of x table ≡ Some left = grind (auto, known.column-left.ensures.named, known.in-Some.is, known.deref.ensures.value) in
+  let at-y : column_of y table ≡ Some right = grind (auto, known.column-right.ensures.named, known.in-Some-column.is, known.deref-2.ensures.value) in
+  let shape : steps ≡ expr-Step.Name x ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Name y
+      ∷ expr-Step.Cast expr-NumericType.Float64 ∷ expr-Step.Calculate known.in-Calculate.field-0 ∷ drop 5 steps = grind auto in
+  let gives : known.promote.result ≡ promoted_columns known.in-Calculate.field-0 left right (height table) = grind auto in
+  fused-by table steps x y known.in-Calculate.field-0 left right at-x at-y shape known.if-len-ge5.is known.promote.result gives
+
+-- ---- The loop over the steps
+
+pub expr-run-run-returns-in_err-value-2 {𝓁} : expr-run-run-returns-in_err-value-2-goal {𝓁}
+expr-run-run-returns-in_err-value-2 known =
+  let table = known.args.batch.now.columns in
+  let steps = known.as_slice-steps.result.now in
+  let i = known.loop-i.i in
+  let error = known.in_err-value-2.field-0 in
+  let here = from-here steps i known.element-steps.value known.element-steps.is in
+  let failed : held_result known.next-value.result ≡ Err error = grind (auto, known.in_err-value-2.is) in
+  let run = one-step table known.element-steps.value (drop (suc i) steps) _ _ _ (Err error) (Err error) known.next-value.ensures.value failed refl in
+  let whole = known.loop-i.invariant.1 (Err error) (subst (λ all. Runs table all (map held known.loop-i.stack) (Err error)) (sym here) run) in
+  subst (λ all. Runs table all [] (Err error)) known.as_slice-steps.ensures.value whole
+
+pub expr-run-run-loop-i-preserved-2 {𝓁} : expr-run-run-loop-i-preserved-2-goal {𝓁}
+expr-run-run-loop-i-preserved-2 known =
+  let table = known.args.batch.now.columns in
+  let steps = known.as_slice-steps.result.now in
+  let i = known.loop-i.i in
+  let top = known.in_ok-value-2.field-0 in
+  let here = from-here steps i known.element-steps.value known.element-steps.is in
+  let worked : held_result known.next-value.result ≡ Ok (held top) = grind (auto, known.in_ok-value-2.is) in
+  let stack : map held known.borrow-push-2.new ≡ map held known.borrow-next.new ++ [ held top ] =
+    ap (map held) known.push-2.ensures.value ∙ pushed known.borrow-next.new top in
+  let next : known.i.result ≡ suc i = omega known.i.is in
+  ( grind auto
+  , λ result after.
+      let moved = subst (λ it. Runs table (drop it steps) (map held known.borrow-push-2.new) result) next after in
+      let same = subst (λ it. Runs table (drop (suc i) steps) it result) stack moved in
+      let run = one-step table known.element-steps.value (drop (suc i) steps) _ _ _ (Ok (held top)) result known.next-value.ensures.value worked same in
+      known.loop-i.invariant.1 result (subst (λ all. Runs table all (map held known.loop-i.stack) result) (sym here) run) )
+
+pub expr-run-run-loop-i-preserved {𝓁} : expr-run-run-loop-i-preserved-goal {𝓁}
+expr-run-run-loop-i-preserved known =
+  let table = known.args.batch.now.columns in
+  let steps = known.as_slice-steps.result.now in
+  let i = known.loop-i.i in
+  let column = known.in_ok-value.field-0 in
+  let rest : known.index.result.now ≡ drop i steps = grind auto in
+  let fused : Fused table (drop i steps) (Ok column) = grind (auto, rest, known.fused.ensures.value, known.in-Some.is, known.in_ok-value.is) in
+  let stack : map held known.borrow-push.new ≡ map held known.loop-i.stack ++ [ column ] =
+    ap (map held) known.push.ensures.value ∙ pushed known.loop-i.stack (expr-run-Held.Own column) in
+  let next : known.i.result ≡ i + 5 = known.i.is in
+  ( grind (auto, fused.0)
+  , λ result after.
+      let moved = subst (λ it. Runs table (drop it steps) (map held known.borrow-push.new) result) next after in
+      let same = subst (λ it. Runs table (drop (i + 5) steps) it result) stack moved in
+      let later = subst (λ it. Runs table it (map held known.loop-i.stack ++ [ column ]) result) (sym (drop-drop 5 i steps)) same in
+      known.loop-i.invariant.1 result (fused.1 (map held known.loop-i.stack) result later) )
+
+at-end : (table : Table) (steps : List expr-Step) (i : ℕ) (stack new : Stack) (last : batch-Column)
+  → length steps ≤ i → Popped stack new (Ok last)
+  → ((result : Outcome) → Runs table (drop i steps) stack result → Runs table steps [] result)
+  → Runs table steps [] (Ok (fitted (height table) last))
+at-end table steps i stack new last done popped before =
+  let answer = Ok (fitted (height table) last) in
+  before answer (subst (λ all. Runs table all stack answer) (sym (drop_of_length-le steps done)) (step (last_of stack) refl))
+  where
+    step : (found : Option (Stack × batch-Column)) → last_of stack ≡ found → Runs table [] stack (Ok (fitted (height table) last))
+    step None is = absurd (grind (is, popped))
+    step (Some it) is = grind (is, popped)
+
+pub expr-run-run-returns-then-len-len {𝓁} : expr-run-run-returns-then-len-len-goal {𝓁}
+expr-run-run-returns-then-len-len known =
+  let table = known.args.batch.now.columns in
+  let last = held known.in_ok-last.field-0 in
+  let popped : Popped (map held known.loop-i.stack) (map held known.borrow-pop.new) (Ok last) = grind (auto, known.pop-last.ensures.value, known.in_ok-last.is) in
+  let whole = at-end table known.as_slice-steps.result.now known.loop-i.i _ _ last (omega (known.loop-i-test.is, known.len.ensures.value)) popped known.loop-i.invariant.1 in
+  let fits : fitted (height table) last ≡ last = grind auto in
+  subst (λ it. Runs table known.args.expr.now.steps [] (Ok it)) fits (subst (λ all. Runs table all [] (Ok (fitted (height table) last))) known.as_slice-steps.ensures.value whole)
+
+pub expr-run-run-returns {𝓁} : expr-run-run-returns-goal {𝓁}
+expr-run-run-returns known =
+  let table = known.args.batch.now.columns in
+  let last = held known.in_ok-last.field-0 in
+  let popped : Popped (map held known.loop-i.stack) (map held known.borrow-pop.new) (Ok last) = grind (auto, known.pop-last.ensures.value, known.in_ok-last.is) in
+  let whole = at-end table known.as_slice-steps.result.now known.loop-i.i _ _ last (omega (known.loop-i-test.is, known.len.ensures.value)) popped known.loop-i.invariant.1 in
+  let fits : fitted (height table) last ≡ known.sized.result = grind auto in
+  subst (λ it. Runs table known.args.expr.now.steps [] (Ok it)) fits (subst (λ all. Runs table all [] (Ok (fitted (height table) last))) known.as_slice-steps.ensures.value whole)

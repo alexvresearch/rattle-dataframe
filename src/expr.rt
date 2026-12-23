@@ -4,15 +4,16 @@ mod comparison;
 mod conditional;
 mod packed;
 mod plan;
+mod run;
 mod text;
 
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
-use calendar::{CalendarUnit, date_buckets, timestamp_buckets};
-use std::borrow::Cow;
+use calendar::CalendarUnit;
+use run::{check, run};
 
 ghost { from Rattle.dataframe.types use batch-Column as Col };
 ghost { from Rattle.dataframe.types use expr-Arithmetic as Sum, expr-Comparison as Test, expr-Step as Op };
-ghost { from RattleGenerated.Prelude use Some };
+ghost { from RattleGenerated.Prelude use Some, [] };
 ghost { from std.List use ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
@@ -155,134 +156,27 @@ impl Expr {
     { self.binary(rhs, Step::Compare(Comparison::Ge)) }
 }
 
-// Only literals have one element independent of the batch length.
-fn broadcast<T: Drop + Clone>(values: &mut Vec<T>, n: usize) {
-    if values.len() != n && let Some(first) = values.first() {
-        let value = first.clone();
-        values.resize(n, value);
-    }
-}
-
-fn check(column: &Column) -> Result<(), ExprError> {
-    let row = match column {
-        Column::Float32(v) => v.iter().position(|x| x.is_some_and(|v| !v.is_finite())),
-        Column::Float64(v) => v.iter().position(|x| x.is_some_and(|v| !v.is_finite())),
-        _ => None,
-    };
-    if let Some(i) = row { return Err(ExprError::NonFinite(i)); }
-    Ok(())
-}
-
 impl RecordBatch {
-    fn execute<'a>(&'a self, expr: &'a Expr) -> Result<Cow<'a, Column>, ExprError> {
-        let mut stack: Vec<Cow<'_, Column>> = Vec::new();
-        let mut steps = expr.steps.as_slice();
-        while !steps.is_empty() {
-            if let [Step::Name(x), Step::Cast(NumericType::Float64), Step::Name(y),
-                    Step::Cast(NumericType::Float64), Step::Calculate(op), ..] = steps {
-                if let (Some(left), Some(right)) = (self.column(x), self.column(y)) {
-                    if let Some(result) = arithmetic::promote(left, right, *op, self.len()) {
-                        stack.push(Cow::Owned(result?));
-                        steps = &steps[5..];
-                        continue;
-                    }
-                }
-            }
-            let Some((step, rest)) = steps.split_first() else { break };
-            steps = rest;
-            let result = match step {
-                Step::Name(name) => {
-                    let column = self.column(name).ok_or_else(|| ExprError::UnknownColumn(name.clone()))?;
-                    check(column)?;
-                    Cow::Borrowed(column)
-                }
-                // Empty inputs check types without inventing a row for value errors.
-                Step::Literal(column) if self.is_empty() => Cow::Owned(column.data_type().empty()),
-                Step::Literal(column) => {
-                    check(column)?;
-                    Cow::Borrowed(column)
-                }
-                Step::FillNull | Step::IfElse => {
-                    let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let mask = if matches!(step, Step::IfElse) {
-                        Some(stack.pop().ok_or(ExprError::TypeMismatch)?)
-                    } else { None };
-                    Cow::Owned(conditional::apply(mask.as_deref(), &left, &right, self.len())?)
-                }
-                Step::IsNull | Step::IsNotNull => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let mask = if matches!(step, Step::IsNull) { input.is_null() } else { input.is_not_null() };
-                    Cow::Owned(Column::Boolean(mask))
-                }
-                Step::Text(op) => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(text::apply(&input, op)?)
-                }
-                Step::Bucket(period) => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let keys = match &*input {
-                        Column::Date32(v) => date_buckets(v, *period),
-                        Column::Timestamp(unit, _, v) => timestamp_buckets(v, *unit, *period),
-                        _ => return Err(ExprError::TypeMismatch),
-                    };
-                    Cow::Owned(Column::Int64(keys))
-                }
-                Step::Cast(target) => {
-                    let input = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    if cast::has_type(&input, *target) { input } else { Cow::Owned(cast::apply(&input, *target)?) }
-                }
-                Step::Compare(op) => {
-                    let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(comparison::apply(&left, &right, *op, self.len())?)
-                }
-                Step::Calculate(op) => {
-                    let right = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    let left = stack.pop().ok_or(ExprError::TypeMismatch)?;
-                    Cow::Owned(arithmetic::apply(&left, &right, *op, self.len())?)
-                }
-            };
-            stack.push(result);
-        }
-        let mut output = stack.pop().ok_or(ExprError::TypeMismatch)?;
-        if output.len() != self.len() {
-            match output.to_mut() {
-                Column::Int32(v) | Column::Date32(v) => broadcast(v, self.len()),
-                Column::Int64(v) | Column::Timestamp(_, _, v) => broadcast(v, self.len()),
-                Column::Float32(v) => broadcast(v, self.len()),
-                Column::Float64(v) => broadcast(v, self.len()),
-                Column::Boolean(v) => broadcast(v, self.len()),
-                Column::Utf8(v) => broadcast(v, self.len()),
-                Column::Categorical(v) => {
-                    let first = v.codes().first().copied().flatten();
-                    *v = v.with_codes(vec![first; self.len()]);
-                },
-                _ => return Err(ExprError::TypeMismatch),
-            }
-        }
-        Ok(output)
-    }
-
     /// Evaluate in operand order. Referenced floating-point inputs must be finite.
-    pub fn eval(&self, expr: &Expr) -> Result<Column, ExprError> {
-        Ok(self.execute(expr)?.into_owned())
+    pub fn eval(&self, expr: &Expr) -> Result<Column, ExprError>
+        ensures { specs.Runs self.now.columns expr.now.steps [] result }
+    {
+        match run(self, expr) {
+            Ok(value) => return Ok(value.into_column()),
+            Err(error) => return Err(error),
+        }
     }
 
     pub(crate) fn into_filter_expr(self, expr: &Expr) -> Result<Self, ExprError> {
-        match self.execute(expr)? {
-            Cow::Owned(Column::Boolean(mask)) => self.into_filter(&mask).map_err(ExprError::Batch),
-            Cow::Borrowed(Column::Boolean(mask)) => {
-                let mask = mask.clone();
-                self.into_filter(&mask).map_err(ExprError::Batch)
-            }
+        match self.eval(expr)? {
+            Column::Boolean(mask) => self.into_filter(&mask).map_err(ExprError::Batch),
             _ => Err(ExprError::TypeMismatch),
         }
     }
 
     /// Keep only rows where the Boolean expression evaluates to Some(true).
     pub fn filter_expr(&self, expr: &Expr) -> Result<Self, ExprError> {
-        match &*self.execute(expr)? {
+        match run(self, expr)?.as_column() {
             Column::Boolean(mask) => self.filter(mask).map_err(ExprError::Batch),
             _ => Err(ExprError::TypeMismatch),
         }

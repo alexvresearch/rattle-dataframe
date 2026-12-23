@@ -1,0 +1,302 @@
+//! Runs the steps of an expression on a stack of columns.
+
+use super::{Expr, ExprError, NumericType, Step, arithmetic, cast, comparison, conditional, text};
+use crate::{Column, RecordBatch};
+use super::conditional::at;
+use calendar::{CalendarUnit, date_buckets, timestamp_buckets};
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, [] };
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from std.List use map };
+ghost { from std.Path use ◌≡◌ };
+
+/// A column of the batch, or a new one.
+#[derive(Drop)]
+pub(super) enum Held<'a> {
+    View(&'a Column),
+    Own(Column),
+}
+
+impl<'a> Held<'a> {
+    #[inline(always)]
+    pub(super) fn as_column(&self) -> &Column
+        ensures { result.now ≡ specs.held self.now }
+    {
+        match self {
+            Held::View(column) => return *column,
+            Held::Own(column) => return column,
+        }
+    }
+
+    pub(super) fn into_column(self) -> Column
+        ensures { result ≡ specs.held self }
+    {
+        match self {
+            Held::View(column) => return column.clone(),
+            Held::Own(column) => return column,
+        }
+    }
+}
+
+trait Real: Drop + Copy {
+    ghost finite: { Self → Bool };
+
+    fn finite(self) -> bool
+        ensures { result ≡ finite self };
+}
+
+impl Real for f32 {
+    ghost finite = { specs.is_finite };
+
+    #[inline(always)]
+    fn finite(self) -> bool { self.is_finite() }
+}
+
+impl Real for f64 {
+    ghost finite = { specs.is_finite };
+
+    #[inline(always)]
+    fn finite(self) -> bool { self.is_finite() }
+}
+
+#[inline(always)]
+fn is_bad<T: Real>(cell: Option<T>) -> bool
+    ensures { result ≡ specs.is_bad T-Real.finite cell }
+{
+    let Some(value) = cell else { return false; };
+    !value.finite()
+}
+
+/// The first row with a NaN or an infinity.
+fn first_bad<T: Real>(cells: &[Option<T>]) -> Option<usize>
+    ensures { result ≡ specs.first_bad T-Real.finite 0 cells.now }
+{
+    let mut row = 0usize;
+    for cell in cells {
+        if is_bad(*cell) { return Some(row); }
+        row += 1;
+    }
+    None
+}
+
+fn bad_row(column: &Column) -> Option<usize>
+    ensures { result ≡ specs.bad_row column.now }
+{
+    match column {
+        Column::Float32(cells) => return first_bad(cells),
+        Column::Float64(cells) => return first_bad(cells),
+        _ => return None,
+    }
+}
+
+/// Floats that go into an expression must be finite.
+pub(super) fn check(column: &Column) -> Result<(), ExprError>
+    ensures { elim result [ Ok _ ↦ specs.bad_row column.now ≡ None | Err error ↦ Err error ≡ specs.loaded column.now ] }
+{
+    match bad_row(column) {
+        Some(row) => return Err(ExprError::NonFinite(row)),
+        None => return Ok(()),
+    }
+}
+
+/// Take a column of the batch, whose floats must be finite.
+fn load<'a>(column: &'a Column) -> Result<Held<'a>, ExprError>
+    ensures { specs.held_result result ≡ specs.loaded column.now }
+{
+    if let Some(row) = bad_row(column) { return Err(ExprError::NonFinite(row)); }
+    Ok(Held::View(column))
+}
+
+fn named<'a>(batch: &'a RecordBatch, name: &str) -> Result<Held<'a>, ExprError>
+    ensures { specs.held_result result ≡ specs.named batch.now.columns name.now }
+{
+    match batch.column(name) {
+        Some(column) => return load(column),
+        None => return Err(ExprError::UnknownColumn(String::from(name))),
+    }
+}
+
+/// An empty batch checks types without inventing a row for value errors.
+fn literal<'a>(batch: &RecordBatch, column: &'a Column) -> Result<Held<'a>, ExprError>
+    ensures { specs.held_result result ≡ specs.literal batch.now.columns column.now }
+{
+    if batch.len() == 0 { return Ok(Held::Own(column.data_type().empty())); }
+    load(column)
+}
+
+fn pop<'a>(stack: &mut Vec<Held<'a>>) -> Result<Held<'a>, ExprError>
+    ensures { specs.Popped (map specs.held stack.old) (map specs.held stack.new) (specs.held_result result) }
+{
+    match stack.pop() {
+        Some(top) => return Ok(top),
+        None => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn own<'a>(value: Result<Column, ExprError>) -> Result<Held<'a>, ExprError>
+    ensures { specs.held_result result ≡ value }
+{
+    match value {
+        Ok(column) => return Ok(Held::Own(column)),
+        Err(error) => return Err(error),
+    }
+}
+
+fn buckets(input: &Column, period: CalendarUnit) -> Result<Column, ExprError>
+    ensures { specs.Bucketed period input.now result }
+{
+    match input {
+        Column::Date32(cells) => return Ok(Column::Int64(date_buckets(cells, period))),
+        Column::Timestamp(unit, _, cells) => return Ok(Column::Int64(timestamp_buckets(cells, *unit, period))),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn converted<'a>(input: Held<'a>, target: NumericType) -> Result<Held<'a>, ExprError>
+    ensures { specs.held_result result ≡ specs.converted target (specs.held input) }
+{
+    if cast::has_type(input.as_column(), target) { return Ok(input); }
+    own(cast::apply(input.as_column(), target))
+}
+
+fn null_flags(input: &Column, absent: bool) -> Column
+    ensures { result ≡ specs.null_flags absent input.now }
+{
+    if absent { return Column::Boolean(input.is_null()); }
+    Column::Boolean(input.is_not_null())
+}
+
+/// A step on one column.
+fn on_one<'a>(input: Held<'a>, step: &Step) -> Result<Held<'a>, ExprError>
+    requires one { specs.takes step.now ≡ 1 }
+    ensures { specs.OnOne step.now (specs.held input) (specs.held_result result) }
+{
+    match step {
+        Step::Cast(target) => return converted(input, *target),
+        Step::Bucket(period) => return own(buckets(input.as_column(), *period)),
+        Step::Text(op) => return own(text::apply(input.as_column(), op)),
+        Step::IsNull => return Ok(Held::Own(null_flags(input.as_column(), true))),
+        Step::IsNotNull => return Ok(Held::Own(null_flags(input.as_column(), false))),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// A step on two columns.
+fn on_two(left: &Column, right: &Column, step: &Step, n: usize) -> Result<Column, ExprError>
+    requires two { specs.takes step.now ≡ 2 }
+    ensures { result ≡ specs.on_two step.now n left.now right.now }
+{
+    match step {
+        Step::Calculate(op) => return arithmetic::apply(left, right, *op, n),
+        Step::Compare(op) => return comparison::apply(left, right, *op, n),
+        Step::FillNull => return conditional::apply(None, left, right, n),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// How many columns a step takes from the stack.
+fn takes(step: &Step) -> usize
+    ensures { result ≡ specs.takes step.now }
+{
+    match step {
+        Step::Name(_) => return 0,
+        Step::Literal(_) => return 0,
+        Step::IfElse => return 3,
+        Step::Calculate(_) => return 2,
+        Step::Compare(_) => return 2,
+        Step::FillNull => return 2,
+        _ => return 1,
+    }
+}
+
+fn fresh<'a>(batch: &'a RecordBatch, step: &'a Step) -> Result<Held<'a>, ExprError>
+    requires none { specs.takes step.now ≡ 0 }
+    ensures { specs.held_result result ≡ specs.fresh batch.now.columns step.now }
+{
+    match step {
+        Step::Name(name) => return named(batch, name),
+        Step::Literal(column) => return literal(batch, column),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+/// Take what a step needs from the stack and give its result.
+fn next<'a>(batch: &'a RecordBatch, stack: &mut Vec<Held<'a>>, step: &'a Step) -> Result<Held<'a>, ExprError>
+    ensures {
+        specs.Gives batch.now.columns step.now (map specs.held stack.old) (map specs.held stack.new) (specs.held_result result)
+    }
+{
+    let needs = takes(step);
+    if needs == 0 { return fresh(batch, step); }
+    let last = pop(stack)?;
+    if needs == 1 { return on_one(last, step); }
+    let left = pop(stack)?;
+    if needs == 2 { return own(on_two(left.as_column(), last.as_column(), step, batch.len())); }
+    let mask = pop(stack)?;
+    own(conditional::apply(Some(mask.as_column()), left.as_column(), last.as_column(), batch.len()))
+}
+
+/// Two integer columns that are cast to `f64` and combined need one pass and no columns in between.
+fn fused(batch: &RecordBatch, steps: &[Step]) -> Option<Result<Column, ExprError>>
+    ensures { elim result [ None ↦ Unit | Some it ↦ specs.Fused batch.now.columns steps.now it ] }
+{
+    let [Step::Name(x), Step::Cast(NumericType::Float64), Step::Name(y), Step::Cast(NumericType::Float64),
+        Step::Calculate(op), ..] = steps else { return None; };
+    let Some(left) = batch.column(x) else { return None; };
+    let Some(right) = batch.column(y) else { return None; };
+    arithmetic::promote(left, right, *op, batch.len())
+}
+
+fn sized_cells<T: Drop + Clone>(cells: &[Option<T>], n: usize) -> Vec<Option<T>>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.sized_cells n cells.now }
+{
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        match at(cells, row) {
+            Some(value) => out.push(Some(value.clone())),
+            None => out.push(None),
+        }
+    }
+    out
+}
+
+/// A literal has one cell, which stands for every row.
+fn sized(column: &Column, n: usize) -> Column
+    ensures { result ≡ specs.sized n column.now }
+{
+    match column {
+        Column::Int32(cells) => return Column::Int32(sized_cells(cells, n)),
+        Column::Int64(cells) => return Column::Int64(sized_cells(cells, n)),
+        Column::Date32(cells) => return Column::Date32(sized_cells(cells, n)),
+        Column::Timestamp(unit, zone, cells) => return Column::Timestamp(*unit, *zone, sized_cells(cells, n)),
+        Column::Float32(cells) => return Column::Float32(sized_cells(cells, n)),
+        Column::Float64(cells) => return Column::Float64(sized_cells(cells, n)),
+        Column::Boolean(cells) => return Column::Boolean(sized_cells(cells, n)),
+        Column::Binary(cells) => return Column::Binary(sized_cells(cells, n)),
+        Column::Utf8(cells) => return Column::Utf8(sized_cells(cells, n)),
+        Column::Categorical(cells) => return Column::Categorical(cells.with_codes(sized_cells(cells.codes(), n))),
+    }
+}
+
+/// Run an expression on a batch.
+pub(super) fn run<'a>(batch: &'a RecordBatch, expr: &'a Expr) -> Result<Held<'a>, ExprError>
+    ensures { specs.Runs batch.now.columns expr.now.steps [] (specs.held_result result) }
+{
+    let mut stack: Vec<Held<'a>> = Vec::new();
+    let steps = expr.steps.as_slice();
+    let mut i = 0usize;
+    while i < steps.len() {
+        if let Some(value) = fused(batch, &steps[i..]) {
+            stack.push(Held::Own(value?));
+            i += 5;
+            continue;
+        }
+        let value = next(batch, &mut stack, &steps[i])?;
+        stack.push(value);
+        i += 1;
+    }
+    let last = pop(&mut stack)?;
+    if last.as_column().len() == batch.len() { return Ok(last); }
+    Ok(Held::Own(sized(last.as_column(), batch.len())))
+}
