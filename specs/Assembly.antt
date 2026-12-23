@@ -1,0 +1,197 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌
+from Rattle.dataframe.specs.Categories use encoded, label_of
+from Rattle.dataframe.specs.Changes use joined_columns
+from Rattle.dataframe.specs.Columns use Names, Table, cells, checked, column_of, height, is_used, on_nullable, same_name, type_of, using
+from Rattle.dataframe.specs.Joins use all_matches, code_of, found_in, is_membership, keys_match, left_matches, missing, within
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-Pairs, named_join-Plan, named_join-gather-Input
+from Rattle.std.specs.Collections.BTree use is_some
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use drop, get_or, take
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use map, ◌++◌
+
+-- ---- The table that a join gives
+
+-- The cells at these rows. A row past the end gives a null.
+abbrev pub cells_at : List ℕ → {A : Type 0} → List (Option A) → List (Option A)
+cells_at rows cells = map (λ row. get_or cells row None) rows
+
+abbrev pub rows_at : List ℕ → batch-Column → batch-Column
+rows_at rows = on_nullable (λ _. cells_at rows)
+
+abbrev pub table_at : List ℕ → Table → Table
+table_at rows = map (λ it. (it.0, rows_at rows it.1))
+
+abbrev pub rows_from : (row count : ℕ) → List ℕ
+rows_from _ zero = []
+rows_from row (suc count) = row ∷ rows_from (suc row) count
+
+-- Keys from the right table, in the type of the left column. Text and categories mix.
+abbrev pub keys_as : batch-DataType → batch-Column → Result batch-Column batch-BatchError
+keys_as batch-DataType.Utf8 (batch-Column.Categorical it) = Ok (batch-Column.Utf8 (map (label_of it.labels) it.codes))
+keys_as batch-DataType.Categorical (batch-Column.Utf8 cells) = elim (encoded cells) [ Ok it ↦ Ok (batch-Column.Categorical it) | Err error ↦ Err error ]
+keys_as _ column = Ok column
+
+abbrev pub with_keys : (left more : batch-Column) → Result batch-Column batch-BatchError
+with_keys left more = elim (keys_as (type_of left) more) [ Ok more ↦ joined_columns left more | Err error ↦ Err error ]
+
+-- A left column at the matched rows. A shared key takes its value from the right
+-- table where there is no left row, which is from `tail` on.
+abbrev pub left_column : (shared : Names) → named_join-Pairs → (right : Table) → List ℕ × batch-Column → Result batch-Column batch-BatchError
+left_column shared pairs right column =
+  cond (ltb pairs.tail (length pairs.left) && is_used column.0 shared)
+    (elim (column_of column.0 right) [
+      None ↦ Err batch-BatchError.SchemaMismatch
+    | Some keys ↦ with_keys (rows_at (take pairs.tail pairs.left) column.1) (rows_at (drop pairs.tail pairs.right) keys)
+    ])
+    (Ok (rows_at pairs.left column.1))
+
+abbrev pub left_columns : (shared : Names) → named_join-Pairs → (right left : Table) → Result Table batch-BatchError
+left_columns _ _ _ [] = Ok []
+left_columns shared pairs right (first ∷ rest) = elim (left_column shared pairs right first) [
+    Err error ↦ Err error
+  | Ok column ↦ elim (left_columns shared pairs right rest) [ Err error ↦ Err error | Ok more ↦ Ok ((first.0, column) ∷ more) ]
+  ]
+
+-- The right columns under their names in the output. One without a name is left out.
+abbrev pub right_columns : List (Option (List ℕ)) → Table → Table
+right_columns [] _ = []
+right_columns (_ ∷ _) [] = []
+right_columns (None ∷ names) (_ ∷ rest) = right_columns names rest
+right_columns (Some name ∷ names) (first ∷ rest) = (name, first.1) ∷ right_columns names rest
+
+abbrev pub table_of : named_join-gather-Input → Table
+table_of (named_join-gather-Input.Owned batch) = batch.columns
+table_of (named_join-gather-Input.Borrowed batch) = batch.now.columns
+
+abbrev pub plain : {A : Type 0} → Option (RefValue A) → Option A
+plain None = None
+plain (Some it) = Some it.now
+
+-- Without pairs, each row matches the one beside it.
+abbrev pub left_part : (shared : Names) → Option named_join-Pairs → (right left : Table) → Result Table batch-BatchError
+left_part _ None _ left = Ok left
+left_part shared (Some pairs) right left = left_columns shared pairs right left
+
+abbrev pub right_part : Option named_join-Pairs → Table → Table
+right_part None right = right
+right_part (Some pairs) right = table_at pairs.right right
+
+-- The output of a plan.
+abbrev pub assembled : named_join-Plan → (left right : Table) → Result Table batch-BatchError
+assembled plan left right = elim (left_part plan.shared plan.pairs right left) [
+    Err error ↦ Err error
+  | Ok columns ↦ checked (columns ++ right_columns plan.payload (right_part plan.pairs right))
+  ]
+
+-- ---- Names and types
+
+abbrev pub Keys : Type 0
+Keys = List (List ℕ × List ℕ)
+
+abbrev pub plain_keys : List (RefValue (List ℕ) × RefValue (List ℕ)) → Keys
+plain_keys = map (λ it. (it.0.now, it.1.now))
+
+abbrev pub same_keys : List (RefValue (List ℕ)) → Keys
+same_keys = map (λ it. (it.now, it.now))
+
+-- The names that are a key of both tables.
+abbrev pub shared_names : Keys → Names → Names
+shared_names [] names = names
+shared_names (key ∷ rest) names = shared_names rest (cond (same_name key.0 key.1) (using key.0 names) names)
+
+-- A key may be named once on each side.
+abbrev pub repeated : Keys → (left right : Names) → Option named_join-JoinError
+repeated [] _ _ = None
+repeated (key ∷ rest) left right =
+  cond (is_used key.0 left) (Some (named_join-JoinError.DuplicateLeftKey key.0))
+    (cond (is_used key.1 right) (Some (named_join-JoinError.DuplicateRightKey key.1)) (repeated rest (using key.0 left) (using key.1 right)))
+
+abbrev pub keys_fault : Keys → Option named_join-JoinError
+keys_fault [] = Some named_join-JoinError.NoKeys
+keys_fault (key ∷ rest) = repeated (key ∷ rest) [] []
+
+-- Text and categories count as one type.
+abbrev pub wire_type : batch-Column → batch-DataType
+wire_type (batch-Column.Categorical _) = batch-DataType.Utf8
+wire_type column = type_of column
+
+abbrev pub KeyColumns : Type 0
+KeyColumns = List (RefValue batch-Column × RefValue batch-Column)
+
+abbrev pub key_columns : (left right : Table) → Keys → Result KeyColumns named_join-JoinError
+key_columns _ _ [] = Ok []
+key_columns left right (key ∷ rest) = elim (column_of key.0 left) [
+    None ↦ Err (named_join-JoinError.MissingLeft key.0)
+  | Some one ↦ elim (column_of key.1 right) [
+        None ↦ Err (named_join-JoinError.MissingRight key.1)
+      | Some other ↦ cond (same_type (wire_type one) (wire_type other))
+          (elim (key_columns left right rest) [ Err error ↦ Err error | Ok more ↦ Ok ((record { now = one }, record { now = other }) ∷ more) ])
+          (Err (named_join-JoinError.TypeMismatch key.0 key.1)) ]
+  ]
+
+-- A right column whose name the left table has gets the suffix.
+abbrev pub right_name : (suffix : List ℕ) → (left : Table) → List ℕ → List ℕ
+right_name suffix left name = cond (is_some (column_of name left)) (name ++ suffix) name
+
+-- The name of each right column in the output. A shared key has none.
+abbrev pub right_names : (suffix : List ℕ) → (shared : Names) → (left right : Table) → List (Option (List ℕ))
+right_names suffix shared left right = map (λ it. cond (is_used it.0 shared) None (Some (right_name suffix left it.0))) right
+
+-- The first of these names that the left table or an earlier column has.
+abbrev pub collision : (left : Table) → (used : Names) → List (Option (List ℕ)) → Option (List ℕ)
+collision _ _ [] = None
+collision left used (None ∷ rest) = collision left used rest
+collision left used (Some name ∷ rest) =
+  cond (is_some (column_of name left) || is_used name used) (Some name) (collision left (using name used) rest)
+
+abbrev pub checked_names : (left : Table) → List (Option (List ℕ)) → Result (List (Option (List ℕ))) named_join-JoinError
+checked_names left names = elim (collision left [] names) [ None ↦ Ok names | Some name ↦ Err (named_join-JoinError.NameCollision name) ]
+
+-- A semi or anti join has no column of the right table.
+abbrev pub output_names : named_join-JoinOptions → (shared : Names) → (left right : Table) → Result (List (Option (List ℕ))) named_join-JoinError
+output_names options shared left right = cond (is_membership options.kind) (Ok []) (checked_names left (right_names options.suffix shared left right))
+
+abbrev pub layout : named_join-JoinOptions → Keys → (left right : Table) → Result (KeyColumns × List (Option (List ℕ))) named_join-JoinError
+layout options keys left right = elim (key_columns left right keys) [
+    Err error ↦ Err error
+  | Ok columns ↦ elim (output_names options (shared_names keys []) left right) [ Err error ↦ Err error | Ok names ↦ Ok (columns, names) ]
+  ]
+
+abbrev pub as_join : Result Table batch-BatchError → Result Table named_join-JoinError
+as_join (Ok table) = Ok table
+as_join (Err error) = Err (named_join-JoinError.Batch error)
+
+-- The first `limit` rows of the join. It is an error if those are more than `max`.
+abbrev pub joined_rows : named_join-JoinOptions → (max limit : ℕ) → KeyColumns → List (Option (List ℕ)) → (shared : Names) → (left right : Table) → Result Table named_join-JoinError
+joined_rows options max limit columns names shared left right =
+  let hits = (λ (row : ℕ). found_in (keys_match options.nulls_equal columns row) 0 (height right)) in
+  elim (within max limit (all_matches options.kind hits (height left) (height right))) [
+    Err error ↦ Err error
+  | Ok rows ↦ as_join (assembled (record {
+        shared = shared;
+        payload = names;
+        pairs = Some (record {
+          left = map (λ row. code_of row.0) rows;
+          right = cond (is_membership options.kind) [] (map (λ row. code_of row.1) rows);
+          tail = length (take limit (left_matches options.kind hits 0 (height left))) }) }) left right)
+  ]
+
+-- The join of two tables on these keys.
+abbrev pub joined_table : named_join-JoinOptions → Keys → (left right : Table) → Result Table named_join-JoinError
+joined_table options keys left right = elim (keys_fault keys) [
+    Some error ↦ Err error
+  | None ↦ elim (layout options keys left right) [
+        Err error ↦ Err error
+      | Ok it ↦ joined_rows options options.max_rows missing it.0 it.1 (shared_names keys []) left right ]
+  ]
+
+abbrev pub join_options : named_join-NamedJoin → named_join-JoinOptions
+join_options kind = record {
+  kind = kind;
+  nulls_equal = false;
+  suffix = [ 95, 114, 105, 103, 104, 116 ];  -- _right
+  max_rows = 16777216 }

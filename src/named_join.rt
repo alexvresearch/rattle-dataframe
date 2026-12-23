@@ -9,6 +9,7 @@ pub use view::JoinView;
 
 pub use index::JoinIndex;
 
+use crate::batch::{same_name, same_type};
 use crate::{BatchError, Column, RecordBatch};
 use gather::Input;
 use std::collections::BTreeSet;
@@ -27,21 +28,29 @@ pub struct JoinOptions {
 impl JoinOptions {
     /// By default nulls never match, colliding right columns use "_right",
     /// and a single result can contain up to 16,777,216 rows.
-    pub fn new(kind: NamedJoin) -> Self {
+    pub fn new(kind: NamedJoin) -> Self
+        ensures { result ≡ specs.join_options kind }
+    {
         Self { kind, nulls_equal: false, suffix: "_right".to_string(), max_rows: 16_777_216 }
     }
 
-    pub fn nulls_equal(mut self, equal: bool) -> Self {
+    pub fn nulls_equal(mut self, equal: bool) -> Self
+        ensures { result ≡ record { kind = self.kind; nulls_equal = equal; suffix = self.suffix; max_rows = self.max_rows } }
+    {
         self.nulls_equal = equal;
         self
     }
 
-    pub fn suffix(mut self, suffix: &str) -> Self {
+    pub fn suffix(mut self, suffix: &str) -> Self
+        ensures { result ≡ record { kind = self.kind; nulls_equal = self.nulls_equal; suffix = suffix.now; max_rows = self.max_rows } }
+    {
         self.suffix = suffix.to_string();
         self
     }
 
-    pub fn max_output_rows(mut self, max: usize) -> Self {
+    pub fn max_output_rows(mut self, max: usize) -> Self
+        ensures { result ≡ record { kind = self.kind; nulls_equal = self.nulls_equal; suffix = self.suffix; max_rows = max } }
+    {
         self.max_rows = max;
         self
     }
@@ -63,8 +72,14 @@ pub enum JoinError {
 
 impl RecordBatch {
     /// Match equally named columns. A key appears once in the result.
-    pub fn join_on(&self, right: &Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError> {
-        let pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+    pub fn join_on(&self, right: &Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError>
+        ensures {
+            specs.Level (specs.height self.now.columns) self.now.columns
+              → specs.Level (specs.height right.now.columns) right.now.columns
+              → elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.joined_table (specs.join_options kind) (specs.same_keys keys.now) self.now.columns right.now.columns
+        }
+    {
+        let pairs = same_keys(keys);
         self.join_with(right, &pairs, JoinOptions::new(kind))
     }
 
@@ -72,82 +87,162 @@ impl RecordBatch {
     /// full joins append unmatched right rows. Differently named keys are retained.
     pub fn join_with(
         &self, right: &Self, keys: &[(&str, &str)], options: JoinOptions,
-    ) -> Result<Self, JoinError> {
+    ) -> Result<Self, JoinError>
+        ensures {
+            specs.Level (specs.height self.now.columns) self.now.columns
+              → specs.Level (specs.height right.now.columns) right.now.columns
+              → elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.joined_table options (specs.plain_keys keys.now) self.now.columns right.now.columns
+        }
+    {
         let plan = self.join_plan(right, keys, options)?;
-        gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan).map_err(JoinError::Batch)
+        gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan).map_err(|error| JoinError::Batch(error))
     }
 
     /// Consume both inputs. Columns that already follow the output order
     /// can transfer their existing storage to the result.
-    pub fn into_join_on(self, right: Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError> {
-        let pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+    pub fn into_join_on(self, right: Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError>
+        ensures {
+            specs.Level (specs.height self.columns) self.columns
+              → specs.Level (specs.height right.columns) right.columns
+              → elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.joined_table (specs.join_options kind) (specs.same_keys keys.now) self.columns right.columns
+        }
+    {
+        let pairs = same_keys(keys);
         self.into_join_with(right, &pairs, JoinOptions::new(kind))
     }
 
     pub fn into_join_with(
         self, right: Self, keys: &[(&str, &str)], options: JoinOptions,
-    ) -> Result<Self, JoinError> {
+    ) -> Result<Self, JoinError>
+        ensures {
+            specs.Level (specs.height self.columns) self.columns
+              → specs.Level (specs.height right.columns) right.columns
+              → elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.joined_table options (specs.plain_keys keys.now) self.columns right.columns
+        }
+    {
         let plan = self.join_plan(&right, keys, options)?;
-        gather::materialize(Input::Owned(self), Input::Owned(right), plan).map_err(JoinError::Batch)
+        gather::materialize(Input::Owned(self), Input::Owned(right), plan).map_err(|error| JoinError::Batch(error))
     }
 
     fn join_plan<'a>(
         &self, right: &Self, keys: &[(&'a str, &'a str)], options: JoinOptions,
-    ) -> Result<Plan<'a>, JoinError> {
+    ) -> Result<Plan<'a>, JoinError>
+        ensures {
+            specs.Level (specs.height self.now.columns) self.now.columns
+              → specs.Level (specs.height right.now.columns) right.now.columns
+              → elim result [
+                    Ok plan ↦ specs.as_join (specs.assembled plan self.now.columns right.now.columns)
+                  | Err error ↦ Err error
+                ] ≡ specs.joined_table options (specs.plain_keys keys.now) self.now.columns right.now.columns
+        }
+    {
         validate_names(keys)?;
         let (mut plan, columns) = self.join_layout(right, keys, &options)?;
-        plan.pairs = if aligned::unique(&columns) {
+        if aligned::unique(&columns) {
             if options.kind == NamedJoin::Anti {
-                Some(Pairs { left: Vec::new(), right: Vec::new(), tail: 0 })
-            } else {
-                if self.len() > options.max_rows { return Err(JoinError::OutputLimit(options.max_rows)); }
-                None
+                plan.pairs = Some(Pairs { left: Vec::new(), right: Vec::new(), tail: 0 });
+            } else if self.len() > options.max_rows {
+                return Err(JoinError::OutputLimit(options.max_rows));
             }
         } else {
-            Some(index::join(&columns, &options)?)
-        };
+            plan.pairs = Some(index::join(&columns, &options)?);
+        }
         Ok(plan)
     }
 
+    /// Resolve every name before building an index or expanding matches.
     fn join_layout<'a, 'b>(
         &'b self, right: &'b Self, keys: &[(&'a str, &'a str)], options: &JoinOptions,
-    ) -> Result<(Plan<'a>, Vec<(&'b Column, &'b Column)>), JoinError> {
-        let mut shared = BTreeSet::new();
+    ) -> Result<(Plan<'a>, Vec<(&'b Column, &'b Column)>), JoinError>
+        ensures {
+            elim result [
+                Ok it ↦ (it.0.pairs ≡ None) × (it.0.shared ≡ specs.shared_names (specs.plain_keys keys.now) [])
+                    × (specs.key_columns self.now.columns right.now.columns (specs.plain_keys keys.now) ≡ Ok it.1)
+                    × (specs.output_names options.now it.0.shared self.now.columns right.now.columns ≡ Ok it.0.payload)
+              | Err error ↦ specs.layout options.now (specs.plain_keys keys.now) self.now.columns right.now.columns ≡ Err error
+            ]
+        }
+    {
+        let columns = self.key_columns(right, keys)?;
+        let shared = shared_names(keys);
+        let payload = if matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti) {
+            Vec::new()
+        } else {
+            self.output_names(right, &shared, &options.suffix)?
+        };
+        Ok((Plan { shared, payload, pairs: None }, columns))
+    }
+
+    /// The key columns of both tables. Each pair must have the same type.
+    fn key_columns<'b>(
+        &'b self, right: &'b Self, keys: &[(&str, &str)],
+    ) -> Result<Vec<(&'b Column, &'b Column)>, JoinError>
+        ensures { result ≡ specs.key_columns self.now.columns right.now.columns (specs.plain_keys keys.now) }
+    {
         let mut columns = Vec::with_capacity(keys.len());
         for &(a, b) in keys {
-            let l = self.column(a).ok_or_else(|| JoinError::MissingLeft(a.to_string()))?;
-            let r = right.column(b).ok_or_else(|| JoinError::MissingRight(b.to_string()))?;
-            if l.wire_type() != r.wire_type() {
+            let Some(l) = self.column(a) else { return Err(JoinError::MissingLeft(a.to_string())); };
+            let Some(r) = right.column(b) else { return Err(JoinError::MissingRight(b.to_string())); };
+            if !same_type(l.wire_type(), r.wire_type()) {
                 return Err(JoinError::TypeMismatch { left: a.to_string(), right: b.to_string() });
             }
-            if a == b { shared.insert(a); }
             columns.push((l, r));
         }
+        Ok(columns)
+    }
 
-        // Resolve suffix collisions before building the index or expanding matches.
-        let membership = matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti);
-        let mut payload = Vec::new();
-        if !membership {
-            let mut names = BTreeSet::new();
-            for (name, _) in right.columns() {
-                if shared.contains(&name.as_str()) {
-                    payload.push(None);
-                    continue;
-                }
-                let output = if self.column(name).is_some() {
-                    format!("{}{}", name, options.suffix)
-                } else { name.clone() };
-                if self.column(&output).is_some() || !names.insert(output.clone()) {
-                    return Err(JoinError::NameCollision(output));
-                }
-                payload.push(Some(output));
+    /// The name of each right column in the output, or None for a shared key.
+    fn output_names(
+        &self, right: &Self, shared: &BTreeSet<&str>, suffix: &str,
+    ) -> Result<Vec<Option<String>>, JoinError>
+        ensures { result ≡ specs.checked_names self.now.columns (specs.right_names suffix.now shared.now self.now.columns right.now.columns) }
+    {
+        let mut payload = Vec::with_capacity(right.columns().len());
+        for (name, _) in right.columns() {
+            payload.push(if shared.contains(name.as_str()) { None } else { Some(self.output_name(name, suffix)) });
+        }
+        let mut used = BTreeSet::new();
+        for name in &payload {
+            let Some(name) = name else { continue; };
+            if self.column(name).is_some() || !used.insert(name.as_str()) {
+                return Err(JoinError::NameCollision(name.clone()));
             }
         }
-        Ok((Plan { shared, payload, pairs: None }, columns))
+        Ok(payload)
+    }
+
+    fn output_name(&self, name: &str, suffix: &str) -> String
+        ensures { result ≡ specs.right_name suffix.now self.now.columns name.now }
+    {
+        let mut output = name.to_string();
+        if self.column(name).is_some() { output.push_str(suffix); }
+        output
     }
 }
 
-fn validate_names(keys: &[(&str, &str)]) -> Result<(), JoinError> {
+/// Each name for both tables.
+fn same_keys<'a>(keys: &[&'a str]) -> Vec<(&'a str, &'a str)>
+    ensures { specs.plain_keys result ≡ specs.same_keys keys.now }
+{
+    let mut pairs = Vec::with_capacity(keys.len());
+    for &key in keys { pairs.push((key, key)); }
+    pairs
+}
+
+/// The names that are a key of both tables.
+fn shared_names<'a>(keys: &[(&'a str, &'a str)]) -> BTreeSet<&'a str>
+    ensures { result ≡ specs.shared_names (specs.plain_keys keys.now) [] }
+{
+    let mut shared = BTreeSet::new();
+    for &(a, b) in keys {
+        if same_name(a, b) { shared.insert(a); }
+    }
+    shared
+}
+
+fn validate_names(keys: &[(&str, &str)]) -> Result<(), JoinError>
+    ensures { result ≡ elim (specs.keys_fault (specs.plain_keys keys.now)) [ None ↦ Ok tt | Some error ↦ Err error ] }
+{
     if keys.is_empty() { return Err(JoinError::NoKeys); }
     let mut lhs = BTreeSet::new();
     let mut rhs = BTreeSet::new();

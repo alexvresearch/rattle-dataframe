@@ -1,12 +1,26 @@
-use super::{BatchError, Column, RecordBatch, Plan};
+use super::{BatchError, Column, RecordBatch, Pairs, Plan};
 use crate::{Categorical, DataType};
+use std::collections::BTreeSet;
+
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from native.List use get_or };
+ghost { from std.List use map, ◌++◌ };
 
 // MISSING is outside the source slice and naturally gathers a typed null.
-fn values<T: Drop + Clone>(source: &[Option<T>], rows: &[usize]) -> Vec<Option<T>> {
-    rows.iter().map(|&i| source.get(i).cloned().flatten()).collect()
+fn values<T: Drop + Clone>(source: &[Option<T>], rows: &[usize]) -> Vec<Option<T>>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.cells_at rows.now source.now }
+{
+    let mut output = Vec::with_capacity(rows.len());
+    for &row in rows {
+        output.push(if row < source.len() { source[row].clone() } else { None });
+    }
+    output
 }
 
-pub(super) fn gather(source: &Column, rows: &[usize]) -> Column {
+pub(super) fn gather(source: &Column, rows: &[usize]) -> Column
+    ensures { result ≡ specs.rows_at rows.now source.now }
+{
     match source {
         Column::Int32(v) => Column::Int32(values(v, rows)),
         Column::Int64(v) => Column::Int64(values(v, rows)),
@@ -23,7 +37,9 @@ pub(super) fn gather(source: &Column, rows: &[usize]) -> Column {
 
 // Right-only keys use the left column's type. Column::append translates
 // dictionary codes when the two sides use different categorical labels.
-fn append_keys(out: &mut Column, more: Column) -> Result<(), BatchError> {
+fn append_keys(out: &mut Column, more: Column) -> Result<(), BatchError>
+    ensures { elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ] ≡ specs.with_keys out.old more }
+{
     let more = match (out.data_type(), more) {
         (DataType::Utf8, Column::Categorical(c)) => Column::Utf8(c.decode()),
         (DataType::Categorical, Column::Utf8(v)) => Column::Categorical(Categorical::try_encode(&v)?),
@@ -40,7 +56,9 @@ pub(super) enum Input<'a> {
 }
 
 impl<'a> Input<'a> {
-    fn batch(&self) -> &RecordBatch {
+    fn batch(&self) -> &RecordBatch
+        ensures { result.now.columns ≡ specs.table_of self.now }
+    {
         match self {
             Self::Owned(batch) => batch,
             Self::Borrowed(batch) => *batch,
@@ -48,55 +66,128 @@ impl<'a> Input<'a> {
     }
 }
 
-fn identity(rows: &[usize], n: usize) -> bool {
-    rows.len() == n && rows.iter().enumerate().all(|(i, &row)| row == i)
+/// Whether these are all `n` rows in their own order.
+fn identity(rows: &[usize], n: usize) -> bool
+    ensures { result ≡ true → rows.now ≡ specs.rows_from 0 n }
+{
+    if rows.len() != n { return false; }
+    let mut i = 0;
+    while i < n {
+        if rows[i] != i { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// A shared key takes its value from the right table where there is no left row.
+fn left_column(
+    shared: &BTreeSet<&str>, pairs: &Pairs, right: &RecordBatch, name: &str, source: &Column,
+) -> Result<Column, BatchError>
+    ensures { result ≡ specs.left_column shared.now pairs.now right.now.columns (name.now, source.now) }
+{
+    if pairs.tail < pairs.left.len() && shared.contains(name) {
+        let mut values = gather(source, &pairs.left[..pairs.tail]);
+        let Some(keys) = right.column(name) else { return Err(BatchError::SchemaMismatch); };
+        append_keys(&mut values, gather(keys, pairs.right.get(pairs.tail..).unwrap_or(&[])))?;
+        Ok(values)
+    } else {
+        Ok(gather(source, &pairs.left))
+    }
+}
+
+fn left_columns(
+    shared: &BTreeSet<&str>, pairs: &Pairs, left: &RecordBatch, right: &RecordBatch, extra: usize,
+) -> Result<Vec<(String, Column)>, BatchError>
+    ensures { result ≡ specs.left_columns shared.now pairs.now right.now.columns left.now.columns }
+{
+    let columns = left.columns();
+    let mut output = Vec::with_capacity(columns.len().saturating_add(extra));
+    for (name, source) in columns {
+        output.push((name.clone(), left_column(shared, pairs, right, name, source)?));
+    }
+    Ok(output)
+}
+
+/// Move the columns that have a name in the output.
+fn move_right(columns: &mut Vec<(String, Column)>, names: Vec<Option<String>>, right: Vec<(String, Column)>)
+    ensures { columns.new ≡ columns.old ++ specs.right_columns names right }
+{
+    for (name, (_, column)) in names.into_iter().zip(right) {
+        if let Some(name) = name { columns.push((name, column)); }
+    }
+}
+
+fn copy_right(columns: &mut Vec<(String, Column)>, names: Vec<Option<String>>, right: &[(String, Column)])
+    ensures { columns.new ≡ columns.old ++ specs.right_columns names right.now }
+{
+    for (name, (_, column)) in names.into_iter().zip(right) {
+        if let Some(name) = name { columns.push((name, column.clone())); }
+    }
+}
+
+fn gather_right(
+    columns: &mut Vec<(String, Column)>, names: Vec<Option<String>>, right: &[(String, Column)], rows: &[usize],
+)
+    ensures { columns.new ≡ columns.old ++ specs.right_columns names (specs.table_at rows.now right.now) }
+{
+    for (name, (_, column)) in names.into_iter().zip(right) {
+        if let Some(name) = name { columns.push((name, gather(column, rows))); }
+    }
+}
+
+/// The columns from the left table. Without pairs they stay as they are.
+fn left_part(
+    shared: &BTreeSet<&str>, pairs: Option<&Pairs>, left: Input<'_>, right: &RecordBatch, extra: usize,
+) -> Result<Vec<(String, Column)>, BatchError>
+    ensures {
+        specs.Level (specs.height (specs.table_of left)) (specs.table_of left)
+          → result ≡ specs.left_part shared.now (specs.plain pairs) right.now.columns (specs.table_of left)
+    }
+{
+    if let Some(pairs) = pairs {
+        if pairs.tail < pairs.left.len() || !identity(&pairs.left, left.batch().len()) {
+            return left_columns(shared, pairs, left.batch(), right, extra);
+        }
+    }
+    match left {
+        Input::Owned(batch) => Ok(batch.into_columns()),
+        Input::Borrowed(batch) => Ok(batch.columns().to_vec()),
+    }
+}
+
+/// Add the columns from the right table after those from the left.
+fn right_part(
+    columns: &mut Vec<(String, Column)>, names: Vec<Option<String>>, right: Input<'_>, pairs: Option<&Pairs>,
+)
+    ensures {
+        specs.Level (specs.height (specs.table_of right)) (specs.table_of right)
+          → columns.new ≡ columns.old ++ specs.right_columns names (specs.right_part (specs.plain pairs) (specs.table_of right))
+    }
+{
+    if names.is_empty() { return; }
+    if let Some(pairs) = pairs {
+        if !identity(&pairs.right, right.batch().len()) {
+            gather_right(columns, names, right.batch().columns(), &pairs.right);
+            return;
+        }
+    }
+    match right {
+        Input::Owned(batch) => move_right(columns, names, batch.into_columns()),
+        Input::Borrowed(batch) => copy_right(columns, names, batch.columns()),
+    }
 }
 
 pub(super) fn materialize(
     left: Input<'_>, right: Input<'_>, plan: Plan<'_>,
-) -> Result<RecordBatch, BatchError> {
-    let mut columns = match plan.pairs.as_ref() {
-        Some(pairs) if !identity(&pairs.left, left.batch().len()) => {
-            let mut output = Vec::with_capacity(left.batch().columns().len() + plan.payload.len());
-            for (name, source) in left.batch().columns() {
-                let column = if pairs.tail < pairs.left.len() && plan.shared.contains(&name.as_str()) {
-                    let mut values = gather(source, &pairs.left[..pairs.tail]);
-                    let rhs = right.batch().column(name).ok_or(BatchError::SchemaMismatch)?;
-                    append_keys(&mut values, gather(rhs, pairs.right.get(pairs.tail..).unwrap_or(&[])))?;
-                    values
-                } else {
-                    gather(source, &pairs.left)
-                };
-                output.push((name.clone(), column));
-            }
-            output
-        }
-        _ => match left {
-            Input::Owned(batch) => batch.into_columns(),
-            Input::Borrowed(batch) => batch.columns().to_vec(),
-        },
-    };
-    if !plan.payload.is_empty() {
-        let indices = plan.pairs.as_ref().map(|p| p.right.as_slice())
-            .filter(|rows| !identity(rows, right.batch().len()));
-        match (right, indices) {
-            (Input::Owned(batch), None) => {
-                for (name, (_, column)) in plan.payload.into_iter().zip(batch.into_columns()) {
-                    if let Some(name) = name { columns.push((name, column)); }
-                }
-            }
-            (source, rows) => {
-                for (name, (_, column)) in plan.payload.into_iter().zip(source.batch().columns()) {
-                    if let Some(name) = name {
-                        let out = match rows {
-                            Some(indices) => gather(column, indices),
-                            None => column.clone(),
-                        };
-                        columns.push((name, out));
-                    }
-                }
-            }
-        }
+) -> Result<RecordBatch, BatchError>
+    ensures {
+        specs.Level (specs.height (specs.table_of left)) (specs.table_of left)
+          → specs.Level (specs.height (specs.table_of right)) (specs.table_of right)
+          → elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.assembled plan (specs.table_of left) (specs.table_of right)
     }
+{
+    let Plan { shared, payload, pairs } = plan;
+    let mut columns = left_part(&shared, pairs.as_ref(), left, right.batch(), payload.len())?;
+    right_part(&mut columns, payload, right, pairs.as_ref());
     RecordBatch::new(columns)
 }
