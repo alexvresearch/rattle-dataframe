@@ -2,41 +2,133 @@ use crate::DataFrame;
 use std::collections::BTreeMap;
 
 /// The position `periods` places before i. Negative periods look ahead.
+#[inline]
 fn source(i: usize, periods: i64, len: usize) -> Option<usize>
-    ensures inside { (j : _) → result ≡ Some j → j < len }
+    ensures { result ≡ specs.before periods len i }
 {
     // Widen before subtracting so i64::MIN is a valid lead.
     let j = i as i128 - periods as i128;
-    if j >= 0 && j < len as i128 { Some(j as usize) } else { None }
+    if j < 0 { return None; }
+    if j < len as i128 { Some(j as usize) } else { None }
+}
+
+#[inline]
+fn at<T: Drop>(rows: &[T], i: usize) -> Option<&T>
+    ensures { result ≡ specs.row_at rows.now i }
+{
+    rows.get(i)
+}
+
+/// Set one item. Nothing changes if there is none at this position.
+#[inline]
+fn put<T: Drop>(items: &mut Vec<T>, i: usize, value: T)
+    ensures { items.new ≡ specs.put items.old i value }
+{
+    if i < items.len() { items[i] = value; }
+}
+
+#[inline]
+fn picked<T: Drop>(rows: &[T], origin: Option<usize>) -> Option<&T>
+    ensures { result ≡ specs.picked rows.now origin }
+{
+    match origin {
+        Some(j) => at(rows, j),
+        None => None,
+    }
+}
+
+/// A value less the one at the given position, which i128 always holds.
+#[inline]
+fn difference(values: &[i64], value: i64, origin: Option<usize>) -> Option<i128>
+    ensures { result ≡ specs.difference values.now value origin }
+{
+    match picked(values, origin) {
+        Some(before) => Some(value as i128 - *before as i128),
+        None => None,
+    }
+}
+
+fn picks<'a, T: Drop>(rows: &'a [T], origins: &[Option<usize>]) -> Vec<Option<&'a T>>
+    ensures { result ≡ specs.picks rows.now origins.now }
+{
+    let mut out = Vec::with_capacity(origins.len());
+    for origin in origins {
+        out.push(picked(rows, *origin));
+    }
+    out
+}
+
+/// Give each position of a group the position its shifted value comes from.
+fn trace(periods: i64, indices: &[usize], origins: &mut Vec<Option<usize>>)
+    ensures { origins.new ≡ specs.traced periods indices.now 0 indices.now origins.old }
+{
+    let mut place = 0usize;
+    for index in indices {
+        let from = match picked(indices, source(place, periods, indices.len())) {
+            Some(j) => Some(*j),
+            None => None,
+        };
+        put(origins, *index, from);
+        place += 1;
+    }
+}
+
+/// The rows at these positions.
+fn chosen<'a, T: Drop>(rows: &'a [T], indices: &[usize], out: &mut Vec<&'a T>)
+    ensures { out.new ≡ out.old ++ specs.chosen rows.now indices.now }
+{
+    for index in indices {
+        if let Some(row) = at(rows, *index) {
+            out.push(row);
+        }
+    }
+}
+
+fn number(group: usize, indices: &[usize], groups: &mut Vec<usize>)
+    ensures { groups.new ≡ specs.numbered group indices.now groups.old }
+{
+    for index in indices {
+        put(groups, *index, group);
+    }
+}
+
+fn handed<U: Drop + Clone>(results: &[U], groups: &[usize]) -> Vec<U>
+    ensures { specs.AllBelow (length results.now) groups.now → specs.Handed U-Clone.is_clone results.now groups.now result }
+{
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let Some(result) = at(results, *group) else { return out; };
+        out.push(result.clone());
+    }
+    out
 }
 
 impl<T: Drop> DataFrame<T> {
     /// Borrow an earlier row for a positive lag or a later row for a negative lead.
     pub fn shift(&self, periods: i64) -> DataFrame<Option<&T>>
-        ensures count { length result.rows ≡ length self.now.rows }
+        ensures { result.rows ≡ specs.shifts periods self.now.rows 0 self.now.rows }
     {
         let mut rows = Vec::with_capacity(self.len());
         let mut i = 0usize;
-        while i < self.rows.len() {
-            rows.push(match source(i, periods, self.rows.len()) {
-                Some(j) => Some(&self.rows[j]),
-                None => None,
-            });
+        for _row in self.rows() {
+            rows.push(picked(self.rows(), source(i, periods, self.len())));
             i += 1;
         }
         DataFrame::new(rows)
     }
 
+    /// For each key, the positions of its rows in ascending order.
     fn positions_by<K: Drop + Ord, F: Drop + Fn(&T) -> K>(&self, key: F) -> BTreeMap<K, Vec<usize>>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures { specs.Positions K-Ord.cmp (F-Fn.post key) self.now.rows 0 [] result }
     {
-        let mut groups: BTreeMap<K, Vec<usize>> = BTreeMap::new();
-        let mut i = 0usize;
-        while i < self.rows.len() {
-            groups.entry(key(&self.rows[i])).or_default().push(i);
-            i += 1;
+        let mut positions: BTreeMap<K, Vec<usize>> = BTreeMap::new();
+        let mut next = 0usize;
+        for row in self.rows() {
+            positions.entry(key(row)).or_default().push(next);
+            next += 1;
         }
-        groups
+        positions
     }
 
     /// Shift independently within each key, keeping the original row order.
@@ -44,34 +136,20 @@ impl<T: Drop> DataFrame<T> {
         &self, periods: i64, key: F,
     ) -> DataFrame<Option<&T>>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
-        ensures count { length result.rows ≡ length self.now.rows }
+        ensures { specs.ShiftedBy K-Ord.cmp (F-Fn.post key) periods self.now.rows result.rows }
     {
-        let mut rows = Vec::with_capacity(self.len());
-        for origin in self.origins(periods, key) {
-            rows.push(match origin {
-                Some(j) => self.rows.get(j),
-                None => None,
-            });
-        }
-        DataFrame::new(rows)
+        DataFrame::new(picks(self.rows(), &self.origins(periods, key)))
     }
 
     /// Where each row's shifted value comes from within its group.
     fn origins<K: Drop + Ord, F: Drop + Fn(&T) -> K>(&self, periods: i64, key: F) -> Vec<Option<usize>>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
-        ensures count { length result ≡ length self.now.rows }
+        ensures { specs.OriginsOf K-Ord.cmp (F-Fn.post key) periods self.now.rows result }
     {
+        let positions = self.positions_by(key);
         let mut origins = vec![None; self.len()];
-        for (_, indices) in self.positions_by(key) {
-            let mut i = 0usize;
-            while i < indices.len() {
-                if let Some(j) = source(i, periods, indices.len()) {
-                    if let Some(origin) = origins.get_mut(indices[i]) {
-                        *origin = Some(indices[j]);
-                    }
-                }
-                i += 1;
-            }
+        for (_, indices) in &positions {
+            trace(periods, indices, &mut origins);
         }
         origins
     }
@@ -79,19 +157,9 @@ impl<T: Drop> DataFrame<T> {
     /// Subtract the shifted value in i128, including at the i64 extremes.
     pub fn diff_i64<F: Drop + Fn(&T) -> i64>(&self, periods: i64, value: F) -> DataFrame<Option<i128>>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        ensures count { length result.rows ≡ length self.now.rows }
+        ensures { specs.DiffOf (F-Fn.post value) periods self.now.rows result.rows }
     {
-        let values = self.select(value).into_rows();
-        let mut rows = Vec::with_capacity(values.len());
-        let mut i = 0usize;
-        while i < values.len() {
-            rows.push(match source(i, periods, values.len()) {
-                Some(j) => Some(values[i] as i128 - values[j] as i128),
-                None => None,
-            });
-            i += 1;
-        }
-        DataFrame::new(rows)
+        DataFrame::new(changes(periods, &self.select(value).into_rows()))
     }
 
     /// Compute differences between rows of the same key in input order.
@@ -100,23 +168,11 @@ impl<T: Drop> DataFrame<T> {
     ) -> DataFrame<Option<i128>>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
         requires value_fits { (arguments : _) → V-Fn.pre value arguments }
-        ensures count { length result.rows ≡ length self.now.rows }
+        ensures { specs.DiffBy K-Ord.cmp (F-Fn.post key) (V-Fn.post value) periods self.now.rows result.rows }
     {
         let values = self.select(value).into_rows();
         let origins = self.origins(periods, key);
-        let mut rows = Vec::with_capacity(values.len());
-        let mut i = 0usize;
-        while i < values.len() {
-            rows.push(match origins[i] {
-                Some(j) => match values.get(j) {
-                    Some(&before) => Some(values[i] as i128 - before as i128),
-                    None => None,
-                },
-                None => None,
-            });
-            i += 1;
-        }
-        DataFrame::new(rows)
+        DataFrame::new(changes_from(&values, &origins))
     }
 
     /// Reduce each group once in key order and repeat its result at the original positions.
@@ -125,26 +181,44 @@ impl<T: Drop> DataFrame<T> {
     ) -> DataFrame<U>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
         requires reduce_fits { (arguments : _) → G-Fn.pre reduce arguments }
+        ensures {
+            specs.TransformedBy K-Ord.cmp U-Clone.is_clone (F-Fn.post key) (G-Fn.post reduce) self.now.rows result.rows
+        }
     {
-        let mut group_at = vec![0usize; self.len()];
+        let positions = self.positions_by(key);
+        let mut groups = vec![0usize; self.len()];
         let mut results = Vec::new();
         let mut members = Vec::new();
-        for (_, indices) in self.positions_by(key) {
+        for (_, indices) in &positions {
+            number(results.len(), indices, &mut groups);
             members.clear();
-            for i in indices {
-                if let (Some(group), Some(row)) = (group_at.get_mut(i), self.rows.get(i)) {
-                    *group = results.len();
-                    members.push(row);
-                }
-            }
+            chosen(self.rows(), indices, &mut members);
             results.push(reduce(&members));
         }
-        let mut rows = Vec::with_capacity(self.len());
-        for group in group_at {
-            if let Some(result) = results.get(group) {
-                rows.push(result.clone());
-            }
-        }
-        DataFrame::new(rows)
+        DataFrame::new(handed(&results, &groups))
     }
+}
+
+fn changes(periods: i64, values: &[i64]) -> Vec<Option<i128>>
+    ensures { result ≡ specs.changes periods values.now 0 values.now }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut i = 0usize;
+    for value in values {
+        out.push(difference(values, *value, source(i, periods, values.len())));
+        i += 1;
+    }
+    out
+}
+
+fn changes_from(values: &[i64], origins: &[Option<usize>]) -> Vec<Option<i128>>
+    ensures { result ≡ specs.changes_from values.now values.now origins.now }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut origins = origins.iter();
+    for value in values {
+        let Some(origin) = origins.next() else { return out; };
+        out.push(difference(values, *value, *origin));
+    }
+    out
 }
