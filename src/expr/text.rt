@@ -3,7 +3,11 @@ mod edits;
 use edits::{Transform, edit};
 use super::{Column, Expr, ExprError, Step};
 use crate::Categorical;
-use std::marker::Unconditional;
+
+ghost { from Rattle.dataframe.types use expr-Step as Op, expr-text-Output as Out, expr-text-edits-Transform as Edit };
+ghost { from RattleGenerated.Prelude use [] };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
 
 #[derive(Clone, Debug, Drop)]
 pub(super) struct Op {
@@ -23,63 +27,141 @@ enum Output {
     LenBytes,
 }
 
+/// Whether a step only edits text, so that more can join it.
+fn only_edits(step: &Step) -> bool
+    ensures { result ≡ specs.only_edits step.now }
+{
+    let Step::Text(op) = step else { return false; };
+    match op.output {
+        Output::Text => return true,
+        _ => return false,
+    }
+}
+
+fn edited(step: Step, edit: Transform) -> Step
+    ensures { result ≡ specs.edited edit step }
+{
+    let Step::Text(mut op) = step else { return step; };
+    op.edits.push(edit);
+    Step::Text(op)
+}
+
+fn read(step: Step, output: Output) -> Step
+    ensures { result ≡ specs.read_by output step }
+{
+    let Step::Text(mut op) = step else { return step; };
+    op.output = output;
+    Step::Text(op)
+}
+
+/// Add an edit. Edits in a row are one step.
+fn add_edit(steps: &mut Vec<Step>, edit: Transform)
+    ensures { steps.new ≡ specs.with_edit edit steps.old }
+{
+    let Some(last) = steps.pop() else {
+        steps.push(Step::Text(Op { edits: vec![edit], output: Output::Text }));
+        return;
+    };
+    if only_edits(&last) {
+        steps.push(edited(last, edit));
+        return;
+    }
+    steps.push(last);
+    steps.push(Step::Text(Op { edits: vec![edit], output: Output::Text }));
+}
+
+/// Read the text that the edits before it give, in the same step.
+fn add_output(steps: &mut Vec<Step>, output: Output)
+    ensures { steps.new ≡ specs.with_output output steps.old }
+{
+    let Some(last) = steps.pop() else {
+        steps.push(Step::Text(Op { edits: Vec::new(), output }));
+        return;
+    };
+    if only_edits(&last) {
+        steps.push(read(last, output));
+        return;
+    }
+    steps.push(last);
+    steps.push(Step::Text(Op { edits: Vec::new(), output }));
+}
+
 impl Expr {
-    fn transform(mut self, edit: Transform) -> Self {
-        if let Some(Step::Text(Op { edits, output: Output::Text })) = self.steps.last_mut() {
-            edits.push(edit);
-        } else {
-            self.steps.push(Step::Text(Op { edits: vec![edit], output: Output::Text }));
-        }
+    fn transform(mut self, edit: Transform) -> Self
+        ensures { result.steps ≡ specs.with_edit edit self.steps }
+    {
+        add_edit(&mut self.steps, edit);
         self
     }
 
-    fn text(mut self, output: Output) -> Self {
-        // Conversions change the dictionary representation and remain separate steps.
-        if !matches!(output, Output::Categorize | Output::ToUtf8) {
-            if let Some(Step::Text(op)) = self.steps.last_mut() {
-                if matches!(op.output, Output::Text) {
-                    op.output = output;
-                    return self;
-                }
-            }
-        }
+    fn text(mut self, output: Output) -> Self
+        ensures { result.steps ≡ specs.with_output output self.steps }
+    {
+        add_output(&mut self.steps, output);
+        self
+    }
+
+    // Conversions change the dictionary representation and remain separate steps.
+    fn convert(mut self, output: Output) -> Self
+        ensures { result.steps ≡ self.steps ++ [ Op.Text (record { edits = []; output = output }) ] }
+    {
         self.steps.push(Step::Text(Op { edits: Vec::new(), output }));
         self
     }
 
     /// Count Unicode scalar values, including each combining mark.
-    pub fn len_chars(self) -> Self { self.text(Output::LenChars) }
+    pub fn len_chars(self) -> Self
+        ensures { result.steps ≡ specs.with_output Out.LenChars self.steps }
+    { self.text(Output::LenChars) }
     /// Count UTF-8 bytes.
-    pub fn len_bytes(self) -> Self { self.text(Output::LenBytes) }
+    pub fn len_bytes(self) -> Self
+        ensures { result.steps ≡ specs.with_output Out.LenBytes self.steps }
+    { self.text(Output::LenBytes) }
 
     /// Intern distinct text labels in order of appearance.
-    pub fn categorize(self) -> Self { self.text(Output::Categorize) }
-    pub fn to_utf8(self) -> Self { self.text(Output::ToUtf8) }
+    pub fn categorize(self) -> Self
+        ensures { result.steps ≡ self.steps ++ [ Op.Text (record { edits = []; output = Out.Categorize }) ] }
+    { self.convert(Output::Categorize) }
+    pub fn to_utf8(self) -> Self
+        ensures { result.steps ≡ self.steps ++ [ Op.Text (record { edits = []; output = Out.ToUtf8 }) ] }
+    { self.convert(Output::ToUtf8) }
 
-    pub fn starts_with(self, prefix: &str) -> Self { self.text(Output::StartsWith(prefix.to_string())) }
+    pub fn starts_with(self, prefix: &str) -> Self
+        ensures { result.steps ≡ specs.with_output (Out.StartsWith prefix.now) self.steps }
+    { self.text(Output::StartsWith(prefix.to_string())) }
     /// Match a literal, case-sensitive substring. Empty patterns match every non-null string.
-    pub fn contains(self, pattern: &str) -> Self { self.text(Output::Contains(pattern.to_string())) }
-    pub fn ends_with(self, suffix: &str) -> Self { self.text(Output::EndsWith(suffix.to_string())) }
+    pub fn contains(self, pattern: &str) -> Self
+        ensures { result.steps ≡ specs.with_output (Out.Contains pattern.now) self.steps }
+    { self.text(Output::Contains(pattern.to_string())) }
+    pub fn ends_with(self, suffix: &str) -> Self
+        ensures { result.steps ≡ specs.with_output (Out.EndsWith suffix.now) self.steps }
+    { self.text(Output::EndsWith(suffix.to_string())) }
 
     /// Remove leading and trailing Unicode whitespace.
-    pub fn trim(self) -> Self { self.transform(Transform::Trim) }
-    pub fn lowercase(self) -> Self { self.transform(Transform::Lowercase) }
-    pub fn uppercase(self) -> Self { self.transform(Transform::Uppercase) }
+    pub fn trim(self) -> Self
+        ensures { result.steps ≡ specs.with_edit Edit.Trim self.steps }
+    { self.transform(Transform::Trim) }
+    pub fn lowercase(self) -> Self
+        ensures { result.steps ≡ specs.with_edit Edit.Lowercase self.steps }
+    { self.transform(Transform::Lowercase) }
+    pub fn uppercase(self) -> Self
+        ensures { result.steps ≡ specs.with_edit Edit.Uppercase self.steps }
+    { self.transform(Transform::Uppercase) }
 
     /// Remove one matching prefix. Unmatched text is unchanged.
-    pub fn strip_prefix(self, prefix: &str) -> Self {
-        self.transform(Transform::StripPrefix(prefix.to_string()))
-    }
+    pub fn strip_prefix(self, prefix: &str) -> Self
+        ensures { result.steps ≡ specs.with_edit (Edit.StripPrefix prefix.now) self.steps }
+    { self.transform(Transform::StripPrefix(prefix.to_string())) }
 
     /// Remove one matching suffix. Unmatched text is unchanged.
-    pub fn strip_suffix(self, suffix: &str) -> Self {
-        self.transform(Transform::StripSuffix(suffix.to_string()))
-    }
+    pub fn strip_suffix(self, suffix: &str) -> Self
+        ensures { result.steps ≡ specs.with_edit (Edit.StripSuffix suffix.now) self.steps }
+    { self.transform(Transform::StripSuffix(suffix.to_string())) }
 
     /// Replace every non-overlapping literal match.
-    pub fn replace(self, pattern: &str, replacement: &str) -> Self {
-        self.transform(Transform::Replace(pattern.to_string(), replacement.to_string()))
-    }
+    pub fn replace(self, pattern: &str, replacement: &str) -> Self
+        ensures { result.steps ≡ specs.with_edit (Edit.Replace pattern.now replacement.now) self.steps }
+    { self.transform(Transform::Replace(pattern.to_string(), replacement.to_string())) }
 }
 
 fn map<T: Drop + Clone, F: Drop + FnMut(&str) -> T + Unconditional>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
