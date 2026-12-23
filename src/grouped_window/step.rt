@@ -1,0 +1,54 @@
+ghost { from RattleGenerated.Prelude use ⊤, Err, None, Ok, Some, Result };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.List use List, [], ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
+ghost { from Rattle.dataframe.types use grouped_window-step-Fault as Failure };
+
+/// Why a window has no result for a row.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) enum Fault { Overflow, NonFinite }
+
+/// What a window gives for a row, from the values that its group had before.
+pub(super) trait Rule<T: Drop> {
+    type State: Drop;
+    type Out: Drop;
+
+    ghost after: { Self → List T → T → Result Self-Out Failure };
+    /// What the state keeps of the values so far.
+    ghost Keeps: { Self → List T → Self-State → Type 0 };
+
+    fn start(&self) -> Self::State
+        ensures { Keeps self.now [] result };
+
+    fn step(&self, state: &mut Self::State, value: T) -> Result<Self::Out, Fault>
+        ensures {
+            (past : List T) → Keeps self.now past state.old
+              → (result ≡ after self.now past value) × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ Keeps self.now (past ++ [ value ]) state.new ])
+        };
+}
+
+/// A result for every row, or the first row that has none. A row's number is the
+/// number of its group.
+pub(super) fn run<T: Drop, R: Rule<T>>(rule: &R, groups: &mut Vec<R::State>, count: usize, ids: &[usize], values: Vec<T>)
+    -> Result<Vec<R::Out>, (usize, Fault)>
+    requires below { specs.AllBelow count ids.now }
+    requires long { length values ≡ length ids.now }
+    ensures {
+        (past : List _) → specs.EachKeeps (R-Rule.Keeps rule.now) past groups.old
+          → (result ≡ specs.over eqb (R-Rule.after rule.now) past 0 (specs.paired ids.now values))
+              × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.EachKeeps (R-Rule.Keeps rule.now) (past ++ specs.paired ids.now values) groups.new ])
+    }
+{
+    while groups.len() < count { groups.push(rule.start()); }
+    let mut out = Vec::with_capacity(ids.len());
+    let mut row = 0;
+    for value in values {
+        match rule.step(&mut groups[ids[row]], value) {
+            Ok(it) => out.push(it),
+            Err(fault) => return Err((row, fault)),
+        }
+        row += 1;
+    }
+    Ok(out)
+}

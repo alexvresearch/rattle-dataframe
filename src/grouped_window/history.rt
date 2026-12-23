@@ -1,5 +1,5 @@
 use super::{Column, FloatTotal, Op, Window, WindowError};
-use super::lag::{Lag, delay};
+use super::queues::{Lag, delay};
 use crate::batch::cell;
 use floats::{count, float, plain, wide};
 use std::collections::VecDeque;
@@ -13,7 +13,7 @@ struct Integer {
     tail: VecDeque<Option<i64>>,
 }
 
-#[derive(Debug, Default, Drop)]
+#[derive(Debug, Drop)]
 struct Floating {
     sum: FloatTotal,
     count: usize,
@@ -27,19 +27,19 @@ impl Floating {
         if self.count == 0 {
             // No previous values remain. Drop any rounding residual too.
             self.sum.clear();
-            if value.is_some_and(|x| !self.sum.try_add(x)) { return Err(()); }
+            if value.is_some_and(|x| !self.sum.try_add(float(x))) { return Err(()); }
         } else {
             let remove = -old.unwrap_or(0.0);
             let insert = value.unwrap_or(0.0);
             // Cancel first if an eviction alone would overflow a finite frame.
-            if self.sum.try_add(remove) {
-                if !self.sum.try_add(insert) { return Err(()); }
-            } else if !self.sum.try_add(insert) || !self.sum.try_add(remove) {
+            if self.sum.try_add(float(remove)) {
+                if !self.sum.try_add(float(insert)) { return Err(()); }
+            } else if !self.sum.try_add(float(insert)) || !self.sum.try_add(float(remove)) {
                 return Err(());
             }
         }
         if value.is_some() { self.count = self.count.saturating_add(1); }
-        Ok(if self.count == 0 { None } else { Some(plain(float(self.sum.total()) / count(self.count))) })
+        Ok(if self.count == 0 { None } else { Some(plain(self.sum.total() / count(self.count))) })
     }
 }
 
@@ -121,7 +121,7 @@ impl History {
                 }
             }
             State::Float(groups) => {
-                if id == groups.len() { groups.push(Floating::default()); }
+                if id == groups.len() { groups.push(Floating { sum: FloatTotal::new(), count: 0, tail: VecDeque::new() }); }
                 let Some(g) = groups.get_mut(id) else { return Err(WindowError::Failed); };
                 let value = match input {
                     Column::Float32(v) => cell(v, row).map(|x| FloatCast::cast(x)),
@@ -134,8 +134,8 @@ impl History {
                 }
                 let result = match window.op {
                     Op::CumulativeSum => if let Some(x) = value {
-                        if !g.sum.try_add(x) { return Err(overflow()); }
-                        Some(g.sum.total())
+                        if !g.sum.try_add(float(x)) { return Err(overflow()); }
+                        Some(plain(g.sum.total()))
                     } else { None },
                     Op::RollingMean(n) => g.rolling(n, value).map_err(|_| overflow())?,
                     _ => return Err(WindowError::Failed),

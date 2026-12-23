@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Reductions use mean_of, row_value
+from Rattle.dataframe.types use grouped_window-step-Fault
+from Rattle.frame.specs use minus, plus, size
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+-- ---- Rows of groups
+
+-- The values of the rows with this key, in order.
+abbrev pub mates : {K A : Type 0} → (K → K → Bool) → K → List (K × A) → List A
+mates _ _ [] = []
+mates same key (row ∷ rest) = cond (same row.0 key) (row.1 ∷ mates same key rest) (mates same key rest)
+
+-- A result for each row, from the values that its group had before and its own.
+-- The first row that has none decides the error.
+abbrev pub over : {K A B F : Type 0} → (K → K → Bool) → (after : List A → A → Result B F) → (past : List (K × A)) → (at : ℕ) → List (K × A) → Result (List B) (ℕ × F)
+over _ _ _ _ [] = Ok []
+over same after past at (row ∷ rest) = elim (after (mates same row.0 past) row.1) [
+    Err fault ↦ Err (at, fault)
+  | Ok out ↦ elim (over same after (past ++ [ row ]) (suc at) rest) [ Err error ↦ Err error | Ok more ↦ Ok (out ∷ more) ]
+  ]
+
+-- Each group's state is right for the values that the group had.
+abbrev pub EachKeeps : {A S : Type 0} → (Keeps : List A → S → Type 0) → List (ℕ × A) → List S → Type 0
+EachKeeps Keeps past states = (id : ℕ) → elim (get_elem? states id) [ None ↦ mates eqb id past ≡ [] | Some state ↦ Keeps (mates eqb id past) state ]
+
+-- ---- What each window gives for a row
+
+abbrev pub Given : Type 0 → Type 0
+Given B = Result B grouped_window-step-Fault
+
+abbrev pub last_rows : (width : ℕ) → {A : Type 0} → List A → List A
+last_rows width rows = drop (length rows - width) rows
+
+-- The value that leaves the last `width` rows when one more comes.
+abbrev pub leaving : (width : ℕ) → {A : Type 0} → List (Option A) → Option A
+leaving width past = cond (ltb (length past) width) None (row_value (length past - width) past)
+
+-- The value `offset` rows before. Zero is the row's own.
+abbrev pub lagged : (offset : ℕ) → {A : Type 0} → List (Option A) → Option A → Given (Option A)
+lagged offset past value = Ok (cond (eqb offset 0) value (leaving offset past))
+
+-- Nulls add nothing and are not counted.
+abbrev pub value_sum : List (Option ℤ) → ℤ
+value_sum [] = pos 0
+value_sum (None ∷ rest) = value_sum rest
+value_sum (Some value ∷ rest) = value +ℤ value_sum rest
+
+abbrev pub value_count : {A : Type 0} → List (Option A) → ℕ
+value_count [] = 0
+value_count (None ∷ rest) = value_count rest
+value_count (Some _ ∷ rest) = suc (value_count rest)
+
+-- Each value fits 64 bits.
+abbrev pub AllShort : List (Option ℤ) → Type 0
+AllShort [] = ⊤
+AllShort (None ∷ rest) = AllShort rest
+AllShort (Some value ∷ rest) = (in_range 64 value ≡ true) × AllShort rest
+
+abbrev pub running_sum : List (Option ℤ) → Option ℤ → Given (Option ℤ)
+running_sum _ None = Ok None
+running_sum past (Some value) =
+  let sum = value_sum past +ℤ value in
+  cond (in_range 64 sum) (Ok (Some sum)) (Err grouped_window-step-Fault.Overflow)
+
+abbrev pub rolling_mean : (width : ℕ) → List (Option ℤ) → Option ℤ → Given (Option Float)
+rolling_mean width past value =
+  let frame = last_rows width (past ++ [ value ]) in
+  Ok (mean_of (value_sum frame, value_count frame))
+
+-- ---- Sums of floats in parts
+
+abbrev pub zero_float : Float
+zero_float = of_int binary64 (pos 0)
+
+abbrev pub sum_from : Float → List Float → Float
+sum_from total [] = total
+sum_from total (part ∷ rest) = sum_from (plus total part) rest
+
+abbrev pub parts_total : List Float → Float
+parts_total = sum_from zero_float
+
+-- The value moves up through the parts, and each time leaves behind what rounding
+-- took. A part that is zero is dropped.
+abbrev pub moved_up : (value : Float) → (kept parts : List Float) → List Float
+moved_up value kept [] = cond (eq value zero_float) kept (kept ++ [ value ])
+moved_up value kept (part ∷ rest) =
+  let less = lt (size value) (size part) in
+  let large = cond less part value in
+  let small = cond less value part in
+  let next = plus large small in
+  let low = minus small (minus next large) in
+  moved_up next (cond (eq low zero_float) kept (kept ++ [ low ])) rest
+
+-- The parts with one more value, unless the total is too large.
+abbrev pub with_part : List Float → Float → Option (List Float)
+with_part parts value = cond (is_finite (sum_from value parts)) (Some (moved_up value [] parts)) None

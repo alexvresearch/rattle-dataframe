@@ -1,0 +1,67 @@
+use super::lag::delay;
+use super::step::{Fault, Rule};
+use floats::{Float, count, wide};
+use std::collections::VecDeque;
+
+ghost { from RattleGenerated.Prelude use ⊤ };
+ghost { from std.List use [] };
+ghost { from std.Path use ◌≡◌ };
+
+/// The sum of the values so far. It has to fit 64 bits in every row.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct RunningSum;
+
+impl Rule<Option<i64>> for RunningSum {
+    type State = i64;
+    type Out = Option<i64>;
+
+    ghost after = { λ _. specs.running_sum };
+    ghost Keeps = { λ _ past state. state ≡ specs.value_sum past };
+
+    fn start(&self) -> i64 { 0 }
+
+    fn step(&self, state: &mut i64, value: Option<i64>) -> Result<Option<i64>, Fault> {
+        let Some(value) = value else { return Ok(None); };
+        let Some(sum) = state.checked_add(value) else { return Err(Fault::Overflow); };
+        *state = sum;
+        Ok(Some(sum))
+    }
+}
+
+/// The values in the last rows of a group.
+#[derive(Debug, Drop)]
+pub(super) struct Frame {
+    // Wide enough for the sum of every row that fits in memory.
+    sum: i128,
+    count: usize,
+    tail: VecDeque<Option<i64>>,
+
+    ghost sound: { (sum ≡ specs.value_sum tail) × (count ≡ specs.value_count tail) × specs.AllShort tail },
+}
+
+/// The mean of the values in the last `width` rows of the group.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct RollingMean { pub(super) width: usize }
+
+impl Rule<Option<i64>> for RollingMean {
+    type State = Frame;
+    type Out = Option<Float>;
+
+    ghost after = { λ rule. specs.rolling_mean rule.width };
+    ghost Keeps = { λ rule past state. state.tail ≡ specs.last_rows rule.width past };
+
+    fn start(&self) -> Frame { Frame { sum: 0, count: 0, tail: VecDeque::new() } }
+
+    fn step(&self, state: &mut Frame, value: Option<i64>) -> Result<Option<Float>, Fault> {
+        if self.width == 0 { return Ok(None); }
+        if let Some(old) = delay(&mut state.tail, self.width, value) {
+            state.sum -= old as i128;
+            state.count -= 1;
+        }
+        if let Some(new) = value {
+            state.sum += new as i128;
+            state.count += 1;
+        }
+        Ok(if state.count == 0 { None } else { Some(wide(state.sum) / count(state.count)) })
+    }
+}

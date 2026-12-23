@@ -1,64 +1,47 @@
-use super::{Column, WindowError};
-use crate::batch::cell;
+use super::step::{Fault, Rule};
 use std::collections::VecDeque;
 
-// Only observed positions allocate queue entries, even for a very large offset.
-pub(super) fn delay<T: Drop>(tail: &mut VecDeque<Option<T>>, width: usize, value: Option<T>) -> Option<T> {
+ghost { from native.Bool use eqb };
+ghost { from RattleGenerated.Prelude use None };
+ghost { from native.List use drop, length };
+ghost { from std.Bool use Bool, cond };
+ghost { from std.List use [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+ghost { from Prim.Native.Nat use ◌≤◌ };
+
+/// Keep the last `width` values and take the one that leaves. A queue is never
+/// longer than its rows, even for a very large width.
+pub(super) fn delay<T: Drop>(tail: &mut VecDeque<Option<T>>, width: usize, value: Option<T>) -> Option<T>
+    requires some { 1 ≤ width }
+    ensures moved {
+        (result ≡ cond (eqb (length tail.old) width) (specs.row_value 0 tail.old) None)
+          × (tail.new ≡ cond (eqb (length tail.old) width) (drop 1 tail.old) tail.old ++ [ value ])
+    }
+    ensures told {
+        (past : _) → tail.old ≡ specs.last_rows width past
+          → (result ≡ specs.leaving width past) × (tail.new ≡ specs.last_rows width (past ++ [ value ]))
+    }
+{
     let old = if tail.len() == width { tail.pop_front().flatten() } else { None };
     tail.push_back(value);
     old
 }
 
-type Queues<T> = Vec<VecDeque<Option<T>>>;
+/// The value this many rows of the group before.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct Lag { pub(super) offset: usize }
 
-fn lag<T: Drop>(groups: &mut Queues<T>, id: usize, offset: usize, value: Option<T>) -> Option<T> {
-    if offset == 0 { return value; }
-    if id == groups.len() { groups.push(VecDeque::new()); }
-    delay(groups.get_mut(id)?, offset, value)
-}
+impl<T: Drop> Rule<Option<T>> for Lag {
+    type State = VecDeque<Option<T>>;
+    type Out = Option<T>;
 
-// Queue the exact physical value. Category codes can change from batch to
-// batch, so lag stores their labels and re-encodes the output dictionary.
-#[derive(Debug, Drop)]
-pub(super) enum Lag {
-    I32(Queues<i32>),
-    I64(Queues<i64>),
-    F32(Queues<f32>),
-    F64(Queues<f64>),
-    Flag(Queues<bool>),
-    Bytes(Queues<Vec<u8>>),
-    Text(Queues<String>),
-}
+    ghost after = { λ rule. specs.lagged rule.offset };
+    ghost Keeps = { λ rule past state. cond (eqb rule.offset 0) (state ≡ []) (state ≡ specs.last_rows rule.offset past) };
 
-impl Lag {
-    pub(super) fn new(input: &Column) -> Self {
-        match input {
-            Column::Int32(_) | Column::Date32(_) => Self::I32(Vec::new()),
-            Column::Int64(_) | Column::Timestamp(_, _, _) => Self::I64(Vec::new()),
-            Column::Float32(_) => Self::F32(Vec::new()),
-            Column::Float64(_) => Self::F64(Vec::new()),
-            Column::Boolean(_) => Self::Flag(Vec::new()),
-            Column::Binary(_) => Self::Bytes(Vec::new()),
-            Column::Utf8(_) | Column::Categorical(_) => Self::Text(Vec::new()),
-        }
-    }
+    fn start(&self) -> VecDeque<Option<T>> { VecDeque::new() }
 
-    pub(super) fn push(&mut self, input: &Column, output: &mut Column,
-                       id: usize, row: usize, n: usize) -> Result<(), WindowError> {
-        match (self, input, output) {
-            (Self::I32(g), Column::Int32(v), Column::Int32(out)) |
-            (Self::I32(g), Column::Date32(v), Column::Date32(out)) => out.push(lag(g, id, n, cell(v, row))),
-            (Self::I64(g), Column::Int64(v), Column::Int64(out)) |
-            (Self::I64(g), Column::Timestamp(_, _, v), Column::Timestamp(_, _, out)) => out.push(lag(g, id, n, cell(v, row))),
-            (Self::F32(g), Column::Float32(v), Column::Float32(out)) => out.push(lag(g, id, n, cell(v, row))),
-            (Self::F64(g), Column::Float64(v), Column::Float64(out)) => out.push(lag(g, id, n, cell(v, row))),
-            (Self::Flag(g), Column::Boolean(v), Column::Boolean(out)) => out.push(lag(g, id, n, cell(v, row))),
-            (Self::Bytes(g), Column::Binary(v), Column::Binary(out)) => out.push(lag(g, id, n, v.get(row).cloned().flatten())),
-            (Self::Text(g), Column::Utf8(v), Column::Utf8(out)) => out.push(lag(g, id, n, v.get(row).cloned().flatten())),
-            (Self::Text(g), Column::Categorical(v), Column::Utf8(out)) =>
-                out.push(lag(g, id, n, v.get(row).map(|x| x.to_string()))),
-            _ => return Err(WindowError::Failed),
-        }
-        Ok(())
+    fn step(&self, state: &mut VecDeque<Option<T>>, value: Option<T>) -> Result<Option<T>, Fault> {
+        if self.offset == 0 { return Ok(value); }
+        Ok(delay(state, self.offset, value))
     }
 }
