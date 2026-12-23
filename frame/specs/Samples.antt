@@ -1,0 +1,135 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌≡◌, ◌++◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.F64.Methods use midpoint, total_cmp
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Traits.Cmp use IsSorted
+from Rattle.frame.specs.Moments use none_yet, one, times
+from Rattle.frame.specs.Reductions use Every, minus, number, plus, rows_of, whole
+from Rattle.frame.types use DataFrame, group-quantiles-QuantileError
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Float use Float, binary64, canonical_nan, fin
+from RattleIntegers.Integer use negsuc
+from RattleOwnership.References use RefValue
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use Perm
+
+-- Hyndman and Fan's type 7 quantiles: the exact rounded steps on the sorted values.
+
+abbrev pub half : Float
+half = fin false 1 (negsuc 0)
+
+-- The first number outside of [0, 1], counting from `at`.
+abbrev pub invalid : List Float → (at : ℕ) → Option ℕ
+invalid [] _ = None
+invalid (q ∷ qs) at = cond (le none_yet q) (cond (le q one) (invalid qs (at + 1)) (Some at)) (Some at)
+
+abbrev pub if_all : Bool → List Float → Option (List Float)
+if_all true values = Some values
+if_all false _ = None
+
+-- The values of the rows after `acc`, or none from the first one that isn't finite.
+abbrev pub Gathered {𝓁} : {T : Type 0} → (RefValue T → Float → Type 𝓁) → List T → (acc : List Float)
+    → Option (List Float) → Type 𝓁
+Gathered _ [] acc end = (end ≡ Some acc) × Unit {𝓁}
+Gathered value (row ∷ rest) acc end =
+  (v : Float) × value (record { now = row }) v × elim (is_finite (number v)) [
+    false ↦ (end ≡ None) × Unit {𝓁}
+  | true ↦ Gathered value rest (acc ++ [ v ]) end
+  ]
+
+abbrev pub Reorder : (old new : List Float) → Type 0
+Reorder = Perm
+
+abbrev pub InOrder : List Float → Type 0
+InOrder = IsSorted (total_cmp binary64)
+
+abbrev pub value_at : List Float → ℕ → Float
+value_at list i = elim (get_elem? list i) [ Some x ↦ x | None ↦ canonical_nan ]
+
+-- The point a share `t` of the way from `a` to `b`.
+abbrev pub between : (a b t : Float) → Float
+between a b t =
+  let low = number a in
+  let high = number b in
+  let part = number t in
+  let rest = minus one part in
+  cond (eq t none_yet) low
+    (cond (eq a b) low
+      (cond (eq t half) (midpoint binary64 a b)
+        (cond (lt a none_yet && lt none_yet b) (plus (times rest low) (times part high))
+          (cond (le t half) (plus low (times part (minus high low))) (minus high (times rest (minus high low)))))))
+
+abbrev pub linear : (sorted : List Float) → (q : Float) → Float
+linear [] _ = canonical_nan
+linear (first ∷ more) q =
+  let last = length more in
+  let rank = times (number q) (whole last) in
+  let i = float_as_unsigned 64 rank in
+  cond (leb last i) (number (value_at (first ∷ more) last))
+    (between (value_at (first ∷ more) i) (value_at (first ∷ more) (i + 1)) (minus rank (whole i)))
+
+-- One quantile for each request, in order.
+abbrev pub Quantiles : (qs sorted out : List Float) → Type 0
+Quantiles [] _ out = out ≡ []
+Quantiles (_ ∷ _) _ [] = ⊥
+Quantiles (q ∷ qs) sorted (x ∷ out) = (number x ≡ linear sorted q) × Quantiles qs sorted out
+
+abbrev pub Median : (sorted : List Float) → Float → Type 0
+Median sorted out = number out ≡ linear sorted half
+
+-- What `reduce` makes of the sorted values, unless one of them isn't finite.
+abbrev pub Sampled {𝓀 𝓁} : {T R : Type 0} → (RefValue T → Float → Type 𝓀) → (RefValue (List Float) → R → Type 𝓁)
+    → List T → Result R (Unit {0}) → Type (𝓀 ⊔ 𝓁)
+Sampled {R = R} value reduce rows made =
+  (end : Option (List Float)) × Gathered value rows [] end × elim end [
+    None ↦ (made ≡ Err tt) × Unit {𝓀 ⊔ 𝓁}
+  | Some values ↦ (sorted : List Float) × Reorder values sorted × InOrder sorted
+      × (out : R) × reduce (record { now = sorted }) out × (made ≡ Ok out) × Unit {𝓀 ⊔ 𝓁}
+  ]
+
+mod _ {T R : Type 0} where
+  -- An empty table has no answer.
+  abbrev pub TableSample {𝓁} : (RefValue T → Float → Type 𝓁) → (reduce : List Float → R → Type 0) → List T
+      → Result (Option R) (group-quantiles-QuantileError (Unit {0})) → Type 𝓁
+  TableSample _ _ [] result = (result ≡ Ok None) × Unit {𝓁}
+  TableSample value reduce (row ∷ rest) result =
+    (made : Result R (Unit {0})) × Sampled value (λ sorted out. reduce sorted.now out) (row ∷ rest) made × (result ≡ elim made [
+      Ok out ↦ Ok (Some out)
+    | Err _ ↦ Err (group-quantiles-QuantileError.NonFinite tt)
+    ])
+
+  abbrev pub GroupSample {𝓁} : {K : Type 0} → (K → K → Type 0) → (RefValue T → Float → Type 𝓁) → (reduce : List Float → R → Type 0)
+      → List (K × List T) → Result (DataFrame (K × R)) (group-quantiles-QuantileError K) → Type 𝓁
+  GroupSample {K = K} clone value reduce groups result =
+    (made : Result (DataFrame (K × R)) (K × Unit {0}))
+      × Every clone (λ rows out. Sampled value (λ sorted out. reduce sorted.now out) rows.now out) groups [] (rows_of made)
+      × (result ≡ elim made [
+        Ok table ↦ Ok table
+      | Err error ↦ Err (group-quantiles-QuantileError.NonFinite error.0)
+      ])
+
+mod _ {T : Type 0} where
+  abbrev pub QuantilesOf {𝓁} : (RefValue T → Float → Type 𝓁) → (qs : List Float) → List T
+      → Result (Option (List Float)) (group-quantiles-QuantileError (Unit {0})) → Type 𝓁
+  QuantilesOf value qs rows result = elim (invalid qs 0) [
+      Some i ↦ (result ≡ Err (group-quantiles-QuantileError.InvalidProbability i)) × Unit {𝓁}
+    | None ↦ TableSample value (Quantiles qs) rows result
+    ]
+
+  abbrev pub MedianOf {𝓁} : (RefValue T → Float → Type 𝓁) → List T
+      → Result (Option Float) (group-quantiles-QuantileError (Unit {0})) → Type 𝓁
+  MedianOf value rows result = TableSample value Median rows result
+
+  abbrev pub GroupQuantiles {𝓁} : {K : Type 0} → (K → K → Type 0) → (RefValue T → Float → Type 𝓁) → (qs : List Float)
+      → List (K × List T) → Result (DataFrame (K × List Float)) (group-quantiles-QuantileError K) → Type 𝓁
+  GroupQuantiles clone value qs groups result = elim (invalid qs 0) [
+      Some i ↦ (result ≡ Err (group-quantiles-QuantileError.InvalidProbability i)) × Unit {𝓁}
+    | None ↦ GroupSample clone value (Quantiles qs) groups result
+    ]
+
+  abbrev pub GroupMedians {𝓁} : {K : Type 0} → (K → K → Type 0) → (RefValue T → Float → Type 𝓁)
+      → List (K × List T) → Result (DataFrame (K × Float)) (group-quantiles-QuantileError K) → Type 𝓁
+  GroupMedians clone value groups result = GroupSample clone value Median groups result
