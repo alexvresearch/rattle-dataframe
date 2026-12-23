@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌
+from Rattle.dataframe.types use named_join-JoinError, named_join-NamedJoin, named_join-Pairs
+from native.Bool use eqb, ltb
+from native.List use get_or, replicate, set, take
+from std.Bool use Bool, cond, ◌||◌
+from std.List use map, ◌++◌
+
+-- A row of a join: a left row, a right row, or both.
+abbrev pub Match : Type 0
+Match = Option ℕ × Option ℕ
+
+-- No table has this many rows, so it stands for a row that is not there.
+abbrev pub missing : ℕ
+missing = 18446744073709551615
+
+abbrev pub code_of : Option ℕ → ℕ
+code_of None = missing
+code_of (Some row) = row
+
+-- Following `next` from `head` visits these rows and ends.
+abbrev pub Chain : (next : List ℕ) → (head : ℕ) → List ℕ → Type 0
+Chain _ head [] = head ≡ missing
+Chain next head (row ∷ rest) = (head ≡ row) × (row < missing) × Chain next (get_or next row missing) rest
+
+-- Where only membership counts, a head says whether there is a row at all.
+abbrev pub Heads : (membership : Bool) → (next : List ℕ) → (head : ℕ) → List ℕ → Type 0
+Heads false next head found = Chain next head found
+Heads true _ head [] = head ≡ missing
+Heads true _ head (_ ∷ _) = head < missing
+
+abbrev pub keeps_left : named_join-NamedJoin → Bool
+keeps_left named_join-NamedJoin.Left = true
+keeps_left named_join-NamedJoin.Full = true
+keeps_left _ = false
+
+abbrev pub keeps_right : named_join-NamedJoin → Bool
+keeps_right named_join-NamedJoin.Right = true
+keeps_right named_join-NamedJoin.Full = true
+keeps_right _ = false
+
+abbrev pub is_membership : named_join-NamedJoin → Bool
+is_membership named_join-NamedJoin.Semi = true
+is_membership named_join-NamedJoin.Anti = true
+is_membership _ = false
+
+-- What one left row gives, from the right rows that match it.
+abbrev pub row_matches : named_join-NamedJoin → (row : ℕ) → (found : List ℕ) → List Match
+row_matches named_join-NamedJoin.Semi _ [] = []
+row_matches named_join-NamedJoin.Semi row (_ ∷ _) = [ (Some row, None) ]
+row_matches named_join-NamedJoin.Anti row [] = [ (Some row, None) ]
+row_matches named_join-NamedJoin.Anti _ (_ ∷ _) = []
+row_matches kind row [] = cond (keeps_left kind) [ (Some row, None) ] []
+row_matches _ row (at ∷ more) = map (λ at. (Some row, Some at)) (at ∷ more)
+
+-- The rows of the left table from `row` on, `count` of them.
+abbrev pub left_matches : named_join-NamedJoin → (hits : ℕ → List ℕ) → (row count : ℕ) → List Match
+left_matches _ _ _ zero = []
+left_matches kind hits row (suc count) = row_matches kind row (hits row) ++ left_matches kind hits (row + 1) count
+
+-- Mark the right rows that a left row matched.
+abbrev pub marked_all : List ℕ → List Bool → List Bool
+marked_all [] marks = marks
+marked_all (at ∷ rest) marks = marked_all rest (set marks at true)
+
+abbrev pub marked_rows : (hits : ℕ → List ℕ) → (row count : ℕ) → List Bool → List Bool
+marked_rows _ _ zero marks = marks
+marked_rows hits row (suc count) marks = marked_rows hits (row + 1) count (marked_all (hits row) marks)
+
+-- The right rows that no left row matched, in order.
+abbrev pub unmatched : (row : ℕ) → List Bool → List Match
+unmatched _ [] = []
+unmatched row (true ∷ marks) = unmatched (row + 1) marks
+unmatched row (false ∷ marks) = (None, Some row) ∷ unmatched (row + 1) marks
+
+abbrev pub right_matches : named_join-NamedJoin → (hits : ℕ → List ℕ) → (left right : ℕ) → List Match
+right_matches kind hits left right = cond (keeps_right kind) (unmatched 0 (marked_rows hits 0 left (replicate right false))) []
+
+abbrev pub all_matches : named_join-NamedJoin → (hits : ℕ → List ℕ) → (left right : ℕ) → List Match
+all_matches kind hits left right = left_matches kind hits 0 left ++ right_matches kind hits left right
+
+-- No more than `limit` rows are asked for, and it is an error if those are more than `max`.
+abbrev pub within : (max limit : ℕ) → List Match → Result (List Match) named_join-JoinError
+within max limit rows = cond (ltb max (length (take limit rows))) (Err (named_join-JoinError.OutputLimit max)) (Ok (take limit rows))
+
+-- The pairs that hold these rows. `tail` is where the rows without a left row start.
+abbrev pub IsPairs : (membership : Bool) → (tail : ℕ) → Result (List Match) named_join-JoinError → Result named_join-Pairs named_join-JoinError → Type 0
+IsPairs membership tail (Ok rows) (Ok it) =
+  (it.left ≡ map (λ row. code_of row.0) rows) × (it.right ≡ cond membership [] (map (λ row. code_of row.1) rows)) × (it.tail ≡ tail)
+IsPairs _ _ (Err wanted) (Err error) = error ≡ wanted
+IsPairs _ _ _ _ = ⊥
+
+-- The list with one more row before `previous`. Nothing is kept until a row has another one after it.
+abbrev pub linked : (membership : Bool) → (rows row previous : ℕ) → List ℕ → List ℕ
+linked membership rows row previous next = cond (membership || eqb previous missing) next (set (elim next [ [] ↦ replicate rows missing | first ∷ rest ↦ first ∷ rest ]) row previous)

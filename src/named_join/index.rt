@@ -10,6 +10,25 @@ use crate::batch::cell;
 use std::collections::HashMap;
 use std::marker::Unconditional;
 
+ghost { from RattleOwnership.References use MutValue };
+ghost { from native.List use get_or, set, take };
+
+/// Replace the item at `i`, if there is one.
+#[inline(always)]
+pub(super) fn put<T: Drop>(list: &mut [T], i: usize, value: T)
+    ensures { list.new ≡ set list.old i value }
+{
+    if i < list.len() { list[i] = value; }
+}
+
+/// The row at `i`, or `MISSING`.
+#[inline(always)]
+pub(super) fn place(list: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or list.now i specs.missing }
+{
+    if i < list.len() { list[i] } else { MISSING }
+}
+
 // Build from back to front. Each slot points to the first matching right
 // row and duplicates link forward in input order, without a Vec per key.
 #[derive(Clone, Debug, Drop)]
@@ -20,48 +39,77 @@ struct Links {
 }
 
 impl Links {
-    fn add(&mut self, row: usize, previous: usize) {
+    fn add(&mut self, row: usize, previous: usize)
+        ensures {
+            (self.new.next ≡ specs.linked self.old.membership self.old.rows row previous self.old.next)
+              × (self.new.rows ≡ self.old.rows) × (self.new.membership ≡ self.old.membership)
+        }
+    {
         if previous != MISSING && !self.membership {
-            if self.next.is_empty() { self.next.resize(self.rows, MISSING); }
-            if let Some(next) = self.next.get_mut(row) { *next = previous; }
+            if self.next.is_empty() { self.next = vec![MISSING; self.rows]; }
+            put(&mut self.next, row, previous);
         }
     }
 
-    fn probe<F: Drop + FnMut(usize) -> usize + Unconditional>(
-        &self, left_rows: usize, options: &JoinOptions, first: F,
-    ) -> Result<Pairs, JoinError> {
-        self.probe_limit(left_rows, options.kind, options.max_rows, usize::MAX, first)
+    fn probe<S: Drop, F: Drop + Fn(&mut S, usize) -> usize + Unconditional>(
+        &self, left_rows: usize, options: &JoinOptions, buffer: S, first: F,
+    ) -> Result<Pairs, JoinError>
+        requires { self.now.membership ≡ specs.is_membership options.now.kind }
+        ensures {
+            (hits : ℕ → List ℕ)
+              → ((buffer : MutValue S) (row : ℕ) (out : ℕ) → row < left_rows → F-Fn.post first (buffer, row) out
+                  → specs.Heads self.now.membership self.now.next out (hits row))
+              → specs.IsPairs self.now.membership (length (take specs.missing (specs.left_matches options.now.kind hits 0 left_rows)))
+                  (specs.within options.now.max_rows specs.missing (specs.all_matches options.now.kind hits left_rows self.now.rows)) result
+        }
+    {
+        self.probe_limit(left_rows, options.kind, options.max_rows, usize::MAX, buffer, first)
     }
 
-    fn probe_limit<F: Drop + FnMut(usize) -> usize + Unconditional>(
-        &self, left_rows: usize, kind: NamedJoin, max: usize, limit: usize, mut first: F,
-    ) -> Result<Pairs, JoinError> {
+    // `first` gives the first matching row. It may leave anything in the buffer.
+    fn probe_limit<S: Drop, F: Drop + Fn(&mut S, usize) -> usize + Unconditional>(
+        &self, left_rows: usize, kind: NamedJoin, max: usize, limit: usize, mut buffer: S, first: F,
+    ) -> Result<Pairs, JoinError>
+        requires { self.now.membership ≡ specs.is_membership kind }
+        ensures {
+            (hits : ℕ → List ℕ)
+              → ((buffer : MutValue S) (row : ℕ) (out : ℕ) → row < left_rows → F-Fn.post first (buffer, row) out
+                  → specs.Heads self.now.membership self.now.next out (hits row))
+              → specs.IsPairs self.now.membership (length (take limit (specs.left_matches kind hits 0 left_rows)))
+                  (specs.within max limit (specs.all_matches kind hits left_rows self.now.rows)) result
+        }
+    {
         let keep_left = matches!(kind, NamedJoin::Left | NamedJoin::Full);
         let keep_right = matches!(kind, NamedJoin::Right | NamedJoin::Full);
+        let semi = matches!(kind, NamedJoin::Semi);
         let capacity = left_rows.min(max).min(limit);
         let mut left = Vec::with_capacity(capacity);
         let mut right = if self.membership { Vec::new() } else { Vec::with_capacity(capacity) };
         let mut used = if keep_right { vec![false; self.rows] } else { Vec::new() };
         for i in 0..left_rows {
             if left.len() == limit { break; }
-            let mut j = first(i);
+            let mut j = first(&mut buffer, i);
             if self.membership {
-                if (kind == NamedJoin::Semi) == (j != MISSING) {
+                if semi == (j != MISSING) {
                     if left.len() == max { return Err(JoinError::OutputLimit(max)); }
                     left.push(i);
                 }
                 continue;
             }
-            if j == MISSING && !keep_left { continue; }
-            loop {
+            if j == MISSING {
+                if keep_left {
+                    if left.len() == max { return Err(JoinError::OutputLimit(max)); }
+                    left.push(i);
+                    right.push(MISSING);
+                }
+                continue;
+            }
+            while j != MISSING && left.len() != limit {
                 if left.len() == max { return Err(JoinError::OutputLimit(max)); }
                 left.push(i);
                 right.push(j);
-                if j == MISSING { break; }
-                if keep_right && let Some(seen) = used.get_mut(j) { *seen = true; }
-                if self.next.is_empty() || left.len() == limit { break; }
-                j = self.next.get(j).copied().unwrap_or(MISSING);
-                if j == MISSING { break; }
+                if keep_right { put(&mut used, j, true); }
+                j = place(&self.next, j);
             }
         }
         let tail = left.len();
@@ -158,8 +206,8 @@ pub(super) fn join(columns: &[(&Column, &Column)], options: &JoinOptions) -> Res
             slots.insert(probe.clone(), j);
         }
     }
-    links.probe(len, options, |i| {
-        if !key(&mut probe, columns, i, true, options.nulls_equal) { return MISSING; }
-        slots.get(&probe).copied().unwrap_or(MISSING)
+    links.probe(len, options, probe, |probe, i| {
+        if !key(probe, columns, i, true, options.nulls_equal) { return MISSING; }
+        slots.get(&*probe).copied().unwrap_or(MISSING)
     })
 }
