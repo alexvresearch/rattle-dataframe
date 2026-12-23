@@ -1,0 +1,177 @@
+//! Edits of one text.
+
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Clone, Debug, Drop)]
+pub(super) enum Transform {
+    Trim,
+    Lowercase,
+    Uppercase,
+    StripPrefix(String),
+    StripSuffix(String),
+    Replace(String, String),
+}
+
+/// A text that is a view until an edit has to write a new one.
+#[derive(Drop)]
+pub(super) enum Edited<'a> {
+    View(&'a str),
+    Own(String),
+}
+
+impl<'a> Edited<'a> {
+    #[inline(always)]
+    pub(super) fn as_str(&self) -> &str
+        ensures { result.now ≡ specs.text_now self.now }
+    {
+        match self {
+            Edited::View(text) => return *text,
+            Edited::Own(text) => return text.as_str(),
+        }
+    }
+
+    pub(super) fn into_string(self) -> String
+        ensures { result ≡ specs.text_now self }
+    {
+        match self {
+            Edited::View(text) => return String::from(text),
+            Edited::Own(text) => return text,
+        }
+    }
+
+    /// The space of an owned text, for the next edit.
+    pub(super) fn into_buffer(self, other: String) -> String {
+        match self {
+            Edited::View(_) => return other,
+            Edited::Own(text) => return text,
+        }
+    }
+}
+
+/// The text without a prefix that it may have.
+fn without_prefix<'a>(text: &'a str, prefix: &str) -> &'a str
+    ensures { result.now ≡ specs.without_prefix prefix.now text.now }
+{
+    match text.strip_prefix(prefix) {
+        Some(rest) => return rest,
+        None => return text,
+    }
+}
+
+fn without_suffix<'a>(text: &'a str, suffix: &str) -> &'a str
+    ensures { result.now ≡ specs.without_suffix suffix.now text.now }
+{
+    match text.strip_suffix(suffix) {
+        Some(rest) => return rest,
+        None => return text,
+    }
+}
+
+/// A part of an owned text needs its own owner, unless it is the whole.
+fn shorter(text: &str, short: &str) -> Option<String>
+    ensures { elim result [ None ↦ short.now ≡ text.now | Some new ↦ new ≡ short.now ] }
+{
+    if crate::batch::same_name(text, short) { return None; }
+    Some(String::from(short))
+}
+
+fn settle(text: String, new: Option<String>) -> String
+    ensures { result ≡ elim new [ None ↦ text | Some it ↦ it ] }
+{
+    match new {
+        Some(new) => return new,
+        None => return text,
+    }
+}
+
+fn trim(text: Edited<'_>) -> Edited<'_>
+    ensures { specs.Trimmed (specs.text_now text) (specs.text_now result) }
+{
+    match text {
+        Edited::View(text) => return Edited::View(text.trim()),
+        Edited::Own(text) => {
+            let new = shorter(&text, text.trim());
+            return Edited::Own(settle(text, new));
+        }
+    }
+}
+
+fn strip_prefix<'a>(text: Edited<'a>, prefix: &str) -> Edited<'a>
+    ensures { specs.text_now result ≡ specs.without_prefix prefix.now (specs.text_now text) }
+{
+    match text {
+        Edited::View(text) => return Edited::View(without_prefix(text, prefix)),
+        Edited::Own(text) => {
+            let new = shorter(&text, without_prefix(&text, prefix));
+            return Edited::Own(settle(text, new));
+        }
+    }
+}
+
+fn strip_suffix<'a>(text: Edited<'a>, suffix: &str) -> Edited<'a>
+    ensures { specs.text_now result ≡ specs.without_suffix suffix.now (specs.text_now text) }
+{
+    match text {
+        Edited::View(text) => return Edited::View(without_suffix(text, suffix)),
+        Edited::Own(text) => {
+            let new = shorter(&text, without_suffix(&text, suffix));
+            return Edited::Own(settle(text, new));
+        }
+    }
+}
+
+/// A copy to write to. It takes the space of `scratch`.
+fn owned(text: Edited<'_>, scratch: &mut String) -> String
+    ensures { result ≡ specs.text_now text }
+{
+    match text {
+        Edited::Own(text) => return text,
+        Edited::View(text) => {
+            let mut copy = std::mem::take(scratch);
+            copy.clear();
+            copy.push_str(text);
+            return copy;
+        }
+    }
+}
+
+fn lowercase<'a>(text: Edited<'a>, scratch: &mut String) -> Edited<'a>
+    ensures { specs.InLowercase (specs.text_now text) (specs.text_now result) }
+{
+    if !text.as_str().is_ascii() { return Edited::Own(text.as_str().to_lowercase()); }
+    let mut copy = owned(text, scratch);
+    copy.make_ascii_lowercase();
+    Edited::Own(copy)
+}
+
+fn uppercase<'a>(text: Edited<'a>, scratch: &mut String) -> Edited<'a>
+    ensures { specs.InUppercase (specs.text_now text) (specs.text_now result) }
+{
+    if !text.as_str().is_ascii() { return Edited::Own(text.as_str().to_uppercase()); }
+    let mut copy = owned(text, scratch);
+    copy.make_ascii_uppercase();
+    Edited::Own(copy)
+}
+
+fn edit_once<'a>(text: Edited<'a>, step: &Transform, scratch: &mut String) -> Edited<'a>
+    ensures { specs.Edits step.now (specs.text_now text) (specs.text_now result) }
+{
+    match step {
+        Transform::Trim => return trim(text),
+        Transform::Lowercase => return lowercase(text, scratch),
+        Transform::Uppercase => return uppercase(text, scratch),
+        Transform::StripPrefix(prefix) => return strip_prefix(text, prefix),
+        Transform::StripSuffix(suffix) => return strip_suffix(text, suffix),
+        Transform::Replace(old, new) => return Edited::Own(text.as_str().replace(old.as_str(), new.as_str())),
+    }
+}
+
+/// Edit a text step by step. A buffer in `scratch` may be taken for the result.
+pub(super) fn edit<'a>(text: &'a str, steps: &[Transform], scratch: &mut String) -> Edited<'a>
+    ensures { specs.EditsAll steps.now text.now (specs.text_now result) }
+{
+    let mut now = Edited::View(text);
+    for step in steps { now = edit_once(now, step, scratch); }
+    now
+}

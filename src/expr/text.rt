@@ -1,6 +1,8 @@
+mod edits;
+
+use edits::{Transform, edit};
 use super::{Column, Expr, ExprError, Step};
 use crate::Categorical;
-use std::borrow::Cow;
 use std::marker::Unconditional;
 
 #[derive(Clone, Debug, Drop)]
@@ -19,16 +21,6 @@ enum Output {
     EndsWith(String),
     LenChars,
     LenBytes,
-}
-
-#[derive(Clone, Debug, Drop)]
-enum Transform {
-    Trim,
-    Lowercase,
-    Uppercase,
-    StripPrefix(String),
-    StripSuffix(String),
-    Replace(String, String),
 }
 
 impl Expr {
@@ -90,45 +82,6 @@ impl Expr {
     }
 }
 
-// Slicing an input string is free. A shorter view of an edited string needs its own owner.
-fn narrow<'a, F: Drop + Fn(&str) -> &str + Unconditional>(s: Cow<'a, str>, f: F) -> Cow<'a, str> {
-    match s {
-        Cow::Borrowed(v) => Cow::Borrowed(f(v)),
-        Cow::Owned(v) => {
-            let short = f(&v);
-            if v.len() == short.len() { Cow::Owned(v) } else { Cow::Owned(short.to_string()) }
-        }
-    }
-}
-
-fn edit<'a>(input: &'a str, edits: &[Transform], scratch: &mut String) -> Cow<'a, str> {
-    let mut s = Cow::Borrowed(input);
-    for op in edits {
-        s = match op {
-            Transform::Trim => narrow(s, |v| v.trim()),
-            Transform::StripPrefix(p) => narrow(s, |v| v.strip_prefix(p.as_str()).unwrap_or(v)),
-            Transform::StripSuffix(p) => narrow(s, |v| v.strip_suffix(p.as_str()).unwrap_or(v)),
-            Transform::Replace(old, new) => Cow::Owned(s.replace(old.as_str(), new.as_str())),
-            Transform::Lowercase if !s.is_ascii() => Cow::Owned(s.to_lowercase()),
-            Transform::Uppercase if !s.is_ascii() => Cow::Owned(s.to_uppercase()),
-            Transform::Lowercase | Transform::Uppercase => {
-                let mut bytes = match s {
-                    Cow::Owned(v) => v,
-                    Cow::Borrowed(v) => {
-                        scratch.clear();
-                        scratch.push_str(v);
-                        std::mem::take(scratch)
-                    }
-                };
-                if matches!(op, Transform::Lowercase) { bytes.make_ascii_lowercase(); }
-                else { bytes.make_ascii_uppercase(); }
-                Cow::Owned(bytes)
-            }
-        };
-    }
-    s
-}
-
 fn map<T: Drop + Clone, F: Drop + FnMut(&str) -> T + Unconditional>(input: &Column, mut f: F) -> Result<Vec<Option<T>>, ExprError> {
     match input {
         Column::Categorical(v) => {
@@ -149,8 +102,8 @@ fn measure<T: Drop + Clone, F: Drop + Fn(&str) -> T + Unconditional>(
     let mut scratch = String::new();
     map(input, |s| {
         let edited = edit(s, edits, &mut scratch);
-        let result = f(&edited);
-        if let Cow::Owned(s) = edited { scratch = s; }
+        let result = f(edited.as_str());
+        scratch = edited.into_buffer(std::mem::take(&mut scratch));
         result
     })
 }
@@ -205,10 +158,10 @@ pub(super) fn apply(input: &Column, op: &Op) -> Result<Column, ExprError> {
         Output::Text => match input {
             Column::Categorical(v) => {
                 // Different labels may become equal after trimming or case conversion.
-                let labels = v.labels().iter().map(|s| edit(s, &op.edits, &mut String::new()).into_owned()).collect();
+                let labels = v.labels().iter().map(|s| edit(s, &op.edits, &mut String::new()).into_string()).collect();
                 Column::Categorical(Categorical::from_codes(labels, v.codes().to_vec()).map_err(ExprError::Batch)?)
             }
-            _ => Column::Utf8(map(input, |s| edit(s, &op.edits, &mut String::new()).into_owned())?),
+            _ => Column::Utf8(map(input, |s| edit(s, &op.edits, &mut String::new()).into_string())?),
         },
     })
 }
