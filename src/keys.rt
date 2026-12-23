@@ -4,12 +4,152 @@ mod codes;
 mod names;
 mod numbers;
 
-use crate::Column;
+use crate::{Column, DataType};
+use crate::batch::same_type;
 use codes::Codes;
+use names::Names;
 use numbers::Numbers;
 
-ghost { from RattleGenerated.Prelude use None, Some, ⊤ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from Prim.Native.Nat use suc };
+ghost { from std.Bool use Bool, not };
 ghost { from std.List use map };
+
+/// Numbers for the keys of rows. The numbers count from zero in the order in which
+/// the keys first come, over all batches.
+#[derive(Clone, Debug, Drop)]
+pub(crate) struct KeyIndex {
+    types: Vec<DataType>,
+    /// Text and categories may take turns in a column.
+    mixed: bool,
+    codes: Vec<Codes>,
+    links: Vec<Numbers>,
+}
+
+fn key_type(column: &Column, mixed: bool) -> DataType
+    ensures { result ≡ specs.key_type mixed column.now }
+{
+    if mixed { column.wire_type() } else { column.data_type() }
+}
+
+fn start(kind: DataType) -> Option<Codes>
+    ensures {
+        elim result [
+            None ↦ specs.is_float kind ≡ Bool.true
+          | Some codes ↦ (specs.is_float kind ≡ Bool.false) × (specs.codes_for kind codes ≡ Bool.true) × specs.Settled codes × (specs.name_count codes ≡ 0) ]
+    }
+{
+    match kind {
+        DataType::Float32 | DataType::Float64 => None,
+        DataType::Utf8 | DataType::Binary => Some(Codes::Bytes(Names::new())),
+        DataType::Categorical => Some(Codes::Labels { names: Names::new(), known: Vec::new() }),
+        _ => Some(Codes::Bits),
+    }
+}
+
+impl KeyIndex {
+    /// An index for columns of these types, or the place of a column that can't be a key.
+    pub(crate) fn new(columns: &[&Column], mixed: bool) -> Result<Self, usize>
+        ensures {
+            elim result [
+                Err at ↦ specs.float_at 0 (map (λ it. it.now) columns.now) ≡ Some at
+              | Ok index ↦ (specs.float_at 0 (map (λ it. it.now) columns.now) ≡ None) × (index.mixed ≡ mixed)
+                  × (index.types ≡ map (λ it. specs.key_type mixed it.now) columns.now) × specs.Ready index × specs.Knows [] 0 index ]
+        }
+    {
+        let mut types = Vec::new();
+        let mut codes = Vec::new();
+        let mut links = Vec::new();
+        links.push(Numbers::new(columns.len() < 2));
+        let mut i = 0;
+        while i < columns.len() {
+            let kind = key_type(columns[i], mixed);
+            let Some(one) = start(kind) else { return Err(i); };
+            types.push(kind);
+            codes.push(one);
+            if i > 1 { links.push(Numbers::new(false)); }
+            i += 1;
+        }
+        Ok(Self { types, mixed, codes, links })
+    }
+
+    /// The place of the first column whose type is another one than before.
+    pub(crate) fn mismatch(&self, columns: &[&Column]) -> Option<usize>
+        ensures { result ≡ specs.mismatch_at self.now.mixed 0 self.now.types (map (λ it. it.now) columns.now) }
+    {
+        let mut i = 0;
+        while i < columns.len() && i < self.types.len() {
+            let kind = key_type(columns[i], self.mixed);
+            if !same_type(kind, self.types[i]) { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    /// Take the key columns of another batch, before its rows are numbered.
+    pub(crate) fn attach(&mut self, columns: &[&Column])
+        requires ready { specs.Ready self.old }
+        requires types { self.old.types ≡ map (λ it. specs.key_type self.old.mixed it.now) columns.now }
+        ensures ready { specs.Ready self.new }
+        ensures same { (self.new.types ≡ self.old.types) × (self.new.mixed ≡ self.old.mixed) }
+        ensures fits { specs.AllFit self.new.codes (map (λ it. it.now) columns.now) }
+        ensures knows { (seen : _) (limit : _) → specs.Knows seen limit self.old → specs.Knows seen limit self.new }
+    {
+        settle(&mut self.codes, columns);
+    }
+
+    /// The number of a row's key. A new key takes the next number.
+    pub(crate) fn group_id(&mut self, columns: &[&Column], row: usize) -> Option<usize>
+        requires ready { specs.Ready self.old }
+        requires fits { specs.AllFit self.old.codes (map (λ it. it.now) columns.now) }
+        ensures ready { elim result [ None ↦ ⊤ | Some _ ↦ specs.Ready self.new × specs.AllFit self.new.codes (map (λ it. it.now) columns.now) ] }
+        ensures same { (self.new.types ≡ self.old.types) × (self.new.mixed ≡ self.old.mixed) }
+        ensures number {
+            (seen : _) (limit : _) → specs.Knows seen limit self.old → limit < specs.missing
+              → (result ≡ specs.place_among 0 (specs.key_at (map (λ it. it.now) columns.now) row) (specs.with_key seen (specs.key_at (map (λ it. it.now) columns.now) row)))
+                  × specs.Knows (specs.with_key seen (specs.key_at (map (λ it. it.now) columns.now) row)) (suc limit) self.new
+        }
+    {
+        enter(&mut self.codes, &mut self.links, columns, row)
+    }
+
+    /// The number of a key that came. The columns may hold text where the index
+    /// has categories, and the other way around.
+    pub(crate) fn lookup(&self, columns: &[&Column], row: usize) -> Option<usize>
+        requires ready { specs.Ready self.now }
+        requires types { map specs.wire_of self.now.types ≡ map (λ it. specs.wire_type it.now) columns.now }
+        ensures { (seen : _) (limit : _) → specs.Knows seen limit self.now → result ≡ specs.place_among 0 (specs.key_at (map (λ it. it.now) columns.now) row) seen }
+    {
+        find(&self.codes, &self.links, columns, row)
+    }
+}
+
+fn settle(codes: &mut [Codes], columns: &[&Column])
+    requires { specs.AllAwait codes.old (map (λ it. it.now) columns.now) }
+    ensures fits { specs.AllFit codes.new (map (λ it. it.now) columns.now) }
+    ensures same { map specs.stripped codes.new ≡ map specs.stripped codes.old }
+{
+    if let Some((one, codes)) = codes.split_first_mut() && let Some((column, columns)) = columns.split_first() {
+        one.attach(column);
+        settle(codes, columns);
+    }
+}
+
+fn find(codes: &[Codes], links: &[Numbers], columns: &[&Column], row: usize) -> Option<usize>
+    requires { specs.AllSuit codes.now (map (λ it. it.now) columns.now) }
+    ensures { result ≡ specs.key_number codes.now links.now (specs.key_at (map (λ it. it.now) columns.now) row) }
+{
+    let (link, links) = links.split_first()?;
+    let Some((one, codes)) = codes.split_first() else { return link.get((Some(0), Some(0))); };
+    let (column, columns) = columns.split_first()?;
+    let a = one.get(column, row)?;
+    let b = match codes {
+        [] => Some(0),
+        [other] => other.get(columns[0], row)?,
+        _ => Some((find(codes, links, columns, row)? as u64).cast_signed()),
+    };
+    link.get((a, b))
+}
 
 /// The number of a row's key. A new key takes the next number. The first link pairs
 /// the code of the first column with what stands for the others.
@@ -17,6 +157,7 @@ fn enter(codes: &mut [Codes], links: &mut [Numbers], columns: &[&Column], row: u
     requires fits { specs.AllFit codes.old (map (λ it. it.now) columns.now) }
     requires linked { specs.Linked codes.old links.old }
     requires settled { specs.AllSettled codes.old links.old }
+    ensures shapes { map specs.shape codes.new ≡ map specs.shape codes.old }
     ensures fits { elim result [ None ↦ ⊤ | Some _ ↦ specs.AllFit codes.new (map (λ it. it.now) columns.now) ] }
     ensures settled { elim result [ None ↦ ⊤ | Some _ ↦ specs.AllSettled codes.new links.new ] }
     ensures entered { specs.KeyEntered codes.old links.old (specs.key_at (map (λ it. it.now) columns.now) row) result codes.new links.new }
@@ -34,6 +175,7 @@ fn rest(codes: &mut [Codes], links: &mut [Numbers], columns: &[&Column], row: us
     requires fits { specs.AllFit codes.old (map (λ it. it.now) columns.now) }
     requires linked { specs.IfLonger codes.old (specs.Linked codes.old links.old) }
     requires settled { specs.AllSettled codes.old links.old }
+    ensures shapes { map specs.shape codes.new ≡ map specs.shape codes.old }
     ensures fits { elim result [ None ↦ ⊤ | Some _ ↦ specs.AllFit codes.new (map (λ it. it.now) columns.now) ] }
     ensures settled { elim result [ None ↦ ⊤ | Some _ ↦ specs.AllSettled codes.new links.new ] }
     ensures entered { specs.RestEntered codes.old links.old (specs.key_at (map (λ it. it.now) columns.now) row) result codes.new links.new }

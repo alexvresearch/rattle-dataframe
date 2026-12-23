@@ -1,14 +1,17 @@
 from Prim.Native.Nat use ℕ, suc, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.dataframe.specs.Assembly use wire_type
 from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Schemas use same_type
 from Rattle.dataframe.specs.Joins use counts_bytes, is_filled, map_some, missing, pairs_match, part_of, same_part, same_parts
-from Rattle.dataframe.specs.Columns use same_name
-from Rattle.dataframe.types use batch-Column, keys-codes-Codes, keys-names-Names, keys-numbers-Numbers
+from Rattle.dataframe.specs.Columns use same_name, type_of
+from Rattle.dataframe.types use batch-Column, batch-DataType, keys-KeyIndex, keys-codes-Codes, keys-names-Names, keys-numbers-Numbers
 from Rattle.std.specs.Collections.Hashed use value_of
-from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ◌∷◌, ◌≡◌, ⊤
+from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
 from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
+from std.List use map
 from std.Bool use Bool, cond, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
 
@@ -133,6 +136,23 @@ Fits (keys-codes-Codes.Labels names known) (batch-Column.Categorical column) = K
 Fits (keys-codes-Codes.Labels _ _) _ = ⊥
 Fits codes column = suits codes column ≡ true
 
+-- The codes can take this column, once what is known of the labels is reset.
+abbrev pub Awaits : keys-codes-Codes → batch-Column → Type 0
+Awaits (keys-codes-Codes.Labels _ _) (batch-Column.Categorical _) = ⊤
+Awaits (keys-codes-Codes.Labels _ _) _ = ⊥
+Awaits codes column = suits codes column ≡ true
+
+-- Codes without what is known of the labels of a column.
+abbrev pub stripped : keys-codes-Codes → keys-codes-Codes
+stripped (keys-codes-Codes.Labels names _) = keys-codes-Codes.Labels names []
+stripped codes = codes
+
+-- Which of the three kinds of codes these are.
+abbrev pub shape : keys-codes-Codes → ℕ
+shape keys-codes-Codes.Bits = 0
+shape (keys-codes-Codes.Bytes _) = 1
+shape (keys-codes-Codes.Labels _ _) = 2
+
 -- How many names have a code.
 abbrev pub name_count : keys-codes-Codes → ℕ
 name_count keys-codes-Codes.Bits = 0
@@ -190,6 +210,16 @@ AllFit [] [] = ⊤
 AllFit (codes ∷ rest) (column ∷ columns) = Fits codes column × AllFit rest columns
 AllFit _ _ = ⊥
 
+abbrev pub AllAwait : List keys-codes-Codes → List batch-Column → Type 0
+AllAwait [] [] = ⊤
+AllAwait (codes ∷ rest) (column ∷ columns) = Awaits codes column × AllAwait rest columns
+AllAwait _ _ = ⊥
+
+abbrev pub AllSuit : List keys-codes-Codes → List batch-Column → Type 0
+AllSuit [] [] = ⊤
+AllSuit (codes ∷ rest) (column ∷ columns) = (suits codes column ≡ true) × AllSuit rest columns
+AllSuit _ _ = ⊥
+
 abbrev pub key_at : List batch-Column → (row : ℕ) → List Part
 key_at [] _ = []
 key_at (column ∷ rest) row = part_at column row ∷ key_at rest row
@@ -230,3 +260,83 @@ RestEntered codes links key (Some code) new more =
     × ((other : List Part) → rest_number new more other ≡ cond (same_parts key other) (Some code) (rest_number codes links other))
     × IfLonger new (Linked new more)
     × ((limit : ℕ) → Below limit codes links → Below (suc limit) new more)
+
+-- ---- An index of the keys of rows
+
+-- Where a key stands in a list of keys, counted from `at`.
+abbrev pub place_among : (at : ℕ) → List Part → List (List Part) → Option ℕ
+place_among _ _ [] = None
+place_among at key (first ∷ rest) = cond (same_parts key first) (Some at) (place_among (at + 1) key rest)
+
+-- The keys that came, each once and in the order in which they first came.
+abbrev pub with_key : List (List Part) → List Part → List (List Part)
+with_key seen key = elim (place_among 0 key seen) [ None ↦ seen ++ [ key ] | Some _ ↦ seen ]
+
+abbrev pub is_float : batch-DataType → Bool
+is_float batch-DataType.Float32 = true
+is_float batch-DataType.Float64 = true
+is_float _ = false
+
+-- Text and categories count as one type if they may be mixed.
+abbrev pub key_type : (mixed : Bool) → batch-Column → batch-DataType
+key_type mixed column = cond mixed (wire_type column) (type_of column)
+
+-- The first column of floats, which cannot be a key.
+abbrev pub float_at : (at : ℕ) → List batch-Column → Option ℕ
+float_at _ [] = None
+float_at at (column ∷ rest) = cond (is_float (type_of column)) (Some at) (float_at (suc at) rest)
+
+-- The first column whose type is not the one that the index was made for.
+abbrev pub mismatch_at : (mixed : Bool) → (at : ℕ) → List batch-DataType → List batch-Column → Option ℕ
+mismatch_at mixed at (kind ∷ kinds) (column ∷ rest) = cond (same_type (key_type mixed column) kind) (mismatch_at mixed (suc at) kinds rest) (Some at)
+mismatch_at _ _ _ _ = None
+
+abbrev pub codes_for : batch-DataType → keys-codes-Codes → Bool
+codes_for batch-DataType.Utf8 (keys-codes-Codes.Bytes _) = true
+codes_for batch-DataType.Binary (keys-codes-Codes.Bytes _) = true
+codes_for batch-DataType.Categorical (keys-codes-Codes.Labels _ _) = true
+codes_for batch-DataType.Int32 keys-codes-Codes.Bits = true
+codes_for batch-DataType.Int64 keys-codes-Codes.Bits = true
+codes_for batch-DataType.Date32 keys-codes-Codes.Bits = true
+codes_for batch-DataType.Boolean keys-codes-Codes.Bits = true
+codes_for (batch-DataType.Timestamp _ _) keys-codes-Codes.Bits = true
+codes_for _ _ = false
+
+abbrev pub AllTyped : List batch-DataType → List keys-codes-Codes → Type 0
+AllTyped [] [] = ⊤
+AllTyped (kind ∷ kinds) (codes ∷ rest) = (codes_for kind codes ≡ true) × AllTyped kinds rest
+AllTyped _ _ = ⊥
+
+abbrev pub wire_of : batch-DataType → batch-DataType
+wire_of batch-DataType.Categorical = batch-DataType.Utf8
+wire_of kind = kind
+
+abbrev pub Ready : keys-KeyIndex → Type 0
+Ready index = AllTyped index.types index.codes × Linked index.codes index.links × AllSettled index.codes index.links
+
+-- The index holds these keys, and no more than `limit` rows came.
+abbrev pub Knows : (seen : List (List Part)) → (limit : ℕ) → keys-KeyIndex → Type 0
+Knows seen limit index = ((key : List Part) → key_number index.codes index.links key ≡ place_among 0 key seen)
+  × (key_count index.links ≡ length seen) × Below limit index.codes index.links
+
+-- A numbering that has seen nothing.
+abbrev pub Fresh : keys-numbers-Numbers → Type 0
+Fresh link = IsSound link × (link.count ≡ 0) × ((key : Two) → number_of link key ≡ None)
+
+abbrev pub bits_kind : batch-DataType → Bool
+bits_kind batch-DataType.Int32 = true
+bits_kind batch-DataType.Int64 = true
+bits_kind batch-DataType.Date32 = true
+bits_kind batch-DataType.Boolean = true
+bits_kind (batch-DataType.Timestamp _ _) = true
+bits_kind _ = false
+
+abbrev pub bytes_kind : batch-DataType → Bool
+bytes_kind batch-DataType.Binary = true
+bytes_kind batch-DataType.Utf8 = true
+bytes_kind _ = false
+
+-- An index for the first columns, before any row came.
+abbrev pub Started : (mixed : Bool) → List batch-Column → List batch-DataType → List keys-codes-Codes → List keys-numbers-Numbers → Type 0
+Started mixed columns types codes links = (types ≡ map (key_type mixed) columns) × AllTyped types codes × EachOf Settled codes × EachOf (λ one. name_count one ≡ 0) codes
+  × EachOf Fresh links × (length codes ≤ suc (length links)) × (1 ≤ length links)
