@@ -1,7 +1,11 @@
-use super::{composite, encode, find, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, MISSING};
+use super::{composite, encode, find, sides, Column, Integers, JoinError, JoinOptions, Links, NamedJoin, Pairs, wide, MISSING};
 use crate::batch::cell;
 use crate::named_join::{gather, validate_names, Input, RecordBatch};
 use std::collections::HashMap;
+
+ghost { from native.List use take };
+ghost { from std.List use map, ◌++◌ };
+ghost { from Prim.Native.Nat use min };
 
 /// A right-hand table indexed once for independent left batches. Right and
 /// full joins require end-of-input tracking and are rejected on construction.
@@ -12,6 +16,8 @@ pub struct JoinIndex {
     options: JoinOptions,
     links: Links,
     slots: Slots,
+    /// The table leads each key to the right rows that match it.
+    ghost ready: { specs.IsReady right.columns pairs options links slots },
 }
 
 #[derive(Clone, Debug, Drop)]
@@ -20,54 +26,116 @@ enum Slots {
     Composite(HashMap<Vec<u8>, usize>),
 }
 
+/// The key columns of the right table.
+fn right_keys<'a>(right: &'a RecordBatch, pairs: &[(&str, &str)]) -> Result<Vec<&'a Column>, JoinError>
+    ensures {
+        elim result [ Ok columns ↦ Ok (map (λ it. it.now) columns) | Err error ↦ Err error ]
+          ≡ specs.right_keys right.now.columns (specs.plain_keys pairs.now)
+    }
+{
+    let mut columns = Vec::with_capacity(pairs.len());
+    for &(_, name) in pairs {
+        let Some(column) = right.column(name) else { return Err(JoinError::MissingRight(name.to_string())); };
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+/// Index the rows of the right table by these key columns.
+fn seat(links: &mut Links, columns: &[&Column], nulls_equal: bool) -> Slots
+    requires { links.old.next ≡ [] }
+    ensures {
+        (elim columns.now [ [] ↦ ⊤ | first ∷ _ ↦ links.old.rows ≡ specs.cells first.now ])
+          → specs.Seats links.new nulls_equal (map (λ it. it.now) columns.now) result
+    }
+    ensures { (links.new.rows ≡ links.old.rows) × (links.new.membership ≡ links.old.membership) }
+{
+    if columns.len() == 1 {
+        match columns[0] {
+            Column::Int64(v) | Column::Timestamp(_, _, v) =>
+                return Slots::Integer(Integers::build(links, nulls_equal, |i| cell(v, i))),
+            Column::Int32(v) | Column::Date32(v) =>
+                return Slots::Integer(Integers::build(links, nulls_equal, |i| wide(v, i))),
+            _ => {}
+        }
+    }
+    Slots::Composite(composite(links, columns, nulls_equal))
+}
+
 impl JoinIndex {
     pub fn new(
         right: RecordBatch, pairs: &[(&str, &str)], options: JoinOptions,
-    ) -> Result<Self, JoinError> {
+    ) -> Result<Self, JoinError>
+        ensures {
+            elim result [
+                Ok index ↦ (specs.index_fault options (specs.plain_keys pairs.now) right.columns ≡ None)
+                    × (index.right ≡ right) × (index.pairs ≡ specs.plain_keys pairs.now) × (index.options ≡ options)
+              | Err error ↦ specs.index_fault options (specs.plain_keys pairs.now) right.columns ≡ Some error
+            ]
+        }
+    {
         if matches!(options.kind, NamedJoin::Right | NamedJoin::Full) {
             return Err(JoinError::UnsupportedKind(options.kind));
         }
         validate_names(pairs)?;
-        let mut columns = Vec::with_capacity(pairs.len());
-        for &(_, name) in pairs {
-            columns.push(right.column(name).ok_or_else(|| JoinError::MissingRight(name.to_string()))?);
-        }
+        let columns = right_keys(&right, pairs)?;
         let mut links = Links {
             rows: right.len(), next: Vec::new(),
             membership: matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti),
         };
-        let slots = match columns.as_slice() {
-            [Column::Int64(v)] | [Column::Timestamp(_, _, v)] =>
-                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| cell(v, i))),
-            [Column::Int32(v)] | [Column::Date32(v)] =>
-                Slots::Integer(Integers::build(&mut links, options.nulls_equal, |i| cell(v, i).map(|x| x as i64))),
-            _ => Slots::Composite(composite(&mut links, &columns, options.nulls_equal)),
-        };
-        let pairs = pairs.iter().map(|&(a, b)| (a.to_string(), b.to_string())).collect();
-        Ok(Self { right, pairs, options, links, slots })
+        let slots = seat(&mut links, &columns, options.nulls_equal);
+        let mut names = Vec::with_capacity(pairs.len());
+        for &(a, b) in pairs { names.push((a.to_string(), b.to_string())); }
+        Ok(Self { right, pairs: names, options, links, slots })
     }
 
-    pub fn keys(&self) -> Vec<&str> {
-        self.pairs.iter().map(|(a, _)| a.as_str()).collect()
+    /// The names of the key columns in each left table.
+    pub fn keys(&self) -> Vec<&str>
+        ensures { map (λ it. it.now) result ≡ map (λ it. it.0) self.now.pairs }
+    {
+        let mut keys = Vec::with_capacity(self.pairs.len());
+        for (a, _) in &self.pairs { keys.push(a.as_str()); }
+        keys
     }
 
-    pub fn max_output_rows(&self) -> usize { self.options.max_rows }
+    pub fn max_output_rows(&self) -> usize
+        ensures { result ≡ self.now.options.max_rows }
+    { self.options.max_rows }
 
-    fn pairs(&self) -> Vec<(&str, &str)> {
-        self.pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+    fn pairs(&self) -> Vec<(&str, &str)>
+        ensures { specs.plain_keys result ≡ self.now.pairs }
+    {
+        let mut pairs = Vec::with_capacity(self.pairs.len());
+        for (a, b) in &self.pairs { pairs.push((a.as_str(), b.as_str())); }
+        pairs
     }
 
     /// Validate the left schema and resolve all output names without matching rows.
-    pub fn output_names(&self, left: &RecordBatch) -> Result<Vec<String>, JoinError> {
+    pub fn output_names(&self, left: &RecordBatch) -> Result<Vec<String>, JoinError>
+        ensures {
+            result ≡ elim (specs.layout self.now.options self.now.pairs left.now.columns self.now.right.columns) [
+                Err error ↦ Err error
+              | Ok it ↦ Ok (map (λ it. it.0) left.now.columns ++ specs.given_names it.1)
+            ]
+        }
+    {
         let (plan, _) = left.join_layout(&self.right, &self.pairs(), &self.options)?;
-        let mut names: Vec<_> = left.columns().iter().map(|(name, _)| name.clone()).collect();
-        names.extend(plan.payload.into_iter().flatten());
+        let mut names = Vec::with_capacity(left.columns().len() + plan.payload.len());
+        for (name, _) in left.columns() { names.push(name.clone()); }
+        for name in plan.payload {
+            if let Some(name) = name { names.push(name); }
+        }
         Ok(names)
     }
 
     /// The caller tracks the query budget, subtracting each successful batch's
     /// length from remaining. Probes never change the index.
-    pub fn probe(&self, left: RecordBatch, remaining: usize) -> Result<RecordBatch, JoinError> {
+    pub fn probe(&self, left: RecordBatch, remaining: usize) -> Result<RecordBatch, JoinError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.probed self.now.options (min self.now.options.max_rows remaining) specs.missing self.now.pairs left.columns self.now.right.columns
+        }
+    {
         self.probe_limit(left, remaining, None)
     }
 
@@ -75,27 +143,56 @@ impl JoinIndex {
     /// even within one duplicate chain. A smaller safety budget still errors.
     pub fn probe_limit(
         &self, left: RecordBatch, remaining: usize, limit: Option<usize>,
-    ) -> Result<RecordBatch, JoinError> {
-        let options = &self.options;
-        let max = options.max_rows.min(remaining);
-        let limit = limit.unwrap_or(usize::MAX);
-        let (mut plan, columns) = left.join_layout(&self.right, &self.pairs(), options)?;
-        let kind = options.kind;
-        plan.pairs = Some(match &self.slots {
-            Slots::Integer(table) => match columns.first().map(|(a, _)| *a) {
-                Some(Column::Int64(v) | Column::Timestamp(_, _, v)) =>
-                    table.probe(&self.links, left.len(), kind, max, limit, |i| cell(v, i)),
-                Some(Column::Int32(v) | Column::Date32(v)) =>
-                    table.probe(&self.links, left.len(), kind, max, limit, |i| cell(v, i).map(|x| x as i64)),
-                _ => Err(JoinError::NoKeys),
-            },
-            Slots::Composite(slots) => {
-                let keys: Vec<_> = columns.iter().map(|&(a, _)| a).collect();
-                self.links.probe_limit(left.len(), kind, max, limit, Vec::new(), |key, i| {
-                    if encode(key, &keys, i, options.nulls_equal) { find(slots, key) } else { MISSING }
-                })
+    ) -> Result<RecordBatch, JoinError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.probed self.now.options (min self.now.options.max_rows remaining) (elim limit [ None ↦ specs.missing | Some n ↦ n ])
+                  self.now.pairs left.columns self.now.right.columns
+        }
+    {
+        let max = self.options.max_rows.min(remaining);
+        let limit = match limit { Some(limit) => limit, None => usize::MAX };
+        let (mut plan, columns) = left.join_layout(&self.right, &self.pairs(), &self.options)?;
+        plan.pairs = Some(self.matched(&left, &columns, max, limit)?);
+        match gather::materialize(Input::Owned(left), Input::Borrowed(&self.right), plan) {
+            Ok(batch) => return Ok(batch),
+            Err(error) => return Err(JoinError::Batch(error)),
+        }
+    }
+
+    /// The matching rows of the two tables, from their key columns.
+    fn matched(
+        &self, left: &RecordBatch, columns: &[(&Column, &Column)], max: usize, limit: usize,
+    ) -> Result<Pairs, JoinError>
+        ensures {
+            specs.key_columns left.now.columns self.now.right.columns self.now.pairs ≡ Ok columns.now
+              → specs.IsPairs (specs.is_membership self.now.options.kind)
+                  (length (take limit (specs.left_matches self.now.options.kind
+                    (λ row. specs.found_in (specs.keys_match self.now.options.nulls_equal columns.now row) 0 (specs.height self.now.right.columns)) 0 (specs.height left.now.columns))))
+                  (specs.within max limit (specs.all_matches self.now.options.kind
+                    (λ row. specs.found_in (specs.keys_match self.now.options.nulls_equal columns.now row) 0 (specs.height self.now.right.columns)) (specs.height left.now.columns) (specs.height self.now.right.columns)))
+                  result
+        }
+    {
+        let kind = self.options.kind;
+        let nulls_equal = self.options.nulls_equal;
+        match &self.slots {
+            Slots::Integer(table) => {
+                let Some((first, _)) = columns.first() else { return Err(JoinError::NoKeys); };
+                match first {
+                    Column::Int64(v) | Column::Timestamp(_, _, v) =>
+                        return table.probe(&self.links, left.len(), kind, max, limit, |i| cell(v, i)),
+                    Column::Int32(v) | Column::Date32(v) =>
+                        return table.probe(&self.links, left.len(), kind, max, limit, |i| wide(v, i)),
+                    _ => return Err(JoinError::NoKeys),
+                }
             }
-        }?);
-        gather::materialize(Input::Owned(left), Input::Borrowed(&self.right), plan).map_err(JoinError::Batch)
+            Slots::Composite(slots) => {
+                let (lefts, _) = sides(columns);
+                return self.links.probe_limit(left.len(), kind, max, limit, Vec::new(), |key, i| {
+                    if encode(key, &lefts, i, nulls_equal) { find(slots, key) } else { MISSING }
+                });
+            }
+        }
     }
 }

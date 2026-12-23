@@ -3,11 +3,12 @@ from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌
 from Rattle.dataframe.specs.Categories use encoded, label_of
 from Rattle.dataframe.specs.Changes use joined_columns
 from Rattle.dataframe.specs.Columns use Names, Table, cells, checked, column_of, height, is_used, on_nullable, same_name, type_of, using
-from Rattle.dataframe.specs.Joins use all_matches, code_of, found_in, is_membership, keys_match, left_matches, missing, within
+from Rattle.dataframe.specs.Joins use Grounded, Heads, all_matches, cell_of, code_of, encoded_seat, found_in, integer_seat, integers_match, is_membership, keeps_right, key_is, keys_match, left_matches, missing, row_key, whole_cells, within
 from Rattle.dataframe.specs.Schemas use same_type
-from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-Pairs, named_join-Plan, named_join-gather-Input
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-Pairs, named_join-Plan, named_join-gather-Input, named_join-index-Links, named_join-index-lookup-Slots
 from Rattle.std.specs.Collections.BTree use is_some
 from RattleOwnership.References use RefValue
+from RattleIntegers.Integer use ℤ
 from native.Bool use ltb
 from native.List use drop, get_or, take
 from std.Bool use Bool, cond, ◌&&◌, ◌||◌
@@ -195,3 +196,49 @@ join_options kind = record {
   nulls_equal = false;
   suffix = [ 95, 114, 105, 103, 104, 116 ];  -- _right
   max_rows = 16777216 }
+
+-- ---- A right table that is indexed once
+
+-- The key columns of the right table.
+abbrev pub right_keys : (right : Table) → Keys → Result (List batch-Column) named_join-JoinError
+right_keys _ [] = Ok []
+right_keys right (key ∷ rest) = elim (column_of key.1 right) [
+    None ↦ Err (named_join-JoinError.MissingRight key.1)
+  | Some it ↦ elim (right_keys right rest) [ Err error ↦ Err error | Ok more ↦ Ok (it ∷ more) ]
+  ]
+
+-- The lookup table leads each key to the first right row that matches it.
+abbrev pub Seats : named_join-index-Links → (nulls_equal : Bool) → (columns : List batch-Column) → named_join-index-lookup-Slots → Type 0
+Seats links nulls_equal columns (named_join-index-lookup-Slots.Integer table) =
+  Grounded table × (one : batch-Column) × (cells : List (Option ℤ)) × (columns ≡ [ one ]) × (whole_cells one ≡ Some cells)
+    × ((sought : Option ℤ) → Heads links.membership links.next (integer_seat table sought)
+        (found_in (λ row. integers_match nulls_equal sought (cell_of cells row)) 0 links.rows))
+Seats links nulls_equal columns (named_join-index-lookup-Slots.Composite slots) =
+  (sought : _) → Heads links.membership links.next (encoded_seat slots sought)
+    (found_in (λ row. key_is sought (row_key nulls_equal columns row)) 0 links.rows)
+
+-- What an index over a right table keeps.
+abbrev pub IsReady : (right : Table) → Keys → named_join-JoinOptions → named_join-index-Links → named_join-index-lookup-Slots → Type 0
+IsReady right keys options links slots =
+  (links.membership ≡ is_membership options.kind) × (links.rows ≡ height right) × (keys_fault keys ≡ None)
+    × (columns : List batch-Column) × (right_keys right keys ≡ Ok columns) × Seats links options.nulls_equal columns slots
+
+-- Why a right table cannot be indexed on these keys.
+abbrev pub index_fault : named_join-JoinOptions → Keys → (right : Table) → Option named_join-JoinError
+index_fault options keys right = cond (keeps_right options.kind) (Some (named_join-JoinError.UnsupportedKind options.kind))
+  (elim (keys_fault keys) [
+      Some error ↦ Some error
+    | None ↦ elim (right_keys right keys) [ Err error ↦ Some error | Ok _ ↦ None ]
+    ])
+
+abbrev pub given_names : List (Option (List ℕ)) → List (List ℕ)
+given_names [] = []
+given_names (None ∷ rest) = given_names rest
+given_names (Some name ∷ rest) = name ∷ given_names rest
+
+-- The first `limit` rows of the join with an indexed table. More than `max` is an error.
+abbrev pub probed : named_join-JoinOptions → (max limit : ℕ) → Keys → (left right : Table) → Result Table named_join-JoinError
+probed options max limit keys left right = elim (layout options keys left right) [
+    Err error ↦ Err error
+  | Ok it ↦ joined_rows options max limit it.0 it.1 (shared_names keys []) left right
+  ]
