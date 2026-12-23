@@ -5,12 +5,17 @@ from Rattle.dataframe.specs.Columns use type_of
 from Rattle.dataframe.specs.Schemas use same_type
 from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, float_cmp, float_eq, int_cmp, is_ge, is_gt, is_le, is_lt, list_eq, list_partial_cmp, nat_cmp, text_cmp, text_eq
 from Rattle.dataframe.specs.Labels use label_at
-from Rattle.dataframe.types use batch-Column, category-Categorical, expr-Comparison, expr-ExprError
+from Rattle.dataframe.types use batch-Column, category-Categorical, expr-Arithmetic, expr-Comparison, expr-ExprError
 from RattleOwnership.References use RefValue
 from native.Bool use eqb
 from native.List use get_elem?
-from RattleIntegers.Integer use eqb_ℤ
-from std.Bool use Bool, cond, not
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.Int use greatest, least, quotient
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, binary32, binary64, canonicalize, fin
+from std.Bool use Bool, cond, not, ◌&&◌
 from std.List use ◌++◌
 
 -- What the steps of an expression compute.
@@ -149,3 +154,87 @@ compared_columns op (batch-Column.Timestamp u z x) (batch-Column.Timestamp v w y
 compared_columns op (batch-Column.Float32 x) (batch-Column.Float32 y) n = Ok (compared_rows op float_eq float_cmp x y n)
 compared_columns op (batch-Column.Float64 x) (batch-Column.Float64 y) n = Ok (compared_rows op float_eq float_cmp x y n)
 compared_columns op left right n = cond (is_equality op) (equality_rows op left right n) (Err expr-ExprError.TypeMismatch)
+
+-- ---- Arithmetic. The first row that fails decides the error.
+
+abbrev pub try_rows : {A : Type 0} → ℕ → (ℕ → Result A expr-ExprError) → Result (List A) expr-ExprError
+try_rows zero _ = Ok []
+try_rows (suc n) value = elim (try_rows n value) [
+    Err error ↦ Err error
+  | Ok before ↦ elim (value n) [ Err error ↦ Err error | Ok it ↦ Ok (before ++ [ it ]) ]
+  ]
+
+abbrev pub in_range : (bits : ℕ) → ℤ → Bool
+in_range bits n = leb_ℤ (least bits) n && leb_ℤ n (greatest bits)
+
+abbrev pub whole_in : (bits : ℕ) → ℤ → (row : ℕ) → Result ℤ expr-ExprError
+whole_in bits n row = cond (in_range bits n) (Ok n) (Err (expr-ExprError.Overflow row))
+
+-- Division rounds toward zero.
+abbrev pub whole_result : (bits : ℕ) → expr-Arithmetic → ℤ → ℤ → ℕ → Result ℤ expr-ExprError
+whole_result bits expr-Arithmetic.Add a b row = whole_in bits (a +ℤ b) row
+whole_result bits expr-Arithmetic.Sub a b row = whole_in bits (a -ℤ b) row
+whole_result bits expr-Arithmetic.Mul a b row = whole_in bits (a *ℤ b) row
+whole_result bits expr-Arithmetic.Div a b row =
+  cond (eqb_ℤ b (pos 0)) (Err (expr-ExprError.DivisionByZero row))
+    (cond (eqb_ℤ a (least bits) && eqb_ℤ b (negsuc 0)) (Err (expr-ExprError.Overflow row)) (Ok (quotient a b)))
+
+abbrev pub finite : Float → (row : ℕ) → Result Float expr-ExprError
+finite x row = cond (is_finite x) (Ok x) (Err (expr-ExprError.Overflow row))
+
+abbrev pub is_zero : Float → Bool
+is_zero x = float_eq x (fin false 0 (pos 0))
+
+-- Each operation is rounded once.
+abbrev pub float_result : Format → expr-Arithmetic → Float → Float → ℕ → Result Float expr-ExprError
+float_result f expr-Arithmetic.Add a b row = finite (add f (canonicalize a) (canonicalize b)) row
+float_result f expr-Arithmetic.Sub a b row = finite (sub f (canonicalize a) (canonicalize b)) row
+float_result f expr-Arithmetic.Mul a b row = finite (mul f (canonicalize a) (canonicalize b)) row
+float_result f expr-Arithmetic.Div a b row =
+  cond (is_zero b) (Err (expr-ExprError.DivisionByZero row)) (finite (div f (canonicalize a) (canonicalize b)) row)
+
+abbrev pub calculated_cell : {A : Type 0} → (A → A → ℕ → Result A expr-ExprError)
+  → Option A → Option A → ℕ → Result (Option A) expr-ExprError
+calculated_cell _ None _ _ = Ok None
+calculated_cell _ (Some _) None _ = Ok None
+calculated_cell calculate (Some a) (Some b) row = elim (calculate a b row) [ Err error ↦ Err error | Ok it ↦ Ok (Some it) ]
+
+abbrev pub calculated_rows : {A : Type 0} → (A → A → ℕ → Result A expr-ExprError)
+  → (left right : List (Option A)) → ℕ → Result (List (Option A)) expr-ExprError
+calculated_rows calculate left right n = try_rows n (λ row. calculated_cell calculate (cell row left) (cell row right) row)
+
+abbrev pub filled : {A : Type 0} → (List (Option A) → batch-Column) → Result (List (Option A)) expr-ExprError
+  → Result batch-Column expr-ExprError
+filled _ (Err error) = Err error
+filled make (Ok cells) = Ok (make cells)
+
+abbrev pub calculated_columns : expr-Arithmetic → (left right : batch-Column) → ℕ → Result batch-Column expr-ExprError
+calculated_columns op (batch-Column.Int32 a) (batch-Column.Int32 b) n =
+  filled batch-Column.Int32 (calculated_rows (whole_result 32 op) a b n)
+calculated_columns op (batch-Column.Int64 a) (batch-Column.Int64 b) n =
+  filled batch-Column.Int64 (calculated_rows (whole_result 64 op) a b n)
+calculated_columns op (batch-Column.Float32 a) (batch-Column.Float32 b) n =
+  filled batch-Column.Float32 (calculated_rows (float_result binary32 op) a b n)
+calculated_columns op (batch-Column.Float64 a) (batch-Column.Float64 b) n =
+  filled batch-Column.Float64 (calculated_rows (float_result binary64 op) a b n)
+calculated_columns _ _ _ _ = Err expr-ExprError.TypeMismatch
+
+-- Integers become the nearest 64-bit float before they are combined.
+abbrev pub wide_cell : {A : Type 0} → (A → Float) → ℕ → List (Option A) → Option Float
+wide_cell widen row cells = elim (cell row cells) [ None ↦ None | Some it ↦ Some (widen it) ]
+
+abbrev pub wide_rows : {A B : Type 0} → expr-Arithmetic → (A → Float) → (B → Float)
+  → List (Option A) → List (Option B) → ℕ → Result (List (Option Float)) expr-ExprError
+wide_rows op from_left from_right left right n =
+  try_rows n (λ row. calculated_cell (float_result binary64 op) (wide_cell from_left row left) (wide_cell from_right row right) row)
+
+abbrev pub promoted : expr-Arithmetic → (left right : List (Option ℤ)) → ℕ → Option (Result batch-Column expr-ExprError)
+promoted op left right n =
+  Some (filled batch-Column.Float64 (wide_rows op (of_int binary64) (of_int binary64) left right n))
+
+abbrev pub promoted_columns : expr-Arithmetic → (left right : batch-Column) → ℕ → Option (Result batch-Column expr-ExprError)
+promoted_columns op (batch-Column.Int32 a) (batch-Column.Int32 b) n = promoted op a b n
+promoted_columns op (batch-Column.Int32 a) (batch-Column.Int64 b) n = promoted op a b n
+promoted_columns op (batch-Column.Int64 a) (batch-Column.Int32 b) n = promoted op a b n
+promoted_columns op (batch-Column.Int64 a) (batch-Column.Int64 b) n = promoted op a b n
+promoted_columns _ _ _ _ = None

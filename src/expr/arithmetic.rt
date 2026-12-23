@@ -1,155 +1,259 @@
-use super::{Arithmetic, Column, ExprError, broadcast};
-use floats::double;
-use std::marker::Unconditional;
+use super::{Arithmetic, Column, ExprError};
+use super::conditional::at;
+use floats::{double, float, plain, plain_single};
 use std::num::MaybeNan;
 
-fn combine<T: Drop + Copy, F: Drop + Fn(T, T, usize) -> Result<T, ExprError> + Unconditional>(
-    left: &mut Vec<Option<T>>, right: &[Option<T>], n: usize, f: F,
-) -> Result<(), ExprError> {
-    broadcast(left, n);
-    for (i, (x, y)) in left.iter_mut().zip(right.iter().cycle()).enumerate() {
-        *x = match (*x, *y) {
-            (Some(a), Some(b)) => Some(f(a, b, i)?),
-            _ => None,
-        };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ℕ, Option, Result };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use Float, binary32, binary64 };
+ghost { from Rattle.dataframe.types use batch-Column as Kind, expr-Arithmetic as Sign, expr-ExprError as Failure };
+ghost { from std.Path use ◌≡◌ };
+
+/// A number that expressions can calculate with. An overflow or a NaN is an error.
+pub(super) trait Number: Drop + Copy {
+    ghost calculated: { Sign → Self → Self → ℕ → Result Self Failure };
+
+    fn calculate(self, other: Self, op: Arithmetic, row: usize) -> Result<Self, ExprError>
+        ensures { result ≡ calculated op self other row };
+}
+
+#[inline(always)]
+fn kept<T: Drop>(value: Option<T>, row: usize) -> Result<T, ExprError>
+    ensures { result ≡ elim value [ None ↦ Err (Failure.Overflow row) | Some it ↦ Ok it ] }
+{
+    match value {
+        Some(value) => return Ok(value),
+        None => return Err(ExprError::Overflow(row)),
     }
-    Ok(())
 }
 
-#[inline(always)]
-pub(super) fn int32(a: i32, b: i32, op: Arithmetic, row: usize) -> Result<i32, ExprError> {
-    match op {
-        Arithmetic::Add => a.checked_add(b),
-        Arithmetic::Sub => a.checked_sub(b),
-        Arithmetic::Mul => a.checked_mul(b),
-        Arithmetic::Div if b == 0 => return Err(ExprError::DivisionByZero(row)),
-        Arithmetic::Div => a.checked_div(b),
-    }.ok_or(ExprError::Overflow(row))
-}
+impl Number for i32 {
+    ghost calculated = { specs.whole_result 32 };
 
-#[inline(always)]
-pub(super) fn int64(a: i64, b: i64, op: Arithmetic, row: usize) -> Result<i64, ExprError> {
-    match op {
-        Arithmetic::Add => a.checked_add(b),
-        Arithmetic::Sub => a.checked_sub(b),
-        Arithmetic::Mul => a.checked_mul(b),
-        Arithmetic::Div if b == 0 => return Err(ExprError::DivisionByZero(row)),
-        Arithmetic::Div => a.checked_div(b),
-    }.ok_or(ExprError::Overflow(row))
-}
-
-pub(super) fn float32(a: f32, b: f32, op: Arithmetic, row: usize) -> Result<f32, ExprError> {
-    let zero = b == 0.0;
-    // An overflow or a NaN is told by the check below.
-    let (a, b): (MaybeNan<f32>, MaybeNan<f32>) = (a.into(), b.into());
-    let v = match op {
-        Arithmetic::Add => a + b,
-        Arithmetic::Sub => a - b,
-        Arithmetic::Mul => a * b,
-        Arithmetic::Div => {
-            if zero { return Err(ExprError::DivisionByZero(row)); }
-            a / b
-        }
-    };
-    let v = f32::from_bits(v.to_bits());
-    if !v.is_finite() { return Err(ExprError::Overflow(row)); }
-    Ok(v)
-}
-
-pub(super) fn float64(a: f64, b: f64, op: Arithmetic, row: usize) -> Result<f64, ExprError> {
-    let zero = b == 0.0;
-    // An overflow or a NaN is told by the check below.
-    let (a, b): (MaybeNan<f64>, MaybeNan<f64>) = (a.into(), b.into());
-    let v = match op {
-        Arithmetic::Add => a + b,
-        Arithmetic::Sub => a - b,
-        Arithmetic::Mul => a * b,
-        Arithmetic::Div => {
-            if zero { return Err(ExprError::DivisionByZero(row)); }
-            a / b
-        }
-    };
-    let v = f64::from_bits(v.to_bits());
-    if !v.is_finite() { return Err(ExprError::Overflow(row)); }
-    Ok(v)
-}
-
-fn promoted<X: Drop + Copy, Y: Drop + Copy, F: Drop + Fn(X, Y) -> (f64, f64) + Unconditional>(
-    left: &[Option<X>], right: &[Option<Y>], op: Arithmetic, cast: F,
-) -> Result<Column, ExprError> {
-    let mut out = Vec::with_capacity(left.len());
-    for (i, (&x, &y)) in left.iter().zip(right.iter()).enumerate() {
-        out.push(match (x, y) {
-            (Some(a), Some(b)) => {
-                let (a, b) = cast(a, b);
-                Some(float64(a, b, op, i)?)
+    #[inline(always)]
+    fn calculate(self, other: i32, op: Arithmetic, row: usize) -> Result<i32, ExprError> {
+        match op {
+            Arithmetic::Add => return kept(self.checked_add(other), row),
+            Arithmetic::Sub => return kept(self.checked_sub(other), row),
+            Arithmetic::Mul => return kept(self.checked_mul(other), row),
+            Arithmetic::Div => {
+                if other == 0 { return Err(ExprError::DivisionByZero(row)); }
+                return kept(self.checked_div(other), row);
             }
-            _ => None,
-        });
+        }
     }
-    Ok(Column::Float64(out))
 }
 
-// Integer to f64 casts never fail, so both can run in the arithmetic pass.
-// Leave casts with validation to the ordered evaluator.
-pub(super) fn promote(left: &Column, right: &Column, op: Arithmetic) -> Option<Result<Column, ExprError>> {
-    Some(match (left, right) {
-        (Column::Int32(x), Column::Int32(y)) => promoted(x, y, op, |a, b| (a as f64, b as f64)),
-        (Column::Int32(x), Column::Int64(y)) => promoted(x, y, op, |a, b| (a as f64, double(b))),
-        (Column::Int64(x), Column::Int32(y)) => promoted(x, y, op, |a, b| (double(a), b as f64)),
-        (Column::Int64(x), Column::Int64(y)) => promoted(x, y, op, |a, b| (double(a), double(b))),
-        _ => return None,
-    })
+impl Number for i64 {
+    ghost calculated = { specs.whole_result 64 };
+
+    #[inline(always)]
+    fn calculate(self, other: i64, op: Arithmetic, row: usize) -> Result<i64, ExprError> {
+        match op {
+            Arithmetic::Add => return kept(self.checked_add(other), row),
+            Arithmetic::Sub => return kept(self.checked_sub(other), row),
+            Arithmetic::Mul => return kept(self.checked_mul(other), row),
+            Arithmetic::Div => {
+                if other == 0 { return Err(ExprError::DivisionByZero(row)); }
+                return kept(self.checked_div(other), row);
+            }
+        }
+    }
 }
 
-// Borrowed equal-length inputs can write the result directly. Only a
-// scalar broadcast or an existing temporary needs the in-place kernel.
-fn ordered<T: Drop + Copy, F: Drop + Fn(T, T, usize) -> Result<T, ExprError> + Unconditional>(
-    left: &[Option<T>], right: &[Option<T>], f: F,
-) -> Result<Vec<Option<T>>, ExprError> {
-    let mut out = Vec::with_capacity(left.len());
-    for (i, (&a, &b)) in left.iter().zip(right).enumerate() {
-        out.push(match (a, b) {
-            (Some(x), Some(y)) => Some(f(x, y, i)?),
-            _ => None,
-        });
+impl Number for f32 {
+    ghost calculated = { specs.float_result binary32 };
+
+    #[inline(always)]
+    fn calculate(self, other: f32, op: Arithmetic, row: usize) -> Result<f32, ExprError> {
+        let (a, b): (MaybeNan<f32>, MaybeNan<f32>) = (self.into(), other.into());
+        let value = match op {
+            Arithmetic::Add => plain_single(a + b),
+            Arithmetic::Sub => plain_single(a - b),
+            Arithmetic::Mul => plain_single(a * b),
+            Arithmetic::Div => {
+                if other == 0.0 { return Err(ExprError::DivisionByZero(row)); }
+                plain_single(a / b)
+            }
+        };
+        if !value.is_finite() { return Err(ExprError::Overflow(row)); }
+        Ok(value)
+    }
+}
+
+impl Number for f64 {
+    ghost calculated = { specs.float_result binary64 };
+
+    #[inline(always)]
+    fn calculate(self, other: f64, op: Arithmetic, row: usize) -> Result<f64, ExprError> {
+        let (a, b) = (float(self), float(other));
+        let value = match op {
+            Arithmetic::Add => plain(a + b),
+            Arithmetic::Sub => plain(a - b),
+            Arithmetic::Mul => plain(a * b),
+            Arithmetic::Div => {
+                if other == 0.0 { return Err(ExprError::DivisionByZero(row)); }
+                plain(a / b)
+            }
+        };
+        if !value.is_finite() { return Err(ExprError::Overflow(row)); }
+        Ok(value)
+    }
+}
+
+/// A null on either side gives a null.
+#[inline(always)]
+fn calculate_cell<T: Number>(a: Option<T>, b: Option<T>, op: Arithmetic, row: usize) -> Result<Option<T>, ExprError>
+    ensures { result ≡ specs.calculated_cell (T-Number.calculated op) a b row }
+{
+    let Some(a) = a else { return Ok(None); };
+    let Some(b) = b else { return Ok(None); };
+    match a.calculate(b, op, row) {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => return Err(error),
+    }
+}
+
+#[inline(always)]
+fn cell<T: Drop + Copy>(cells: &[Option<T>], row: usize) -> Option<T>
+    ensures { result ≡ specs.cell row cells.now }
+{
+    match at(cells, row) {
+        Some(value) => return Some(*value),
+        None => return None,
+    }
+}
+
+#[inline(always)]
+fn rows<T: Number>(
+    left: &[Option<T>], right: &[Option<T>], op: Arithmetic, n: usize,
+) -> Result<Vec<Option<T>>, ExprError>
+    ensures { result ≡ specs.calculated_rows (T-Number.calculated op) left.now right.now n }
+{
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        match calculate_cell(cell(left, row), cell(right, row), op, row) {
+            Ok(value) => out.push(value),
+            Err(error) => return Err(error),
+        }
     }
     Ok(out)
 }
 
-// Dispatch once per input pair so each checked loop has a fixed operation.
-fn calculate<T: Drop + Copy, F: Drop + Fn(T, T, Arithmetic, usize) -> Result<T, ExprError> + Unconditional>(
-    left: &[Option<T>], right: &[Option<T>], op: Arithmetic, f: F,
-) -> Result<Vec<Option<T>>, ExprError> {
+// With the operation known, each loop only does that one.
+fn calculate<T: Number>(
+    left: &[Option<T>], right: &[Option<T>], op: Arithmetic, n: usize,
+) -> Result<Vec<Option<T>>, ExprError>
+    ensures { result ≡ specs.calculated_rows (T-Number.calculated op) left.now right.now n }
+{
     match op {
-        Arithmetic::Add => ordered(left, right, |a, b, i| f(a, b, Arithmetic::Add, i)),
-        Arithmetic::Sub => ordered(left, right, |a, b, i| f(a, b, Arithmetic::Sub, i)),
-        Arithmetic::Mul => ordered(left, right, |a, b, i| f(a, b, Arithmetic::Mul, i)),
-        Arithmetic::Div => ordered(left, right, |a, b, i| f(a, b, Arithmetic::Div, i)),
+        Arithmetic::Add => return rows(left, right, Arithmetic::Add, n),
+        Arithmetic::Sub => return rows(left, right, Arithmetic::Sub, n),
+        Arithmetic::Mul => return rows(left, right, Arithmetic::Mul, n),
+        Arithmetic::Div => return rows(left, right, Arithmetic::Div, n),
     }
 }
 
-pub(super) fn borrowed(left: &Column, right: &Column, op: Arithmetic) -> Result<Column, ExprError> {
+pub(super) fn apply(left: &Column, right: &Column, op: Arithmetic, n: usize) -> Result<Column, ExprError>
+    ensures { result ≡ specs.calculated_columns op left.now right.now n }
+{
     match (left, right) {
-        (Column::Int32(a), Column::Int32(b)) =>
-            Ok(Column::Int32(calculate(a, b, op, int32)?)),
-        (Column::Int64(a), Column::Int64(b)) =>
-            Ok(Column::Int64(calculate(a, b, op, int64)?)),
-        (Column::Float32(a), Column::Float32(b)) =>
-            Ok(Column::Float32(calculate(a, b, op, float32)?)),
-        (Column::Float64(a), Column::Float64(b)) =>
-            Ok(Column::Float64(calculate(a, b, op, float64)?)),
-        _ => Err(ExprError::TypeMismatch),
-    }
-}
-
-pub(super) fn apply(mut left: Column, right: &Column, op: Arithmetic, n: usize) -> Result<Column, ExprError> {
-    match (&mut left, right) {
-        (Column::Int32(x), Column::Int32(y)) => combine(x, y, n, |a, b, i| int32(a, b, op, i))?,
-        (Column::Int64(x), Column::Int64(y)) => combine(x, y, n, |a, b, i| int64(a, b, op, i))?,
-        (Column::Float32(x), Column::Float32(y)) => combine(x, y, n, |a, b, i| float32(a, b, op, i))?,
-        (Column::Float64(x), Column::Float64(y)) => combine(x, y, n, |a, b, i| float64(a, b, op, i))?,
+        (Column::Int32(a), Column::Int32(b)) => match calculate(a, b, op, n) {
+            Ok(cells) => return Ok(Column::Int32(cells)),
+            Err(error) => return Err(error),
+        },
+        (Column::Int64(a), Column::Int64(b)) => match calculate(a, b, op, n) {
+            Ok(cells) => return Ok(Column::Int64(cells)),
+            Err(error) => return Err(error),
+        },
+        (Column::Float32(a), Column::Float32(b)) => match calculate(a, b, op, n) {
+            Ok(cells) => return Ok(Column::Float32(cells)),
+            Err(error) => return Err(error),
+        },
+        (Column::Float64(a), Column::Float64(b)) => match calculate(a, b, op, n) {
+            Ok(cells) => return Ok(Column::Float64(cells)),
+            Err(error) => return Err(error),
+        },
         _ => return Err(ExprError::TypeMismatch),
     }
-    Ok(left)
+}
+
+/// An integer that becomes the nearest `f64`.
+trait Whole: Drop + Copy {
+    ghost widened: { Self → Float };
+
+    fn widen(self) -> f64
+        ensures { result ≡ widened self };
+}
+
+impl Whole for i32 {
+    ghost widened = { of_int binary64 };
+
+    #[inline(always)]
+    fn widen(self) -> f64 { double(i64::from(self)) }
+}
+
+impl Whole for i64 {
+    ghost widened = { of_int binary64 };
+
+    #[inline(always)]
+    fn widen(self) -> f64 { double(self) }
+}
+
+#[inline(always)]
+fn wide_cell<T: Whole>(cells: &[Option<T>], row: usize) -> Option<f64>
+    ensures { result ≡ specs.wide_cell T-Whole.widened row cells.now }
+{
+    match cell(cells, row) {
+        Some(value) => return Some(value.widen()),
+        None => return None,
+    }
+}
+
+#[inline(always)]
+fn wide_rows<X: Whole, Y: Whole>(
+    left: &[Option<X>], right: &[Option<Y>], op: Arithmetic, n: usize,
+) -> Result<Vec<Option<f64>>, ExprError>
+    ensures { result ≡ specs.wide_rows op X-Whole.widened Y-Whole.widened left.now right.now n }
+{
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        match calculate_cell(wide_cell(left, row), wide_cell(right, row), op, row) {
+            Ok(value) => out.push(value),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
+}
+
+fn promoted<X: Whole, Y: Whole>(
+    left: &[Option<X>], right: &[Option<Y>], op: Arithmetic, n: usize,
+) -> Result<Column, ExprError>
+    ensures {
+        result ≡ specs.filled Kind.Float64 (specs.wide_rows op X-Whole.widened Y-Whole.widened left.now right.now n)
+    }
+{
+    let cells = match op {
+        Arithmetic::Add => wide_rows(left, right, Arithmetic::Add, n),
+        Arithmetic::Sub => wide_rows(left, right, Arithmetic::Sub, n),
+        Arithmetic::Mul => wide_rows(left, right, Arithmetic::Mul, n),
+        Arithmetic::Div => wide_rows(left, right, Arithmetic::Div, n),
+    };
+    match cells {
+        Ok(cells) => return Ok(Column::Float64(cells)),
+        Err(error) => return Err(error),
+    }
+}
+
+/// Cast two integer columns to `f64` and calculate, in one pass. These casts never fail.
+pub(super) fn promote(left: &Column, right: &Column, op: Arithmetic, n: usize) -> Option<Result<Column, ExprError>>
+    ensures { result ≡ specs.promoted_columns op left.now right.now n }
+{
+    match (left, right) {
+        (Column::Int32(x), Column::Int32(y)) => return Some(promoted(x, y, op, n)),
+        (Column::Int32(x), Column::Int64(y)) => return Some(promoted(x, y, op, n)),
+        (Column::Int64(x), Column::Int32(y)) => return Some(promoted(x, y, op, n)),
+        (Column::Int64(x), Column::Int64(y)) => return Some(promoted(x, y, op, n)),
+        _ => return None,
+    }
 }
