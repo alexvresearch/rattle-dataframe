@@ -1,12 +1,29 @@
-use super::{BatchError, Column, JoinError, JoinOptions, NamedJoin, RecordBatch, gather};
+use super::{same_keys, BatchError, Column, JoinError, JoinOptions, NamedJoin, RecordBatch, gather};
 use super::gather::Input;
+use crate::batch::same_name;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 /// An ordered join result. Aligned inputs share their column buffers with the
 /// view. Other joins own the gathered columns, including any inserted nulls.
 #[derive(Debug, Drop)]
 pub struct JoinView<'a> {
     columns: Vec<(String, Cow<'a, Column>)>,
+    /// The columns make a table: their names differ and they are equally long.
+    ghost whole: { specs.checked (specs.viewed columns) ≡ Ok (specs.viewed columns) },
+}
+
+/// The column that a cell of a view holds, borrowed or owned.
+fn shown<'b>(column: &'b Cow<'_, Column>) -> &'b Column
+    ensures { result.now ≡ specs.held_column column.now }
+{
+    match column { Cow::Borrowed(column) => column, Cow::Owned(column) => column }
+}
+
+fn owned(column: Cow<'_, Column>) -> Column
+    ensures { result ≡ specs.held_column column }
+{
+    match column { Cow::Borrowed(column) => column.clone(), Cow::Owned(column) => column }
 }
 
 impl RecordBatch {
@@ -14,46 +31,123 @@ impl RecordBatch {
     /// identical on both sides. The view borrows both input batches.
     pub fn join_view_on<'a>(
         &'a self, right: &'a Self, keys: &[&str], kind: NamedJoin,
-    ) -> Result<JoinView<'a>, JoinError> {
-        let pairs: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+    ) -> Result<JoinView<'a>, JoinError>
+        ensures {
+            elim result [ Ok view ↦ Ok (specs.viewed view.columns) | Err error ↦ Err error ]
+              ≡ specs.joined_table (specs.join_options kind) (specs.same_keys keys.now) self.now.columns right.now.columns
+        }
+    {
+        let pairs = same_keys(keys);
         self.join_view_with(right, &pairs, JoinOptions::new(kind))
     }
 
     /// Use the same planning, output limits and fallback as join_with.
     pub fn join_view_with<'a>(
         &'a self, right: &'a Self, keys: &[(&str, &str)], options: JoinOptions,
-    ) -> Result<JoinView<'a>, JoinError> {
+    ) -> Result<JoinView<'a>, JoinError>
+        ensures {
+            elim result [ Ok view ↦ Ok (specs.viewed view.columns) | Err error ↦ Err error ]
+              ≡ specs.joined_table options (specs.plain_keys keys.now) self.now.columns right.now.columns
+        }
+    {
         let plan = self.join_plan(right, keys, options)?;
-        if plan.pairs.is_some() {
-            let batch = gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan)
-                .map_err(JoinError::Batch)?;
-            let columns = batch.into_columns().into_iter()
-                .map(|(name, col)| (name, Cow::Owned(col))).collect();
-            return Ok(JoinView { columns });
+        let columns = if plan.pairs.is_some() {
+            match gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan) {
+                Ok(batch) => owning(batch.into_columns()),
+                Err(error) => return Err(JoinError::Batch(error)),
+            }
+        } else {
+            lending(self.columns(), plan.payload, right.columns())
+        };
+        match JoinView::new(columns) {
+            Ok(view) => return Ok(view),
+            Err(error) => return Err(JoinError::Batch(error)),
         }
-        let mut columns = Vec::with_capacity(self.columns().len() + plan.payload.len());
-        for (name, col) in self.columns() {
-            columns.push((name.clone(), Cow::Borrowed(col)));
-        }
-        for (name, (_, col)) in plan.payload.into_iter().zip(right.columns()) {
-            if let Some(name) = name { columns.push((name, Cow::Borrowed(col))); }
-        }
-        Ok(JoinView { columns })
     }
 }
 
+fn owning<'a>(columns: Vec<(String, Column)>) -> Vec<(String, Cow<'a, Column>)>
+    ensures { specs.viewed result ≡ columns }
+{
+    let mut all = Vec::with_capacity(columns.len());
+    for (name, column) in columns { all.push((name, Cow::Owned(column))); }
+    all
+}
+
+/// The left columns and then the right ones that have a name in the output.
+fn lending<'a>(
+    left: &'a [(String, Column)], names: Vec<Option<String>>, right: &'a [(String, Column)],
+) -> Vec<(String, Cow<'a, Column>)>
+    ensures { specs.viewed result ≡ left.now ++ specs.right_columns names right.now }
+{
+    let mut all = Vec::with_capacity(left.len().saturating_add(names.len()));
+    for (name, column) in left { all.push((name.clone(), Cow::Borrowed(column))); }
+    let mut rest = right.iter();
+    for name in names {
+        let Some((_, column)) = rest.next() else { return all; };
+        if let Some(name) = name { all.push((name, Cow::Borrowed(column))); }
+    }
+    all
+}
+
 impl<'a> JoinView<'a> {
-    pub fn len(&self) -> usize { self.columns.first().map_or(0, |(_, column)| column.len()) }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
-    pub fn is_borrowed(&self) -> bool { matches!(self.columns.first(), Some((_, Cow::Borrowed(_)))) }
-
-    pub fn columns(&self) -> &[(String, Cow<'a, Column>)] { &self.columns }
-
-    pub fn column(&self, name: &str) -> Option<&Column> {
-        self.columns.iter().find(|(n, _)| n == name).map(|(_, col)| col.as_ref())
+    fn new(columns: Vec<(String, Cow<'a, Column>)>) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok view ↦ Ok (specs.viewed view.columns) | Err error ↦ Err error ] ≡ specs.checked (specs.viewed columns)
+        }
+    {
+        let Some((_, first)) = columns.first() else { return Err(BatchError::NoColumns); };
+        let len = shown(first).len();
+        let mut names = BTreeSet::new();
+        for (index, (name, column)) in columns.iter().enumerate() {
+            if name.is_empty() { return Err(BatchError::EmptyName(index)); }
+            if !names.insert(name.as_str()) { return Err(BatchError::DuplicateName(name.clone())); }
+            let rows = shown(column).len();
+            if rows != len {
+                return Err(BatchError::LengthMismatch { name: name.clone(), expected: len, actual: rows });
+            }
+        }
+        Ok(Self { columns })
     }
 
-    pub fn int64(&self, name: &str) -> Result<&[Option<i64>], BatchError> {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.height (specs.viewed self.now.columns) }
+    {
+        match self.columns.first() { Some((_, column)) => shown(column).len(), None => 0 }
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.height (specs.viewed self.now.columns)) 0 }
+    { self.len() == 0 }
+
+    /// Whether the view shares the buffers of its first column with an input.
+    pub fn is_borrowed(&self) -> bool
+        ensures { result ≡ specs.is_lent self.now.columns }
+    { matches!(self.columns.first(), Some((_, Cow::Borrowed(_)))) }
+
+    pub fn columns(&self) -> &[(String, Cow<'a, Column>)]
+        ensures { result.now ≡ self.now.columns }
+    { &self.columns }
+
+    pub fn column(&self, name: &str) -> Option<&Column>
+        ensures {
+            elim result [ None ↦ None | Some column ↦ Some column.now ] ≡ specs.column_of name.now (specs.viewed self.now.columns)
+        }
+    {
+        for (key, column) in &self.columns {
+            if same_name(key, name) { return Some(shown(column)); }
+        }
+        None
+    }
+
+    pub fn int64(&self, name: &str) -> Result<&[Option<i64>], BatchError>
+        ensures named {
+            elim result [ Ok rows ↦ specs.column_of name.now (specs.viewed self.now.columns) ≡ Some (types.batch-Column.Int64 rows.now) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ specs.Refused specs.is_int64 specs.int64_label name.now (specs.viewed self.now.columns) error ]
+        }
+    {
         match self.column(name) {
             Some(Column::Int64(values)) => Ok(values),
             Some(_) => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "Int64" }),
@@ -62,8 +156,11 @@ impl<'a> JoinView<'a> {
     }
 
     /// Copy borrowed columns and move already-owned buffers into an independent batch.
-    pub fn into_batch(self) -> RecordBatch {
-        let columns = self.columns.into_iter().map(|(name, col)| (name, col.into_owned())).collect();
+    pub fn into_batch(self) -> RecordBatch
+        ensures { result.columns ≡ specs.viewed self.columns }
+    {
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (name, column) in self.columns { columns.push((name, owned(column))); }
         // Names and equal column lengths were checked when constructing the view.
         RecordBatch::new(columns).unwrap()
     }
