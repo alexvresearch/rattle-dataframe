@@ -1,0 +1,112 @@
+from RattleGenerated.Prelude use List, Result, Ok, Err, [], pos, true, false, ◌∷◌, ◌≡◌, ◌++◌, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Numbers.Int use rem_euclid
+from Rattle.core.specs.Sequences.Sort use Sorts
+from Rattle.core.specs.Traits.Cmp use int_cmp
+from Rattle.frame.specs.Reductions use Every, compensated, nothing_yet, number, over, plus, whole
+from Rattle.frame.types use DataFrame, group-numeric-FloatError, group-time-Bar, group-time-TimeBucket, group-time-TimeError
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, negsuc, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond
+
+abbrev pub Trouble : Type 0
+Trouble = group-time-TimeError (Unit {0})
+
+-- The largest multiple of the width that isn't after the time.
+abbrev pub start_of : (width time : ℤ) → ℤ
+start_of width time = time -ℤ rem_euclid time width
+
+abbrev pub starting : (start : ℤ) → Float → Result group-time-Bar Trouble
+starting start value = elim (compensated nothing_yet (number value)) [
+    Ok total ↦ Ok (record { start = start; count = 1; first = value; last = value; total = total })
+  | Err error ↦ Err (group-time-TimeError.Numeric tt start error)
+  ]
+
+-- A new bucket for this point. Its start may be before the least `i64`.
+abbrev pub opened : (width : ℤ) → (point : ℤ × Float) → Result group-time-Bar Trouble
+opened width point =
+  cond (leb_ℤ (negsuc 9223372036854775807) (start_of width point.0)) (starting (start_of width point.0) point.1)
+    (Err (group-time-TimeError.StartOverflow tt point.0))
+
+abbrev pub holds : (width : ℤ) → group-time-Bar → (time : ℤ) → Bool
+holds width bar time = ltb_ℤ time (bar.start +ℤ width)
+
+abbrev pub extended : group-time-Bar → Float → Result group-time-Bar Trouble
+extended bar value = elim (compensated bar.total (number value)) [
+    Ok total ↦ Ok (record { start = bar.start; count = bar.count + 1; first = bar.first; last = value; total = total })
+  | Err error ↦ Err (group-time-TimeError.Numeric tt bar.start error)
+  ]
+
+abbrev pub BucketOf : group-time-Bar → group-time-TimeBucket → Type 0
+BucketOf bar it =
+  let sum = plus bar.total.lane.sum bar.total.lost in
+  (it.start ≡ bar.start) × (it.count ≡ bar.count) × (it.«open» ≡ bar.first) × (it.close ≡ bar.last)
+    × (number it.high ≡ bar.total.lane.max) × (number it.low ≡ bar.total.lane.min)
+    × (number it.sum ≡ sum) × (number it.mean ≡ over sum (whole bar.count))
+
+-- A point in the current bucket joins it. Any other point ends it and starts the next.
+abbrev pub BucketsFrom : (width : ℤ) → List (ℤ × Float) → group-time-Bar → (acc : List group-time-TimeBucket)
+    → Result (List group-time-TimeBucket) Trouble → Type 0
+BucketsFrom _ [] bar acc end = (done : group-time-TimeBucket) × BucketOf bar done × (end ≡ Ok (acc ++ [ done ]))
+BucketsFrom width (point ∷ rest) bar acc end = elim (holds width bar point.0) [
+    true ↦ elim (extended bar point.1) [ Ok next ↦ BucketsFrom width rest next acc end | Err error ↦ end ≡ Err error ]
+  | false ↦ (done : group-time-TimeBucket) × BucketOf bar done × elim (opened width point) [
+      Ok next ↦ BucketsFrom width rest next (acc ++ [ done ]) end
+    | Err error ↦ end ≡ Err error
+    ]
+  ]
+
+abbrev pub Buckets : (width : ℤ) → List (ℤ × Float) → Result (List group-time-TimeBucket) Trouble → Type 0
+Buckets _ [] end = end ≡ Ok []
+Buckets width (point ∷ rest) end = elim (opened width point) [
+    Ok bar ↦ BucketsFrom width rest bar [] end
+  | Err error ↦ end ≡ Err error
+  ]
+
+-- In time order. Points at the same time keep their order.
+abbrev pub InTimeOrder : (old new : List (ℤ × Float)) → Type 0
+InTimeOrder old new = Sorts (λ (a b : ℤ × Float). int_cmp a.0 b.0) (record { old = old; new = new })
+
+mod _ {𝓀 𝓁} {T : Type 0} (timestamp : RefValue T → ℤ → Type 𝓀) (value : RefValue T → Float → Type 𝓁) where
+  abbrev pub PointsOf : List T → (acc points : List (ℤ × Float)) → Type (𝓀 ⊔ 𝓁)
+  PointsOf [] acc points = (points ≡ acc) × Unit {𝓀 ⊔ 𝓁}
+  PointsOf (row ∷ rest) acc points =
+    (t : ℤ) × timestamp (record { now = row }) t × (v : Float) × value (record { now = row }) v × PointsOf rest (acc ++ [ (t, v) ]) points
+
+  abbrev pub Resampled : (width : ℤ) → List T → Result (List group-time-TimeBucket) Trouble → Type (𝓀 ⊔ 𝓁)
+  Resampled width rows result =
+    (points sorted : List (ℤ × Float)) × PointsOf rows [] points × InTimeOrder points sorted × Buckets width sorted result
+
+  abbrev pub ResampleOf : (width : ℤ) → List T → Result (List group-time-TimeBucket) Trouble → Type (𝓀 ⊔ 𝓁)
+  ResampleOf width rows result = elim (leb_ℤ width (pos 0)) [
+      true ↦ (result ≡ Err (group-time-TimeError.InvalidWidth width)) × Unit {𝓀 ⊔ 𝓁}
+    | false ↦ Resampled width rows result
+    ]
+
+abbrev pub keyed : {K : Type 0} → K → Trouble → group-time-TimeError K
+keyed _ (group-time-TimeError.InvalidWidth width) = group-time-TimeError.InvalidWidth width
+keyed key (group-time-TimeError.StartOverflow _ time) = group-time-TimeError.StartOverflow key time
+keyed key (group-time-TimeError.Numeric _ start error) = group-time-TimeError.Numeric key start error
+
+mod _ {K : Type 0} (clone : K → K → Type 0) where
+  abbrev pub LabeledGroup : K → List group-time-TimeBucket → (acc out : List (K × group-time-TimeBucket)) → Type 0
+  LabeledGroup _ [] acc out = out ≡ acc
+  LabeledGroup key (bar ∷ rest) acc out = (copy : K) × clone key copy × LabeledGroup key rest (acc ++ [ (copy, bar) ]) out
+
+  -- One row for each bucket, with a clone of its group's key.
+  abbrev pub Labeled : List (K × List group-time-TimeBucket) → (acc out : List (K × group-time-TimeBucket)) → Type 0
+  Labeled [] acc out = out ≡ acc
+  Labeled (group ∷ rest) acc out =
+    (next : List (K × group-time-TimeBucket)) × LabeledGroup group.0 group.1 acc next × Labeled rest next out
+
+  abbrev pub GroupResampleOf {𝓀 𝓁} : {T : Type 0} → (RefValue T → ℤ → Type 𝓀) → (RefValue T → Float → Type 𝓁) → (width : ℤ)
+      → List (K × List T) → Result (List (K × group-time-TimeBucket)) (group-time-TimeError K) → Type (𝓀 ⊔ 𝓁)
+  GroupResampleOf timestamp value width groups result = elim (leb_ℤ width (pos 0)) [
+      true ↦ (result ≡ Err (group-time-TimeError.InvalidWidth width)) × Unit {𝓀 ⊔ 𝓁}
+    | false ↦ (made : Result (List (K × List group-time-TimeBucket)) (K × Trouble))
+        × Every clone (λ rows out. Resampled timestamp value width rows.now out) groups [] made × elim made [
+          Ok bars ↦ (rows : List (K × group-time-TimeBucket)) × Labeled bars [] rows × (result ≡ Ok rows)
+        | Err error ↦ result ≡ Err (keyed error.0 error.1)
+        ]
+    ]
