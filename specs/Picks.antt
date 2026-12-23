@@ -1,0 +1,94 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.dataframe.specs.Columns use Table, height, same_name, type_of
+from Rattle.dataframe.specs.Running use cast_whole
+from Rattle.dataframe.specs.Schemas use Fields, blank, same_type, settled
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, batch-schema-SchemaError, expr-NumericType
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Taking columns out of a table by name.
+
+abbrev pub Entry : Type 0
+Entry = List ℕ × batch-Column
+
+-- The first column with a name, and the columns that are left.
+abbrev pub lifted : List ℕ → Table → Option Entry × Table
+lifted _ [] = (None, [])
+lifted name (first ∷ rest) = cond (same_name first.0 name) (Some first, rest) ((lifted name rest).0, first ∷ (lifted name rest).1)
+
+abbrev pub in_slots : List (Option Entry) → Table
+in_slots [] = []
+in_slots (None ∷ rest) = in_slots rest
+in_slots (Some it ∷ rest) = it ∷ in_slots rest
+
+abbrev pub slot_named : List ℕ → Option Entry → Bool
+slot_named _ None = false
+slot_named name (Some it) = same_name it.0 name
+
+abbrev pub slot_of : ℕ → List ℕ → List (Option Entry) → Option ℕ
+slot_of _ _ [] = None
+slot_of at name (first ∷ rest) = cond (slot_named name first) (Some at) (slot_of (at + 1) name rest)
+
+-- ---- Projection
+
+abbrev pub among_names : List ℕ → List (RefValue (List ℕ)) → Bool
+among_names _ [] = false
+among_names name (first ∷ rest) = same_name first.now name || among_names name rest
+
+-- A name that is missing was either lifted before or never there.
+abbrev pub projected : (before names : List (RefValue (List ℕ))) → Table → Result Table batch-BatchError
+projected _ [] _ = Ok []
+projected before (name ∷ names) table = elim (lifted name.now table).0 [
+    None ↦ Err (cond (among_names name.now before) (batch-BatchError.DuplicateName name.now) (batch-BatchError.UnknownColumn name.now))
+  | Some it ↦ elim (projected (before ++ [ name ]) names (lifted name.now table).1) [
+        Err error ↦ Err error
+      | Ok rest ↦ Ok (it ∷ rest)
+      ]
+  ]
+
+abbrev pub project_table : List (RefValue (List ℕ)) → Table → Result Table batch-BatchError
+project_table [] _ = Err batch-BatchError.NoColumns
+project_table (first ∷ rest) table = projected [] (first ∷ rest) table
+
+-- ---- Aligning a table with a schema
+
+abbrev pub same_fields : Fields → Table → Bool
+same_fields [] [] = true
+same_fields [] (_ ∷ _) = false
+same_fields (_ ∷ _) [] = false
+same_fields (field ∷ fields) (first ∷ rest) =
+  same_name field.0 first.0 && same_type field.1 (type_of first.1) && same_fields fields rest
+
+abbrev pub Kinds : Type 0
+Kinds = List (Option expr-NumericType)
+
+abbrev pub casts_for : Table → Fields → List Bool → Result Kinds batch-schema-SchemaError
+casts_for [] _ _ = Ok []
+casts_for (first ∷ rest) fields casts = elim (settled first.0 (type_of first.1) fields casts) [
+    Err error ↦ Err error
+  | Ok it ↦ elim (casts_for rest fields casts) [ Err error ↦ Err error | Ok more ↦ Ok (it.1 ∷ more) ]
+  ]
+
+abbrev pub cast_columns : Table → Kinds → Result Table batch-schema-SchemaError
+cast_columns [] _ = Ok []
+cast_columns (first ∷ rest) [] = Ok (first ∷ rest)
+cast_columns (first ∷ rest) (None ∷ kinds) = elim (cast_columns rest kinds) [ Err error ↦ Err error | Ok more ↦ Ok (first ∷ more) ]
+cast_columns (first ∷ rest) (Some kind ∷ kinds) = elim (cast_whole kind first.1) [
+    Err error ↦ Err (batch-schema-SchemaError.Cast first.0 error)
+  | Ok new ↦ elim (cast_columns rest kinds) [ Err error ↦ Err error | Ok more ↦ Ok ((first.0, new) ∷ more) ]
+  ]
+
+-- Each field takes the column with its name, or nulls when there is none.
+abbrev pub seated : ℕ → Fields → Table → Table
+seated _ [] _ = []
+seated rows (field ∷ fields) table =
+  elim (lifted field.0 table).0 [ None ↦ (field.0, blank field.1 rows) | Some it ↦ it ] ∷ seated rows fields (lifted field.0 table).1
+
+-- A table that already has the fields stays as it is.
+abbrev pub aligned : Fields → List Bool → Table → Result Table batch-schema-SchemaError
+aligned fields casts table = cond (same_fields fields table) (Ok table) (elim (casts_for table fields casts) [
+    Err error ↦ Err error
+  | Ok kinds ↦ elim (cast_columns table kinds) [ Err error ↦ Err error | Ok new ↦ Ok (seated (height table) fields new) ]
+  ])
