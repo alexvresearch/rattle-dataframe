@@ -1,0 +1,73 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero
+from Rattle.dataframe.specs.Categories use appended
+from Rattle.dataframe.specs.Columns use type_of
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use batch-Column, category-Categorical, expr-ExprError
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+-- What the steps of an expression compute.
+
+-- A value for each row, from the first on.
+abbrev pub each_row : {A : Type 0} → ℕ → (ℕ → A) → List A
+each_row zero _ = []
+each_row (suc n) value = each_row n value ++ [ value n ]
+
+-- The cell of a row. A single cell is the same in every row.
+abbrev pub cell : {A : Type 0} → ℕ → List (Option A) → Option A
+cell row cells = elim (get_elem? cells (cond (eqb (length cells) 1) 0 row)) [ None ↦ None | Some it ↦ it ]
+
+abbrev pub Mask : Type 0
+Mask = Option (List (Option Bool))
+
+abbrev pub mask_in : Option (RefValue (List (Option Bool))) → Mask
+mask_in None = None
+mask_in (Some mask) = Some mask.now
+
+-- With a mask, the left value goes where it is true. Without one, wherever there is a left value.
+abbrev pub takes_left : {A : Type 0} → Mask → Option A → ℕ → Bool
+takes_left None None _ = false
+takes_left None (Some _) _ = true
+takes_left (Some mask) _ row = elim (cell row mask) [ None ↦ false | Some it ↦ it ]
+
+abbrev pub mixed_row : {A : Type 0} → Mask → (left right : List (Option A)) → ℕ → Option A
+mixed_row mask left right row = cond (takes_left mask (cell row left) row) (cell row left) (cell row right)
+
+abbrev pub mixed : {A : Type 0} → Mask → (left right : List (Option A)) → ℕ → List (Option A)
+mixed mask left right n = each_row n (mixed_row mask left right)
+
+abbrev pub mask_of : Option batch-Column → Result Mask expr-ExprError
+mask_of None = Ok None
+mask_of (Some (batch-Column.Boolean cells)) = Ok (Some cells)
+mask_of (Some _) = Err expr-ExprError.TypeMismatch
+
+-- Both sides get one dictionary: the left labels, then the new ones of the right side.
+abbrev pub mixed_labels : Mask → (left right : category-Categorical) → ℕ → Result batch-Column expr-ExprError
+mixed_labels mask left right n = elim (appended (record { labels = left.labels; codes = [] }) right) [
+    Err error ↦ Err (expr-ExprError.Batch error)
+  | Ok all ↦ Ok (batch-Column.Categorical (record { labels = all.labels; codes = mixed mask left.codes all.codes n }))
+  ]
+
+abbrev pub mixed_columns : Mask → (left right : batch-Column) → ℕ → Result batch-Column expr-ExprError
+mixed_columns mask (batch-Column.Int32 a) (batch-Column.Int32 b) n = Ok (batch-Column.Int32 (mixed mask a b n))
+mixed_columns mask (batch-Column.Int64 a) (batch-Column.Int64 b) n = Ok (batch-Column.Int64 (mixed mask a b n))
+mixed_columns mask (batch-Column.Date32 a) (batch-Column.Date32 b) n = Ok (batch-Column.Date32 (mixed mask a b n))
+mixed_columns mask (batch-Column.Float32 a) (batch-Column.Float32 b) n = Ok (batch-Column.Float32 (mixed mask a b n))
+mixed_columns mask (batch-Column.Float64 a) (batch-Column.Float64 b) n = Ok (batch-Column.Float64 (mixed mask a b n))
+mixed_columns mask (batch-Column.Boolean a) (batch-Column.Boolean b) n = Ok (batch-Column.Boolean (mixed mask a b n))
+mixed_columns mask (batch-Column.Binary a) (batch-Column.Binary b) n = Ok (batch-Column.Binary (mixed mask a b n))
+mixed_columns mask (batch-Column.Utf8 a) (batch-Column.Utf8 b) n = Ok (batch-Column.Utf8 (mixed mask a b n))
+mixed_columns mask (batch-Column.Timestamp unit zone a) (batch-Column.Timestamp _ _ b) n =
+  Ok (batch-Column.Timestamp unit zone (mixed mask a b n))
+mixed_columns mask (batch-Column.Categorical a) (batch-Column.Categorical b) n = mixed_labels mask a b n
+mixed_columns _ _ _ _ = Err expr-ExprError.TypeMismatch
+
+abbrev pub branched : Option batch-Column → (left right : batch-Column) → ℕ → Result batch-Column expr-ExprError
+branched condition left right n = elim (mask_of condition) [
+    Err error ↦ Err error
+  | Ok mask ↦ cond (same_type (type_of left) (type_of right)) (mixed_columns mask left right n) (Err expr-ExprError.TypeMismatch)
+  ]

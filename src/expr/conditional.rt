@@ -1,7 +1,10 @@
 use super::{Column, Expr, ExprError, Step};
+use crate::Categorical;
+use crate::batch::same_type;
 
 ghost { from Rattle.dataframe.types use expr-Step as Op };
-ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
 ghost { from std.List use ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
@@ -40,58 +43,101 @@ impl Expr {
 }
 
 // A single-element operand can be a literal. Only clone the selected value.
-fn at<T: Drop>(values: &[Option<T>], row: usize) -> Option<&T> {
-    match values.get(if values.len() == 1 { 0 } else { row }) {
-        Some(value) => value.as_ref(),
-        None => None,
+fn at<T: Drop>(values: &[Option<T>], row: usize) -> Option<&T>
+    ensures { elim result [ None ↦ None | Some it ↦ Some it.now ] ≡ specs.cell row values.now }
+{
+    let row = if values.len() == 1 { 0 } else { row };
+    match values.get(row) {
+        Some(value) => return value.as_ref(),
+        None => return None,
+    }
+}
+
+/// Whether a row takes the left value: where the mask is true, or without a mask where there is one.
+fn takes_left<T: Drop>(mask: Option<&[Option<bool>]>, left: Option<&T>, row: usize) -> bool
+    ensures { result ≡ specs.takes_left (specs.mask_in mask) (elim left [ None ↦ None | Some it ↦ Some it.now ]) row }
+{
+    let Some(values) = mask else { return left.is_some(); };
+    match at(values, row) {
+        Some(it) => return *it,
+        None => return false,
+    }
+}
+
+fn choose_one<T: Drop + Clone>(
+    mask: Option<&[Option<bool>]>, left: &[Option<T>], right: &[Option<T>], row: usize,
+) -> Option<T>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.mixed_row (specs.mask_in mask) left.now right.now row }
+{
+    let a = at(left, row);
+    let it = if takes_left(mask, a, row) { a } else { at(right, row) };
+    match it {
+        Some(value) => return Some(value.clone()),
+        None => return None,
     }
 }
 
 fn choose<T: Drop + Clone>(
     mask: Option<&[Option<bool>]>, left: &[Option<T>], right: &[Option<T>], n: usize,
-) -> Vec<Option<T>> {
+) -> Vec<Option<T>>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ specs.mixed (specs.mask_in mask) left.now right.now n }
+{
     let mut out = Vec::with_capacity(n);
-    for row in 0..n {
-        let a = at(left, row);
-        let keep = match mask {
-            Some(values) => at(values, row) == Some(&true),
-            None => a.is_some(),
-        };
-        let selected = if keep { a } else { at(right, row) };
-        out.push(selected.cloned());
-    }
+    for row in 0..n { out.push(choose_one(mask, left, right, row)); }
     out
+}
+
+fn mask_of(condition: Option<&Column>) -> Result<Option<&[Option<bool>]>, ExprError>
+    ensures { elim result [ Ok it ↦ Ok (specs.mask_in it) | Err error ↦ Err error ] ≡ specs.mask_of (elim condition [ None ↦ None | Some it ↦ Some it.now ]) }
+{
+    let Some(column) = condition else { return Ok(None); };
+    match column {
+        Column::Boolean(values) => return Ok(Some(values.as_slice())),
+        _ => return Err(ExprError::TypeMismatch),
+    }
+}
+
+fn choose_labels(
+    mask: Option<&[Option<bool>]>, left: &Categorical, right: &Categorical, n: usize,
+) -> Result<Column, ExprError>
+    ensures { result ≡ specs.mixed_labels (specs.mask_in mask) left.now right.now n }
+{
+    if left.labels() == right.labels() {
+        return Ok(Column::Categorical(left.with_codes(choose(mask, left.codes(), right.codes(), n))));
+    }
+    // The merged dictionary starts with the left labels. Appending the right column to
+    // empty codes translates its rows into that shared code space.
+    let mut merged = left.with_codes(Vec::new());
+    match merged.append(right.clone()) {
+        Ok(_) => {
+            let codes = choose(mask, left.codes(), merged.codes(), n);
+            return Ok(Column::Categorical(merged.with_codes(codes)));
+        }
+        Err(error) => return Err(ExprError::Batch(error)),
+    }
 }
 
 pub(super) fn apply(
     condition: Option<&Column>, left: &Column, right: &Column, n: usize,
-) -> Result<Column, ExprError> {
-    let mask = match condition {
-        Some(Column::Boolean(values)) => Some(values.as_slice()),
-        Some(_) => return Err(ExprError::TypeMismatch),
-        None => None,
-    };
+) -> Result<Column, ExprError>
+    ensures { result ≡ specs.branched (elim condition [ None ↦ None | Some it ↦ Some it.now ]) left.now right.now n }
+{
     use Column::{Int32, Int64, Float32, Float64, Date32, Timestamp, Boolean, Binary, Utf8, Categorical};
-    Ok(match (left, right) {
-        (Int32(a), Int32(b)) => Int32(choose(mask, a, b, n)),
-        (Int64(a), Int64(b)) => Int64(choose(mask, a, b, n)),
-        (Float32(a), Float32(b)) => Float32(choose(mask, a, b, n)),
-        (Float64(a), Float64(b)) => Float64(choose(mask, a, b, n)),
-        (Date32(a), Date32(b)) => Date32(choose(mask, a, b, n)),
-        (Timestamp(u, z, a), Timestamp(v, w, b)) if u == v && z == w =>
-            Timestamp(*u, *z, choose(mask, a, b, n)),
-        (Boolean(a), Boolean(b)) => Boolean(choose(mask, a, b, n)),
-        (Binary(a), Binary(b)) => Binary(choose(mask, a, b, n)),
-        (Utf8(a), Utf8(b)) => Utf8(choose(mask, a, b, n)),
-        (Categorical(a), Categorical(b)) if a.labels() == b.labels() =>
-            Categorical(a.with_codes(choose(mask, a.codes(), b.codes(), n))),
-        (Categorical(a), Categorical(b)) => {
-            // The merged dictionary starts with a's labels. Appending b to
-            // empty codes translates b's rows into that shared code space.
-            let mut merged = a.with_codes(Vec::new());
-            merged.append(b.clone()).map_err(ExprError::Batch)?;
-            Categorical(merged.with_codes(choose(mask, a.codes(), merged.codes(), n)))
-        }
+    let mask = mask_of(condition)?;
+    if !same_type(left.data_type(), right.data_type()) { return Err(ExprError::TypeMismatch); }
+    match (left, right) {
+        (Int32(a), Int32(b)) => return Ok(Int32(choose(mask, a, b, n))),
+        (Int64(a), Int64(b)) => return Ok(Int64(choose(mask, a, b, n))),
+        (Float32(a), Float32(b)) => return Ok(Float32(choose(mask, a, b, n))),
+        (Float64(a), Float64(b)) => return Ok(Float64(choose(mask, a, b, n))),
+        (Date32(a), Date32(b)) => return Ok(Date32(choose(mask, a, b, n))),
+        (Timestamp(u, z, a), Timestamp(_, _, b)) => return Ok(Timestamp(*u, *z, choose(mask, a, b, n))),
+        (Boolean(a), Boolean(b)) => return Ok(Boolean(choose(mask, a, b, n))),
+        (Binary(a), Binary(b)) => return Ok(Binary(choose(mask, a, b, n))),
+        (Utf8(a), Utf8(b)) => return Ok(Utf8(choose(mask, a, b, n))),
+        (Categorical(a), Categorical(b)) => return choose_labels(mask, a, b, n),
         _ => return Err(ExprError::TypeMismatch),
-    })
+    }
 }
