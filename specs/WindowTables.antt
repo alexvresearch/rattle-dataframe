@@ -146,23 +146,27 @@ type_fault names windows first table keys inputs =
     | None ↦ later_fault names windows (map type_of first_keys) (map type_of first_inputs) keys inputs
     ]
 
+-- The batch with the results of every window, or the first row that has none.
+abbrev pub computed : List (List ℕ) → Asked → (past : List Table) → Table → (keys inputs : List batch-Column) → Result Table Failure
+computed names windows past table keys inputs =
+  let results = window_results (keys_in names past) (row_keys keys 0 (height table)) past windows inputs in
+  elim (worst 0 results) [
+      Some place ↦ Err (row_fault windows (rows_in past) place)
+    | None ↦ placed_all windows (map type_of inputs) (given results) table
+    ]
+
+abbrev pub if_typed : List (List ℕ) → Asked → (past : List Table) → Table → (keys inputs : List batch-Column) → Result Table Failure
+if_typed names windows past table keys inputs = elim (type_fault names windows (first_of past table) table keys inputs) [
+    Some error ↦ Err error
+  | None ↦ computed names windows past table keys inputs
+  ]
+
 -- The batch with its new columns, when the batches of `past` came before.
 abbrev pub windowed : List (List ℕ) → Asked → (past : List Table) → Table → Result Table Failure
 windowed names windows past table = cond (ltb (rows_in past + height table) 18446744073709551616)
   (elim (columns_for names table) [
       Err error ↦ Err error
-    | Ok keys ↦ elim (inputs_for windows table) [
-        Err error ↦ Err error
-      | Ok inputs ↦ elim (type_fault names windows (first_of past table) table keys inputs) [
-          Some error ↦ Err error
-        | None ↦
-            let results = window_results (keys_in names past) (row_keys keys 0 (height table)) past windows inputs in
-            elim (worst 0 results) [
-                Some place ↦ Err (row_fault windows (rows_in past) place)
-              | None ↦ placed_all windows (map type_of inputs) (given results) table
-              ]
-        ]
-      ]
+    | Ok keys ↦ elim (inputs_for windows table) [ Err error ↦ Err error | Ok inputs ↦ if_typed names windows past table keys inputs ]
     ])
   (Err grouped_window-WindowError.RowCountOverflow)
 
@@ -210,8 +214,17 @@ Opened names windows first bound =
     × (bound.index.types ≡ map type_of (or_none (columns_for names first)))
     × (map (λ it. it.kind) bound.histories ≡ map type_of (or_none (inputs_for windows first)))
 
-abbrev pub After : List Table → grouped_window-GroupWindow → Type 0
-After past window = (window.failed ≡ false) × (window.rows ≡ rows_in past) × elim window.bound [
+-- What an open window holds after the batches of `past`.
+abbrev pub Since : List Table → List (List ℕ) → Asked → (rows : ℕ) → Option grouped_window-Bound → Type 0
+Since past names windows rows bound = (rows ≡ rows_in past) × elim bound [
     None ↦ past ≡ []
-  | Some bound ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ Opened window.keys window.windows first bound × Follows window.keys window.windows (first ∷ rest) bound ]
+  | Some bound ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ Opened names windows first bound × Follows names windows (first ∷ rest) bound ]
   ]
+
+abbrev pub After : List Table → grouped_window-GroupWindow → Type 0
+After past window = (window.failed ≡ false) × Since past window.keys window.windows window.rows window.bound
+
+-- A window that did not fail holds what some batches left.
+abbrev pub IsOpen : List (List ℕ) → Asked → (rows : ℕ) → Option grouped_window-Bound → (failed : Bool) → Type 0
+IsOpen _ _ _ _ true = ⊤
+IsOpen names windows rows bound false = (past : List Table) × Since past names windows rows bound

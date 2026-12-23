@@ -1,0 +1,228 @@
+from RattleGenerated.Prelude use ThisTarget
+mod WindowCalls ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.crate.proofs.Dispatch use kinds-same, same-self
+from Rattle.dataframe.crate.proofs.Regrouping use all-more, carry, ids-below, numbers-place, same-window, stays
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.dataframe.crate.proofs.Stepping use append-nil, append-three
+from Rattle.dataframe.crate.proofs.WindowHelpers use map-long
+from Rattle.dataframe.specs use same_name, AllBelow, AllTake, Asked, Failure, Follows, Knows, Level, Opened, Part, Place, Ready, Recall, Results, Table, as_text, cells, column_in, column_of, columns_for, columns_in, computed, first_fault, first_of, given, height, if_typed, inputs_for, joined_all, joined_column, key_count, keys_in, later_fault, mismatch_at, missing, numbered_results, numbers_from, or_none, other_type, place_among, placed_all, row_fault, row_keys, rows_in, same_type, start_of, type_fault, type_of, window_results, windowed, with_all, worst
+from Rattle.dataframe.types use batch-Column, batch-DataType, batch-RecordBatch, grouped_window-Bound, grouped_window-Window, grouped_window-WindowError, grouped_window-history-History
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden, collections-hash_map-map-HashMap-read-Hidden
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev kinds_of : List grouped_window-history-History → List batch-DataType
+kinds_of histories = map (λ (it : grouped_window-history-History). it.kind) histories
+
+-- ---- What was found in the table
+
+keys-long : (names : List (List ℕ)) (table : Table) (keys : List batch-Column) → columns_for names table ≡ Ok keys → length keys ≡ length names
+keys-long [] _ keys is = let none-there : [] ≡ keys = grind only is in ap length (sym none-there)
+keys-long (name ∷ names) table keys is = split (column_of name table) refl (columns_for names table) refl (keys-long names table)
+  where
+    split : (one : Option batch-Column) → column_of name table ≡ one → (more : Result (List batch-Column) Failure) → columns_for names table ≡ more
+      → ((rest : List batch-Column) → columns_for names table ≡ Ok rest → length rest ≡ length names) → length keys ≡ suc (length names)
+    split none p _ _ _ = absurd (grind only (p, is))
+    split (some column) p (Err error) q _ = absurd (grind only (p, q, is))
+    split (some column) p (Ok rest) q again = let made : column ∷ rest ≡ keys = grind only (p, q, is) in ap length (sym made) ∙ ap suc (again rest q)
+
+Found : Table → Asked → List batch-Column → Type 0
+Found _ [] [] = ⊤
+Found table (window ∷ windows) (input ∷ inputs) = (column_of window.input table ≡ some input) × Found table windows inputs
+Found _ _ _ = ⊥
+
+inputs-found : (windows : Asked) (table : Table) (inputs : List batch-Column) → inputs_for windows table ≡ Ok inputs → Found table windows inputs
+unfolding Found
+inputs-found [] _ [] _ = tt
+inputs-found [] _ (_ ∷ _) is = absurd (grind only is)
+inputs-found (window ∷ windows) table inputs is = split (column_of window.output table) refl (column_of window.input table) refl (inputs_for windows table) refl (inputs-found windows table)
+  where
+    split : (new : Option batch-Column) → column_of window.output table ≡ new → (one : Option batch-Column) → column_of window.input table ≡ one
+      → (more : Result (List batch-Column) Failure) → inputs_for windows table ≡ more
+      → ((rest : List batch-Column) → inputs_for windows table ≡ Ok rest → Found table windows rest) → Found table (window ∷ windows) inputs
+    split (some _) o _ _ _ _ _ = absurd (grind only (o, is))
+    split none o none p _ _ _ = absurd (grind only (o, p, is))
+    split none o (some column) p (Err error) q _ = absurd (grind only (o, p, q, is))
+    split none o (some column) p (Ok rest) q again =
+      subst (Found table (window ∷ windows)) (let made : column ∷ rest ≡ inputs = grind only (o, p, q, is) in made) (p, again rest q)
+
+found-long : (table : Table) (windows : Asked) (inputs : List batch-Column) → Found table windows inputs → length inputs ≡ length windows
+unfolding Found
+found-long _ [] [] _ = refl
+found-long table (_ ∷ windows) (_ ∷ inputs) (_, rest) = ap suc (found-long table windows inputs rest)
+found-long _ [] (_ ∷ _) never = absurd never
+found-long _ (_ ∷ _) [] never = absurd never
+
+level-of : (rows : ℕ) (table : Table) (name : List ℕ) (column : batch-Column) → Level rows table → column_of name table ≡ some column → cells column ≡ rows
+level-of _ [] _ _ _ is = absurd (grind only is)
+level-of rows ((other, one) ∷ rest) name column (first, more) is = split (same_name other name) refl (level-of rows rest name column more)
+  where
+    split : (it : Bool) → same_name other name ≡ it → (column_of name rest ≡ some column → cells column ≡ rows) → cells column ≡ rows
+    split true p _ = let same : one ≡ column = grind only (p, is) in ap cells (sym same) ∙ first
+    split false p again = again (sym (ap (λ it. cond it (some one) (column_of name rest)) p) ∙ is)
+
+-- ---- The types of the batch
+
+recall-long : (past : List ℕ) (windows : Asked) (befores : List batch-Column) (histories : List grouped_window-history-History) → Recall past windows befores histories → length histories ≡ length windows
+recall-long _ [] [] [] _ = refl
+recall-long past (_ ∷ windows) (_ ∷ befores) (_ ∷ histories) (_, _, rest) = ap suc (recall-long past windows befores histories rest)
+recall-long _ [] [] (_ ∷ _) never = absurd never
+recall-long _ [] (_ ∷ _) _ never = absurd never
+recall-long _ (_ ∷ _) [] _ never = absurd never
+recall-long _ (_ ∷ _) (_ ∷ _) [] never = absurd never
+
+inputs-alike : (windows : Asked) (kinds : List batch-DataType) (inputs : List batch-Column) → length kinds ≡ length windows → length inputs ≡ length windows → other_type windows kinds inputs ≡ none → kinds ≡ map type_of inputs
+inputs-alike [] [] [] _ _ _ = refl
+inputs-alike [] (_ ∷ _) _ is _ _ = absurd (omega is)
+inputs-alike [] [] (_ ∷ _) _ is _ = absurd (omega is)
+inputs-alike (_ ∷ _) [] _ is _ _ = absurd (omega is)
+inputs-alike (_ ∷ _) (_ ∷ _) [] _ is _ = absurd (omega is)
+inputs-alike (window ∷ windows) (kind ∷ kinds) (input ∷ inputs) one two is = split (same_type (type_of input) kind) refl (inputs-alike windows kinds inputs (omega one) (omega two))
+  where
+    split : (it : Bool) → same_type (type_of input) kind ≡ it → (other_type windows kinds inputs ≡ none → kinds ≡ map type_of inputs) → kind ∷ kinds ≡ type_of input ∷ map type_of inputs
+    split false p _ = absurd (grind only (p, is))
+    split true p again = λ i. sym (kinds-same (type_of input) kind p) i ∷ again
+      (sym (ap (λ it. cond it (other_type windows kinds inputs) (some (grouped_window-WindowError.SchemaMismatch window.input))) p) ∙ is) i
+
+keys-alike : (at : ℕ) (kinds : List batch-DataType) (keys : List batch-Column) → length kinds ≡ length keys → mismatch_at false at kinds keys ≡ none → kinds ≡ map type_of keys
+keys-alike _ [] [] _ _ = refl
+keys-alike _ [] (_ ∷ _) is _ = absurd (omega is)
+keys-alike _ (_ ∷ _) [] is _ = absurd (omega is)
+keys-alike at (kind ∷ kinds) (key ∷ keys) long is = split (same_type (type_of key) kind) refl (keys-alike (suc at) kinds keys (omega long))
+  where
+    split : (it : Bool) → same_type (type_of key) kind ≡ it → (mismatch_at false (suc at) kinds keys ≡ none → kinds ≡ map type_of keys) → kind ∷ kinds ≡ type_of key ∷ map type_of keys
+    split false p _ = absurd (grind only (p, is))
+    split true p again = λ i. sym (kinds-same (type_of key) kind p) i ∷ again (sym (ap (λ it. cond it (mismatch_at false (suc at) kinds keys) (some at)) p) ∙ is) i
+
+all-take : (rows : ℕ) (table : Table) (windows : Asked) (histories : List grouped_window-history-History) (inputs : List batch-Column) → Level rows table → Found table windows inputs → kinds_of histories ≡ map type_of inputs → AllTake histories inputs rows
+unfolding Found
+all-take _ _ _ [] [] _ _ _ = tt
+all-take _ _ _ [] (_ ∷ _) _ _ is = absurd (grind only is)
+all-take _ _ _ (_ ∷ _) [] _ _ is = absurd (grind only is)
+all-take _ _ [] (_ ∷ _) (_ ∷ _) _ never _ = absurd never
+all-take rows table (window ∷ windows) (history ∷ histories) (input ∷ inputs) level (first, more) is =
+  let kind : history.kind ≡ type_of input = grind only is in
+  let rest : kinds_of histories ≡ map type_of inputs = grind only is in
+  ((λ i. same_type (type_of input) (kind i)) ∙ same-self (type_of input), level-of rows table window.input input level first, all-take rows table windows histories inputs level more rest)
+
+-- ---- A bound state that fits the batches before
+
+Settled : List (List ℕ) → Asked → List Table → Table → grouped_window-Bound → Type 0
+Settled names windows past table bound = Opened names windows (first_of past table) bound × Follows names windows past bound
+
+abbrev Kept : List (List ℕ) → Asked → List Table → Option grouped_window-Bound → Type 0
+Kept names windows past bound = elim bound [
+    none ↦ past ≡ []
+  | some bound ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ Opened names windows first bound × Follows names windows (first ∷ rest) bound ]
+  ]
+
+settled-before : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (old : Option grouped_window-Bound) (bound : grouped_window-Bound) → Kept names windows past old → old ≡ some bound → Settled names windows past table bound
+unfolding Settled
+settled-before names windows past table old bound kept is = cases past (subst (Kept names windows past) is kept)
+  where
+    cases : (past : List Table) → Kept names windows past (some bound) → Settled names windows past table bound
+    cases [] never = absurd never
+    cases (_ ∷ _) (opened, follows) = (opened, follows)
+
+abbrev Bind : List (List ℕ) → Asked → (keys inputs : List (RefValue batch-Column)) → Result grouped_window-Bound Failure → Type 0
+Bind names windows keys inputs result = elim result [
+    Err error ↦ first_fault names windows (map (λ (it : RefValue batch-Column). it.now) keys) (map (λ (it : RefValue batch-Column). it.now) inputs) ≡ some error
+  | Ok bound ↦ (first_fault names windows (map (λ (it : RefValue batch-Column). it.now) keys) (map (λ (it : RefValue batch-Column). it.now) inputs) ≡ none)
+      × (bound.index.types ≡ map (λ (it : RefValue batch-Column). type_of it.now) keys) × (kinds_of bound.histories ≡ map (λ (it : RefValue batch-Column). type_of it.now) inputs)
+      × Follows names windows [] bound
+  ]
+
+map-twice : {A B C : Type 0} (f : A → B) (g : B → C) (list : List A) → map (λ it. g (f it)) list ≡ map g (map f list)
+map-twice _ _ [] = refl
+map-twice f g (x ∷ rest) = ap (λ it. g (f x) ∷ it) (map-twice f g rest)
+
+settled-new : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (keys inputs : List (RefValue batch-Column)) (old : Option grouped_window-Bound) (bound : grouped_window-Bound)
+  → columns_for names table ≡ Ok (map (λ (it : RefValue batch-Column). it.now) keys) → inputs_for windows table ≡ Ok (map (λ (it : RefValue batch-Column). it.now) inputs)
+  → Kept names windows past old → elim old [ some _ ↦ false | none ↦ true ] ≡ true → Bind names windows keys inputs (Ok bound) → Settled names windows past table bound
+unfolding Settled
+settled-new names windows past table keys inputs (some _) bound _ _ _ is _ = absurd (grind only is)
+settled-new names windows past table keys inputs none bound here there empty _ (fine, types, kinds, follows) =
+  subst (λ it. Settled names windows it table bound) (sym empty)
+    ( ( (λ i. first_fault names windows (or_none (here i)) (or_none (there i))) ∙ fine
+      , types ∙ map-twice (λ (it : RefValue batch-Column). it.now) type_of keys ∙ ap (λ it. map type_of (or_none it)) (sym here)
+      , kinds ∙ map-twice (λ (it : RefValue batch-Column). it.now) type_of inputs ∙ ap (λ it. map type_of (or_none it)) (sym there) )
+    , follows )
+
+types-checked : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (keys inputs : List batch-Column) (bound : grouped_window-Bound) → Settled names windows past table bound
+  → type_fault names windows (first_of past table) table keys inputs ≡ later_fault names windows bound.index.types (kinds_of bound.histories) keys inputs
+unfolding Settled
+types-checked names windows past table keys inputs bound ((fine, types, kinds), _) =
+  ap (λ (it : Option Failure). elim it [ some error ↦ some error | none ↦ later_fault names windows (map type_of (or_none (columns_for names (first_of past table)))) (map type_of (or_none (inputs_for windows (first_of past table)))) keys inputs ]) fine
+    ∙ (λ i. later_fault names windows (sym types i) (sym kinds i) keys inputs)
+
+-- ---- The parts of `windowed`
+
+until-types : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (keys inputs : List batch-Column) → rows_in past + height table < 18446744073709551616
+  → columns_for names table ≡ Ok keys → inputs_for windows table ≡ Ok inputs → windowed names windows past table ≡ if_typed names windows past table keys inputs
+until-types names windows past table keys inputs small here there =
+  ap (λ it. cond it (elim (columns_for names table) [ Err error ↦ Err error | Ok keys ↦ elim (inputs_for windows table) [ Err error ↦ Err error | Ok inputs ↦ if_typed names windows past table keys inputs ] ]) (Err grouped_window-WindowError.RowCountOverflow))
+      (let fits : ltb (rows_in past + height table) 18446744073709551616 ≡ true = grind only small in fits)
+    ∙ ap (λ (it : Result (List batch-Column) Failure). elim it [ Err error ↦ Err error | Ok keys ↦ elim (inputs_for windows table) [ Err error ↦ Err error | Ok inputs ↦ if_typed names windows past table keys inputs ] ]) here
+    ∙ ap (λ (it : Result (List batch-Column) Failure). elim it [ Err error ↦ Err error | Ok inputs ↦ if_typed names windows past table keys inputs ]) there
+
+if-type : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (keys inputs : List batch-Column) (fault : Option Failure)
+  → type_fault names windows (first_of past table) table keys inputs ≡ fault → if_typed names windows past table keys inputs ≡ elim fault [ some error ↦ Err error | none ↦ computed names windows past table keys inputs ]
+if-type names windows past table keys inputs fault is = ap (λ (it : Option Failure). elim it [ some error ↦ Err error | none ↦ computed names windows past table keys inputs ]) is
+
+if-worst : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (keys inputs : List batch-Column) (results : List Results) (place : Option Place)
+  → window_results (keys_in names past) (row_keys keys 0 (height table)) past windows inputs ≡ results → worst 0 results ≡ place
+  → computed names windows past table keys inputs ≡ elim place [ some place ↦ Err (row_fault windows (rows_in past) place) | none ↦ placed_all windows (map type_of inputs) (given results) table ]
+if-worst names windows past table keys inputs results place same is =
+  ap (λ (results : List Results). elim (worst 0 results) [ some place ↦ Err (row_fault windows (rows_in past) place) | none ↦ placed_all windows (map type_of inputs) (given results) table ]) same
+    ∙ ap (λ (it : Option Place). elim it [ some place ↦ Err (row_fault windows (rows_in past) place) | none ↦ placed_all windows (map type_of inputs) (given results) table ]) is
+
+-- ---- One more batch
+
+rows-more : (past : List Table) (table : Table) → rows_in (past ++ [ table ]) ≡ rows_in past + height table
+rows-more [] table = omega
+rows-more (first ∷ rest) table = omega (rows-more rest table)
+
+keys-more : (names : List (List ℕ)) (past : List Table) (table : Table) (keys : List batch-Column) → columns_for names table ≡ Ok keys → keys_in names (past ++ [ table ]) ≡ keys_in names past ++ row_keys keys 0 (height table)
+keys-more names [] table keys is = append-nil (row_keys (or_none (columns_for names table)) 0 (height table)) ∙ ap (λ it. row_keys (or_none it) 0 (height table)) is
+keys-more names (first ∷ rest) table keys is = ap (λ it. row_keys (or_none (columns_for names first)) 0 (height first) ++ it) (keys-more names rest table keys is)
+  ∙ sym (append-three (row_keys (or_none (columns_for names first)) 0 (height first)) (keys_in names rest) (row_keys keys 0 (height table)))
+
+column-more : (name : List ℕ) (before : batch-Column) (past : List Table) (table : Table) (input : batch-Column) → column_of name table ≡ some input → column_in name before (past ++ [ table ]) ≡ joined_column (column_in name before past) (as_text input)
+column-more name before [] table input is = ap (λ (it : Option batch-Column). elim it [ none ↦ before | some column ↦ joined_column before (as_text column) ]) is
+column-more name before (first ∷ rest) table input is = split (column_of name first) (λ before. column-more name before rest table input is)
+  where
+    split : (it : Option batch-Column) → ((before : batch-Column) → column_in name before (rest ++ [ table ]) ≡ joined_column (column_in name before rest) (as_text input)) → elim it [ none ↦ column_in name before (rest ++ [ table ]) | some column ↦ column_in name (joined_column before (as_text column)) (rest ++ [ table ]) ]
+      ≡ joined_column (elim it [ none ↦ column_in name before rest | some column ↦ column_in name (joined_column before (as_text column)) rest ]) (as_text input)
+    split none each = each before
+    split (some column) each = each (joined_column before (as_text column))
+
+columns-more : (windows : Asked) (kinds : List batch-DataType) (past : List Table) (table : Table) (inputs : List batch-Column) → Found table windows inputs → length kinds ≡ length windows
+  → columns_in windows kinds (past ++ [ table ]) ≡ joined_all (columns_in windows kinds past) inputs
+unfolding Found
+columns-more [] _ _ _ [] _ _ = refl
+columns-more [] _ _ _ (_ ∷ _) never _ = absurd never
+columns-more (_ ∷ _) _ _ _ [] never _ = absurd never
+columns-more (_ ∷ _) [] _ _ (_ ∷ _) _ is = absurd (omega is)
+columns-more (window ∷ windows) (kind ∷ kinds) past table (input ∷ inputs) (first, more) is = λ i. column-more window.input (start_of kind) past table input first i ∷ columns-more windows kinds past table inputs more (omega is) i
+
+results-same : (seen : List (List Part)) (old ids : List ℕ) (old-keys keys : List (List Part)) (past : List Table) (windows : Asked) (inputs : List batch-Column)
+  → map some old ≡ map (λ key. place_among 0 key seen) old-keys → map some ids ≡ map (λ key. place_among 0 key seen) keys
+  → numbered_results old ids windows (columns_in windows (map type_of inputs) past) inputs ≡ window_results old-keys keys past windows inputs
+results-same _ _ _ _ _ _ [] _ _ _ = refl
+results-same _ _ _ _ _ _ (_ ∷ _) [] _ _ = refl
+results-same seen old ids old-keys keys past (window ∷ windows) (input ∷ inputs) before now =
+  λ i. same-window seen window.op old ids old-keys keys (column_in window.input (start_of (type_of input)) past) (as_text input) before now i ∷ results-same seen old ids old-keys keys past windows inputs before now i
+
+kept-more : (names : List (List ℕ)) (windows : Asked) (past : List Table) (table : Table) (bound : grouped_window-Bound) → Opened names windows (first_of past table) bound → Follows names windows (past ++ [ table ]) bound → Kept names windows (past ++ [ table ]) (some bound)
+kept-more _ _ [] _ _ opened follows = (opened, follows)
+kept-more _ _ (_ ∷ _) _ _ opened follows = (opened, follows)
