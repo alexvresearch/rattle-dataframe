@@ -8,11 +8,30 @@ from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.dataframe.crate.needs use batch-cell-returns-goal
 from Rattle.dataframe.crate.needs use named_join-index-encoded-binary-returns-goal
 from Rattle.dataframe.crate.needs use named_join-index-encoded-text-returns-goal
+from Rattle.dataframe.crate.needs use named_join-index-encoded-encode-returns-then-not-write-goal
+from Rattle.dataframe.crate.needs use named_join-index-encoded-encode-loop-i-preserved-goal
+from Rattle.dataframe.crate.needs use named_join-index-encoded-find-returns-goal
 from Rattle.dataframe.specs use all_fit, encoded_part, encoded_seat, fits_word, is_allowed, key_bytes, key_is, key_with, map_some, missing, part_of, row_key, row_of, same_name, same_part, same_parts, shown_part
 from Rattle.dataframe.types use batch-Column
 from Rattle.dataframe.crate.proofs.PairKeys use Moves
 from Rattle.std.specs.Collections.Hashed use value_of
-from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
+from Rattle.dataframe.crate.proofs.PairKeys use linked-as
+from Rattle.dataframe.crate.proofs.Seats use advanced
+from Rattle.dataframe.specs use Built
+from Rattle.std.specs.Collections.Hashed use Assigns, Lends, lookup
+from Rattle.std.specs.Lemmas.Hashed use same_value
+from RattleOwnership.References use MutValue, RefValue
+from Rattle.dataframe.crate.needs use named_join-index-encoded-composite-loop-j-preserved-2-goal
+from Rattle.core.contracts use cmp-impl-PartialEq-for-A-2-members, cmp-impl-PartialEq-for-A-members, cmp-scalars-impl-PartialEq-for-u8-members
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.std.contracts use borrow-impl-Borrow-q-T-for-T-members, borrow-impl-Borrow-q-T-for-Vec-T-members
+from Rattle.alloc.contracts use alloc-impl-Allocator-for-Global-members, vec-impl-PartialEq-for-Vec-T-A-members
+from Rattle.alloc.crate.declarations use alloc-Global-Value, vec-Vec-Value
+from Rattle.std.specs.Collections.Hashed use referent
+from Rattle.std.specs.Collections.Query use against
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden, string-String-read-Hidden
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, get_or, get_or-eq_default, length, take
 from native.Nat use div-add-mod, div-lt_iff_lt-mul, mul_comm
@@ -166,3 +185,203 @@ parts-same (p ∷ a) (q ∷ b) is =
 pub parts-self : (a : List Part) → same_parts a a ≡ true
 parts-self [] = refl
 parts-self (p ∷ a) = ap (λ it. it && same_parts a a) (part-self p) ∙ parts-self a
+
+-- ---- Encoding a row
+
+next-part : {A B : Type 0} (f : A → B) (list : List A) (i : ℕ) (it : A) → get_elem? list i ≡ some it → drop i (map f list) ≡ f it ∷ drop (suc i) (map f list)
+unfolding drop
+next-part _ [] _ _ is = absurd (grind only is)
+next-part f (first ∷ rest) zero it is = ap (λ it. f it ∷ map f rest) (let same : first ≡ it = grind only is in same)
+next-part f (_ ∷ rest) (suc i) it is = next-part f rest i it is
+
+-- What writing one part says.
+abbrev Wrote : (nulls_equal : Bool) → (old new : List ℕ) → (result : Bool) → Option Part → Type 0
+Wrote nulls_equal old new result shown = elim shown [
+    none ↦ result ≡ false
+  | some it ↦ (result ≡ is_allowed nulls_equal it) × (result ≡ true → (new ≡ old ++ encoded_part it) × (fits_word it ≡ true)) ]
+
+wrote : (nulls_equal : Bool) (old new : List ℕ) (result : Bool) (shown : Option Part) → Wrote nulls_equal old new result shown → result ≡ true
+  → (it : Part) × (shown ≡ some it) × (is_allowed nulls_equal it ≡ true) × (new ≡ old ++ encoded_part it) × (fits_word it ≡ true)
+wrote _ _ _ _ none is done = absurd (grind only (is, done))
+wrote _ _ _ _ (some it) (is, says) done = (it, refl, sym is ∙ done, (says done).0, (says done).1)
+
+refused : (nulls_equal : Bool) (old new : List ℕ) (result : Bool) (shown : Option Part) (rest : Option (List Part)) → Wrote nulls_equal old new result shown → result ≡ false → key_with nulls_equal shown rest ≡ none
+refused _ _ _ _ none _ _ _ = refl
+refused nulls_equal _ _ _ (some it) rest (is, _) off = ap (λ allowed. cond allowed (map_some (λ more. it ∷ more) rest) none) (sym is ∙ off)
+
+bytes-after : (parts : List Part) (it : Part) → key_bytes (parts ++ (it ∷ [])) ≡ key_bytes parts ++ encoded_part it
+bytes-after [] it = append-nothing (encoded_part it)
+  where
+    append-nothing : (list : List ℕ) → list ++ [] ≡ list
+    append-nothing [] = refl
+    append-nothing (x ∷ list) = ap (λ it. x ∷ it) (append-nothing list)
+bytes-after (part ∷ parts) it = ap (λ more. encoded_part part ++ more) (bytes-after parts it) ∙ sym (regroup (encoded_part part) (key_bytes parts) (encoded_part it))
+
+fit-after : (parts : List Part) (it : Part) → all_fit parts ≡ true → fits_word it ≡ true → all_fit (parts ++ (it ∷ [])) ≡ true
+fit-after [] it _ is = grind only is
+fit-after (part ∷ parts) it all is =
+  let (first, rest) = both (fits_word part) (all_fit parts) all in
+  let more = fit-after parts it rest is in
+  grind only (first, more)
+
+parts-after : (parts : List Part) (it : Part) (rest : List Part) → parts ++ (it ∷ rest) ≡ (parts ++ (it ∷ [])) ++ rest
+parts-after [] _ _ = refl
+parts-after (part ∷ parts) it rest = ap (λ more. part ∷ more) (parts-after parts it rest)
+
+key-after : (nulls_equal : Bool) (parts : List Part) (it : Part) (rest : Option (List Part)) → is_allowed nulls_equal it ≡ true
+  → map_some (λ more. parts ++ more) (key_with nulls_equal (some it) rest) ≡ map_some (λ more. (parts ++ (it ∷ [])) ++ more) rest
+key-after nulls_equal parts it none is = ap (λ allowed. map_some (λ more. parts ++ more) (cond allowed none none)) is
+key-after nulls_equal parts it (some rest) is = ap (λ allowed. map_some (λ more. parts ++ more) (cond allowed (some (it ∷ rest)) none)) is ∙ ap some (parts-after parts it rest)
+
+pub named_join-index-encoded-encode-loop-i-preserved {𝓁} : named_join-index-encoded-encode-loop-i-preserved-goal {𝓁}
+named_join-index-encoded-encode-loop-i-preserved known =
+  let (within, parts, key-is, fit, rest-is) = known.loop-i.invariant in
+  let nulls = known.args.nulls_equal in
+  let row = known.args.row in
+  let columns = map (λ (it : RefValue batch-Column). it.now) known.args.columns.now in
+  let (it, shown, allowed, new-is, fits) = wrote nulls known.loop-i.key known.borrow-write.new known.write.result (shown_part known.part.result) known.write.ensures.value known.if-not-write.is in
+  let split = next-part (λ (it : RefValue batch-Column). it.now) known.args.columns.now known.loop-i.i known.element-columns.value known.element-columns.is in
+  let next : known.i.result ≡ suc known.loop-i.i = grind auto in
+  ( grind (auto, next), parts ++ (it ∷ []), new-is ∙ ap (λ old. old ++ encoded_part it) key-is ∙ sym (bytes-after parts it), fit-after parts it fit fits
+  , rest-is ∙ ap (λ list. map_some (λ more. parts ++ more) (row_key nulls list row)) split
+      ∙ ap (λ part. map_some (λ more. parts ++ more) (key_with nulls part (row_key nulls (drop (suc known.loop-i.i) columns) row))) (sym known.part.ensures.value ∙ shown)
+      ∙ key-after nulls parts it (row_key nulls (drop (suc known.loop-i.i) columns) row) allowed
+      ∙ ap (λ i. map_some (λ more. (parts ++ (it ∷ [])) ++ more) (row_key nulls (drop i columns) row)) (sym next) )
+
+pub named_join-index-encoded-encode-returns-then-not-write {𝓁} : named_join-index-encoded-encode-returns-then-not-write-goal {𝓁}
+named_join-index-encoded-encode-returns-then-not-write known =
+  let (within, parts, key-is, fit, rest-is) = known.loop-i.invariant in
+  let nulls = known.args.nulls_equal in
+  let row = known.args.row in
+  let columns = map (λ (it : RefValue batch-Column). it.now) known.args.columns.now in
+  let split = next-part (λ (it : RefValue batch-Column). it.now) known.args.columns.now known.loop-i.i known.element-columns.value known.element-columns.is in
+  let none-there : row_key nulls columns row ≡ none =
+    rest-is ∙ ap (λ list. map_some (λ more. parts ++ more) (row_key nulls list row)) split
+      ∙ ap (λ part. map_some (λ more. parts ++ more) (key_with nulls part (row_key nulls (drop (suc known.loop-i.i) columns) row))) (sym known.part.ensures.value)
+      ∙ ap (map_some (λ more. parts ++ more)) (refused nulls known.loop-i.key known.borrow-write.new known.write.result (shown_part known.part.result) (row_key nulls (drop (suc known.loop-i.i) columns) row) known.write.ensures.value known.if-not-write.is) in
+  subst (λ key. elim key [ none ↦ false ≡ false | some parts ↦ (false ≡ true) × (known.args.key.new ≡ key_bytes parts) × (all_fit parts ≡ true) ]) (sym none-there) refl
+
+-- ---- The table of encoded keys
+
+moves-encoded : (old new : List (List ℕ × ℕ)) (key : List Part) (row previous : ℕ) → all_fit key ≡ true
+  → ((bytes : List ℕ) → value_of (same_name bytes) new ≡ cond (same_name (key_bytes key) bytes) (some row) (value_of (same_name bytes) old))
+  → row_of (value_of (same_name (key_bytes key)) old) ≡ previous
+  → Moves (λ sought. same_parts sought key) (encoded_seat new) (encoded_seat old) row previous
+moves-encoded old new key row previous fit looks was sought = split (same_parts sought key) refl (all_fit sought) refl (same_name (key_bytes key) (key_bytes sought)) refl
+  where
+    split : (same : Bool) → same_parts sought key ≡ same → (fits : Bool) → all_fit sought ≡ fits → (there : Bool) → same_name (key_bytes key) (key_bytes sought) ≡ there
+      → ((same_parts sought key ≡ true) × (encoded_seat new sought ≡ row) × (encoded_seat old sought ≡ previous))
+        ⊎ ((same_parts sought key ≡ false) × (encoded_seat new sought ≡ encoded_seat old sought))
+    split true is _ _ _ _ =
+      let one = parts-same sought key is in
+      inl ( is
+          , ap (encoded_seat new) one ∙ ap (λ it. cond it (row_of (value_of (same_name (key_bytes key)) new)) missing) fit
+              ∙ ap row_of (looks (key_bytes key) ∙ ap (λ it. cond it (some row) (value_of (same_name (key_bytes key)) old)) ((text_eq-eq (key_bytes key) (key_bytes key)).1 refl))
+          , ap (encoded_seat old) one ∙ ap (λ it. cond it (row_of (value_of (same_name (key_bytes key)) old)) missing) fit ∙ was )
+    split false is false off _ _ =
+      inr (is, ap (λ it. cond it (row_of (value_of (same_name (key_bytes sought)) new)) missing) off ∙ sym (ap (λ it. cond it (row_of (value_of (same_name (key_bytes sought)) old)) missing) off))
+    split false is true on true there = absurd
+      (let one = keys-apart key sought fit on ((text_eq-eq (key_bytes key) (key_bytes sought)).0 there) in
+       let matched : same_parts sought key ≡ true = ap (λ it. same_parts it key) (sym one) ∙ parts-self key in
+       grind only (is, matched))
+    split false is true on false apart =
+      inr (is, ap (λ it. cond (all_fit sought) (row_of it) missing) (looks (key_bytes sought) ∙ ap (λ it. cond it (some row) (value_of (same_name (key_bytes sought)) old)) apart))
+
+lists-text : (eq : ℕ → ℕ → Bool) → ((x y : ℕ) → eq x y ≡ eqb x y) → (one other : List ℕ) → list_eq eq one other ≡ same_name one other
+lists-text eq agrees one other = split (list_eq eq one other) refl (same_name one other) refl
+  where
+    split : (a : Bool) → list_eq eq one other ≡ a → (b : Bool) → same_name one other ≡ b → list_eq eq one other ≡ same_name one other
+    split true p true q = p ∙ sym q
+    split false p false q = p ∙ sym q
+    split true p false q = absurd (let one-is = (text_eq-eq one other).1 (same_if_list_eq eq one other p (λ a b is. (let same : a ≡ b = grind only (agrees a b, is) in same))) in grind only (q, one-is))
+    split false p true q = absurd (let itself = ap (list_eq eq one) (sym ((text_eq-eq one other).0 q)) ∙ list_eq_itself eq one (λ x. grind only (agrees x x)) in grind only (p, itself))
+
+-- The map compares keys with the library's `==` on bytes.
+abbrev byte-eq {𝓁} : ℕ → ℕ → Bool
+byte-eq x y = (cmp-scalars-impl-PartialEq-for-u8-members {𝓁}).eq x y
+
+byte-says {𝓁} : (x y : ℕ) → byte-eq {𝓁} x y ≡ eqb x y
+byte-says _ _ = grind auto
+
+abbrev slice-eq {𝓁} : RefValue (List ℕ) → List ℕ → Bool
+slice-eq = against (cmp-impl-PartialEq-for-A-2-members ℕ (cmp-scalars-impl-PartialEq-for-u8-members {𝓁})).eq (borrow-impl-Borrow-q-T-for-Vec-T-members {𝓁} ℕ).borrowed
+
+slice-says {𝓁} : (one : RefValue (List ℕ)) (other : List ℕ) → slice-eq {𝓁} one other ≡ same_name one.now other
+slice-says one other = lists-text (byte-eq {𝓁}) (byte-says {𝓁}) one.now other
+
+abbrev vec-eq {𝓁} : List ℕ → List ℕ → Bool
+vec-eq = (vec-impl-PartialEq-for-Vec-T-A-members ℕ alloc-Global-Value (cmp-scalars-impl-PartialEq-for-u8-members {𝓁}) (alloc-impl-Allocator-for-Global-members {𝓁})).eq
+
+vec-says {𝓁} : (one other : List ℕ) → vec-eq {𝓁} one other ≡ same_name one other
+vec-says one other = lists-text (byte-eq {𝓁}) (byte-says {𝓁}) one other
+
+abbrev asked-eq {𝓁} : RefValue (List ℕ) → List ℕ → Bool
+asked-eq = against (cmp-impl-PartialEq-for-A-members (vec-Vec-Value ℕ alloc-Global-Value) (vec-impl-PartialEq-for-Vec-T-A-members ℕ alloc-Global-Value (cmp-scalars-impl-PartialEq-for-u8-members {𝓁}) (alloc-impl-Allocator-for-Global-members {𝓁}))).eq (borrow-impl-Borrow-q-T-for-T-members {𝓁} (vec-Vec-Value ℕ alloc-Global-Value)).borrowed
+
+asked-says {𝓁} : (one : RefValue (List ℕ)) (other : List ℕ) → asked-eq {𝓁} one other ≡ same_name one.now other
+asked-says one other = lists-text (byte-eq {𝓁}) (byte-says {𝓁}) one.now other
+
+pub named_join-index-encoded-find-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → named_join-index-encoded-find-returns-goal {𝓁}
+named_join-index-encoded-find-returns known =
+  let got = known.get.ensures.value default_hasher in
+  let same = same_value (slice-eq {𝓁} known.args.key) (same_name known.args.key.now) (slice-says {𝓁} known.args.key) known.args.slots.now in
+  let there = got ∙ same in
+  elim known.match-get.branch [
+      inl way ↦ way.value-is ∙ ap row_of (sym (ap referent way.in-Some.is) ∙ there)
+    | inr way ↦ way.value-is ∙ ap row_of (sym (ap referent way.in-None.is) ∙ there)
+    ]
+
+-- What the map holds for each key, after one assignment.
+assigned-as {𝓁} : (test : List ℕ → Bool) (bytes : List ℕ) → ((other : List ℕ) → test other ≡ same_name bytes other) → (row : ℕ) (old new : List (List ℕ × ℕ))
+  → ((sought : List ℕ) → value_of (vec-eq {𝓁} sought) new ≡ cond (test sought) (some row) (value_of (vec-eq {𝓁} sought) old))
+  → (sought : List ℕ) → value_of (same_name sought) new ≡ cond (same_name bytes sought) (some row) (value_of (same_name sought) old)
+assigned-as test bytes says row old new each sought =
+  sym (same_value _ _ (vec-says {𝓁} sought) new) ∙ each sought ∙ ap (λ it. cond it (some row) (value_of (vec-eq {𝓁} sought) old)) (says sought)
+    ∙ ap (cond (same_name bytes sought) (some row)) (same_value _ _ (vec-says {𝓁} sought) old)
+
+pub named_join-index-encoded-composite-loop-j-preserved-2 {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → named_join-index-encoded-composite-loop-j-preserved-2-goal {𝓁}
+named_join-index-encoded-composite-loop-j-preserved-2 known =
+  let (built, rows-is, member-is, inside) = known.loop-j.invariant in
+  let before : known.loop-j.j ≡ suc known.j.result = omega (known.j.is, known.loop-j-test.is) in
+  let old = known.args.links.old in
+  let nulls = known.args.nulls_equal in
+  let columns = map (λ (it : RefValue batch-Column). it.now) known.args.columns.now in
+  let hit = (λ (sought : List Part) (row : ℕ). key_is sought (row_key nulls columns row)) in
+  let small : old.rows ≤ missing = grind (auto, known.ranges) in
+  let earlier = subst (Built old.membership old.rows hit (encoded_seat known.loop-j.slots) known.loop-j.links.next) before built in
+  let (parts, key-is, bytes-is, fits) = has-key (row_key nulls columns known.j.result) known.encode.result known.borrow-encode.new known.encode.ensures.value known.if-not-encode.is in
+  let bytes = known.borrow-encode.new in
+  let asked = known.get_mut.ensures.value default_hasher in
+  let there = same_value (asked-eq {𝓁} (record { now = bytes; })) (same_name bytes) (asked-says {𝓁} (record { now = bytes; })) known.loop-j.slots in
+  let (looks, was) : ((sought : List ℕ) → value_of (same_name sought) known.after-match-get_mut.slots ≡ cond (same_name bytes sought) (some known.j.result) (value_of (same_name sought) known.loop-j.slots))
+      × (row_of (value_of (same_name bytes) known.loop-j.slots) ≡ known.after-match-get_mut.previous) =
+    elim known.after-match-get_mut.branch [
+      inl way ↦
+        (let lent = subst (Lends (vec-eq {𝓁}) _ (asked-eq {𝓁} (record { now = bytes; })) known.loop-j.slots known.borrow-get_mut.new) way.in-Some.is asked in
+         ( assigned-as {𝓁} (asked-eq {𝓁} (record { now = bytes; })) bytes (asked-says {𝓁} (record { now = bytes; })) known.j.result known.loop-j.slots known.after-match-get_mut.slots
+             (subst (λ slots. (sought : List ℕ) → value_of (vec-eq {𝓁} sought) slots ≡ cond (asked-eq {𝓁} (record { now = bytes; }) sought) (some known.j.result) (value_of (vec-eq {𝓁} sought) known.loop-j.slots)) (sym way.slots-is)
+               (λ sought. lent.1.lookups sought ∙ ap (λ it. cond (asked-eq {𝓁} (record { now = bytes; }) sought) (some it) (value_of (vec-eq {𝓁} sought) known.loop-j.slots)) way.end-head))
+         , ap row_of (sym there ∙ sym lent.0) ∙ sym way.previous-is ))
+    | inr way ↦
+        (let lent = subst (Lends (vec-eq {𝓁}) _ (asked-eq {𝓁} (record { now = bytes; })) known.loop-j.slots known.borrow-get_mut.new) way.in-None.is asked in
+         let copy : way.clone.result ≡ bytes = grind auto in
+         let (_, put, _) = way.insert.ensures.value default_hasher in
+         ( assigned-as {𝓁} (vec-eq {𝓁} way.clone.result) bytes (λ other. vec-says {𝓁} way.clone.result other ∙ ap (λ it. same_name it other) copy) known.j.result known.loop-j.slots known.after-match-get_mut.slots
+             (subst (λ slots. (sought : List ℕ) → value_of (vec-eq {𝓁} sought) slots ≡ cond (vec-eq {𝓁} way.clone.result sought) (some known.j.result) (value_of (vec-eq {𝓁} sought) known.loop-j.slots)) (sym way.slots-is)
+               (λ sought. put.lookups sought ∙ ap (λ list. cond (vec-eq {𝓁} way.clone.result sought) (some known.j.result) (value_of (vec-eq {𝓁} sought) list)) lent.1))
+         , ap row_of (sym there ∙ lent.0) ∙ sym way.previous-is ))
+    ] in
+  ( advanced old.rows small hit (encoded_seat known.loop-j.slots) known.j.result
+      old.membership known.loop-j.links.next known.borrow-add.new.next (encoded_seat known.after-match-get_mut.slots) known.after-match-get_mut.previous earlier
+      (linked-as old.membership known.loop-j.links.membership old.rows known.loop-j.links.rows known.j.result known.after-match-get_mut.previous known.loop-j.links.next _ member-is rows-is known.add.ensures.value.0)
+      (subst (λ key. Moves (λ sought. key_is sought key) (encoded_seat known.after-match-get_mut.slots) (encoded_seat known.loop-j.slots) known.j.result known.after-match-get_mut.previous) (sym key-is)
+        (moves-encoded known.loop-j.slots known.after-match-get_mut.slots parts known.j.result known.after-match-get_mut.previous fits
+          (subst (λ bytes. (sought : List ℕ) → value_of (same_name sought) known.after-match-get_mut.slots ≡ cond (same_name bytes sought) (some known.j.result) (value_of (same_name sought) known.loop-j.slots)) bytes-is looks)
+          (subst (λ bytes. row_of (value_of (same_name bytes) known.loop-j.slots) ≡ known.after-match-get_mut.previous) bytes-is was)))
+  , known.add.ensures.value.1 ∙ rows-is, known.add.ensures.value.2 ∙ member-is, omega (before, inside) )
+  where
+    has-key : (key : Option (List Part)) (result : Bool) (new : List ℕ)
+      → elim key [ none ↦ result ≡ false | some parts ↦ (result ≡ true) × (new ≡ key_bytes parts) × (all_fit parts ≡ true) ] → result ≡ true
+      → (parts : List Part) × (key ≡ some parts) × (new ≡ key_bytes parts) × (all_fit parts ≡ true)
+    has-key none _ _ off on = absurd (grind only (off, on))
+    has-key (some parts) _ _ (_, is, fit) _ = (parts, refl, is, fit)
