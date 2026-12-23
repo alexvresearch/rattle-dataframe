@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 ghost { from Prim.Native.Nat use ◌≤◌ };
 ghost { from native.Bool use eqb };
 ghost { from native.List use length, take };
+ghost { from std.List use List, ◌++◌ };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from Rattle.core.specs.Sequences.Slice.Nested use flattened };
 
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum Value {
@@ -365,12 +368,76 @@ impl CompactBatch {
     }
 }
 
+#[inline(always)]
+fn bit_of<T: Drop>(row: &Option<T>) -> u8
+    ensures { (result ≡ specs.one_if (specs.is_there row.now)) × (result ≤ 1) }
+{
+    match row { Some(_) => 1, None => 0 }
+}
+
+/// One row's bytes, or zeros if it's absent.
+#[inline(always)]
+fn lane<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(row: &Option<T>, bytes: &F) -> [u8; W]
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    ensures {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
+          result ≡ specs.lane write W row.now
+    }
+{
+    match row { Some(it) => bytes(*it), None => [0u8; W] }
+}
+
+/// A bitmap byte, and the words of its eight rows.
+#[inline(always)]
+fn block<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(group: &[Option<T>; 8], bytes: &F) -> (u8, [[u8; W]; 8])
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    ensures mask { result.0 ≡ specs.byte_of group.now }
+    ensures words {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
+          flattened result.1 ≡ specs.lanes write W group.now
+    }
+{
+    let [a, b, c, d, e, f, g, h] = group;
+    let low = bit_of(a) + 2 * bit_of(b) + 4 * bit_of(c) + 8 * bit_of(d);
+    let high = bit_of(e) + 2 * bit_of(f) + 4 * bit_of(g) + 8 * bit_of(h);
+    let words = [
+        lane(a, bytes), lane(b, bytes), lane(c, bytes), lane(d, bytes),
+        lane(e, bytes), lane(f, bytes), lane(g, bytes), lane(h, bytes),
+    ];
+    (low + 16 * high, words)
+}
+
+/// Fewer than eight rows: add their words to `values`, and give their bits.
+fn remainder<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
+    tail: &[Option<T>], bytes: &F, values: &mut Vec<u8>,
+) -> u8
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    requires short { length tail.now < 8 }
+    ensures mask { result ≡ specs.byte_of tail.now }
+    ensures sized { length values.new ≡ length values.old + length tail.now * W }
+    ensures words {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
+          values.new ≡ values.old ++ specs.lanes write W tail.now
+    }
+{
+    let mut mask = 0u8;
+    for (place, row) in tail.iter().enumerate() {
+        mask += bit_of(row) << place;
+        values.extend_from_slice(&lane(row, bytes));
+    }
+    mask
+}
+
 // Null payloads are zeroed. Keep no validity buffer for dense inputs.
 fn encode<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     ty: DataType, input: &[Option<T>], bytes: F,
 ) -> Result<CompactColumn, CompactError>
     requires bytes_fits { (arguments : _) → F-Fn.pre bytes arguments }
     requires width { (rows : ℕ) → specs.Fills ty rows (rows * W) }
+    ensures {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes it out → out ≡ write it) →
+          result ≡ specs.packed_as ty write W input.now
+    }
 {
     let len = input.len();
     let mut values = Vec::with_capacity(size(ty, len)?);
@@ -380,31 +447,14 @@ fn encode<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     // at once, leaving zero bytes in every absent lane.
     let (groups, tail) = input.as_chunks::<8>();
     for group in groups {
-        let mut mask = 0u8;
-        let mut words = [[0u8; W]; 8];
-        for j in 0..8usize {
-            if let Some(x) = group[j] {
-                mask |= 1u8 << j;
-                words[j] = bytes(x);
-            }
-        }
+        let (mask, words) = block(group, &bytes);
         dense &= mask == 255;
         values.extend_from_slice(words.as_flattened());
         validity.push(mask);
     }
     if !tail.is_empty() {
-        let mut mask = 0u8;
-        let mut lane = 1u8;
-        for v in tail {
-            if let Some(x) = v {
-                mask |= lane;
-                values.extend_from_slice(&bytes(*x));
-            } else {
-                dense = false;
-                values.extend_from_slice(&[0u8; W]);
-            }
-            lane = lane.wrapping_shl(1);
-        }
+        let mask = remainder(tail, &bytes, &mut values);
+        dense &= mask == (1u8 << tail.len()) - 1;
         validity.push(mask);
     }
     if dense { validity = Vec::new(); }

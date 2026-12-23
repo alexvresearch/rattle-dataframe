@@ -1,0 +1,49 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌
+from Rattle.dataframe.specs.Compact use bitmap_len, bytes_for, one_if
+from Rattle.dataframe.types use batch-DataType, compact-CompactColumn, compact-CompactError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+
+-- How rows become a bitmap and bytes. `write` gives one value's bytes.
+
+abbrev pub is_there : {A : Type 0} → Option A → Bool
+is_there none = false
+is_there (some _) = true
+
+-- An absent row is written as zeros.
+abbrev pub lane : {A : Type 0} → (A → List ℕ) → (width : ℕ) → Option A → List ℕ
+lane _ width none = replicate width 0
+lane write _ (some it) = write it
+
+abbrev pub lanes : {A : Type 0} → (A → List ℕ) → (width : ℕ) → List (Option A) → List ℕ
+lanes _ _ [] = []
+lanes write width (row ∷ rest) = lane write width row ++ lanes write width rest
+
+-- One bit for each row, the first row's the lowest.
+abbrev pub byte_of : {A : Type 0} → List (Option A) → ℕ
+byte_of [] = 0
+byte_of (row ∷ rest) = one_if (is_there row) + 2 * byte_of rest
+
+abbrev pub bitmap : {A : Type 0} → (bytes : ℕ) → List (Option A) → List ℕ
+bitmap zero _ = []
+bitmap (suc bytes) rows = byte_of (take 8 rows) ∷ bitmap bytes (drop 8 rows)
+
+abbrev pub dense : {A : Type 0} → List (Option A) → Bool
+dense [] = true
+dense (row ∷ rest) = is_there row && dense rest
+
+-- The bitmap is left out if every row is present.
+abbrev pub packed_as : {A : Type 0} → batch-DataType → (A → List ℕ) → (width : ℕ) → List (Option A)
+  → Result compact-CompactColumn compact-CompactError
+packed_as type write width rows = elim (bytes_for type (length rows)) [
+    Err error ↦ Err error
+  | Ok _ ↦ Ok (record {
+      ty = type;
+      len = length rows;
+      validity = cond (dense rows) [] (bitmap (bitmap_len (length rows)) rows);
+      values = lanes write width rows;
+    })
+  ]

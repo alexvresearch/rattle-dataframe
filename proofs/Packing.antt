@@ -1,0 +1,291 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Packing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.dataframe.crate.needs use compact-block-returns-clause-mask-goal, compact-block-returns-clause-words-goal
+from Rattle.dataframe.crate.needs use compact-encode-loop-group-preserved-goal, compact-encode-returns-goal
+from Rattle.dataframe.crate.proofs.Fixed use shifted-one
+from Rattle.dataframe.specs use bitmap, bitmap_len, bytes_for, byte_of, dense, is_there, lane, lanes, one_if, packed_as
+from Rattle.dataframe.types use batch-DataType, compact-CompactColumn, compact-CompactError
+from Rattle.std.contracts use string-String-read-Hidden
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Nat use suc-mul
+from native.List use drop, get_elem?, length, length-append, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+join-assoc : {A : Type 0} (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+join-assoc [] _ _ = refl
+join-assoc (x ∷ a) b c = ap (λ it. x ∷ it) (join-assoc a b c)
+
+join-nil : {A : Type 0} (a : List A) → a ++ [] ≡ a
+join-nil [] = refl
+join-nil (x ∷ a) = ap (λ it. x ∷ it) (join-nil a)
+
+no-more : {A : Type 0} (rows : List A) → length rows ≡ 0 → rows ≡ []
+no-more [] _ = refl
+no-more (_ ∷ _) never = absurd (grind only never)
+
+next-of : {A : Type 0} (rows : List A) (n : ℕ) (it : A) → get_elem? rows n ≡ some it → drop n rows ≡ it ∷ drop (suc n) rows
+next-of [] _ _ never = absurd (grind only never)
+next-of (_ ∷ _) zero _ is = grind only is
+next-of (_ ∷ rest) (suc n) it is = next-of rest n it is
+
+past-end : {A : Type 0} (rows : List A) (n : ℕ) → length rows ≤ n → drop n rows ≡ []
+past-end [] zero _ = refl
+past-end [] (suc _) _ = refl
+past-end (_ ∷ _) zero never = absurd omega
+past-end (_ ∷ rest) (suc n) few = past-end rest n omega
+
+take-front : {A : Type 0} (front back : List A) (n : ℕ) → length front ≡ n → take n (front ++ back) ≡ front
+take-front [] _ zero _ = refl
+take-front [] _ (suc _) never = absurd omega
+take-front (_ ∷ _) _ zero never = absurd omega
+take-front (x ∷ front) back (suc n) is = ap (λ it. x ∷ it) (take-front front back n omega)
+
+drop-front : {A : Type 0} (front back : List A) (n : ℕ) → length front ≡ n → drop n (front ++ back) ≡ back
+drop-front [] _ zero _ = refl
+drop-front [] _ (suc _) never = absurd omega
+drop-front (_ ∷ _) _ zero never = absurd omega
+drop-front (_ ∷ front) back (suc n) is = drop-front front back n omega
+
+take-all : {A : Type 0} (rows : List A) (n : ℕ) → length rows ≤ n → take n rows ≡ rows
+take-all [] zero _ = refl
+take-all [] (suc _) _ = refl
+take-all (_ ∷ _) zero never = absurd omega
+take-all (x ∷ rest) (suc n) few = ap (λ it. x ∷ it) (take-all rest n omega)
+
+-- ---- Bitmaps
+
+lanes-join : {A : Type 0} (write : A → List ℕ) (width : ℕ) (a b : List (Option A))
+  → lanes write width (a ++ b) ≡ lanes write width a ++ lanes write width b
+lanes-join _ _ [] _ = refl
+lanes-join write width (row ∷ a) b =
+  ap (λ it. lane write width row ++ it) (lanes-join write width a b) ∙ sym (join-assoc (lane write width row) (lanes write width a) (lanes write width b))
+
+dense-join : {A : Type 0} (a b : List (Option A)) → dense (a ++ b) ≡ (dense a && dense b)
+dense-join [] _ = refl
+dense-join (none ∷ _) _ = refl
+dense-join (some _ ∷ a) b = dense-join a b
+
+byte-below : {A : Type 0} (rows : List (Option A)) → byte_of rows < 2 ^ length rows
+byte-below [] = omega
+byte-below (none ∷ rest) = let less = byte-below rest in grind only less
+byte-below (some _ ∷ rest) = let less = byte-below rest in grind only less
+
+-- Every bit is set just if every row is there.
+full-byte : {A : Type 0} (rows : List (Option A)) → eqb (byte_of rows) (2 ^ length rows - 1) ≡ dense rows
+full-byte [] = refl
+full-byte (none ∷ rest) =
+  let less = two-pow-pos (length rest) in
+  let differ : byte_of (none ∷ rest) ≡ 2 ^ length (none ∷ rest) - 1 → ⊥ = λ same. omega (same, less) in
+  grind only differ
+full-byte (some _ ∷ rest) =
+  let less = two-pow-pos (length rest) in
+  let more = full-byte rest in
+  grind only (more, less)
+
+abbrev Eights : {A : Type 0} → List (List A) → Type 0
+Eights [] = Unit
+Eights (group ∷ rest) = (length group ≡ 8) × Eights rest
+
+eights : {A : Type 0} (groups : List (List A))
+  → ((index : ℕ) (item : List A) → get_elem? groups index ≡ some item → length item ≡ 8) → Eights groups
+eights [] _ = tt
+eights (group ∷ rest) each = (each 0 group refl, eights rest (λ index item is. each (suc index) item is))
+
+bitmap-first : {A : Type 0} (group rest : List (Option A)) (bytes : ℕ) → length group ≡ 8
+  → bitmap (suc bytes) (group ++ rest) ≡ byte_of group ∷ bitmap bytes rest
+bitmap-first group rest bytes is = λ i. byte_of (take-front group rest 8 is i) ∷ bitmap bytes (drop-front group rest 8 is i)
+
+bitmap-join : {A : Type 0} (groups : List (List (Option A))) (more : ℕ) (tail : List (Option A)) → Eights groups
+  → bitmap (length groups + more) (flattened groups ++ tail) ≡ bitmap (length groups) (flattened groups) ++ bitmap more tail
+bitmap-join [] more tail _ = let same : 0 + more ≡ more = omega in ap (λ it. bitmap it tail) same
+bitmap-join (group ∷ rest) more tail (is, all) =
+  let count : length (group ∷ rest) + more ≡ suc (length rest + more) = omega in
+  (λ i. bitmap (count i) (join-assoc group (flattened rest) tail i))
+    ∙ bitmap-first group (flattened rest ++ tail) (length rest + more) is
+    ∙ ap (λ it. byte_of group ∷ it) (bitmap-join rest more tail all)
+    ∙ ap (λ it. it ++ bitmap more tail) (sym (bitmap-first group (flattened rest) (length rest) is))
+
+flat-eights : {A : Type 0} (groups : List (List A)) → Eights groups → length (flattened groups) ≡ length groups * 8
+flat-eights [] _ = refl
+flat-eights (group ∷ rest) (is, all) = let more = flat-eights rest all in length-append group (flattened rest) ∙ omega (is, more)
+
+-- ---- One block
+
+eight-of : {A : Type 0} (rows : List A) (a b c d e f g h : A) → length rows ≡ 8
+  → get_elem? rows 0 ≡ some a → get_elem? rows 1 ≡ some b → get_elem? rows 2 ≡ some c → get_elem? rows 3 ≡ some d
+  → get_elem? rows 4 ≡ some e → get_elem? rows 5 ≡ some f → get_elem? rows 6 ≡ some g → get_elem? rows 7 ≡ some h
+  → rows ≡ [ a, b, c, d, e, f, g, h ]
+eight-of rows a b c d e f g h all p0 p1 p2 p3 p4 p5 p6 p7 =
+  next-of rows 0 a p0
+    ∙ ap (λ it. a ∷ it) (next-of rows 1 b p1
+    ∙ ap (λ it. b ∷ it) (next-of rows 2 c p2
+    ∙ ap (λ it. c ∷ it) (next-of rows 3 d p3
+    ∙ ap (λ it. d ∷ it) (next-of rows 4 e p4
+    ∙ ap (λ it. e ∷ it) (next-of rows 5 f p5
+    ∙ ap (λ it. f ∷ it) (next-of rows 6 g p6
+    ∙ ap (λ it. g ∷ it) (next-of rows 7 h p7
+    ∙ ap (λ it. h ∷ it) (past-end rows 8 omega))))))))
+
+pub compact-block-returns-clause-mask {𝓁} : compact-block-returns-clause-mask-goal {𝓁}
+compact-block-returns-clause-mask generics known =
+  let rows = eight-of known.args.group.now _ _ _ _ _ _ _ _ (grind auto)
+    known.element-group.is known.element-group-2.is known.element-group-3.is known.element-group-4.is
+    known.element-group-5.is known.element-group-6.is known.element-group-7.is known.element-group-8.is in
+  omega (known.low.is, known.high.is, known.bit_of.ensures.value.0, known.bit_of-2.ensures.value.0, known.bit_of-3.ensures.value.0,
+    known.bit_of-4.ensures.value.0, known.bit_of-5.ensures.value.0, known.bit_of-6.ensures.value.0, known.bit_of-7.ensures.value.0,
+    known.bit_of-8.ensures.value.0) ∙ sym (ap byte_of rows)
+
+pub compact-block-returns-clause-words {𝓁} : compact-block-returns-clause-words-goal {𝓁}
+compact-block-returns-clause-words generics known write exact =
+  let rows = eight-of known.args.group.now _ _ _ _ _ _ _ _ (grind auto)
+    known.element-group.is known.element-group-2.is known.element-group-3.is known.element-group-4.is
+    known.element-group-5.is known.element-group-6.is known.element-group-7.is known.element-group-8.is in
+  let a = known.lane.ensures.value write exact in
+  let b = known.lane-2.ensures.value write exact in
+  let c = known.lane-3.ensures.value write exact in
+  let d = known.lane-4.ensures.value write exact in
+  let e = known.lane-5.ensures.value write exact in
+  let f = known.lane-6.ensures.value write exact in
+  let g = known.lane-7.ensures.value write exact in
+  let h = known.lane-8.ensures.value write exact in
+  (λ i. a i ++ (b i ++ (c i ++ (d i ++ (e i ++ (f i ++ (g i ++ (h i ++ [])))))))) ∙ sym (ap (lanes write generics.W) rows)
+
+-- ---- All blocks
+
+pub compact-encode-loop-group-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → compact-encode-loop-group-preserved-goal {𝓁}
+compact-encode-loop-group-preserved generics known =
+  let W = generics.W in
+  let group = known.in-Some.field-0.now in
+  let rest = known.borrow-next.new in
+  let next : known.loop-group.group-iterator ≡ group ∷ rest = grind auto in
+  let (sized, counted, bits, all, words) = known.loop-group.invariant in
+  let eight : length group ≡ 8 = grind auto in
+  let byte = known.block-mask.ensures.mask in
+  let grown : known.borrow-extend_from_slice.new ≡ known.loop-group.values ++ flattened known.block-mask.result.1 = grind auto in
+  let wide : length (flattened known.block-mask.result.1) ≡ 8 * W = grind auto in
+  let count : length known.loop-group.group-iterator ≡ suc (length rest) = ap length next in
+  let bits-now = subst (λ it. known.loop-group.validity ++ bitmap (length it) (flattened it) ≡ bitmap (length known.as_chunks-groups.result.0.now) (flattened known.as_chunks-groups.result.0.now)) next bits in
+  let all-now = subst (λ it. (known.loop-group.dense && dense (flattened it)) ≡ dense (flattened known.as_chunks-groups.result.0.now)) next all in
+  let full : eqb known.block-mask.result.0 255 ≡ dense group =
+    ap (λ it. eqb it 255) byte ∙ (λ i. eqb (byte_of group) (2 ^ sym eight i - 1)) ∙ full-byte group in
+  let more : length known.loop-group.group-iterator * (8 * W) ≡ length rest * (8 * W) + 8 * W =
+    ap (λ it. it * (8 * W)) count ∙ suc-mul (length rest) (8 * W) in
+  ( omega (sized, more, ap length grown, length-append known.loop-group.values (flattened known.block-mask.result.1), wide)
+  , omega (counted, count, ap length known.push.ensures.value, length-append known.loop-group.validity [ known.block-mask.result.0 ])
+  , (λ i. known.push.ensures.value i ++ bitmap (length rest) (flattened rest))
+      ∙ join-assoc known.loop-group.validity [ known.block-mask.result.0 ] (bitmap (length rest) (flattened rest))
+      ∙ ap (λ it. known.loop-group.validity ++ (it ∷ bitmap (length rest) (flattened rest))) byte
+      ∙ ap (λ it. known.loop-group.validity ++ it) (sym (bitmap-first group (flattened rest) (length rest) eight))
+      ∙ bits-now
+  , ap (λ it. it && dense (flattened rest)) (known.dense.is ∙ ap (λ it. known.loop-group.dense && it) full)
+      ∙ both known.loop-group.dense (dense group) (dense (flattened rest))
+      ∙ ap (λ it. known.loop-group.dense && it) (sym (dense-join group (flattened rest)))
+      ∙ all-now
+  , λ write exact.
+      let written = known.block-mask.ensures.words write exact in
+      let words-now = subst (λ it. known.loop-group.values ++ lanes write W (flattened it) ≡ lanes write W (flattened known.as_chunks-groups.result.0.now)) next (words write exact) in
+      (λ i. (grown ∙ ap (λ it. known.loop-group.values ++ it) written) i ++ lanes write W (flattened rest))
+        ∙ join-assoc known.loop-group.values (lanes write W group) (lanes write W (flattened rest))
+        ∙ ap (λ it. known.loop-group.values ++ it) (sym (lanes-join write W group (flattened rest)))
+        ∙ words-now
+  ) where
+  both : (a b c : Bool) → ((a && b) && c) ≡ (a && (b && c))
+  both true _ _ = refl
+  both false _ _ = refl
+
+-- The rest has fewer than eight rows: one more byte, or none.
+tail-bits : {A : Type 0} (groups : List (List (Option A))) (tail : List (Option A)) (more : ℕ) → Eights groups → length tail < 8
+  → more ≡ cond (eqb (length tail) 0) 0 1
+  → bitmap (bitmap_len (length (flattened groups ++ tail))) (flattened groups ++ tail)
+      ≡ bitmap (length groups) (flattened groups) ++ bitmap more tail
+tail-bits groups tail more all short is =
+  let sum : length (flattened groups ++ tail) ≡ length groups * 8 + length tail =
+    let flat = flat-eights groups all in length-append (flattened groups) tail ∙ omega flat in
+  let count : bitmap_len (length (flattened groups ++ tail)) ≡ length groups + more =
+    ap bitmap_len sum ∙ rounded (length groups) (length tail) more short is in
+  ap (λ it. bitmap it (flattened groups ++ tail)) count ∙ bitmap-join groups more tail all where
+  rounded : (n left more : ℕ) → left < 8 → more ≡ cond (eqb left 0) 0 1 → bitmap_len (n * 8 + left) ≡ n + more
+  rounded n left more short is = grind only (short, is)
+
+pub compact-encode-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → compact-encode-returns-goal {𝓁}
+compact-encode-returns generics known write exact =
+  let W = generics.W in
+  let ty = known.args.ty in
+  let input = known.args.input.now in
+  let len = known.len-len.result in
+  let groups = known.as_chunks-groups.result.0.now in
+  let tail = known.as_chunks-groups.result.1.now in
+  let whole : flattened groups ++ tail ≡ input = known.as_chunks-groups.ensures.parts in
+  let short : length tail < 8 = known.as_chunks-groups.ensures.sizes.1 in
+  let all = eights groups known.as_chunks-groups.range-field-0-items-length in
+  let done : known.loop-group.group-iterator ≡ [] = grind auto in
+  let (_, _, bits, full, words) = known.loop-group.invariant in
+  let bits-now : known.loop-group.validity ≡ bitmap (length groups) (flattened groups) =
+    sym (join-nil known.loop-group.validity) ∙ subst (λ it. known.loop-group.validity ++ bitmap (length it) (flattened it) ≡ bitmap (length groups) (flattened groups)) done bits in
+  let full-now : known.loop-group.dense ≡ dense (flattened groups) =
+    sym (and-true known.loop-group.dense) ∙ subst (λ it. (known.loop-group.dense && dense (flattened it)) ≡ dense (flattened groups)) done full in
+  let words-now : known.loop-group.values ≡ lanes write W (flattened groups) =
+    sym (join-nil known.loop-group.values) ∙ subst (λ it. known.loop-group.values ++ lanes write W (flattened it) ≡ lanes write W (flattened groups)) done (words write exact) in
+  let size-is : length input ≡ len = sym known.len-len.ensures.value in
+  let fits : bytes_for ty len ≡ Ok known.in_ok-size.field-0 = sym known.size.ensures.exactly ∙ known.in_ok-size.is in
+  let (values-are, validity-is, dense-is) :
+      (known.if-not-is_empty.values ≡ lanes write W input) × (known.if-not-is_empty.validity ≡ bitmap (bitmap_len len) input)
+        × (known.if-not-is_empty.dense ≡ dense input) = elim known.if-not-is_empty.branch [
+      inl way ↦
+        let some-left : 0 < length tail = grind auto in
+        let one : 1 ≡ cond (eqb (length tail) 0) 0 1 = grind only some-left in
+        let place : 1 * 2 ^ way.len.result % 2 ^ 8 - 1 ≡ 2 ^ length tail - 1 =
+          ap (λ it. 1 * 2 ^ it % 2 ^ 8 - 1) way.len.ensures.value ∙ ap (λ it. it - 1) (shifted-one (length tail) 8 short) in
+        ( way.values-is ∙ way.remainder-mask.ensures.words write exact
+            ∙ ap (λ it. it ++ lanes write W tail) words-now ∙ sym (lanes-join write W (flattened groups) tail) ∙ ap (lanes write W) whole
+        , way.validity-is ∙ way.push-then-not-is_empty.ensures.value
+            ∙ (λ i. bits-now i ++ [ (way.remainder-mask.ensures.mask ∙ ap byte_of (sym (take-all tail 8 omega))) i ])
+            ∙ sym (tail-bits groups tail 1 all short one)
+            ∙ (λ i. bitmap (bitmap_len ((ap length whole ∙ size-is) i)) (whole i))
+        , way.dense-is ∙ way.dense.is
+            ∙ (λ i. full-now i && eqb (way.remainder-mask.ensures.mask i) (place i))
+            ∙ ap (λ it. dense (flattened groups) && it) (full-byte tail)
+            ∙ sym (dense-join (flattened groups) tail) ∙ ap dense whole )
+    | inr way ↦
+        let nothing : length tail ≡ 0 = grind auto in
+        let none-left = no-more tail nothing in
+        let same : flattened groups ≡ input = sym (join-nil (flattened groups)) ∙ ap (λ it. flattened groups ++ it) (sym none-left) ∙ whole in
+        let zero-more : 0 ≡ cond (eqb (length tail) 0) 0 1 = grind only nothing in
+        ( way.values-is ∙ words-now ∙ ap (lanes write W) same
+        , way.validity-is ∙ bits-now ∙ sym (join-nil (bitmap (length groups) (flattened groups)))
+            ∙ sym (tail-bits groups tail 0 all short zero-more)
+            ∙ (λ i. bitmap (bitmap_len ((ap length whole ∙ size-is) i)) (whole i))
+        , way.dense-is ∙ full-now ∙ ap dense same )
+    ] in
+  let marks : known.if-dense.validity ≡ cond (dense input) [] (bitmap (bitmap_len len) input) = elim known.if-dense.branch [
+      inl way ↦ let yes = sym dense-is ∙ way.if-dense.is in
+        way.validity-is ∙ way.new-validity.ensures.value ∙ ap (λ it. cond it [] (bitmap (bitmap_len len) input)) (sym yes)
+    | inr way ↦ let no = sym dense-is ∙ way.if-dense.is in
+        way.validity-is ∙ validity-is ∙ ap (λ it. cond it [] (bitmap (bitmap_len len) input)) (sym no)
+    ] in
+  let answer : packed_as ty write W input
+      ≡ Ok (record { ty = ty; len = len; validity = cond (dense input) [] (bitmap (bitmap_len len) input); values = lanes write W input }) =
+    (λ i. elim (bytes_for ty (size-is i)) [
+        Err error ↦ Err error
+      | Ok _ ↦ Ok (record { ty = ty; len = size-is i; validity = cond (dense input) [] (bitmap (bitmap_len (size-is i)) input); values = lanes write W input })
+      ])
+      ∙ ap (λ it. elim it [
+        Err error ↦ Err error
+      | Ok _ ↦ Ok (record { ty = ty; len = len; validity = cond (dense input) [] (bitmap (bitmap_len len) input); values = lanes write W input })
+      ]) fits in
+  (λ i. Ok (record { ty = ty; len = len; validity = marks i; values = values-are i })) ∙ sym answer where
+  and-true : (it : Bool) → (it && true) ≡ it
+  and-true true = refl
+  and-true false = refl
