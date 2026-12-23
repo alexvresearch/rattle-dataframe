@@ -4,7 +4,6 @@ mod unary;
 
 use super::{check, Column, Expr, ExprError, Step};
 use crate::{CompactBatch, CompactColumn, CompactError, DataType, RecordBatch};
-use crate::compact::{bit, bitmap_len};
 use std::borrow::Cow;
 
 fn error(e: CompactError) -> ExprError {
@@ -14,34 +13,11 @@ fn error(e: CompactError) -> ExprError {
     }
 }
 
-fn valid(mask: &[u8], i: usize) -> bool { mask.is_empty() || bit(mask, i) }
-
-fn build(
-    ty: DataType, n: usize, mut validity: Vec<u8>, mut values: Vec<u8>,
-) -> Result<CompactColumn, ExprError> {
-    // Match CompactColumn::pack for both null payload bits and unused tail bits.
-    let tail = if n % 8 == 0 { 255 } else { (1u8 << (n % 8)) - 1 };
-    let mut dense = false;
-    if let Some((last, full)) = validity.split_last_mut() {
-        *last &= tail;
-        dense = *last == tail && full.iter().all(|&b| b == 255);
-    }
-    if dense { validity = Vec::new(); }
-    if ty == DataType::Boolean {
-        for (value, &mask) in values.iter_mut().zip(&validity) { *value &= mask; }
-        if let Some(last) = values.last_mut() { *last &= tail; }
-    }
-    CompactColumn::from_buffers(ty, n, validity, values).map_err(error)
-}
+use cells::{build, valid};
 
 // Only a literal or a unary operation on a literal can still be scalar here.
 fn broadcast(c: &CompactColumn, n: usize) -> Result<CompactColumn, ExprError> {
-    let values = if c.data_type() == DataType::Boolean {
-        vec![if bit(c.values(), 0) { 255 } else { 0 }; bitmap_len(n)]
-    } else {
-        c.values().repeat(n)
-    };
-    build(c.data_type(), n, Vec::new(), values)
+    binary::conditional(None, c, c, n)
 }
 
 impl CompactBatch {
@@ -69,7 +45,7 @@ impl CompactBatch {
                     Cow::Borrowed(column)
                 }
                 Step::Literal(column) if self.is_empty() => {
-                    Cow::Owned(build(column.data_type(), 0, Vec::new(), Vec::new())?)
+                    Cow::Owned(build(column.data_type(), 0, Vec::new(), Vec::new()))
                 }
                 Step::Literal(column) => {
                     check(column)?;

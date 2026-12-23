@@ -1,151 +1,297 @@
-use super::{CompactColumn, DataType, ExprError, build, valid};
-use super::super::arithmetic::Number;
+//! Steps on two columns, or on three.
+
+use super::{CompactColumn, DataType, ExprError};
+use super::cells::{Cell, bits, byte, flags_of, valid, word, words, words_of};
 use super::super::{comparison, Arithmetic, Comparison};
 use crate::compact::{bit, bitmap_len, set_bit};
-use std::marker::Unconditional;
 
-// A single-row literal stays scalar until a kernel reads it.
-fn byte(bits: &[u8], len: usize, i: usize) -> u8 {
-    if bits.is_empty() { return 255; }
-    if len == 1 { return if bit(bits, 0) { 255 } else { 0 }; }
-    bits.get(i).copied().unwrap_or(0)
+ghost { from Prim.Native.Nat use ◌+◌, ◌*◌, ◌/◌, ◌<◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ℕ, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool, cond, ◌&&◌ };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Path use ◌≡◌ };
+
+#[inline(always)]
+fn present(c: &CompactColumn, i: usize) -> u8
+    ensures {
+        (place : ℕ) → place < 8 → specs.bit_at result place ≡ specs.lit c.now.validity c.now.len (i * 8 + place)
+    }
+{
+    byte(c.validity(), c.len(), i)
 }
 
-/// A scalar's one word stands for every row.
-fn word<const W: usize>(words: &[[u8; W]], i: usize) -> [u8; W] {
-    match words.get(if words.len() == 1 { 0 } else { i }) {
-        Some(found) => *found,
-        None => [0u8; W],
+#[inline(always)]
+fn boolean(c: &CompactColumn, i: usize) -> u8
+    ensures {
+        (place : ℕ) → place < 8 → specs.bit_at result place ≡ specs.lit c.now.values c.now.len (i * 8 + place)
+    }
+{
+    byte(c.values(), c.len(), i)
+}
+
+/// The rows that are present in both.
+fn intersection(x: &CompactColumn, y: &CompactColumn, n: usize) -> Vec<u8>
+    ensures sized { (length result ≡ 0) ⊎ (length result ≡ specs.bitmap_len n) }
+    ensures rows {
+        (row : ℕ) → row < n → specs.present result row
+          ≡ (specs.lit x.now.validity x.now.len row && specs.lit y.now.validity y.now.len row)
+    }
+{
+    if x.validity().is_empty() && y.validity().is_empty() { return Vec::new(); }
+    bits(n, |i| present(x, i) & present(y, i))
+}
+
+/// One row's word, or zeros if it's absent.
+#[inline(always)]
+fn calculate_word<T: Cell<W>, const W: usize>(
+    there: bool, a: [u8; W], b: [u8; W], op: Arithmetic, row: usize,
+) -> Result<[u8; W], ExprError>
+    ensures {
+        specs.calculated_cell (T-Number.calculated op) (cond there (Some (T-Cell.read a)) None) (cond there (Some (T-Cell.read b)) None) row
+          ≡ elim result [ Ok made ↦ Ok (cond there (Some (T-Cell.read made)) None) | Err error ↦ Err error ]
+    }
+{
+    if !there { return Ok([0u8; W]); }
+    match T::from_word(a).calculate(T::from_word(b), op, row) {
+        Ok(value) => return Ok(value.into_word()),
+        Err(error) => return Err(error),
     }
 }
 
-fn present(c: &CompactColumn, i: usize) -> u8 { byte(c.validity(), c.len(), i) }
-fn boolean(c: &CompactColumn, i: usize) -> u8 { byte(c.values(), c.len(), i) }
-
-fn intersection(x: &CompactColumn, y: &CompactColumn, n: usize) -> Vec<u8> {
-    if x.validity().is_empty() && y.validity().is_empty() { return Vec::new(); }
-    (0..bitmap_len(n)).map(|i| present(x, i) & present(y, i)).collect()
-}
-
-fn zip<const W: usize, F: Drop + Fn([u8; W], [u8; W], usize) -> Result<[u8; W], ExprError> + Unconditional>(
-    x: &CompactColumn, y: &CompactColumn, n: usize, f: F,
-) -> Result<CompactColumn, ExprError> {
+fn zip<T: Cell<W>, const W: usize>(
+    x: &CompactColumn, y: &CompactColumn, op: Arithmetic, n: usize,
+) -> Result<CompactColumn, ExprError>
+    requires width { (0 < W) × ((rows : ℕ) → specs.Fills x.now.ty rows (rows * W)) × (specs.type_code x.now.ty ≡ 5 → ⊥) }
+    requires left { (length x.now.values ≡ x.now.len * W) × specs.Spans x.now.len n }
+    requires right { (length y.now.values ≡ y.now.len * W) × specs.Spans y.now.len n }
+    ensures {
+        specs.calculated_rows (T-Number.calculated op) (specs.cells_in T-Cell.read W x.now) (specs.cells_in T-Cell.read W y.now) n
+          ≡ elim result [ Ok made ↦ Ok (specs.cells_in T-Cell.read W made) | Err error ↦ Err error ]
+    }
+    ensures shape { elim result [ Ok made ↦ (made.ty ≡ x.now.ty) × (made.len ≡ n) | Err _ ↦ ⊤ ] }
+{
     let mask = intersection(x, y, n);
-    let xs = x.values().as_chunks::<W>().0;
-    let ys = y.values().as_chunks::<W>().0;
+    let xs = words::<W>(x);
+    let ys = words::<W>(y);
     let mut values = Vec::with_capacity(n.saturating_mul(W));
-    // Two columns need no per-row scalar broadcast or indexed bounds checks.
+    // Two whole columns need no check for a single row.
     if xs.len() == n && ys.len() == n {
-        for (i, (&a, &b)) in xs.iter().zip(ys.iter()).enumerate() {
-            let word = if valid(&mask, i) { f(a, b, i)? } else { [0u8; W] };
-            values.extend_from_slice(&word);
+        for i in 0..n {
+            match calculate_word::<T, W>(valid(&mask, i), xs[i], ys[i], op, i) {
+                Ok(made) => values.extend_from_slice(&made),
+                Err(error) => return Err(error),
+            }
         }
-        return build(x.data_type(), n, mask, values);
+        return Ok(words_of::<T, W>(x.data_type(), n, mask, values));
     }
     for i in 0..n {
-        let bytes = if valid(&mask, i) {
-            f(word(xs, i), word(ys, i), i)?
-        } else { [0; W] };
-        values.extend_from_slice(&bytes);
+        match calculate_word::<T, W>(valid(&mask, i), word(xs, i), word(ys, i), op, i) {
+            Ok(made) => values.extend_from_slice(&made),
+            Err(error) => return Err(error),
+        }
     }
-    build(x.data_type(), n, mask, values)
+    Ok(words_of::<T, W>(x.data_type(), n, mask, values))
 }
 
 pub(super) fn calculate(
     x: &CompactColumn, y: &CompactColumn, op: Arithmetic, n: usize,
-) -> Result<CompactColumn, ExprError> {
-    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
-    match x.data_type() {
-        DataType::Int32 => zip(x, y, n, |a, b, i| {
-            Ok(i32::from_le_bytes(a).calculate(i32::from_le_bytes(b), op, i)?.to_le_bytes())
-        }),
-        DataType::Int64 => zip(x, y, n, |a, b, i| {
-            Ok(i64::from_le_bytes(a).calculate(i64::from_le_bytes(b), op, i)?.to_le_bytes())
-        }),
-        DataType::Float32 => zip(x, y, n, |a, b, i| {
-            Ok(f32::from_le_bytes(a).calculate(f32::from_le_bytes(b), op, i)?.to_le_bytes())
-        }),
-        DataType::Float64 => zip(x, y, n, |a, b, i| {
-            Ok(f64::from_le_bytes(a).calculate(f64::from_le_bytes(b), op, i)?.to_le_bytes())
-        }),
+) -> Result<CompactColumn, ExprError>
+    requires spans { specs.Spans x.now.len n × specs.Spans y.now.len n }
+    ensures { specs.stood_for result ≡ specs.calculated_columns op (specs.stands_for x.now) (specs.stands_for y.now) n }
+    ensures long { elim result [ Ok made ↦ made.len ≡ n | Err _ ↦ ⊤ ] }
+{
+    match (x.data_type(), y.data_type()) {
+        (DataType::Int32, DataType::Int32) => zip::<i32, 4>(x, y, op, n),
+        (DataType::Int64, DataType::Int64) => zip::<i64, 8>(x, y, op, n),
+        (DataType::Float32, DataType::Float32) => zip::<f32, 4>(x, y, op, n),
+        (DataType::Float64, DataType::Float64) => zip::<f64, 8>(x, y, op, n),
         _ => Err(ExprError::TypeMismatch),
     }
 }
 
-fn mask<T: Drop + PartialOrd, const W: usize, F: Drop + Fn([u8; W]) -> T + Unconditional>(
-    x: &CompactColumn, y: &CompactColumn, n: usize, op: Comparison, decode: F,
-) -> Vec<u8> {
-    let xs = x.values().as_chunks::<W>().0;
-    let ys = y.values().as_chunks::<W>().0;
+/// The rows where the words of both sides pass the test. Absent rows have words too.
+fn tests<T: Cell<W> + PartialOrd, const W: usize>(
+    x: &CompactColumn, y: &CompactColumn, op: Comparison, n: usize,
+) -> Vec<u8>
+    requires left { (0 < W) × (length x.now.values ≡ x.now.len * W) × specs.Spans x.now.len n }
+    requires right { (length y.now.values ≡ y.now.len * W) × specs.Spans y.now.len n }
+    ensures sized { length result ≡ specs.bitmap_len n }
+    ensures rows {
+        (row : ℕ) → row < n → specs.flag result row
+          ≡ specs.word_test op T-PartialEq.eq T-PartialOrd.partial_cmp T-Cell.read W x.now y.now row
+    }
+{
+    let xs = words::<W>(x);
+    let ys = words::<W>(y);
     let mut out = vec![0u8; bitmap_len(n)];
     for i in 0..n {
-        let a = decode(word(xs, i));
-        let b = decode(word(ys, i));
+        let a = T::from_word(word(xs, i));
+        let b = T::from_word(word(ys, i));
         if comparison::test(&a, &b, op) { set_bit(&mut out, i); }
     }
     out
 }
 
-pub(super) fn compare(
+fn compared<T: Cell<W> + PartialOrd, const W: usize>(
     x: &CompactColumn, y: &CompactColumn, op: Comparison, n: usize,
-) -> Result<CompactColumn, ExprError> {
-    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
-    let bits = match x.data_type() {
-        DataType::Int32 | DataType::Date32 => mask(x, y, n, op, i32::from_le_bytes),
-        DataType::Int64 | DataType::Timestamp(_, _) => mask(x, y, n, op, i64::from_le_bytes),
-        DataType::Float32 => mask(x, y, n, op, f32::from_le_bytes),
-        DataType::Float64 => mask(x, y, n, op, f64::from_le_bytes),
-        DataType::Boolean if matches!(op, Comparison::Eq | Comparison::Ne) =>
-            (0..bitmap_len(n)).map(|i| {
-                let different = boolean(x, i) ^ boolean(y, i);
-                if matches!(op, Comparison::Eq) { !different } else { different }
-            }).collect(),
-        _ => return Err(ExprError::TypeMismatch),
-    };
-    build(DataType::Boolean, n, intersection(x, y, n), bits)
+) -> CompactColumn
+    requires left { (0 < W) × (length x.now.values ≡ x.now.len * W) × specs.Spans x.now.len n }
+    requires right { (length y.now.values ≡ y.now.len * W) × specs.Spans y.now.len n }
+    ensures {
+        specs.stands_for result ≡ specs.compared_rows op T-PartialEq.eq T-PartialOrd.partial_cmp
+          (specs.cells_in T-Cell.read W x.now) (specs.cells_in T-Cell.read W y.now) n
+    }
+    ensures long { result.len ≡ n }
+{
+    flags_of(n, intersection(x, y, n), tests::<T, W>(x, y, op, n))
 }
 
+fn compared_flags(x: &CompactColumn, y: &CompactColumn, equal: bool, n: usize) -> CompactColumn
+    requires flags { (x.now.ty ≡ types.batch-DataType.Boolean) × (y.now.ty ≡ types.batch-DataType.Boolean) }
+    requires spans { specs.Spans x.now.len n × specs.Spans y.now.len n }
+    ensures shape { (result.ty ≡ types.batch-DataType.Boolean) × (result.len ≡ n) }
+    ensures rows { specs.bits_in result ≡ specs.each_row n (specs.flag_test equal (specs.bits_in x.now) (specs.bits_in y.now)) }
+{
+    let values = bits(n, |i| {
+        let different = boolean(x, i) ^ boolean(y, i);
+        if equal { !different } else { different }
+    });
+    flags_of(n, intersection(x, y, n), values)
+}
+
+pub(super) fn compare(
+    x: &CompactColumn, y: &CompactColumn, op: Comparison, n: usize,
+) -> Result<CompactColumn, ExprError>
+    requires spans { specs.Spans x.now.len n × specs.Spans y.now.len n }
+    ensures { specs.stood_for result ≡ specs.compared_columns op (specs.stands_for x.now) (specs.stands_for y.now) n }
+    ensures long { elim result [ Ok made ↦ made.len ≡ n | Err _ ↦ ⊤ ] }
+{
+    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
+    match x.data_type() {
+        DataType::Int32 | DataType::Date32 => Ok(compared::<i32, 4>(x, y, op, n)),
+        DataType::Int64 | DataType::Timestamp(_, _) => Ok(compared::<i64, 8>(x, y, op, n)),
+        DataType::Float32 => Ok(compared::<f32, 4>(x, y, op, n)),
+        DataType::Float64 => Ok(compared::<f64, 8>(x, y, op, n)),
+        DataType::Boolean => match op {
+            Comparison::Eq => Ok(compared_flags(x, y, true, n)),
+            Comparison::Ne => Ok(compared_flags(x, y, false, n)),
+            _ => Err(ExprError::TypeMismatch),
+        },
+        _ => Err(ExprError::TypeMismatch),
+    }
+}
+
+/// For each row, a word of the left or of the right column, or zeros if it's absent.
 fn choose<const W: usize>(
     pick: &[u8], validity: &[u8], x: &CompactColumn, y: &CompactColumn, n: usize,
-) -> Vec<u8> {
-    let xs = x.values().as_chunks::<W>().0;
-    let ys = y.values().as_chunks::<W>().0;
+) -> Vec<u8>
+    requires left { (0 < W) × (length x.now.values ≡ x.now.len * W) × specs.Spans x.now.len n }
+    requires right { (length y.now.values ≡ y.now.len * W) × specs.Spans y.now.len n }
+    ensures sized { length result ≡ n * W }
+    ensures rows {
+        (row : ℕ) → row < n → specs.present validity.now row ≡ Bool.true →
+          specs.word W result row ≡ cond (specs.flag pick.now row)
+            (specs.word W x.now.values (specs.place_of x.now.len row)) (specs.word W y.now.values (specs.place_of y.now.len row))
+    }
+{
+    let xs = words::<W>(x);
+    let ys = words::<W>(y);
     let mut out = Vec::with_capacity(n.saturating_mul(W));
     for i in 0..n {
-        if !valid(validity, i) {
-            out.extend_from_slice(&[0; W]);
-            continue;
-        }
-        let source = if bit(pick, i) { xs } else { ys };
-        out.extend_from_slice(&word(source, i));
+        let made = if !valid(validity, i) { [0u8; W] } else if bit(pick, i) { word(xs, i) } else { word(ys, i) };
+        out.extend_from_slice(&made);
     }
     out
 }
 
+/// The rows that take the left column: where the mask is true, or without one where the left has a value.
+fn picks(mask: Option<&CompactColumn>, x: &CompactColumn, n: usize) -> Vec<u8>
+    ensures sized { length result ≡ specs.bitmap_len n }
+    ensures rows {
+        (row : ℕ) → row < n → specs.flag result row ≡ elim mask [
+            None ↦ specs.lit x.now.validity x.now.len row
+          | Some m ↦ specs.lit m.now.validity m.now.len row && specs.lit m.now.values m.now.len row
+          ]
+    }
+{
+    match mask {
+        Some(m) => bits(n, |i| present(m, i) & boolean(m, i)),
+        None => bits(n, |i| present(x, i)),
+    }
+}
+
+/// Bits of the left column where a row is picked, and of the right one elsewhere.
+fn blend(pick: &[u8], left: &[u8], left_len: usize, right: &[u8], right_len: usize, n: usize) -> Vec<u8>
+    requires sized { length pick.now ≡ specs.bitmap_len n }
+    ensures sized { length result ≡ specs.bitmap_len n }
+    ensures rows {
+        (row : ℕ) → row < n → specs.flag result row
+          ≡ cond (specs.flag pick.now row) (specs.lit left.now left_len row) (specs.lit right.now right_len row)
+    }
+{
+    bits(n, |i| {
+        let chosen = byte(pick, 0, i);
+        (chosen & byte(left, left_len, i)) | (!chosen & byte(right, right_len, i))
+    })
+}
+
+fn chosen<T: Cell<W>, const W: usize>(
+    pick: &[u8], x: &CompactColumn, y: &CompactColumn, n: usize,
+) -> CompactColumn
+    requires width { (0 < W) × ((rows : ℕ) → specs.Fills x.now.ty rows (rows * W)) × (specs.type_code x.now.ty ≡ 5 → ⊥) }
+    requires left { (length x.now.values ≡ x.now.len * W) × specs.Spans x.now.len n }
+    requires right { (length y.now.values ≡ y.now.len * W) × specs.Spans y.now.len n }
+    requires sized { length pick.now ≡ specs.bitmap_len n }
+    ensures shape { (result.ty ≡ x.now.ty) × (result.len ≡ n) }
+    ensures rows {
+        specs.cells_in T-Cell.read W result ≡ specs.each_row n (λ row. cond (specs.flag pick.now row)
+          (specs.cell row (specs.cells_in T-Cell.read W x.now)) (specs.cell row (specs.cells_in T-Cell.read W y.now)))
+    }
+{
+    let validity = blend(pick, x.validity(), x.len(), y.validity(), y.len(), n);
+    let values = choose::<W>(pick, &validity, x, y, n);
+    words_of::<T, W>(x.data_type(), n, validity, values)
+}
+
+fn chosen_flags(pick: &[u8], x: &CompactColumn, y: &CompactColumn, n: usize) -> CompactColumn
+    requires flags { (x.now.ty ≡ types.batch-DataType.Boolean) × (y.now.ty ≡ types.batch-DataType.Boolean) }
+    requires spans { specs.Spans x.now.len n × specs.Spans y.now.len n }
+    requires sized { length pick.now ≡ specs.bitmap_len n }
+    ensures shape { (result.ty ≡ types.batch-DataType.Boolean) × (result.len ≡ n) }
+    ensures rows {
+        specs.bits_in result ≡ specs.each_row n (λ row. cond (specs.flag pick.now row)
+          (specs.cell row (specs.bits_in x.now)) (specs.cell row (specs.bits_in y.now)))
+    }
+{
+    let validity = blend(pick, x.validity(), x.len(), y.validity(), y.len(), n);
+    let values = blend(pick, x.values(), x.len(), y.values(), y.len(), n);
+    flags_of(n, validity, values)
+}
+
 pub(super) fn conditional(
     mask: Option<&CompactColumn>, x: &CompactColumn, y: &CompactColumn, n: usize,
-) -> Result<CompactColumn, ExprError> {
-    if x.data_type() != y.data_type() || mask.is_some_and(|m| m.data_type() != DataType::Boolean) {
-        return Err(ExprError::TypeMismatch);
+) -> Result<CompactColumn, ExprError>
+    requires spans {
+        specs.Spans x.now.len n × specs.Spans y.now.len n × elim mask [ None ↦ ⊤ | Some m ↦ specs.Spans m.now.len n ]
     }
-    let mut pick = Vec::with_capacity(bitmap_len(n));
-    let mut validity = Vec::with_capacity(bitmap_len(n));
-    for i in 0..bitmap_len(n) {
-        // A missing condition takes the false branch. fill_null selects x whenever present.
-        let left = match mask {
-            Some(m) => present(m, i) & boolean(m, i),
-            None => present(x, i),
-        };
-        pick.push(left);
-        validity.push((left & present(x, i)) | (!left & present(y, i)));
+    ensures {
+        specs.stood_for result ≡ specs.branched (elim mask [ None ↦ None | Some m ↦ Some (specs.stands_for m.now) ])
+          (specs.stands_for x.now) (specs.stands_for y.now) n
     }
-    let values = match x.data_type() {
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => choose::<4>(&pick, &validity, x, y, n),
-        DataType::Int64 | DataType::Timestamp(_, _) | DataType::Float64 => choose::<8>(&pick, &validity, x, y, n),
-        DataType::Boolean => pick.iter().enumerate().map(|(i, &a)| {
-            (a & boolean(x, i)) | (!a & boolean(y, i))
-        }).collect(),
-        _ => return Err(ExprError::TypeMismatch),
-    };
-    build(x.data_type(), n, validity, values)
+    ensures long { elim result [ Ok made ↦ made.len ≡ n | Err _ ↦ ⊤ ] }
+{
+    if let Some(m) = mask {
+        if m.data_type() != DataType::Boolean { return Err(ExprError::TypeMismatch); }
+    }
+    if x.data_type() != y.data_type() { return Err(ExprError::TypeMismatch); }
+    let pick = picks(mask, x, n);
+    match x.data_type() {
+        DataType::Int32 | DataType::Date32 => Ok(chosen::<i32, 4>(&pick, x, y, n)),
+        DataType::Int64 | DataType::Timestamp(_, _) => Ok(chosen::<i64, 8>(&pick, x, y, n)),
+        DataType::Float32 => Ok(chosen::<f32, 4>(&pick, x, y, n)),
+        DataType::Float64 => Ok(chosen::<f64, 8>(&pick, x, y, n)),
+        DataType::Boolean => Ok(chosen_flags(&pick, x, y, n)),
+        _ => Err(ExprError::TypeMismatch),
+    }
 }

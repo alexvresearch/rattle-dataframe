@@ -1,0 +1,139 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Rows ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.crate.proofs.Places use past
+from Rattle.dataframe.specs use Spans, calculated_cell, cell, compared, each_row, flag, lit, place_of, present, readings, try_rows, word
+from Rattle.dataframe.types use expr-Comparison, expr-ExprError
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from Rattle.core.specs.Traits.Cmp use Ordering
+from native.Bool use eqb
+from native.List use drop, drop-append, drop-length, drop_of_length-le, get_elem?, length, length-append, length-drop, take, take-append_of_le, take-length
+from native.Nat use add-mul, mul-le-mul_right
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Rows one after another
+
+pub each-long : {A : Type 0} (n : ℕ) (value : ℕ → A) → length (each_row n value) ≡ n
+each-long zero _ = refl
+each-long (suc n) value = length-append (each_row n value) [ value n ] ∙ (let long = each-long n value in omega long)
+
+pub each-same : {A : Type 0} (n : ℕ) (f g : ℕ → A) → ((row : ℕ) → row < n → f row ≡ g row) → each_row n f ≡ each_row n g
+each-same zero _ _ _ = refl
+each-same (suc n) f g same =
+  λ i. each-same n f g (λ row less. same row (omega less)) i ++ [ same n omega i ]
+
+append-left : {A : Type 0} (s t : List A) (at : ℕ) → at < length s → get_elem? (s ++ t) at ≡ get_elem? s at
+append-left [] _ _ never = absurd (omega never)
+append-left (_ ∷ _) _ zero _ = refl
+append-left (_ ∷ rest) t (suc at) less = append-left rest t at (omega less)
+
+append-last : {A : Type 0} (s : List A) (it : A) (at : ℕ) → at ≡ length s → get_elem? (s ++ [ it ]) at ≡ Some it
+append-last [] it zero _ = refl
+append-last [] _ (suc _) never = absurd (omega never)
+append-last (_ ∷ _) _ zero never = absurd (omega never)
+append-last (_ ∷ rest) it (suc at) is = append-last rest it at (omega is)
+
+pub each-get : {A : Type 0} (n : ℕ) (value : ℕ → A) (row : ℕ) → row < n → get_elem? (each_row n value) row ≡ Some (value row)
+each-get zero _ _ never = absurd (omega never)
+each-get (suc n) value row less =
+  let long = each-long n value in
+  let cases : (row < n) ⊎ (row ≡ n) = omega less in
+  elim cases [
+    inl sooner ↦ append-left (each_row n value) _ row (omega (sooner, long)) ∙ each-get n value row sooner
+  | inr here ↦ append-last (each_row n value) (value n) row (here ∙ sym long) ∙ ap (λ it. Some (value it)) (sym here) ]
+
+pub place-in : (len n row : ℕ) → Spans len n → row < n → place_of len row < len
+place-in len n row spans less = grind only (spans, less)
+
+abbrev known-cell : {A : Type 0} → Option (Option A) → Option A
+known-cell it = elim it [ None ↦ None | Some found ↦ found ]
+
+pub cell-each : {A : Type 0} (len n : ℕ) (value : ℕ → Option A) (row : ℕ) → Spans len n → row < n
+  → cell row (each_row len value) ≡ value (place_of len row)
+cell-each len n value row spans less =
+  (λ i. known-cell (get_elem? (each_row len value) (place_of (each-long len value i) row)))
+    ∙ ap known-cell (each-get len value (place_of len row) (place-in len n row spans less))
+
+-- ---- Rows of a column
+
+abbrev reading : {A : Type 0} → (ℕ → A) → List ℕ → ℕ → Option A
+reading read validity row = cond (present validity row) (Some (read row)) None
+
+read-from : {A : Type 0} (read : ℕ → A) (validity : List ℕ) (at n : ℕ)
+  → readings read validity at n ≡ each_row n (λ row. reading read validity (at + row))
+read-from _ _ _ zero = refl
+read-from read validity at (suc n) =
+  ap (λ it. reading read validity at ∷ it) (read-from read validity (at + 1) n ∙ turn n) ∙ front n
+  where
+    turn : (n : ℕ) → each_row n (λ row. reading read validity (at + 1 + row)) ≡ each_row n (λ row. reading read validity (at + suc row))
+    turn n = each-same n _ _ (λ row _. ap (reading read validity) omega)
+    front : (n : ℕ) → reading read validity at ∷ each_row n (λ row. reading read validity (at + suc row))
+      ≡ each_row (suc n) (λ row. reading read validity (at + row))
+    front zero = ap (λ it. [ reading read validity it ]) omega
+    front (suc n) = ap (λ it. it ++ [ reading read validity (at + suc n) ]) (front n)
+
+pub read-each : {A : Type 0} (read : ℕ → A) (validity : List ℕ) (n : ℕ)
+  → readings read validity 0 n ≡ each_row n (λ row. cond (present validity row) (Some (read row)) None)
+read-each read validity n = read-from read validity 0 n ∙ each-same n _ _ (λ row _. ap (reading read validity) omega)
+
+-- Rows that are the same wherever they're present.
+pub read-same : {A : Type 0} (f g : ℕ → A) (a b : List ℕ) (n : ℕ) → ((row : ℕ) → row < n → present a row ≡ present b row)
+  → ((row : ℕ) → row < n → present b row ≡ true → f row ≡ g row) → readings f a 0 n ≡ readings g b 0 n
+read-same f g a b n there same =
+  read-each f a n ∙ each-same n _ _ (λ row less. both (present a row) (present b row) (f row) (g row) (there row less) (same row less)) ∙ sym (read-each g b n)
+  where
+    both : {B : Type 0} (p q : Bool) (x y : B) → p ≡ q → (q ≡ true → x ≡ y) → cond p (Some x) None ≡ cond q (Some y) None
+    both p true x y is same = ap (λ it. cond it (Some x) None) is ∙ ap Some (same refl)
+    both p false x y is _ = ap (λ it. cond it (Some x) None) is
+
+pub cell-read : {A : Type 0} (read : ℕ → A) (validity : List ℕ) (len n row : ℕ) → Spans len n → row < n
+  → cell row (readings read validity 0 len) ≡ cond (lit validity len row) (Some (read (place_of len row))) None
+cell-read read validity len n row spans less =
+  ap (cell row) (read-each read validity len) ∙ cell-each len n (λ row. cond (present validity row) (Some (read row)) None) row spans less
+
+-- ---- Rows that can fail
+
+pub try-error : {A : Type 0} (value : ℕ → Result A expr-ExprError) (n at : ℕ) (made : List A) (error : expr-ExprError)
+  → try_rows at value ≡ Ok made → value at ≡ Err error → at < n → try_rows n value ≡ Err error
+try-error value zero _ _ _ _ _ never = absurd (omega never)
+try-error value (suc n) at made error so_far is less =
+  let cases : (at < n) ⊎ (n ≡ at) = omega less in
+  elim cases [
+    inl sooner ↦ let before = try-error value n at made error so_far is sooner in grind only before
+  | inr here ↦
+      let first = ap (λ it. try_rows it value) here ∙ so_far in
+      let second = ap value here ∙ is in
+      grind only (first, second) ]
+
+pub try-more : {A : Type 0} (value : ℕ → Result A expr-ExprError) (n : ℕ) (made : List A) (it : A)
+  → try_rows n value ≡ Ok made → value n ≡ Ok it → try_rows (suc n) value ≡ Ok (made ++ [ it ])
+try-more value n made it so_far is = grind only (so_far, is)
+
+-- ---- Words one after another
+
+pub word-before : (width row n : ℕ) (bytes more : List ℕ) → length bytes ≡ n * width → row < n
+  → word width (bytes ++ more) row ≡ word width bytes row
+word-before width row n bytes more long less =
+  let far : (row + 1) * width ≤ n * width = mul-le-mul_right width (omega less) in
+  let one = add-mul row 1 width in
+  let inside : row * width + width ≤ length bytes = omega (far, one, long) in
+  let start : row * width - length bytes ≡ 0 = omega inside in
+  let cut = drop-append (row * width) bytes more ∙ ap (λ it. drop (row * width) bytes ++ drop it more) start in
+  let rest : width ≤ length (drop (row * width) bytes) = grind (inside, length-drop (row * width) bytes) in
+  ap (take width) cut ∙ take-append_of_le width (drop (row * width) bytes) more rest
+
+pub word-last : (width n : ℕ) (bytes more : List ℕ) → length bytes ≡ n * width → length more ≡ width
+  → word width (bytes ++ more) n ≡ more
+word-last width n bytes more long size =
+  let start : n * width - length bytes ≡ 0 = omega long in
+  let none-of : drop (n * width) bytes ≡ [] = drop_of_length-le bytes (omega long) in
+  let cut = drop-append (n * width) bytes more ∙ (λ i. none-of i ++ drop (start i) more) in
+  ap (take width) cut ∙ ap (λ it. take it more) (sym size) ∙ take-length more
+
+pub words-long : (width n : ℕ) (bytes more : List ℕ) → length bytes ≡ n * width → length more ≡ width
+  → length (bytes ++ more) ≡ (n + 1) * width
+words-long width n bytes more long size = let all = length-append bytes more in let one = add-mul n 1 width in omega (all, one, long, size)
