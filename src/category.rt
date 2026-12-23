@@ -68,18 +68,6 @@ fn intern<'a>(
     Ok(code)
 }
 
-/// The first code that is past the end of a dictionary.
-fn outside(codes: &[Option<u32>], len: usize) -> Option<usize>
-    ensures { result ≡ specs.outside len codes.now }
-{
-    for cell in codes {
-        if let Some(code) = cell {
-            if *code as usize >= len { return Some(*code as usize); }
-        }
-    }
-    None
-}
-
 fn text_of(labels: &[String], code: Option<u32>) -> Option<String>
     ensures { result ≡ specs.label_of labels.now code }
 {
@@ -90,14 +78,22 @@ fn text_of(labels: &[String], code: Option<u32>) -> Option<String>
     }
 }
 
-fn moved(remap: &[u32], code: Option<u32>) -> Option<u32>
-    ensures { result ≡ specs.translated remap.now code }
-{
-    let Some(code) = code else { return None; };
-    match remap.get(code as usize) {
-        Some(new) => return Some(*new),
-        None => return None,
+/// Give every code its place in another dictionary. A code without one is the error.
+fn translate(codes: &[Option<u32>], remap: &[u32]) -> Result<Vec<Option<u32>>, usize>
+    ensures {
+        result ≡ elim (specs.outside (length remap.now) codes.now) [
+            Some code ↦ Err code
+          | None ↦ Ok (map (specs.translated remap.now) codes.now)
+        ]
     }
+{
+    let mut moved = Vec::with_capacity(codes.len());
+    for cell in codes {
+        let Some(code) = cell else { moved.push(None); continue; };
+        let Some(new) = remap.get(*code as usize) else { return Err(*code as usize); };
+        moved.push(Some(*new));
+    }
+    Ok(moved)
 }
 
 impl Categorical {
@@ -226,12 +222,16 @@ impl Categorical {
             let code = intern(&mut index, &mut added, self.labels.len(), label)?;
             remap.push(code);
         }
-        if let Some(index) = outside(&codes, labels.len()) {
-            return Err(BatchError::IndexOutOfBounds { index, len: labels.len() });
-        }
+        let mut moved = match translate(&codes, &remap) {
+            Ok(moved) => moved,
+            Err(index) => return Err(BatchError::IndexOutOfBounds { index, len: labels.len() }),
+        };
         self.labels.append(&mut added);
-        self.codes.reserve(codes.len());
-        for cell in &codes { self.codes.push(moved(&remap, *cell)); }
+        if self.codes.is_empty() {
+            self.codes = moved;
+            return Ok(());
+        }
+        self.codes.append(&mut moved);
         Ok(())
     }
 }
