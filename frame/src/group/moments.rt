@@ -1,71 +1,143 @@
-
 use crate::{DataFrame, FloatError, GroupBy};
-use floats::{count, float, plain, Float};
+use floats::{count, finite, float, plain, Float};
 
 // Welford updates on deviations from the first sample retain small spreads
 // even when the unshifted mean cannot be represented. Power-of-two units
 // bound the partial sums without rounding normal values during rescaling.
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
 struct Axis {
-    scale: f64,
+    scale: Float,
     origin: Float,
     mean: Float,
     squares: Float,
 }
 
-impl Axis {
-    fn new() -> Self {
-        Self { scale: f64::MIN_POSITIVE, origin: float(0.0), mean: float(0.0), squares: float(0.0) }
-    }
-
-    /// Add sample n, which counts from 1.
-    fn push(&mut self, value: f64, n: usize) -> Result<(Float, Float), FloatError> {
-        if !value.is_finite() { return Err(FloatError::NonFinite); }
-        // Keep the exponent alone. Subnormals use MIN_POSITIVE as the base.
-        let unit = f64::from_bits(value.to_bits() & 0x7ff0_0000_0000_0000);
-        let mut ratio = float(1.0);
-        if unit > self.scale {
-            ratio = float(self.scale) / float(unit);
-            self.scale = unit;
-            self.origin = self.origin * ratio;
-            self.mean = self.mean * ratio;
-            self.squares = self.squares * ratio * ratio;
-        }
-        let scaled = float(value) / float(self.scale);
-        if n == 1 { self.origin = scaled; }
-        let delta = (scaled - self.origin) - self.mean;
-        self.mean = self.mean + delta / count(n);
-        self.squares = self.squares + delta * delta * weight(n);
-        Ok((delta, ratio))
-    }
+/// Keep the exponent alone. A subnormal gives 0.
+#[inline(always)]
+fn unit(value: f64) -> Float
+    ensures { result ≡ specs.unit value }
+{
+    float(f64::from_bits(value.to_bits() & 0x7ff0_0000_0000_0000))
 }
 
 /// (n - 1) / n in floats.
-fn weight(n: usize) -> Float {
+#[inline(always)]
+fn weight(n: usize) -> Float
+    ensures { result ≡ specs.weight n }
+{
     let n = count(n);
     (n - float(1.0)) / n
 }
 
-fn finite(x: Float) -> Result<Option<f64>, FloatError> {
-    let x = plain(x);
-    if x.is_finite() { Ok(Some(x)) } else { Err(FloatError::Overflow) }
+impl Axis {
+    #[inline(always)]
+    fn empty() -> Self
+        ensures { result ≡ specs.empty_axis }
+    {
+        Self { scale: float(f64::MIN_POSITIVE), origin: float(0.0), mean: float(0.0), squares: float(0.0) }
+    }
+
+    /// What a larger unit multiplies the sums by.
+    #[inline(always)]
+    fn ratio(&self, unit: Float) -> Float
+        ensures { result ≡ specs.ratio self.now unit }
+    {
+        if self.scale < unit { self.scale / unit } else { float(1.0) }
+    }
+
+    /// Change to a larger unit. The first value is the origin.
+    #[inline(always)]
+    fn ready(self, value: Float, unit: Float, first: bool) -> Self
+        ensures { result ≡ specs.ready self value unit first }
+    {
+        let mut axis = self;
+        if axis.scale < unit {
+            let ratio = axis.scale / unit;
+            axis = Self {
+                scale: unit, origin: axis.origin * ratio, mean: axis.mean * ratio,
+                squares: axis.squares * ratio * ratio,
+            };
+        }
+        if first {
+            axis = Self { scale: axis.scale, origin: value / axis.scale, mean: axis.mean, squares: axis.squares };
+        }
+        axis
+    }
+
+    /// How far a value is from the mean, in this unit.
+    #[inline(always)]
+    fn deviation(&self, value: Float) -> Float
+        ensures { result ≡ specs.deviation self.now value }
+    {
+        (value / self.scale - self.origin) - self.mean
+    }
+
+    /// Add a deviation, given the number of samples and its weight.
+    #[inline(always)]
+    fn plus(self, delta: Float, count: Float, weight: Float) -> Self
+        ensures { result ≡ specs.axis_plus self delta count weight }
+    {
+        Self {
+            scale: self.scale, origin: self.origin, mean: self.mean + delta / count,
+            squares: self.squares + delta * delta * weight,
+        }
+    }
+
+    /// Add sample n, which counts from 1.
+    #[inline(always)]
+    fn sample(self, value: f64, n: usize) -> Self
+        ensures { result ≡ specs.sample self value n }
+    {
+        let x = float(value);
+        let axis = self.ready(x, unit(value), n == 1);
+        axis.plus(axis.deviation(x), count(n), weight(n))
+    }
+}
+
+fn checked(value: Float) -> Result<Option<f64>, FloatError>
+    ensures { result ≡ specs.checked value }
+{
+    if !finite(value) { return Err(FloatError::Overflow); }
+    Ok(Some(plain(value)))
+}
+
+/// The variance of n samples, or its root.
+fn spread(axis: Axis, n: usize, ddof: usize, root: bool) -> Result<Option<f64>, FloatError>
+    ensures { result ≡ specs.spread ddof root axis n }
+{
+    if n <= ddof { return Ok(None); }
+    let variance = axis.squares / count(n - ddof);
+    if root { return checked(variance.sqrt() * axis.scale); }
+    checked(variance * axis.scale * axis.scale)
+}
+
+/// The sums of a column, and the number of rows.
+#[inline(always)]
+fn dispersed<T: Drop, F: Drop + Fn(&T) -> f64>(rows: &[T], value: F) -> Result<(Axis, usize), FloatError>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures { specs.Dispersed (F-Fn.post value) rows.now (specs.empty_axis, 0) result }
+{
+    let mut axis = Axis::empty();
+    let mut n = 0usize;
+    for row in rows {
+        n += 1;
+        let x = value(row);
+        if !finite(float(x)) { return Err(FloatError::NonFinite); }
+        axis = axis.sample(x, n);
+    }
+    Ok((axis, n))
 }
 
 fn dispersion<T: Drop, F: Drop + Fn(&T) -> f64>(
-    rows: &[T], ddof: usize, value: F, std: bool,
+    rows: &[T], ddof: usize, value: F, root: bool,
 ) -> Result<Option<f64>, FloatError>
     requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures { specs.DispersionOf (F-Fn.post value) ddof root rows.now result }
 {
-    let mut axis = Axis::new();
-    let mut i = 0usize;
-    while i < rows.len() {
-        axis.push(value(&rows[i]), i + 1)?;
-        i += 1;
+    match dispersed(rows, value) {
+        Ok((axis, n)) => spread(axis, n, ddof, root),
+        Err(error) => Err(error),
     }
-    if rows.len() <= ddof { return Ok(None); }
-    let variance = axis.squares / count(rows.len() - ddof);
-    if std { finite(variance.sqrt() * float(axis.scale)) }
-    else { finite(variance * float(axis.scale) * float(axis.scale)) }
 }
 
 impl<T: Drop> DataFrame<T> {
@@ -74,6 +146,7 @@ impl<T: Drop> DataFrame<T> {
         &self, ddof: usize, value: F,
     ) -> Result<Option<f64>, FloatError>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.DispersionOf (F-Fn.post value) ddof false self.now.rows result }
     {
         dispersion(self.rows(), ddof, value, false)
     }
@@ -83,40 +156,111 @@ impl<T: Drop> DataFrame<T> {
         &self, ddof: usize, value: F,
     ) -> Result<Option<f64>, FloatError>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.DispersionOf (F-Fn.post value) ddof true self.now.rows result }
     {
         dispersion(self.rows(), ddof, value, true)
     }
 }
 
-fn relationship<T: Drop, X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
-    rows: &[T], ddof: usize, x: X, y: Y, pearson: bool,
+/// Two columns and the sum of the products of their deviations.
+#[derive(Clone, Copy, Drop)]
+struct Pair {
+    x: Axis,
+    y: Axis,
+    cross: Float,
+}
+
+impl Pair {
+    #[inline(always)]
+    fn empty() -> Self
+        ensures { result ≡ specs.empty_pair }
+    {
+        Self { x: Axis::empty(), y: Axis::empty(), cross: float(0.0) }
+    }
+
+    /// Add sample n, which counts from 1.
+    #[inline(always)]
+    fn plus(self, x: f64, y: f64, n: usize) -> Self
+        ensures { result ≡ specs.pair_plus self x y n }
+    {
+        let (ux, uy) = (unit(x), unit(y));
+        let (x, y) = (float(x), float(y));
+        let kept = self.cross * self.x.ratio(ux) * self.y.ratio(uy);
+        let a = self.x.ready(x, ux, n == 1);
+        let b = self.y.ready(y, uy, n == 1);
+        let (dx, dy) = (a.deviation(x), b.deviation(y));
+        let (count, weight) = (count(n), weight(n));
+        Self { x: a.plus(dx, count, weight), y: b.plus(dy, count, weight), cross: kept + dx * dy * weight }
+    }
+
+    /// Correlation is undefined if a column is constant.
+    fn correlation(self) -> Result<Option<f64>, FloatError>
+        ensures { result ≡ specs.correlation self }
+    {
+        if self.x.squares == float(0.0) { return Ok(None); }
+        if self.y.squares == float(0.0) { return Ok(None); }
+        checked(self.cross / (self.x.squares * self.y.squares).sqrt())
+    }
+
+    fn covariance(self, n: usize, ddof: usize) -> Result<Option<f64>, FloatError>
+        ensures { result ≡ specs.covariance ddof self n }
+    {
+        if n <= ddof { return Ok(None); }
+        let covariance = self.cross / count(n - ddof);
+        // Cancel opposite scale exponents before restoring units. Otherwise
+        // a representable covariance could overflow in the first multiply.
+        if (self.x.scale < float(1.0)) != (self.y.scale < float(1.0)) {
+            return checked(covariance * (self.x.scale * self.y.scale));
+        }
+        checked(covariance * self.x.scale * self.y.scale)
+    }
+}
+
+/// The sums of both columns, and the number of rows.
+#[inline(always)]
+fn paired<T: Drop, X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+    rows: &[T], x: X, y: Y,
+) -> Result<(Pair, usize), FloatError>
+    requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+    requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    ensures { specs.Paired (X-Fn.post x) (Y-Fn.post y) rows.now (specs.empty_pair, 0) result }
+{
+    let mut pair = Pair::empty();
+    let mut n = 0usize;
+    for row in rows {
+        n += 1;
+        let a = x(row);
+        if !finite(float(a)) { return Err(FloatError::NonFinite); }
+        let b = y(row);
+        if !finite(float(b)) { return Err(FloatError::NonFinite); }
+        pair = pair.plus(a, b, n);
+    }
+    Ok((pair, n))
+}
+
+fn covariance<T: Drop, X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+    rows: &[T], ddof: usize, x: X, y: Y,
 ) -> Result<Option<f64>, FloatError>
     requires x_fits { (arguments : _) → X-Fn.pre x arguments }
     requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    ensures { specs.RelationOf (X-Fn.post x) (Y-Fn.post y) (specs.covariance ddof) rows.now result }
 {
-    let mut a = Axis::new();
-    let mut b = Axis::new();
-    let mut cross = float(0.0);
-    let mut i = 0usize;
-    while i < rows.len() {
-        let n = i + 1;
-        let (dx, rx) = a.push(x(&rows[i]), n)?;
-        let (dy, ry) = b.push(y(&rows[i]), n)?;
-        cross = cross * rx * ry + dx * dy * weight(n);
-        i = n;
+    match paired(rows, x, y) {
+        Ok((pair, n)) => pair.covariance(n, ddof),
+        Err(error) => Err(error),
     }
-    if rows.len() <= ddof { return Ok(None); }
-    if pearson {
-        if plain(a.squares) == 0.0 || plain(b.squares) == 0.0 { return Ok(None); }
-        return finite(cross / (a.squares * b.squares).sqrt());
-    }
-    let covariance = cross / count(rows.len() - ddof);
-    // Cancel opposite scale exponents before restoring units. Otherwise
-    // a representable covariance could overflow in the first multiply.
-    if (a.scale < 1.0) != (b.scale < 1.0) {
-        finite(covariance * (float(a.scale) * float(b.scale)))
-    } else {
-        finite(covariance * float(a.scale) * float(b.scale))
+}
+
+fn correlation<T: Drop, X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
+    rows: &[T], x: X, y: Y,
+) -> Result<Option<f64>, FloatError>
+    requires x_fits { (arguments : _) → X-Fn.pre x arguments }
+    requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+    ensures { specs.RelationOf (X-Fn.post x) (Y-Fn.post y) (λ pair _. specs.correlation pair) rows.now result }
+{
+    match paired(rows, x, y) {
+        Ok((pair, _)) => pair.correlation(),
+        Err(error) => Err(error),
     }
 }
 
@@ -127,8 +271,9 @@ impl<T: Drop> DataFrame<T> {
     ) -> Result<Option<f64>, FloatError>
         requires x_fits { (arguments : _) → X-Fn.pre x arguments }
         requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+        ensures { specs.RelationOf (X-Fn.post x) (Y-Fn.post y) (specs.covariance ddof) self.now.rows result }
     {
-        relationship(self.rows(), ddof, x, y, false)
+        covariance(self.rows(), ddof, x, y)
     }
 
     /// Pearson correlation is undefined for an empty or constant column.
@@ -137,39 +282,35 @@ impl<T: Drop> DataFrame<T> {
     ) -> Result<Option<f64>, FloatError>
         requires x_fits { (arguments : _) → X-Fn.pre x arguments }
         requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+        ensures { specs.RelationOf (X-Fn.post x) (Y-Fn.post y) (λ pair _. specs.correlation pair) self.now.rows result }
     {
-        relationship(self.rows(), 0, x, y, true)
+        correlation(self.rows(), x, y)
     }
 }
 
 impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
-    fn by_moment<F: Drop + Fn(&[&'a T]) -> Result<Option<f64>, FloatError>>(
-        &self, reduce: F,
-    ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
-        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
-    {
-        let mut output = Vec::with_capacity(self.groups.len());
-        for (key, rows) in &self.groups {
-            let result = reduce(rows.as_slice()).map_err(|error| (key.clone(), error))?;
-            output.push((key.clone(), result));
-        }
-        Ok(DataFrame::new(output))
-    }
-
     pub fn variance_f64<F: Drop + Fn(&T) -> f64>(
         &self, ddof: usize, value: F,
     ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            specs.Every K-Clone.is_clone (λ rows found. specs.DispersionOf (λ row n. F-Fn.post value row.now n) ddof false rows.now found)
+              self.now.groups [] (specs.rows_of result)
+        }
     {
-        self.by_moment(|rows| dispersion(rows, ddof, |r| value(*r), false))
+        self.every(|rows| dispersion(rows, ddof, |r| value(*r), false))
     }
 
     pub fn std_f64<F: Drop + Fn(&T) -> f64>(
         &self, ddof: usize, value: F,
     ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            specs.Every K-Clone.is_clone (λ rows found. specs.DispersionOf (λ row n. F-Fn.post value row.now n) ddof true rows.now found)
+              self.now.groups [] (specs.rows_of result)
+        }
     {
-        self.by_moment(|rows| dispersion(rows, ddof, |r| value(*r), true))
+        self.every(|rows| dispersion(rows, ddof, |r| value(*r), true))
     }
 
     pub fn covariance_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
@@ -177,8 +318,14 @@ impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
     ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
         requires x_fits { (arguments : _) → X-Fn.pre x arguments }
         requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+        ensures {
+            specs.Every K-Clone.is_clone
+              (λ rows found. specs.RelationOf (λ row n. X-Fn.post x row.now n) (λ row n. Y-Fn.post y row.now n)
+                (specs.covariance ddof) rows.now found)
+              self.now.groups [] (specs.rows_of result)
+        }
     {
-        self.by_moment(|rows| relationship(rows, ddof, |r| x(*r), |r| y(*r), false))
+        self.every(|rows| covariance(rows, ddof, |r| x(*r), |r| y(*r)))
     }
 
     pub fn corr_f64<X: Drop + Fn(&T) -> f64, Y: Drop + Fn(&T) -> f64>(
@@ -186,7 +333,13 @@ impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
     ) -> Result<DataFrame<(K, Option<f64>)>, (K, FloatError)>
         requires x_fits { (arguments : _) → X-Fn.pre x arguments }
         requires y_fits { (arguments : _) → Y-Fn.pre y arguments }
+        ensures {
+            specs.Every K-Clone.is_clone
+              (λ rows found. specs.RelationOf (λ row n. X-Fn.post x row.now n) (λ row n. Y-Fn.post y row.now n)
+                (λ pair _. specs.correlation pair) rows.now found)
+              self.now.groups [] (specs.rows_of result)
+        }
     {
-        self.by_moment(|rows| relationship(rows, 0, |r| x(*r), |r| y(*r), true))
+        self.every(|rows| correlation(rows, |r| x(*r), |r| y(*r)))
     }
 }
