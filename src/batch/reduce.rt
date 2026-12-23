@@ -1,71 +1,119 @@
-
-use super::{BatchError, Column, RecordBatch};
+use super::{same_name, BatchError, Column, RecordBatch};
 use crate::FloatError;
 use floats::{count, float, plain, Float};
 use std::collections::BTreeMap;
 use std::num::casts::FloatCast;
 
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from Rattle.std.specs.Collections.BTree use Each };
+ghost { from RattleIeee.Convert use of_int };
+ghost { from RattleIeee.Float use Float, binary64 };
+ghost { from RattleIntegers.Integer use pos, ℤ };
+ghost { from RattleOwnership.References use MutValue };
+ghost { from std.List use map };
+
 impl RecordBatch {
     /// Sum non-null values for each key in first-seen order.
-    pub fn group_sum(&self, key: &str, value: &str) -> Result<Self, BatchError> {
+    pub fn group_sum(&self, key: &str, value: &str) -> Result<Self, BatchError>
+        ensures { specs.Reduces false key.now value.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
         self.reduce(key, value, false)
     }
 
     /// Average non-null values for each key. All-null groups stay null.
-    pub fn group_mean(&self, key: &str, value: &str) -> Result<Self, BatchError> {
+    pub fn group_mean(&self, key: &str, value: &str) -> Result<Self, BatchError>
+        ensures { specs.Reduces true key.now value.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
         self.reduce(key, value, true)
     }
 
-    fn reduce(&self, key: &str, value: &str, mean: bool) -> Result<Self, BatchError> {
-        if key == value {
+    fn reduce(&self, key: &str, value: &str, mean: bool) -> Result<Self, BatchError>
+        ensures { specs.Reduces mean key.now value.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
+        if same_name(key, value) {
             return Err(BatchError::DuplicateName(key.to_string()));
         }
         let keys = self.require(key)?;
         let reduction = Reduction { values: self.require(value)?, name: value, mean };
-        let (labels, results) = match keys {
-            Column::Int32(v) => reduction.by(v, Column::Int32),
-            Column::Int64(v) => reduction.by(v, Column::Int64),
-            Column::Date32(v) => reduction.by(v, Column::Date32),
-            Column::Timestamp(unit, zone, v) => reduction.by(v, |out| Column::Timestamp(*unit, *zone, out)),
-            Column::Boolean(v) => reduction.by(v, Column::Boolean),
-            Column::Binary(v) => reduction.by(v, Column::Binary),
-            Column::Categorical(v) => reduction.by(v.codes(), |out| Column::Categorical(v.with_codes(out))),
-            Column::Utf8(v) => reduction.by(v, Column::Utf8),
-            _ => Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" }),
-        }?;
+        let (labels, results) = reduction.over(key, keys)?;
         Self::new(vec![(key.to_string(), labels), (value.to_string(), results)])
     }
 }
 
 // Borrow keys for lookups and clone each distinct key only into the result.
 fn accumulate<K: Drop + Ord + Clone, S: Drop + Copy, F: Drop + Fn(&mut S, usize) -> Result<(), BatchError>>(
-    keys: &[Option<K>], empty: S, update: F,
-) -> Result<(Vec<Option<K>>, Vec<S>), BatchError>
+    keys: &[K], empty: S, update: F,
+) -> Result<(Vec<K>, Vec<S>), BatchError>
+    requires cloned { IsEquality K-Clone.is_clone }
     requires update_fits { (arguments : _) → F-Fn.pre update arguments }
+    ensures {
+        (step : S → ℕ → Result S types.batch-BatchError)
+        → ((state : MutValue S) (row : ℕ) (out : _) → F-Fn.post update (state, row) out → specs.Steps (step state.old row) state.new out)
+        → specs.Gathered (specs.grouped K-Ord.cmp step empty keys.now 0 []) result
+    }
 {
     let mut groups = BTreeMap::new();
     let mut labels = Vec::new();
     let mut states = Vec::new();
-    let mut row = 0usize;
-    while row < keys.len() {
-        let key = &keys[row];
-        let id = *groups.entry(key).or_insert(labels.len());
-        if id == labels.len() {
-            labels.push(key.clone());
-            states.push(empty);
-        }
+    let mut last = None;
+    let mut id = 0usize;
+    for (row, key) in keys.iter().enumerate() {
         // Reuse the lookup across a run, but still update in row order.
-        let state = &mut states[id];
-        loop {
-            update(state, row)?;
-            row += 1;
-            match keys.get(row) {
-                Some(next) if next == key => {}
-                _ => break,
+        let repeats = match last { Some(before) => key == before, None => false };
+        if !repeats {
+            id = *groups.entry(key).or_insert(labels.len());
+            if id == labels.len() {
+                labels.push(key.clone());
+                states.push(empty);
             }
+            last = Some(key);
         }
+        update(&mut states[id], row)?;
     }
     Ok((labels, states))
+}
+
+fn at<T: Drop + Copy>(values: &[Option<T>], row: usize) -> Option<T>
+    ensures { result ≡ specs.row_value row values.now }
+{
+    match values.get(row) {
+        Some(cell) => *cell,
+        None => None,
+    }
+}
+
+// Every sum was checked when it grew.
+fn totals(states: Vec<(i128, usize)>) -> Vec<Option<i64>>
+    requires { Each (λ it. specs.in_range 64 it.0 ≡ true) states }
+    ensures { result ≡ map specs.total_of states }
+{
+    let mut results = Vec::with_capacity(states.len());
+    for (sum, n) in states {
+        results.push(if n == 0 { None } else { i64::try_from(sum).ok() });
+    }
+    results
+}
+
+fn means(states: Vec<(i128, usize)>) -> Vec<Option<f64>>
+    ensures { map specs.number_cell result ≡ map specs.mean_of states }
+{
+    let mut results = Vec::with_capacity(states.len());
+    for (sum, n) in states {
+        let sum: Float = FloatCast::cast(sum);
+        results.push(if n == 0 { None } else { Some(plain(sum / count(n))) });
+    }
+    results
+}
+
+fn float_results(states: Vec<(Float, Float, usize)>, mean: bool) -> Vec<Option<f64>>
+    ensures { map specs.number_cell result ≡ map (specs.float_out mean) states }
+{
+    let mut results = Vec::with_capacity(states.len());
+    for (sum, correction, n) in states {
+        let total = sum + correction;
+        results.push(if n == 0 { None } else if mean { Some(plain(total / count(n))) } else { Some(plain(total)) });
+    }
+    results
 }
 
 #[derive(Drop)]
@@ -75,18 +123,32 @@ struct Reduction<'a> {
     mean: bool,
 }
 
-fn at<T: Drop + Copy>(values: &[Option<T>], row: usize) -> Option<T> {
-    match values.get(row) {
-        Some(cell) => *cell,
-        None => None,
-    }
-}
-
 impl<'a> Reduction<'a> {
+    fn over(&self, key: &str, keys: &Column) -> Result<(Column, Column), BatchError>
+        ensures { specs.Reads (specs.reduced_by self.now.mean key.now self.now.name.now keys.now self.now.values.now) result }
+    {
+        match keys {
+            Column::Int32(v) => self.by(v, |out| Column::Int32(out)),
+            Column::Int64(v) => self.by(v, |out| Column::Int64(out)),
+            Column::Date32(v) => self.by(v, |out| Column::Date32(out)),
+            Column::Timestamp(unit, zone, v) => self.by(v, |out| Column::Timestamp(*unit, *zone, out)),
+            Column::Boolean(v) => self.by(v, |out| Column::Boolean(out)),
+            Column::Binary(v) => self.by(v, |out| Column::Binary(out)),
+            Column::Categorical(v) => self.by(v.codes(), |out| Column::Categorical(v.with_codes(out))),
+            Column::Utf8(v) => self.by(v, |out| Column::Utf8(out)),
+            _ => Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" }),
+        }
+    }
+
     fn by<K: Drop + Ord + Clone, C: Drop + Fn(Vec<Option<K>>) -> Column>(
         &self, keys: &[Option<K>], build: C,
     ) -> Result<(Column, Column), BatchError>
+        requires cloned { IsEquality K-Clone.is_clone }
         requires build_fits { (arguments : _) → C-Fn.pre build arguments }
+        ensures {
+            (make : List (Option K) → types.batch-Column) → ((it : _) (out : _) → C-Fn.post build it out → out ≡ make it)
+            → specs.Reads (specs.labelled make (specs.reduction self.now.mean self.now.name.now self.now.values.now (specs.key_cmp K-Ord.cmp) keys.now)) result
+        }
     {
         let (labels, values) = match self.values {
             Column::Int32(v) => self.integer(keys, |i| match at(v, i) { Some(x) => Some(x as i64), None => None }),
@@ -104,39 +166,40 @@ impl<'a> Reduction<'a> {
     fn integer<K: Drop + Ord + Clone, F: Drop + Fn(usize) -> Option<i64>>(
         &self, keys: &[Option<K>], value: F,
     ) -> Result<(Vec<Option<K>>, Column), BatchError>
+        requires cloned { IsEquality K-Clone.is_clone }
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            (cells : List (Option ℤ)) → ((row : ℕ) (out : _) → F-Fn.post value row out → out ≡ specs.row_value row cells)
+            → specs.Reads (specs.parted (specs.integer_values self.now.mean)
+                (specs.grouped (specs.key_cmp K-Ord.cmp) (specs.sum_step self.now.mean self.now.name.now cells) (pos 0, 0) keys.now 0 [])) result
+        }
     {
         let (labels, states) = accumulate(keys, (0i128, 0usize), |state, row| {
             if let Some(n) = value(row) {
                 // Neither the total nor the count can leave its type before memory runs out.
-                let overflow = || BatchError::SumOverflow { name: self.name.to_string(), row };
-                let sum = state.0.checked_add(n as i128).ok_or_else(overflow)?;
-                if !self.mean && i64::try_from(sum).is_err() { return Err(overflow()); }
-                state.1 = state.1.checked_add(1).ok_or_else(overflow)?;
-                state.0 = sum;
+                let Some(sum) = state.0.checked_add(n as i128) else {
+                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
+                };
+                if !self.mean && i64::try_from(sum).is_err() {
+                    return Err(BatchError::SumOverflow { name: self.name.to_string(), row });
+                }
+                *state = (sum, state.1.saturating_add(1));
             }
             Ok(())
         })?;
-        if self.mean {
-            let mut results = Vec::with_capacity(states.len());
-            for (sum, n) in states {
-                let sum: Float = FloatCast::cast(sum);
-                results.push(if n == 0 { None } else { Some(plain(sum / count(n))) });
-            }
-            return Ok((labels, Column::Float64(results)));
-        }
-        let mut results = Vec::with_capacity(states.len());
-        for (sum, n) in states {
-            // Every sum was checked when it grew.
-            results.push(if n == 0 { None } else { i64::try_from(sum).ok() });
-        }
-        Ok((labels, Column::Int64(results)))
+        Ok((labels, if self.mean { Column::Float64(means(states)) } else { Column::Int64(totals(states)) }))
     }
 
     fn floating<K: Drop + Ord + Clone, F: Drop + Fn(usize) -> Option<f64>>(
         &self, keys: &[Option<K>], value: F,
     ) -> Result<(Vec<Option<K>>, Column), BatchError>
+        requires cloned { IsEquality K-Clone.is_clone }
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            (cells : List (Option Float)) → ((row : ℕ) (out : _) → F-Fn.post value row out → specs.number_cell out ≡ specs.row_value row cells)
+            → specs.Reads (specs.parted (λ states. types.batch-Column.Float64 (map (specs.float_out self.now.mean) states))
+                (specs.grouped (specs.key_cmp K-Ord.cmp) (specs.float_step cells) (of_int binary64 (pos 0), of_int binary64 (pos 0), 0) keys.now 0 [])) result
+        }
     {
         let (labels, states) = accumulate(keys, (float(0.0), float(0.0), 0usize), |state, row| {
             let Some(n) = value(row) else { return Ok(()); };
@@ -156,11 +219,6 @@ impl<'a> Reduction<'a> {
             *state = (next, correction, seen.saturating_add(1));
             Ok(())
         })?;
-        let mut results = Vec::with_capacity(states.len());
-        for (sum, correction, n) in states {
-            let total = sum + correction;
-            results.push(if n == 0 { None } else if self.mean { Some(plain(total / count(n))) } else { Some(plain(total)) });
-        }
-        Ok((labels, Column::Float64(results)))
+        Ok((labels, Column::Float64(float_results(states, self.mean))))
     }
 }

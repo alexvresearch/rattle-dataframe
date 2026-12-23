@@ -1,67 +1,399 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Groups ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsTotalOrder, Less, Ordering, is_eq, reversed
 from Rattle.dataframe.crate.needs use batch-reduce-accumulate-in_bounds-value-goal
+from Rattle.dataframe.crate.needs use batch-reduce-accumulate-returns-in_err-update-goal
 from Rattle.dataframe.crate.needs use batch-reduce-accumulate-loop-row-preserved-goal
+from Rattle.dataframe.crate.needs use batch-reduce-accumulate-returns-goal
+from Rattle.dataframe.crate.needs use batch-reduce-at-returns-goal
 from Rattle.std.contracts use string-String-read-Hidden
-from Rattle.dataframe.crate.proofs.Batches use found-less
-from Rattle.dataframe.crate.proofs.Maps use All, all-more, all-next, all-old
-from Rattle.std.specs.Collections.BTree use altered, lookup
-from Rattle.std.specs.Collections.Entries use Gives
-from RattleOwnership.References use MutValue
-from native.List use length
-from std.List use List
-from std.Logic use inl, inr
-from std.Option use none, some
-from std.Path use ap, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.dataframe.crate.proofs.Places use past
+from Rattle.dataframe.specs use Steps, grouped, paired, spot_in, touched
+from Rattle.dataframe.types use batch-BatchError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, length, length-append, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-mod _ {K : Type 0} {cmp : K → K → Ordering} {k : K} {n : ℕ} {map : MutValue (List (K × ℕ))} {result : MutValue ℕ}
-    (gives : Gives cmp k (λ it. it ≡ n) map result)
-    (groups after : List (K × ℕ)) (from-old : map.old ≡ groups) (to-new : map.new ≡ after)
-    (below : All (λ id. id < n) groups) where
-  -- The number that a key gets is an old one or the next.
-  pub reached : result.old < n + 1
-  reached = all-old (λ id. id < n + 1) (cmp k) groups result.old
-    (λ had found. gives.if_present had (ap (lookup (cmp k)) from-old ∙ found))
-    (λ missing. let start = gives.if_absent (ap (lookup (cmp k)) from-old ∙ missing) in omega start)
-    (all-more (λ id. id < n) (λ id. id < n + 1) (λ id less. omega less) groups below)
+subst-as {𝓀} : {A B : Type 𝓀} → A ≡ B → A → B
+subst-as is it = subst (λ X. X) is it
 
-  pub still-below : (m : ℕ) → n ≤ m → result.old < m → result.new ≡ result.old → All (λ id. id < m) after
-  still-below m more inside same =
-    let changed : after ≡ altered (cmp k) (some (k, result.new)) (some result.new) groups =
-      sym to-new ∙ gives.alters.1 ∙ ap (altered (cmp k) (some (k, result.new)) (some result.new)) from-old in
-    subst (All (λ id. id < m)) (sym changed)
-      (all-next (λ id. id < m) (cmp k) k result.new groups (omega (inside, same))
-        (all-more (λ id. id < n) (λ id. id < m) (λ id less. omega (less, more)) groups below))
+is-equal : (it : Ordering) → is_eq it ≡ true → it ≡ Equal
+is-equal Equal _ = refl
+is-equal Less never = absurd (grind only never)
+is-equal Greater never = absurd (grind only never)
+
+mod _ {K : Type 0} {cmp : K → K → Ordering} (order : IsTotalOrder cmp) where
+  pub to-itself : (key : K) → is_eq (cmp key key) ≡ true
+  to-itself key = step (cmp key key) (order.antisymm key key)
+    where
+      step : (it : Ordering) → it ≡ reversed it → is_eq it ≡ true
+      step Equal _ = refl
+      step Less never = absurd (grind only never)
+      step Greater never = absurd (grind only never)
+
+  pub by-reference : IsTotalOrder (λ (a b : RefValue K). cmp a.now b.now)
+  by-reference = record {
+    antisymm = λ a b. order.antisymm a.now b.now;
+    trans = λ a b c. order.trans a.now b.now c.now;
+    congr = λ a b c. order.congr a.now b.now c.now;
+  }
+
+  pub same-spot : (a b : K) → is_eq (cmp a b) ≡ true → (labels : List K) → spot_in cmp a labels ≡ spot_in cmp b labels
+  same-spot _ _ _ [] = refl
+  same-spot a b same (first ∷ rest) =
+    let here = order.congr a b first (is-equal (cmp a b) same) in
+    λ i. cond (is_eq (here i)) (some 0) (elim (same-spot a b same rest i) [ none ↦ none | some at ↦ some (at + 1) ])
+
+  pub spot-inside : (key : K) (labels : List K) (id : ℕ) → spot_in cmp key labels ≡ some id → id < length labels
+  spot-inside _ [] _ never = absurd (grind only never)
+  spot-inside key (first ∷ rest) id is = step (is_eq (cmp key first)) refl (spot_in cmp key rest) refl (λ at more. spot-inside key rest at more)
+    where
+      step : (here : Bool) → is_eq (cmp key first) ≡ here → (later : Option ℕ) → spot_in cmp key rest ≡ later
+        → ((at : ℕ) → spot_in cmp key rest ≡ some at → at < length rest) → id < length (first ∷ rest)
+      step true p _ _ _ = let start : id ≡ 0 = grind only (p, is) in omega start
+      step false p none q _ = absurd (grind only (p, q, is))
+      step false p (some at) q more = let less = more at q in let next : id ≡ at + 1 = grind only (p, q, is) in omega (less, next)
+
+  pub spot-last : (q key : K) (labels : List K)
+    → spot_in cmp q (labels ++ key ∷ []) ≡ elim (spot_in cmp q labels) [ some at ↦ some at | none ↦ cond (is_eq (cmp q key)) (some (length labels)) none ]
+  spot-last q key [] = step (is_eq (cmp q key)) refl
+    where
+      step : (here : Bool) → is_eq (cmp q key) ≡ here → spot_in cmp q (key ∷ []) ≡ cond (is_eq (cmp q key)) (some 0) none
+      step true p = grind only p
+      step false p = grind only p
+  spot-last q key (first ∷ rest) = step (is_eq (cmp q first)) refl (spot_in cmp q rest) refl (is_eq (cmp q key)) refl (spot-last q key rest)
+    where
+      step : (here : Bool) → is_eq (cmp q first) ≡ here → (later : Option ℕ) → spot_in cmp q rest ≡ later → (end : Bool) → is_eq (cmp q key) ≡ end
+        → spot_in cmp q (rest ++ key ∷ []) ≡ elim (spot_in cmp q rest) [ some at ↦ some at | none ↦ cond (is_eq (cmp q key)) (some (length rest)) none ]
+        → spot_in cmp q ((first ∷ rest) ++ key ∷ []) ≡ elim (spot_in cmp q (first ∷ rest)) [ some at ↦ some at | none ↦ cond (is_eq (cmp q key)) (some (length (first ∷ rest))) none ]
+      step true p _ _ _ _ _ = grind only p
+      step false p (some at) r _ _ more = grind only (p, r, more)
+      step false p none r true e more = let size : length rest + 1 ≡ length (first ∷ rest) = omega in grind only (p, r, e, more, size)
+      step false p none r false e more = grind only (p, r, e, more)
+
+  -- An old label's number is there already, and a new one goes last.
+  pub still-seated : (q key : K) (labels : List K) (id : ℕ) → spot_in cmp key labels ≡ some id
+    → cond (is_eq (cmp q key)) (some id) (spot_in cmp q labels) ≡ spot_in cmp q labels
+  still-seated q key labels id is = step (is_eq (cmp q key)) refl
+    where
+      step : (same : Bool) → is_eq (cmp q key) ≡ same → cond (is_eq (cmp q key)) (some id) (spot_in cmp q labels) ≡ spot_in cmp q labels
+      step true p = let at = same-spot q key p labels in grind only (p, at, is)
+      step false p = grind only p
+
+  pub now-seated : (q key : K) (labels : List K) → spot_in cmp key labels ≡ none
+    → cond (is_eq (cmp q key)) (some (length labels)) (spot_in cmp q labels) ≡ spot_in cmp q (labels ++ key ∷ [])
+  now-seated q key labels is = step (is_eq (cmp q key)) refl (spot_in cmp q labels) refl ∙ sym (spot-last q key labels)
+    where
+      step : (same : Bool) → is_eq (cmp q key) ≡ same → (at : Option ℕ) → spot_in cmp q labels ≡ at
+        → cond (is_eq (cmp q key)) (some (length labels)) (spot_in cmp q labels)
+          ≡ elim (spot_in cmp q labels) [ some at ↦ some at | none ↦ cond (is_eq (cmp q key)) (some (length labels)) none ]
+      step true p _ _ = let at = same-spot q key p labels in grind only (p, at, is)
+      step false p none r = grind only (p, r)
+      step false p (some _) r = grind only (p, r)
+
+  mod _ {S E : Type 0} (step : S → ℕ → Result S E) (empty : S) where
+    -- A step of the group that a key has.
+    pub touched-at : (key : K) (row : ℕ) (labels : List K) (states : List S) (id : ℕ) (old : S) → length states ≡ length labels
+      → spot_in cmp key labels ≡ some id → get_elem? states id ≡ some old
+      → touched cmp step empty key row (paired labels states)
+        ≡ elim (step old row) [ Err error ↦ Err error | Ok next ↦ Ok (paired labels (set states id next)) ]
+    touched-at _ _ [] _ _ _ _ never _ = absurd (grind only never)
+    touched-at _ _ (_ ∷ _) [] _ _ even _ _ = absurd (omega even)
+    touched-at key row (first ∷ labels) (state ∷ states) id old even is there =
+      cases (is_eq (cmp key first)) refl (spot_in cmp key labels) refl id is there (step old row) refl
+        (λ at found is-old. touched-at key row labels states at old (omega even) found is-old)
+      where
+        cases : (here : Bool) → is_eq (cmp key first) ≡ here → (later : Option ℕ) → spot_in cmp key labels ≡ later
+          → (id : ℕ) → spot_in cmp key (first ∷ labels) ≡ some id → get_elem? (state ∷ states) id ≡ some old
+          → (made : Result S E) → step old row ≡ made
+          → ((at : ℕ) → spot_in cmp key labels ≡ some at → get_elem? states at ≡ some old
+              → touched cmp step empty key row (paired labels states) ≡ elim (step old row) [ Err error ↦ Err error | Ok next ↦ Ok (paired labels (set states at next)) ])
+          → touched cmp step empty key row (paired (first ∷ labels) (state ∷ states))
+            ≡ elim (step old row) [ Err error ↦ Err error | Ok next ↦ Ok (paired (first ∷ labels) (set (state ∷ states) id next)) ]
+        cases true p _ _ zero _ got made m _ = let same : state ≡ old = grind only got in elim made as (λ it. step old row ≡ it → _) [ Ok _ ↦ λ m. grind only (p, same, m) | Err _ ↦ λ m. grind only (p, same, m) ] m
+        cases true p _ _ (suc _) is _ _ _ _ = absurd (grind only (p, is))
+        cases false p none q _ is _ _ _ _ = absurd (grind only (p, q, is))
+        cases false p (some _) q zero is _ _ _ _ = absurd (grind only (p, q, is))
+        cases false p (some at) q (suc id) is got (Ok _) m more =
+          let same : at ≡ id = grind only (p, q, is) in let rest = more id (q ∙ ap some same) got in grind only (p, m, rest)
+        cases false p (some at) q (suc id) is got (Err _) m more =
+          let same : at ≡ id = grind only (p, q, is) in let rest = more id (q ∙ ap some same) got in grind only (p, m, rest)
+
+    -- A new key's first step is one of an empty group at the end.
+    pub touched-new : (key : K) (row : ℕ) (labels : List K) (states : List S) → length states ≡ length labels → spot_in cmp key labels ≡ none
+      → touched cmp step empty key row (paired labels states) ≡ touched cmp step empty key row (paired (labels ++ key ∷ []) (states ++ empty ∷ []))
+    touched-new key row [] [] _ _ = let itself = to-itself key in grind only itself
+    touched-new _ _ [] (_ ∷ _) even _ = absurd (omega even)
+    touched-new _ _ (_ ∷ _) [] even _ = absurd (omega even)
+    touched-new key row (first ∷ labels) (state ∷ states) even is =
+      cases (is_eq (cmp key first)) refl (spot_in cmp key labels) refl (λ missing. touched-new key row labels states (omega even) missing)
+      where
+        cases : (here : Bool) → is_eq (cmp key first) ≡ here → (later : Option ℕ) → spot_in cmp key labels ≡ later
+          → (spot_in cmp key labels ≡ none → touched cmp step empty key row (paired labels states) ≡ touched cmp step empty key row (paired (labels ++ key ∷ []) (states ++ empty ∷ [])))
+          → touched cmp step empty key row (paired (first ∷ labels) (state ∷ states))
+            ≡ touched cmp step empty key row (paired ((first ∷ labels) ++ key ∷ []) ((state ∷ states) ++ empty ∷ []))
+        cases true p _ _ _ = absurd (grind only (p, is))
+        cases false p (some _) q _ = absurd (grind only (p, q, is))
+        cases false p none q more = let rest = more q in grind only (p, rest)
+
+pub paired-keys : {K S : Type 0} (labels : List K) (states : List S) → length states ≡ length labels → map (λ it. it.0) (paired labels states) ≡ labels
+paired-keys [] _ _ = refl
+paired-keys (_ ∷ _) [] even = absurd (omega even)
+paired-keys (first ∷ labels) (_ ∷ states) even = ap (λ it. first ∷ it) (paired-keys labels states (omega even))
+
+pub paired-states : {K S : Type 0} (labels : List K) (states : List S) → length states ≡ length labels → map (λ it. it.1) (paired labels states) ≡ states
+paired-states [] [] _ = refl
+paired-states [] (_ ∷ _) even = absurd (omega even)
+paired-states (_ ∷ _) [] even = absurd (omega even)
+paired-states (_ ∷ labels) (first ∷ states) even = ap (λ it. first ∷ it) (paired-states labels states (omega even))
+
+-- ---- One row
+
+mod _ {K S : Type 0} (cmp : K → K → Ordering) (order : IsTotalOrder cmp) (empty : S) (key : RefValue K) where
+  abbrev by_ref : RefValue K → RefValue K → Ordering
+  by_ref a b = cmp a.now b.now
+
+  abbrev pub Seated : List (RefValue K × ℕ) → List K → Type 0
+  Seated groups labels = (q : RefValue K) → lookup (λ it. cmp q.now it.now) groups ≡ spot_in cmp q.now labels
+
+  abbrev pub Last : Option (RefValue K) → List K → ℕ → Type 0
+  Last last labels id = elim last [ none ↦ ⊤ | some it ↦ spot_in cmp it.now labels ≡ some id ]
+
+  -- The key has a group, and its first step is what it was without one.
+  abbrev pub Ready : (labels : List K) (states : List S) → List (RefValue K × ℕ) → (labels-now : List K) (states-now : List S) → Option (RefValue K) → ℕ → Type 0
+  Ready labels states groups labels-now states-now last id =
+    (length states-now ≡ length labels-now) × Ascends by_ref groups × Seated groups labels-now × Last last labels-now id
+      × (spot_in cmp key.now labels-now ≡ some id)
+      × ((step : S → ℕ → Result S batch-BatchError) (row : ℕ)
+          → touched cmp step empty key.now row (paired labels states) ≡ touched cmp step empty key.now row (paired labels-now states-now))
+
+  pub ready-again : (labels : List K) (states : List S) (groups : List (RefValue K × ℕ)) (last : Option (RefValue K)) (id : ℕ) (before : RefValue K)
+    → length states ≡ length labels → Ascends by_ref groups → Seated groups labels → Last last labels id
+    → last ≡ some before → is_eq (cmp key.now before.now) ≡ true → Ready labels states groups labels states last id
+  ready-again labels states groups last id before even valid seated at is same =
+    (even, valid, seated, at, same-spot order key.now before.now same labels ∙ subst (λ it. Last it labels id) is at, λ _ _. refl)
+
+  pub ready-looked : (labels : List K) (states : List S) (groups after : List (RefValue K × ℕ)) (old : ℕ) (labels-now : List K) (states-now : List S)
+    → length states ≡ length labels → Ascends by_ref groups → Ascends by_ref after → Seated groups labels
+    → ((had : ℕ) → lookup (by_ref key) groups ≡ some had → old ≡ had) → (lookup (by_ref key) groups ≡ none → old ≡ length labels)
+    → after ≡ altered (by_ref key) (some (key, old)) (some old) groups
+    → ((old ≡ length labels) × (labels-now ≡ labels ++ key.now ∷ []) × (states-now ≡ states ++ empty ∷ []))
+      ⊎ ((old ≡ length labels → ⊥) × (labels-now ≡ labels) × (states-now ≡ states))
+    → Ready labels states after labels-now states-now (some key) old
+  ready-looked labels states groups after old labels-now states-now even valid valid-after seated present absent changed way =
+    step (spot_in cmp key.now labels) refl way
+    where
+      found : (q : RefValue K) → lookup (λ it. cmp q.now it.now) after ≡ cond (is_eq (cmp q.now key.now)) (some old) (spot_in cmp q.now labels)
+      found q = ap (lookup (by_ref q)) changed ∙ lookup-inserted (by-reference order) key old q groups valid
+        ∙ ap (λ it. cond (is_eq (cmp q.now key.now)) (some old) it) (seated q)
+      step : (at : Option ℕ) → spot_in cmp key.now labels ≡ at
+        → ((old ≡ length labels) × (labels-now ≡ labels ++ key.now ∷ []) × (states-now ≡ states ++ empty ∷ []))
+          ⊎ ((old ≡ length labels → ⊥) × (labels-now ≡ labels) × (states-now ≡ states))
+        → Ready labels states after labels-now states-now (some key) old
+      step none p (inr (never, _, _)) = absurd (never (absent (seated key ∙ p)))
+      step (some at) p (inl (is, _, _)) =
+        let less = spot-inside order key.now labels at p in let same = present at (seated key ∙ p) in absurd (omega (less, same, is))
+      step (some at) p (inr (_, same-labels, same-states)) =
+        let here : spot_in cmp key.now labels-now ≡ some old = ap (spot_in cmp key.now) same-labels ∙ p ∙ sym (ap some (present at (seated key ∙ p))) in
+        ( ap length same-states ∙ even ∙ sym (ap length same-labels), valid-after
+        , (λ q. found q ∙ still-seated order q.now key.now labels old (ap (spot_in cmp key.now) (sym same-labels) ∙ here) ∙ sym (ap (spot_in cmp q.now) same-labels))
+        , here, here, (λ made row i. touched cmp made empty key.now row (paired (sym same-labels i) (sym same-states i))) )
+      step none p (inl (is, more-labels, more-states)) =
+        let here : spot_in cmp key.now labels-now ≡ some old =
+          ap (spot_in cmp key.now) more-labels ∙ sym (now-seated order key.now key.now labels p)
+            ∙ ap (λ it. cond it (some (length labels)) (spot_in cmp key.now labels)) (to-itself order key.now) ∙ sym (ap some is) in
+        ( (let a = length-append states (empty ∷ []) in let b = length-append labels (key.now ∷ []) in ap length more-states ∙ a ∙ ap (λ n. n + 1) even ∙ sym b ∙ sym (ap length more-labels))
+        , valid-after
+        , (λ q. found q ∙ ap (λ n. cond (is_eq (cmp q.now key.now)) (some n) (spot_in cmp q.now labels)) is ∙ now-seated order q.now key.now labels p ∙ sym (ap (spot_in cmp q.now) more-labels))
+        , here, here
+        , (λ made row. touched-new order made empty key.now row labels states even p ∙ (λ i. touched cmp made empty key.now row (paired (sym more-labels i) (sym more-states i)))) )
+
+  -- One row of the whole.
+  pub row-steps : (step : S → ℕ → Result S batch-BatchError) (rest : List K) (row : ℕ) (labels : List K) (states : List S) (groups : List (RefValue K × ℕ))
+      (labels-now : List K) (states-now : List S) (last : Option (RefValue K)) (id : ℕ) (old : S)
+    → Ready labels states groups labels-now states-now last id → get_elem? states-now id ≡ some old
+    → grouped cmp step empty (key.now ∷ rest) row (paired labels states)
+      ≡ elim (step old row) [ Err error ↦ Err error | Ok next ↦ grouped cmp step empty rest (row + 1) (paired labels-now (set states-now id next)) ]
+  row-steps step rest row labels states _ labels-now states-now _ id old (even, _, _, _, at, same) there =
+    ap (λ it. elim it [ Err error ↦ Err error | Ok next ↦ grouped cmp step empty rest (row + 1) next ])
+      (same step row ∙ touched-at order step empty key.now row labels-now states-now id old even at there) ∙ settle (step old row)
+    where
+      stepped : Result S batch-BatchError → Result (List (K × S)) batch-BatchError
+      stepped made = elim made [ Err error ↦ Err error | Ok next ↦ Ok (paired labels-now (set states-now id next)) ]
+      settle : (made : Result S batch-BatchError)
+        → elim (stepped made)
+            [ Err error ↦ Err error | Ok next ↦ grouped cmp step empty rest (row + 1) next ]
+          ≡ elim made [ Err error ↦ Err error | Ok next ↦ grouped cmp step empty rest (row + 1) (paired labels-now (set states-now id next)) ]
+      settle (Err _) = refl
+      settle (Ok _) = refl
 
 pub batch-reduce-accumulate-in_bounds-value {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-accumulate-in_bounds-value-goal {𝓁}
 batch-reduce-accumulate-in_bounds-value generics known =
-  let (even, below) = known.loop-row.invariant in
-  let gives = known.or_insert-id.ensures.value _ known.entry.ensures.is_for in
-  let lends = known.entry.ensures.lends in
-  let below-next = subst (λ n. All (λ id. id < n) known.loop-row.groups) (sym known.len-2.ensures.value) below in
-  let small = reached gives known.loop-row.groups known.borrow-entry.new (ap (λ it. it.old) lends) (ap (λ it. it.new) lends) below-next in
-  elim known.if-id-len.branch [
-    inl way ↦ grind (auto, even, small, way.states-is)
-  | inr way ↦ grind (auto, even, small, way.states-is, way.if-id-len.is)
-  ]
+  let cmp = generics.K-Ord.cmp in
+  let order = generics.K-Ord.total in
+  let (even, valid, seated, at, whole, all) = known.loop-row.invariant in
+  let key = known.in-Some.field-0.1 in
+  let now = known.if-not-repeats in
+  let ready : Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states now.groups now.labels now.states now.last now.id = elim known.if-not-repeats.branch [
+      inl way ↦
+        let gives = way.or_insert-id.ensures.value key way.entry.ensures.is_for in
+        let old = way.or_insert-id.result.old in
+        let lends = way.entry.ensures.lends in
+        let changed : way.borrow-entry.new ≡ altered (λ it. cmp key.now it.now) (some (key, old)) (some old) known.loop-row.groups = grind (auto, gives.alters.1, way.end-value, lends) in
+        let valid-after : Ascends (λ a b. cmp a.now b.now) way.borrow-entry.new = subst (λ map. Ascends (λ a b. cmp a.now b.now) map.new) lends gives.alters.0.1.ascends in
+        let made = ready-looked cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups way.borrow-entry.new old way.if-id-len.labels way.if-id-len.states
+          even valid valid-after seated
+          (λ had found. gives.if_present had (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ found))
+          (λ missing. gives.if_absent (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ missing) ∙ way.len.ensures.value)
+          changed
+          (elim way.if-id-len.branch [
+              inl it ↦ inl (it.if-id-len.is ∙ way.len-then-not-repeats.ensures.value
+                , it.labels-is ∙ it.push.ensures.value ∙ ap (λ x. known.loop-row.labels ++ x ∷ []) (known.requires.cloned _ _ it.clone.ensures.value)
+                , it.states-is ∙ it.push-then-id-len.ensures.value)
+            | inr it ↦ inr ((λ same. it.if-id-len.is (same ∙ sym way.len-then-not-repeats.ensures.value)), it.labels-is, it.states-is)
+            ]) in
+        subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i)) made
+    | inr way ↦
+        elim known.match-last.branch [
+          inl it ↦
+            let same : is_eq (cmp key.now it.in-Some-last.field-0.now) ≡ true =
+              sym (generics.K-Ord.matches_eq key.now it.in-Some-last.field-0.now) ∙ sym it.eq-repeats.ensures.value ∙ sym it.repeats-is ∙ way.if-not-repeats.is in
+            subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i))
+              (ready-again cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups known.loop-row.last known.loop-row.id it.in-Some-last.field-0 even valid seated at it.in-Some-last.is same)
+        | inr it ↦ absurd (let no = sym it.repeats-is ∙ way.if-not-repeats.is in grind only no)
+        ]
+    ] in
+  let less = spot-inside order key.now now.labels now.id ready.4 in
+  let slice : known.deref_mut.result.old ≡ now.states = grind auto in
+  subst (λ n. now.id < n) (sym (ap length slice ∙ ready.0)) less
+
+pub batch-reduce-accumulate-returns-in_err-update {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-accumulate-returns-in_err-update-goal {𝓁}
+batch-reduce-accumulate-returns-in_err-update generics known step exact =
+  let cmp = generics.K-Ord.cmp in
+  let order = generics.K-Ord.total in
+  let (even, valid, seated, at, whole, all) = known.loop-row.invariant in
+  let key = known.in-Some.field-0.1 in
+  let now = known.if-not-repeats in
+  let ready : Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states now.groups now.labels now.states now.last now.id = elim known.if-not-repeats.branch [
+      inl way ↦
+        let gives = way.or_insert-id.ensures.value key way.entry.ensures.is_for in
+        let old = way.or_insert-id.result.old in
+        let lends = way.entry.ensures.lends in
+        let changed : way.borrow-entry.new ≡ altered (λ it. cmp key.now it.now) (some (key, old)) (some old) known.loop-row.groups = grind (auto, gives.alters.1, way.end-value, lends) in
+        let valid-after : Ascends (λ a b. cmp a.now b.now) way.borrow-entry.new = subst (λ map. Ascends (λ a b. cmp a.now b.now) map.new) lends gives.alters.0.1.ascends in
+        let made = ready-looked cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups way.borrow-entry.new old way.if-id-len.labels way.if-id-len.states
+          even valid valid-after seated
+          (λ had found. gives.if_present had (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ found))
+          (λ missing. gives.if_absent (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ missing) ∙ way.len.ensures.value)
+          changed
+          (elim way.if-id-len.branch [
+              inl it ↦ inl (it.if-id-len.is ∙ way.len-then-not-repeats.ensures.value
+                , it.labels-is ∙ it.push.ensures.value ∙ ap (λ x. known.loop-row.labels ++ x ∷ []) (known.requires.cloned _ _ it.clone.ensures.value)
+                , it.states-is ∙ it.push-then-id-len.ensures.value)
+            | inr it ↦ inr ((λ same. it.if-id-len.is (same ∙ sym way.len-then-not-repeats.ensures.value)), it.labels-is, it.states-is)
+            ]) in
+        subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i)) made
+    | inr way ↦
+        elim known.match-last.branch [
+          inl it ↦
+            let same : is_eq (cmp key.now it.in-Some-last.field-0.now) ≡ true =
+              sym (generics.K-Ord.matches_eq key.now it.in-Some-last.field-0.now) ∙ sym it.eq-repeats.ensures.value ∙ sym it.repeats-is ∙ way.if-not-repeats.is in
+            subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i))
+              (ready-again cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups known.loop-row.last known.loop-row.id it.in-Some-last.field-0 even valid seated at it.in-Some-last.is same)
+        | inr it ↦ absurd (let no = sym it.repeats-is ∙ way.if-not-repeats.is in grind only no)
+        ]
+    ] in
+  let slice : known.deref_mut.result.old ≡ now.states = grind auto in
+  let there : get_elem? now.states now.id ≡ some known.element-value.value = ap (λ list. get_elem? list now.id) (sym slice) ∙ known.element-value.is in
+  let here : known.loop-row.row-iterator.source ≡ key.now ∷ known.borrow-next.new.source = grind auto in
+  let row : known.loop-row.row-iterator.count ≡ known.in-Some.field-0.0 = grind auto in
+  let failed = exact _ _ _ known.update.ensures.value in
+  let error = known.in_err-update.field-0 in
+  let is : step known.element-value.value known.in-Some.field-0.0 ≡ Err error = subst (λ it. Steps (step known.element-value.value known.in-Some.field-0.0) known.borrow-update.new it) known.in_err-update.is failed in
+  sym (whole step exact) ∙ (λ i. grouped cmp step known.args.empty (here i) (row i) (paired known.loop-row.labels known.loop-row.states))
+    ∙ row-steps cmp order known.args.empty key step known.borrow-next.new.source known.in-Some.field-0.0 known.loop-row.labels known.loop-row.states now.groups now.labels now.states now.last now.id known.element-value.value ready there
+    ∙ ap (λ it. elim it [ Err error ↦ Err error | Ok next ↦ grouped cmp step known.args.empty known.borrow-next.new.source (known.in-Some.field-0.0 + 1) (paired now.labels (set now.states now.id next)) ]) is
 
 pub batch-reduce-accumulate-loop-row-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-accumulate-loop-row-preserved-goal {𝓁}
 batch-reduce-accumulate-loop-row-preserved generics known =
-  let old = known.or_insert-id.result.old in
-  let after = length known.if-id-len.labels in
-  let (even, below) = known.loop-row.invariant in
-  let gives = known.or_insert-id.ensures.value _ known.entry.ensures.is_for in
-  let lends = known.entry.ensures.lends in
-  let below-next = subst (λ n. All (λ id. id < n) known.loop-row.groups) (sym known.len-2.ensures.value) below in
-  let inside : old < length known.deref_mut-state.result.old =
-    found-less known.deref_mut-state.result.old old known.element-value.value known.element-value.is in
-  let sizes : (length known.borrow-deref_mut.new ≡ after) × (known.len-2.result ≤ after) = elim known.if-id-len.branch [
-      inl way ↦ (grind (auto, even, way.states-is, way.labels-is), grind (auto, way.labels-is))
-    | inr way ↦ (grind (auto, even, way.states-is, way.labels-is), grind (auto, way.labels-is))
+  let cmp = generics.K-Ord.cmp in
+  let order = generics.K-Ord.total in
+  let (even, valid, seated, at, whole, all) = known.loop-row.invariant in
+  let key = known.in-Some.field-0.1 in
+  let now = known.if-not-repeats in
+  let ready : Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states now.groups now.labels now.states now.last now.id = elim known.if-not-repeats.branch [
+      inl way ↦
+        let gives = way.or_insert-id.ensures.value key way.entry.ensures.is_for in
+        let old = way.or_insert-id.result.old in
+        let lends = way.entry.ensures.lends in
+        let changed : way.borrow-entry.new ≡ altered (λ it. cmp key.now it.now) (some (key, old)) (some old) known.loop-row.groups = grind (auto, gives.alters.1, way.end-value, lends) in
+        let valid-after : Ascends (λ a b. cmp a.now b.now) way.borrow-entry.new = subst (λ map. Ascends (λ a b. cmp a.now b.now) map.new) lends gives.alters.0.1.ascends in
+        let made = ready-looked cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups way.borrow-entry.new old way.if-id-len.labels way.if-id-len.states
+          even valid valid-after seated
+          (λ had found. gives.if_present had (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ found))
+          (λ missing. gives.if_absent (ap (λ map. lookup (λ it. cmp key.now it.now) map.old) lends ∙ missing) ∙ way.len.ensures.value)
+          changed
+          (elim way.if-id-len.branch [
+              inl it ↦ inl (it.if-id-len.is ∙ way.len-then-not-repeats.ensures.value
+                , it.labels-is ∙ it.push.ensures.value ∙ ap (λ x. known.loop-row.labels ++ x ∷ []) (known.requires.cloned _ _ it.clone.ensures.value)
+                , it.states-is ∙ it.push-then-id-len.ensures.value)
+            | inr it ↦ inr ((λ same. it.if-id-len.is (same ∙ sym way.len-then-not-repeats.ensures.value)), it.labels-is, it.states-is)
+            ]) in
+        subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i)) made
+    | inr way ↦
+        elim known.match-last.branch [
+          inl it ↦
+            let same : is_eq (cmp key.now it.in-Some-last.field-0.now) ≡ true =
+              sym (generics.K-Ord.matches_eq key.now it.in-Some-last.field-0.now) ∙ sym it.eq-repeats.ensures.value ∙ sym it.repeats-is ∙ way.if-not-repeats.is in
+            subst-as (λ i. Ready cmp order known.args.empty key known.loop-row.labels known.loop-row.states (sym way.groups-is i) (sym way.labels-is i) (sym way.states-is i) (sym way.last-is i) (sym way.id-is i))
+              (ready-again cmp order known.args.empty key known.loop-row.labels known.loop-row.states known.loop-row.groups known.loop-row.last known.loop-row.id it.in-Some-last.field-0 even valid seated at it.in-Some-last.is same)
+        | inr it ↦ absurd (let no = sym it.repeats-is ∙ way.if-not-repeats.is in grind only no)
+        ]
     ] in
-  (sizes.0, still-below gives known.loop-row.groups known.borrow-entry.new (ap (λ it. it.old) lends) (ap (λ it. it.new) lends) below-next
-    after sizes.1 (grind (auto, inside, sizes)) known.end-value)
+  let slice : known.deref_mut.result.old ≡ now.states = grind auto in
+  let there : get_elem? now.states now.id ≡ some known.element-value.value = ap (λ list. get_elem? list now.id) (sym slice) ∙ known.element-value.is in
+  let here : known.loop-row.row-iterator.source ≡ key.now ∷ known.borrow-next.new.source = grind auto in
+  let row : known.loop-row.row-iterator.count ≡ known.in-Some.field-0.0 = grind auto in
+  let changed : known.borrow-deref_mut.new ≡ set now.states now.id known.borrow-update.new =
+    (let out : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = grind auto in sym out ∙ known.end-value ∙ ap (λ list. set list now.id known.borrow-update.new) slice) in
+  let left : length known.loop-row.row-iterator.source ≡ length known.borrow-next.new.source + 1 = ap length here ∙ omega in
+  let small : known.loop-row.row-iterator.count + 1 ≤ length known.args.keys.now = omega (all, left) in
+  let next : known.borrow-next.new.count ≡ known.loop-row.row-iterator.count + 1 = grind (auto, small) in
+  let count : known.borrow-next.new.count ≡ known.in-Some.field-0.0 + 1 = next ∙ ap (λ n. n + 1) row in
+  ( ap length changed ∙ length-set now.states now.id known.borrow-update.new ∙ ready.0, ready.1, ready.2, ready.3
+  , λ step exact.
+      let failed = exact _ _ _ known.update.ensures.value in
+      let is : step known.element-value.value known.in-Some.field-0.0 ≡ Ok known.borrow-update.new = subst (λ it. Steps (step known.element-value.value known.in-Some.field-0.0) known.borrow-update.new it) known.in_ok-update.is failed in
+      let rows = row-steps cmp order known.args.empty key step known.borrow-next.new.source known.in-Some.field-0.0 known.loop-row.labels known.loop-row.states now.groups now.labels now.states now.last now.id known.element-value.value ready there
+        ∙ ap (λ it. elim it [ Err error ↦ Err error | Ok next ↦ grouped cmp step known.args.empty known.borrow-next.new.source (known.in-Some.field-0.0 + 1) (paired now.labels (set now.states now.id next)) ]) is in
+      (λ i. grouped cmp step known.args.empty known.borrow-next.new.source (count i) (paired now.labels (changed i))) ∙ sym rows
+        ∙ sym (λ i. grouped cmp step known.args.empty (here i) (row i) (paired known.loop-row.labels known.loop-row.states)) ∙ whole step exact
+  , omega (all, left, next) )
+
+pub batch-reduce-accumulate-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → batch-reduce-accumulate-returns-goal {𝓁}
+batch-reduce-accumulate-returns generics known step exact =
+  let (even, _, _, _, whole, _) = known.loop-row.invariant in
+  let done : known.loop-row.row-iterator.source ≡ [] = grind auto in
+  ( paired known.loop-row.labels known.loop-row.states
+  , sym (whole step exact) ∙ ap (λ it. grouped generics.K-Ord.cmp step known.args.empty it known.loop-row.row-iterator.count (paired known.loop-row.labels known.loop-row.states)) done
+  , sym (paired-keys known.loop-row.labels known.loop-row.states even), sym (paired-states known.loop-row.labels known.loop-row.states even) )
+
+pub batch-reduce-at-returns {𝓁} : batch-reduce-at-returns-goal {𝓁}
+batch-reduce-at-returns generics known = elim known.match-get.branch [
+    inl way ↦
+      let there : get_elem? known.args.values.now known.args.row ≡ some way.in-Some.field-0.now = grind auto in
+      way.value-is ∙ sym (ap (λ it. elim it [ none ↦ none | some it ↦ it ]) there)
+  | inr way ↦
+      let far : length known.args.values.now ≤ known.args.row = grind auto in
+      way.value-is ∙ sym (ap (λ it. elim it [ none ↦ none | some it ↦ it ]) (past known.args.values.now known.args.row far))
+  ]
