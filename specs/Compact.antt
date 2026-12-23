@@ -4,12 +4,16 @@ from Rattle.core.specs.Numbers.Bits use of_little_endian, to_f32
 from Rattle.core.specs.Numbers.F64 use from_bits
 from Rattle.core.specs.Numbers.Int use signed
 from Rattle.core.specs.Traits.Cmp use float_eq
+from RattleIeee.Float use Float
 from RattleIntegers.Integer use eqb_ℤ
-from Rattle.dataframe.types use batch-DataType, compact-Value
+from Rattle.dataframe.types use batch-BatchError, batch-DataType, compact-CompactColumn, compact-CompactError, compact-Value
+from Rattle.dataframe.specs.Columns use Names, is_blank, is_used, same_name, using
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use ℤ
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, take
 from std.Bool use Bool, cond, false, not, true, ◌||◌
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -123,3 +127,80 @@ same_value none none = true
 same_value none (some _) = false
 same_value (some _) none = false
 same_value (some x) (some y) = value_eq x y
+
+-- ---- Building and reading a column
+
+-- How many bytes this many rows take, if the type has a fixed width.
+abbrev pub bytes_for : batch-DataType → (rows : ℕ) → Result ℕ compact-CompactError
+bytes_for type rows =
+  cond (eqb (width type) 1) (Err (compact-CompactError.UnsupportedType type))
+    (cond (eqb (width type) 0) (Ok (bitmap_len rows))
+      (cond (ltb (rows * width type) (2 ^ 64)) (Ok (rows * width type)) (Err compact-CompactError.LengthOverflow)))
+
+abbrev pub from_buffers : batch-DataType → (rows : ℕ) → (validity values : List ℕ) → Result compact-CompactColumn compact-CompactError
+from_buffers type rows validity values = elim (bytes_for type rows) [
+    Err error ↦ Err error
+  | Ok expected ↦
+      cond (eqb (length values) expected)
+        (cond (eqb (length validity) 0 || eqb (length validity) (bitmap_len rows))
+          (Ok (record { ty = type; len = rows; validity = validity; values = values }))
+          (Err (compact-CompactError.ValidityLength (bitmap_len rows) (length validity))))
+        (Err (compact-CompactError.ValuesLength expected (length values)))
+  ]
+
+abbrev pub capped : ℕ → ℕ
+capped n = cond (ltb n (2 ^ 64)) n (2 ^ 64 - 1)
+
+abbrev pub column_bytes : compact-CompactColumn → ℕ
+column_bytes column = capped (length column.validity + length column.values)
+
+abbrev pub valid_at : compact-CompactColumn → ℕ → Result Bool compact-CompactError
+valid_at column row =
+  cond (ltb row column.len) (Ok (present column.validity row)) (Err (compact-CompactError.IndexOutOfBounds row column.len))
+
+-- A read of one type: a mismatch comes first, then a row past the end.
+abbrev pub read_as : {A : Type 0} → (code : ℕ) → (List ℕ → ℕ → A) → compact-CompactColumn → ℕ → Result (Option A) compact-CompactError
+read_as code read column row =
+  cond (eqb (type_code column.ty) code)
+    (cond (ltb row column.len) (Ok (cond (present column.validity row) (some (read column.values row)) none))
+      (Err (compact-CompactError.IndexOutOfBounds row column.len)))
+    (Err compact-CompactError.TypeMismatch)
+
+abbrev pub int64_at : List ℕ → ℕ → ℤ
+int64_at values row = signed 64 (of_little_endian (word 8 values row))
+
+abbrev pub float64_at : List ℕ → ℕ → Float
+float64_at values row = from_bits (of_little_endian (word 8 values row))
+
+-- ---- Batches of them
+
+abbrev pub Packed : Type 0
+Packed = List (List ℕ × compact-CompactColumn)
+
+abbrev pub packed_rows : Packed → ℕ
+packed_rows [] = 0
+packed_rows (first ∷ _) = first.1.len
+
+-- The first fault among the columns, as for any batch.
+abbrev pub packed_fault : (at rows : ℕ) → Names → Packed → Option batch-BatchError
+packed_fault _ _ _ [] = none
+packed_fault at rows used (first ∷ rest) =
+  cond (is_blank first.0) (some (batch-BatchError.EmptyName at))
+    (cond (is_used first.0 used) (some (batch-BatchError.DuplicateName first.0))
+      (cond (eqb first.1.len rows) (packed_fault (at + 1) rows (using first.0 used) rest)
+        (some (batch-BatchError.LengthMismatch first.0 rows first.1.len))))
+
+abbrev pub packed_checked : Packed → Result Packed compact-CompactError
+packed_checked [] = Err (compact-CompactError.Batch batch-BatchError.NoColumns)
+packed_checked (first ∷ rest) = elim (packed_fault 0 first.1.len [] (first ∷ rest)) [
+    none ↦ Ok (first ∷ rest)
+  | some error ↦ Err (compact-CompactError.Batch error)
+  ]
+
+abbrev pub packed_column : List ℕ → Packed → Option compact-CompactColumn
+packed_column _ [] = none
+packed_column name (first ∷ rest) = cond (same_name first.0 name) (some first.1) (packed_column name rest)
+
+abbrev pub packed_bytes : (so_far : ℕ) → Packed → ℕ
+packed_bytes so_far [] = so_far
+packed_bytes so_far (first ∷ rest) = packed_bytes (capped (so_far + column_bytes first.1)) rest

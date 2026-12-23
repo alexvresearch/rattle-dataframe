@@ -2,6 +2,7 @@ use crate::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
 use std::collections::BTreeSet;
 
 ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from native.Bool use eqb };
 
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum Value {
@@ -64,6 +65,7 @@ pub(crate) fn size(ty: DataType, len: usize) -> Result<usize, CompactError>
     ensures bytes {
         elim result [ Ok bytes ↦ specs.Fills ty len bytes | Err _ ↦ ⊤ ]
     }
+    ensures exactly { result ≡ specs.bytes_for ty len }
 {
     let width = match ty {
         DataType::Int32 | DataType::Float32 | DataType::Date32 => 4,
@@ -175,7 +177,9 @@ impl PartialEq for CompactColumn {
 impl CompactColumn {
     pub fn from_buffers(
         ty: DataType, len: usize, validity: Vec<u8>, values: Vec<u8>,
-    ) -> Result<Self, CompactError> {
+    ) -> Result<Self, CompactError>
+        ensures { result ≡ specs.from_buffers ty len validity values }
+    {
         let expected = size(ty, len)?;
         if values.len() != expected {
             return Err(CompactError::ValuesLength { expected, actual: values.len() });
@@ -186,14 +190,28 @@ impl CompactColumn {
         Ok(Self { ty, len, validity, values })
     }
 
-    pub fn data_type(&self) -> DataType { self.ty }
-    pub fn len(&self) -> usize { self.len }
-    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn data_type(&self) -> DataType
+        ensures { result ≡ self.now.ty }
+    { self.ty }
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.len }
+    { self.len }
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.len 0 }
+    { self.len == 0 }
     /// Transfer both buffers in validity, values order.
-    pub fn into_buffers(self) -> (Vec<u8>, Vec<u8>) { (self.validity, self.values) }
-    pub fn validity(&self) -> &[u8] { &self.validity }
-    pub fn values(&self) -> &[u8] { &self.values }
-    pub fn buffer_bytes(&self) -> usize { self.validity.len().saturating_add(self.values.len()) }
+    pub fn into_buffers(self) -> (Vec<u8>, Vec<u8>)
+        ensures { result ≡ (self.validity, self.values) }
+    { (self.validity, self.values) }
+    pub fn validity(&self) -> &[u8]
+        ensures { result.now ≡ self.now.validity }
+    { &self.validity }
+    pub fn values(&self) -> &[u8]
+        ensures { result.now ≡ self.now.values }
+    { &self.values }
+    pub fn buffer_bytes(&self) -> usize
+        ensures { result ≡ specs.column_bytes self.now }
+    { self.validity.len().saturating_add(self.values.len()) }
 
     pub fn null_count(&self) -> usize {
         let Some((last, full)) = self.validity.split_last() else { return 0 };
@@ -216,6 +234,7 @@ impl CompactColumn {
     #[inline(always)]
     fn valid(&self, row: usize) -> Result<bool, CompactError>
         ensures inside { elim result [ Ok _ ↦ row < self.now.len | Err _ ↦ ⊤ ] }
+        ensures exactly { result ≡ specs.valid_at self.now row }
     {
         if row >= self.len { return Err(CompactError::IndexOutOfBounds { index: row, len: self.len }); }
         Ok(self.present(row))
@@ -254,14 +273,18 @@ impl CompactColumn {
     }
 
     #[inline(always)]
-    pub fn int64(&self, row: usize) -> Result<Option<i64>, CompactError> {
+    pub fn int64(&self, row: usize) -> Result<Option<i64>, CompactError>
+        ensures { result ≡ specs.read_as 1 specs.int64_at self.now row }
+    {
         if self.ty != DataType::Int64 { return Err(CompactError::TypeMismatch); }
         if !self.valid(row)? { return Ok(None); }
         Ok(Some(i64::from_le_bytes(word64(&self.values, row))))
     }
 
     #[inline(always)]
-    pub fn float64(&self, row: usize) -> Result<Option<f64>, CompactError> {
+    pub fn float64(&self, row: usize) -> Result<Option<f64>, CompactError>
+        ensures { result ≡ specs.read_as 4 specs.float64_at self.now row }
+    {
         if self.ty != DataType::Float64 { return Err(CompactError::TypeMismatch); }
         if !self.valid(row)? { return Ok(None); }
         Ok(Some(f64::from_le_bytes(word64(&self.values, row))))
@@ -274,7 +297,9 @@ pub struct CompactBatch {
 }
 
 impl CompactBatch {
-    pub fn new(columns: Vec<(String, CompactColumn)>) -> Result<Self, CompactError> {
+    pub fn new(columns: Vec<(String, CompactColumn)>) -> Result<Self, CompactError>
+        ensures { elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.packed_checked columns }
+    {
         let Some((_, first)) = columns.first() else {
             return Err(CompactError::Batch(BatchError::NoColumns));
         };
@@ -294,24 +319,36 @@ impl CompactBatch {
         Ok(Self { columns })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.packed_rows self.now.columns }
+    {
         match self.columns.first() {
             Some((_, column)) => column.len(),
             None => 0,
         }
     }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
-    pub fn columns(&self) -> &[(String, CompactColumn)] { &self.columns }
-    pub fn into_columns(self) -> Vec<(String, CompactColumn)> { self.columns }
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.packed_rows self.now.columns) 0 }
+    { self.len() == 0 }
+    pub fn columns(&self) -> &[(String, CompactColumn)]
+        ensures { result.now ≡ self.now.columns }
+    { &self.columns }
+    pub fn into_columns(self) -> Vec<(String, CompactColumn)>
+        ensures { result ≡ self.columns }
+    { self.columns }
 
-    pub fn column(&self, name: &str) -> Option<&CompactColumn> {
+    pub fn column(&self, name: &str) -> Option<&CompactColumn>
+        ensures { elim result [ None ↦ None | Some column ↦ Some column.now ] ≡ specs.packed_column name.now self.now.columns }
+    {
         for (key, column) in &self.columns {
             if crate::batch::same_name(key, name) { return Some(column); }
         }
         None
     }
 
-    pub fn buffer_bytes(&self) -> usize {
+    pub fn buffer_bytes(&self) -> usize
+        ensures { result ≡ specs.packed_bytes 0 self.now.columns }
+    {
         let mut bytes = 0usize;
         for (_, column) in &self.columns { bytes = bytes.saturating_add(column.buffer_bytes()); }
         bytes
