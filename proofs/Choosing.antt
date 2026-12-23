@@ -5,12 +5,19 @@ from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Numbers.Bits use TrailingZeros
 from Rattle.dataframe.crate.needs use compact-impl-CompactColumn-3-selected-returns-clause-bits-goal
+from Rattle.dataframe.crate.needs use compact-impl-CompactColumn-3-filter-loop-bits-init-goal, compact-impl-CompactColumn-3-filter-loop-bits-preserved-goal
+from Rattle.dataframe.crate.needs use compact-impl-CompactColumn-3-filter-returns-in-None-goal, compact-impl-CompactColumn-3-filter-returns-goal
 from Rattle.dataframe.crate.proofs.Fixed use found-or, shifted-one
-from Rattle.dataframe.specs use bit_at, flag, present, row_chosen, rows_where
-from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit, test_bit-bit_and, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-suc, test_bit-zero, two-pow-pos
-from native.Bool use eqb, leb, leb-eq-false_iff, ltb
+from Rattle.dataframe.specs use Fills, Grown, Sized, Took, bit_at, bitmap, bitmap_len, byte_of, dense, flag, is_there, lane, lanes, one_if, packed_filter, padded, present, row_chosen, rows_taken, rows_where, trues_at, type_code, width, with_flag, word, words_at
+from Rattle.dataframe.types use batch-DataType, compact-CompactColumn, compact-CompactError
+from RattleGenerated.Prelude use Err, Ok
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.dataframe.crate.proofs.Bitmaps use bitmap-flag, bitmap-length
+from Rattle.dataframe.crate.proofs.Packing use dense-join, join-assoc, join-nil, lanes-join, no-more, pad-all
+from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit, test_bit-bit_and, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-suc, test_bit-zero, two-pow-pos, zero-test_bit
+from native.Bool use eqb, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff
 from native.Nat use add-mul-div_right, div-eq_of_lt, mod-add-div', suc-mul
-from native.List use get_elem?, get_or, length
+from native.List use drop, get_elem?, get_or, length, length-append, length-replicate, replicate, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -171,3 +178,420 @@ lowest bits place zeros some-bits =
           ∙ ap (λ it. test_bit it j) half ∙ sym (test_bit-suc m j) ∙ test_bit-div-two-pow place bits (suc j) ∙ sym (ap (test_bit bits) far) in
       same-bit (bit_and bits (bits - 1)) r ∙ test_bit-bit_and bits (bits - 1) r ∙ ap (λ it. test_bit bits r && it) same ∙ and-same (test_bit bits r) ∙ sym (same-bit bits r);
   }
+
+-- ---- One more row in a bitmap
+
+byte-trim : {A : Type 0} (k : ℕ) (cells : List (Option A)) → byte_of (take k (cells ++ [ none ])) ≡ byte_of (take k cells)
+byte-trim zero [] = refl
+byte-trim (suc zero) [] = refl
+byte-trim (suc (suc _)) [] = refl
+byte-trim zero (_ ∷ _) = refl
+byte-trim (suc k) (cell ∷ rest) = let more = byte-trim k rest in ap (λ it. one_if (is_there cell) + 2 * it) more
+
+after-last : {A : Type 0} (k : ℕ) (cells : List (Option A)) → (drop k (cells ++ [ none ]) ≡ drop k cells ++ [ none ]) ⊎ (drop k (cells ++ [ none ]) ≡ drop k cells)
+after-last zero _ = inl refl
+after-last (suc zero) [] = inr refl
+after-last (suc (suc _)) [] = inr refl
+after-last (suc k) (_ ∷ rest) = after-last k rest
+
+bitmap-trim : {A : Type 0} (n : ℕ) (cells : List (Option A)) → bitmap n (cells ++ [ none ]) ≡ bitmap n cells
+bitmap-trim zero _ = refl
+bitmap-trim (suc n) cells =
+  let others : bitmap n (drop 8 (cells ++ [ none ])) ≡ bitmap n (drop 8 cells) = elim (after-last 8 cells) [
+      inl longer ↦ ap (bitmap n) longer ∙ bitmap-trim n (drop 8 cells)
+    | inr same ↦ ap (bitmap n) same ] in
+  λ i. byte-trim 8 cells i ∷ others i
+
+dropped : {A : Type 0} (k : ℕ) (cells : List A) → length (drop k cells) ≡ length cells - k
+dropped zero _ = omega
+dropped (suc _) [] = omega
+dropped (suc k) (_ ∷ rest) = dropped k rest ∙ omega
+
+bitmap-wide : {A : Type 0} (n : ℕ) (cells : List (Option A)) → length cells ≤ n * 8 → bitmap (suc n) cells ≡ bitmap n cells ++ [ 0 ]
+bitmap-wide zero [] _ = refl
+bitmap-wide zero (_ ∷ _) never = absurd omega
+bitmap-wide (suc n) cells few = ap (λ it. byte_of (take 8 cells) ∷ it) (bitmap-wide n (drop 8 cells) (let less = dropped 8 cells in omega (less, few)))
+
+-- A new byte starts at every eighth row.
+pub bitmap-room : {A : Type 0} (cells : List (Option A)) (n : ℕ) → length cells ≡ n
+  → bitmap (bitmap_len (suc n)) cells ≡ bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] []
+bitmap-room cells n is = elim (either (n % 8)) [
+    inl zero-in ↦
+      let now : bitmap_len n ≡ n / 8 = ap (λ it. cond it (n / 8) (n / 8 + 1)) zero-in in
+      let start : n % 8 ≡ 0 = grind only zero-in in
+      let next : bitmap_len (suc n) ≡ suc (n / 8) = grind (auto, start) in
+      ap (λ it. bitmap it cells) next ∙ bitmap-wide (n / 8) cells (omega (is, start)) ∙ (λ i. bitmap (sym now i) cells ++ cond (sym zero-in i) [ 0 ] [])
+  | inr inside ↦
+      let start : 0 < n % 8 = grind only inside in
+      let same : bitmap_len (suc n) ≡ bitmap_len n = grind (auto, start) in
+      ap (λ it. bitmap it cells) same ∙ sym (all-of (bitmap (bitmap_len n) cells)) ∙ ap (λ it. bitmap (bitmap_len n) cells ++ cond it [ 0 ] []) (sym inside)
+  ] where
+  either : (n : ℕ) → (eqb n 0 ≡ true) ⊎ (eqb n 0 ≡ false)
+  either n = split (eqb n 0) where
+    split : (it : Bool) → (it ≡ true) ⊎ (it ≡ false)
+    split true = inl refl
+    split false = inr refl
+  all-of : (list : List ℕ) → list ++ [] ≡ list
+  all-of [] = refl
+  all-of (x ∷ rest) = ap (λ it. x ∷ it) (all-of rest)
+
+pad-last : {A : Type 0} (cells : List (Option A)) (cell : Option A) (n : ℕ) → length cells ≡ n → padded n (cells ++ [ cell ]) ≡ cells ++ [ none ]
+pad-last [] _ zero _ = refl
+pad-last [] _ (suc _) never = absurd omega
+pad-last (_ ∷ _) _ zero never = absurd omega
+pad-last (first ∷ rest) cell (suc n) is = ap (λ it. first ∷ it) (pad-last rest cell n omega)
+
+last-at : {A : Type 0} (cells : List A) (cell : A) (n : ℕ) → length cells ≡ n → get_elem? (cells ++ [ cell ]) n ≡ some cell
+last-at [] _ zero _ = refl
+last-at [] _ (suc _) never = absurd omega
+last-at (_ ∷ _) _ zero never = absurd omega
+last-at (_ ∷ rest) cell (suc n) is = last-at rest cell n omega
+
+bitmap-none : {A : Type 0} (cells : List (Option A)) (n : ℕ) → length cells ≡ n
+  → bitmap (bitmap_len (suc n)) (cells ++ [ none ]) ≡ bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] []
+bitmap-none cells n is = bitmap-trim (bitmap_len (suc n)) cells ∙ bitmap-room cells n is
+
+bitmap-some : {A : Type 0} (cells : List (Option A)) (it : A) (n : ℕ) → length cells ≡ n
+  → bitmap (bitmap_len (suc n)) (cells ++ [ some it ]) ≡ with_flag (bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] []) n
+bitmap-some cells it n is =
+  let bytes = bitmap_len (suc n) in
+  let inside : n / 8 < bytes = grind auto in
+  let few : length (cells ++ [ some it ]) ≤ suc n = let all = length-append cells [ some it ] in omega (all, is) in
+  sym (ap (bitmap bytes) (pad-all (cells ++ [ some it ]) (suc n) few)) ∙ bitmap-flag bytes n (cells ++ [ some it ]) it inside (last-at cells (some it) n is)
+    ∙ ap (λ list. with_flag (bitmap bytes list) n) (pad-last cells (some it) n is) ∙ ap (λ list. with_flag list n) (bitmap-none cells n is)
+
+words-more : (column : compact-CompactColumn) (rows : List ℕ) (row : ℕ)
+  → words_at column (rows ++ [ row ]) ≡ words_at column rows ++ [ cond (present column.validity row) (some (word (width column.ty) column.values row)) none ]
+words-more _ [] _ = refl
+words-more column (first ∷ rest) row = ap (λ it. cond (present column.validity first) (some (word (width column.ty) column.values first)) none ∷ it) (words-more column rest row)
+
+trues-more : (column : compact-CompactColumn) (rows : List ℕ) (row : ℕ)
+  → trues_at column (rows ++ [ row ]) ≡ trues_at column rows ++ [ cond (present column.validity row && flag column.values row) (some true) none ]
+trues-more _ [] _ = refl
+trues-more column (first ∷ rest) row = ap (λ it. cond (present column.validity first && flag column.values first) (some true) none ∷ it) (trues-more column rest row)
+
+words-count : (column : compact-CompactColumn) (rows : List ℕ) → length (words_at column rows) ≡ length rows
+words-count _ [] = refl
+words-count column (_ ∷ rest) = ap suc (words-count column rest)
+
+trues-count : (column : compact-CompactColumn) (rows : List ℕ) → length (trues_at column rows) ≡ length rows
+trues-count _ [] = refl
+trues-count column (_ ∷ rest) = ap suc (trues-count column rest)
+
+rows-few : (p : ℕ → Bool) (at n : ℕ) → length (rows_where p at n) ≤ n
+rows-few _ _ zero = omega
+rows-few p at (suc n) = let less = rows-few p (at + 1) n in one (p at) at (rows_where p (at + 1) n) n less where
+  one : (it : Bool) (at : ℕ) (rest : List ℕ) (n : ℕ) → length rest ≤ n → length (cond it (at ∷ rest) rest) ≤ suc n
+  one true _ _ _ less = omega less
+  one false _ _ _ less = omega less
+
+-- ---- Filtering a column
+
+and-true : (it : Bool) → (it && true) ≡ it
+and-true true = refl
+and-true false = refl
+
+bitmap-cell : {A : Type 0} (cells : List (Option A)) (there : Bool) (it : A) (n : ℕ) → length cells ≡ n
+  → bitmap (bitmap_len (suc n)) (cells ++ [ cond there (some it) none ])
+    ≡ cond there (with_flag (bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] []) n) (bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] [])
+bitmap-cell cells true it n is = bitmap-some cells it n is
+bitmap-cell cells false _ n is = bitmap-none cells n is
+
+room-in : {A : Type 0} (cells : List (Option A)) (n : ℕ) → length cells ≡ n → n / 8 < length (bitmap (bitmap_len n) cells ++ cond (eqb (n % 8) 0) [ 0 ] [])
+room-in cells n is =
+  let size = ap length (sym (bitmap-room cells n is)) ∙ bitmap-length (bitmap_len (suc n)) cells in
+  let inside : n / 8 < bitmap_len (suc n) = grind auto in
+  subst (λ it. n / 8 < it) (sym size) inside
+
+fixed-width : (type : batch-DataType) (rows bytes : ℕ) → Fills type rows bytes → (width type ≡ 0) ⊎ ((width type ≡ 4) ⊎ (width type ≡ 8))
+fixed-width batch-DataType.Int32 _ _ _ = inr (inl refl)
+fixed-width batch-DataType.Date32 _ _ _ = inr (inl refl)
+fixed-width batch-DataType.Float32 _ _ _ = inr (inl refl)
+fixed-width batch-DataType.Int64 _ _ _ = inr (inr refl)
+fixed-width batch-DataType.Float64 _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Second TimeZone.Naive) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Second TimeZone.Utc) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Naive) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Utc) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Naive) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Utc) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Naive) _ _ _ = inr (inr refl)
+fixed-width (batch-DataType.Timestamp TimeUnit.Nanosecond TimeZone.Utc) _ _ _ = inr (inr refl)
+fixed-width batch-DataType.Boolean _ _ _ = inl refl
+fixed-width batch-DataType.Binary _ _ never = absurd never
+fixed-width batch-DataType.Utf8 _ _ never = absurd never
+fixed-width batch-DataType.Categorical _ _ never = absurd never
+
+-- The bits left of a byte, as rows.
+byte-rows : (bits start place : ℕ) → Lowest bits place
+  → rows_where (λ row. bit_at bits (row - start)) start 8
+    ≡ (start + place) ∷ rows_where (λ row. bit_at (bit_and bits (bits - 1)) (row - start)) start 8
+byte-rows bits start place low =
+  let here : start + place - start ≡ place = omega in
+  rows-next (λ row. bit_at bits (row - start)) (λ row. bit_at (bit_and bits (bits - 1)) (row - start)) start 8 (start + place) omega (let less = low.inside in omega less)
+    (λ row above under. low.below (row - start) omega) (ap (bit_at bits) here ∙ low.set-there)
+    (λ row above under. low.cleared (row - start) omega) (λ row over. low.kept (row - start) omega)
+
+no-byte : (start : ℕ) → rows_where (λ row. bit_at 0 (row - start)) start 8 ≡ []
+no-byte start = rows-none (λ row. bit_at 0 (row - start)) start 8 (λ row _ _. same-bit 0 (row - start) ∙ zero-test_bit (row - start))
+
+-- Every row that a mask chooses is one that it holds.
+all-rows : (mask : compact-CompactColumn) (bytes : ℕ) → mask.len ≤ bytes * 8 → rows_where (row_chosen mask) 0 (bytes * 8) ≡ rows_where (row_chosen mask) 0 mask.len
+all-rows mask bytes enough =
+  let more = bytes * 8 - mask.len in
+  let split : bytes * 8 ≡ mask.len + more = omega in
+  ap (rows_where (row_chosen mask) 0) split ∙ rows-join (row_chosen mask) 0 mask.len more
+    ∙ ap (λ it. rows_where (row_chosen mask) 0 mask.len ++ it) (rows-none (row_chosen mask) (0 + mask.len) more (λ row above _.
+        let past : ltb row mask.len ≡ false = (ltb-eq-false_iff row mask.len).1 omega in ap (λ it. it && (present mask.validity row && flag mask.values row)) past))
+    ∙ join-nil (rows_where (row_chosen mask) 0 mask.len)
+
+mask-bytes : (mask : compact-CompactColumn) → mask.ty ≡ batch-DataType.Boolean → Sized mask.ty mask.len mask.validity mask.values → length mask.values ≡ bitmap_len mask.len
+mask-bytes mask is sized = subst (λ it. Fills it mask.len (length mask.values)) is sized.0
+
+bytes-hold : (rows bytes : ℕ) → bytes ≡ bitmap_len rows → rows ≤ bytes * 8
+bytes-hold rows bytes is = grind auto
+
+all-dense : (column : compact-CompactColumn) (rows : List ℕ) → length column.validity ≡ 0 → dense (words_at column rows) ≡ true
+all-dense _ [] _ = refl
+all-dense column (row ∷ rest) none-left =
+  let there : present column.validity row ≡ true = ap (λ it. cond (eqb it 0) true (flag column.validity row)) none-left in
+  ap (λ it. is_there (cond it (some (word (width column.ty) column.values row)) none) && dense (words_at column rest)) there ∙ all-dense column rest none-left
+
+pub compact-impl-CompactColumn-3-filter-loop-bits-init {𝓁} : compact-impl-CompactColumn-3-filter-loop-bits-init-goal {𝓁}
+compact-impl-CompactColumn-3-filter-loop-bits-init known =
+  let mask = known.args.mask.now in
+  let i = known.loop-i-2.i in
+  let bytes = length mask.values in
+  let (grown, (rows, took, split)) = known.loop-i-2.invariant in
+  let inside : i < bytes = grind auto in
+  let count : (bytes - i) * 8 ≡ 8 + (bytes - (i + 1)) * 8 = omega in
+  let next : i * 8 + 8 ≡ (i + 1) * 8 = omega in
+  let same = rows-same (row_chosen mask) (λ row. bit_at known.selected-bits.result (row - i * 8)) (i * 8) 8 (λ row above below.
+    let place : i * 8 + (row - i * 8) ≡ row = omega in
+    sym (known.selected-bits.ensures.bits (row - i * 8) omega ∙ ap (row_chosen mask) place)) in
+  let here = ap (rows_where (row_chosen mask) (i * 8)) count ∙ rows-join (row_chosen mask) (i * 8) 8 ((bytes - (i + 1)) * 8)
+    ∙ (λ k. same k ++ rows_where (row_chosen mask) (next k) ((bytes - (i + 1)) * 8)) in
+  (grown, grind auto, grind auto, (rows, took, sym (ap (λ it. rows ++ it) here) ∙ split))
+
+pub compact-impl-CompactColumn-3-filter-returns-in-None {𝓁} : compact-impl-CompactColumn-3-filter-returns-in-None-goal {𝓁}
+compact-impl-CompactColumn-3-filter-returns-in-None known =
+  let mask = known.args.mask.now in
+  let bytes = length mask.values in
+  let i = known.loop-i-2.i in
+  let (_, _, _, (rows, took, split)) = known.loop-bits.invariant in
+  let low = lowest known.loop-bits.bits known.trailing_zeros.result (grind auto) (grind auto) in
+  let boolean : mask.ty ≡ batch-DataType.Boolean = grind auto in
+  let sized : length mask.values ≡ bitmap_len mask.len = grind auto in
+  let all = rows-few (row_chosen mask) 0 mask.len in
+  let some-left = sym (ap (λ it. rows ++ (it ++ rows_where (row_chosen mask) ((i + 1) * 8) ((bytes - (i + 1)) * 8))) (byte-rows known.loop-bits.bits (i * 8) known.trailing_zeros.result low))
+    ∙ split ∙ all-rows mask bytes (bytes-hold mask.len bytes sized) in
+  let more : length rows < length (rows_where (row_chosen mask) 0 mask.len) = let count = sym (length-append rows _) ∙ ap length some-left in omega count in
+  absurd (grind (auto, more, all, took.0))
+
+pub compact-impl-CompactColumn-3-filter-loop-bits-preserved {𝓁} : compact-impl-CompactColumn-3-filter-loop-bits-preserved-goal {𝓁}
+compact-impl-CompactColumn-3-filter-loop-bits-preserved known =
+  let self = known.args.self.now in
+  let i = known.loop-i-2.i in
+  let sparse = known.sparse.result in
+  let n = known.loop-bits.len in
+  let (grown, _, _, (rows, (len-is, validity-is, full-is, values-is), split)) = known.loop-bits.invariant in
+  let low = lowest known.loop-bits.bits known.trailing_zeros.result (grind auto) (grind auto) in
+  let row = known.row.result in
+  let w = width self.ty in
+  let there = present self.validity row in
+  let cells = words_at self rows in
+  let trues = trues_at self rows in
+  let cell = cond there (some (word w self.values row)) none in
+  let mark = cond (there && flag self.values row) (some true) none in
+  let gap = cond (eqb (n % 8) 0) [ 0 ] [] in
+  let old-bits = bitmap (bitmap_len n) cells in
+  let old-trues = bitmap (bitmap_len n) trues in
+  let old-words = lanes (λ it. it) w cells in
+  let count : length cells ≡ n = words-count self rows ∙ sym len-is in
+  let count-trues : length trues ≡ n = trues-count self rows ∙ sym len-is in
+  let present-is : known.present-present.result ≡ there = known.present-present.ensures.value in
+  let width-is : known.width-width.result ≡ w = known.width-width.ensures.value in
+  let validity-now : known.loop-bits.validity ≡ cond sparse old-bits [] = validity-is ∙ ap (λ m. cond sparse (bitmap (bitmap_len m) cells) []) (sym len-is) in
+  let values-now : known.loop-bits.values ≡ cond (eqb w 0) old-trues old-words = values-is ∙ ap (λ m. cond (eqb w 0) (bitmap (bitmap_len m) trues) old-words) (sym len-is) in
+  let roomy : known.if-len-eq0.validity ≡ cond sparse (old-bits ++ gap) [] = elim known.if-len-eq0.branch [
+      inl way ↦
+        let zero-in : eqb (n % 8) 0 ≡ true = let is = way.if-len-eq0.is in grind only is in
+        way.validity-is ∙ elim way.if-sparse-then-len-eq0.branch [
+          inl it ↦ it.validity-is ∙ it.push.ensures.value ∙ ap (λ list. list ++ [ 0 ]) (validity-now ∙ ap (λ s. cond s old-bits []) it.if-sparse-then-len-eq0.is)
+            ∙ sym (λ k. cond (it.if-sparse-then-len-eq0.is k) (old-bits ++ cond (zero-in k) [ 0 ] []) [])
+        | inr it ↦ it.validity-is ∙ validity-now ∙ ap (λ s. cond s old-bits []) it.if-sparse-then-len-eq0.is ∙ sym (ap (λ s. cond s (old-bits ++ gap) []) it.if-sparse-then-len-eq0.is) ]
+    | inr way ↦
+        let full-in : eqb (n % 8) 0 ≡ false = let is = way.if-len-eq0.is in grind only is in
+        way.validity-is ∙ validity-now ∙ ap (λ it. cond sparse it []) (sym (join-nil old-bits) ∙ sym (ap (λ it. old-bits ++ cond it [ 0 ] []) full-in))
+    ] in
+  let roomy-values : known.if-len-eq0.values ≡ cond (eqb w 0) (old-trues ++ gap) old-words = elim known.if-len-eq0.branch [
+      inl way ↦
+        let zero-in : eqb (n % 8) 0 ≡ true = let is = way.if-len-eq0.is in grind only is in
+        way.values-is ∙ elim way.if-width-eq0.branch [
+          inl it ↦
+            let bits : eqb w 0 ≡ true = let is = sym width-is ∙ it.if-width-eq0.is in grind only is in
+            it.values-is ∙ it.push-then-width-eq0.ensures.value ∙ ap (λ list. list ++ [ 0 ]) (values-now ∙ ap (λ s. cond s old-trues old-words) bits)
+              ∙ sym (λ k. cond (bits k) (old-trues ++ cond (zero-in k) [ 0 ] []) old-words)
+        | inr it ↦
+            let words : eqb w 0 ≡ false = let is = it.if-width-eq0.is in grind only (is, width-is) in
+            it.values-is ∙ values-now ∙ ap (λ s. cond s old-trues old-words) words ∙ sym (ap (λ s. cond s (old-trues ++ gap) old-words) words) ]
+    | inr way ↦
+        let full-in : eqb (n % 8) 0 ≡ false = let is = way.if-len-eq0.is in grind only is in
+        way.values-is ∙ values-now ∙ ap (λ it. cond (eqb w 0) it old-words) (sym (join-nil old-trues) ∙ sym (ap (λ it. old-trues ++ cond it [ 0 ] []) full-in))
+    ] in
+  let more-bits = bitmap-cell cells there (word w self.values row) n count in
+  let more-trues = bitmap-cell trues (there && flag self.values row) true n count-trues in
+  let new-validity : known.after-if-sparse.validity ≡ cond sparse (bitmap (bitmap_len (suc n)) (cells ++ [ cell ])) [] = elim known.after-if-sparse.branch [
+      inl way ↦
+        let on : there ≡ true = sym present-is ∙ way.if-present.is in
+        let before : way.deref_mut.result.old ≡ known.if-len-eq0.validity = grind auto in
+        let after : known.after-if-sparse.validity ≡ way.deref_mut.result.new = grind auto in
+        let holds : way.deref_mut.result.old ≡ old-bits ++ gap = before ∙ roomy ∙ ap (λ s. cond s (old-bits ++ gap) []) way.if-sparse-2.is in
+        after ∙ way.set_bit.ensures.bit (subst (λ it. n / 8 < length it) (sym holds) (room-in cells n count)) ∙ ap (λ it. with_flag it n) holds
+          ∙ sym (ap (λ p. cond p (with_flag (old-bits ++ gap) n) (old-bits ++ gap)) on) ∙ sym more-bits
+          ∙ sym (ap (λ s. cond s (bitmap (bitmap_len (suc n)) (cells ++ [ cell ])) []) way.if-sparse-2.is)
+    | inr way ↦ way.validity-is ∙ roomy ∙ elim way.not-then-sparse.branch [
+          inl it ↦ ap (λ s. cond s (old-bits ++ gap) []) it.if-sparse-2.is ∙ sym (ap (λ s. cond s (bitmap (bitmap_len (suc n)) (cells ++ [ cell ])) []) it.if-sparse-2.is)
+        | inr it ↦
+            let off : there ≡ false = sym present-is ∙ it.if-present.is in
+            ap (λ it. cond sparse it []) (sym (ap (λ p. cond p (with_flag (old-bits ++ gap) n) (old-bits ++ gap)) off) ∙ sym more-bits) ]
+    ] in
+  let more-words : lanes (λ it. it) w (cells ++ [ cell ]) ≡ old-words ++ lane (λ it. it) w cell =
+    lanes-join (λ it. it) w cells [ cell ] ∙ ap (λ it. old-words ++ it) (join-nil (lane (λ it. it) w cell)) in
+  let new-values : known.if-width-eq0-2.values ≡ cond (eqb w 0) (bitmap (bitmap_len (suc n)) (trues ++ [ mark ])) (lanes (λ it. it) w (cells ++ [ cell ])) = elim known.if-width-eq0-2.branch [
+      inl way ↦
+        let bits : eqb w 0 ≡ true = let is = sym width-is ∙ way.if-width-eq0-2.is in grind only is in
+        let roomed : known.if-len-eq0.values ≡ old-trues ++ gap = roomy-values ∙ ap (λ s. cond s (old-trues ++ gap) old-words) bits in
+        way.values-is ∙ elim way.after-if-present.branch [
+            inl it ↦
+              let held : it.deref.result.now ≡ self.values = grind auto in
+              let on : (there && flag self.values row) ≡ true =
+                (λ k. (sym present-is ∙ it.if-present-then-width-eq0.is) k && (sym (it.bit.ensures.value ∙ ap (λ list. flag list row) held) ∙ it.if-bit.is) k) in
+              let before : it.deref_mut-then-bit.result.old ≡ known.if-len-eq0.values = grind auto in
+              let after : way.after-if-present.values ≡ it.deref_mut-then-bit.result.new = grind auto in
+              let holds = before ∙ roomed in
+              after ∙ it.set_bit-then-bit.ensures.bit (subst (λ it. n / 8 < length it) (sym holds) (room-in trues n count-trues)) ∙ ap (λ it. with_flag it n) holds
+                ∙ sym (ap (λ p. cond p (with_flag (old-trues ++ gap) n) (old-trues ++ gap)) on)
+          | inr it ↦
+              let off : (there && flag self.values row) ≡ false = elim it.not-then-present.branch [
+                  inl it ↦ ap (λ p. p && flag self.values row) (sym present-is ∙ it.if-present-then-width-eq0.is)
+                | inr it ↦
+                    let held : it.deref.result.now ≡ self.values = grind auto in
+                    ap (λ p. there && p) (sym (it.bit.ensures.value ∙ ap (λ list. flag list row) held) ∙ it.if-bit.is) ∙ and-false there ] in
+              it.values-is ∙ roomed ∙ sym (ap (λ p. cond p (with_flag (old-trues ++ gap) n) (old-trues ++ gap)) off)
+          ] ∙ sym more-trues ∙ sym (ap (λ s. cond s (bitmap (bitmap_len (suc n)) (trues ++ [ mark ])) (lanes (λ it. it) w (cells ++ [ cell ]))) bits)
+    | inr way ↦
+        let words : eqb w 0 ≡ false = let is = way.if-width-eq0-2.is in grind only (is, width-is) in
+        let roomed : known.if-len-eq0.values ≡ old-words = roomy-values ∙ ap (λ s. cond s (old-trues ++ gap) old-words) words in
+        way.values-is ∙ elim way.if-width-eq8.branch [
+            inl it ↦
+              let wide : 8 ≡ w = sym it.if-width-eq8.is ∙ width-is in
+              let added : it.borrow-extend_from_slice.new ≡ known.if-len-eq0.values ++ it.if-present-then-width-eq8.word = grind only (auto, it.extend_from_slice.ensures.value) in
+              let word-is : it.if-present-then-width-eq8.word ≡ lane (λ it. it) w cell = elim it.if-present-then-width-eq8.branch [
+                  inl one ↦
+                    let held : one.deref-then-present.result.now ≡ self.values = grind auto in
+                    one.word-is ∙ one.word64-word.ensures.value ∙ (λ k. word (wide k) (held k) row)
+                    ∙ sym (ap (λ p. lane (λ it. it) w (cond p (some (word w self.values row)) none)) (sym present-is ∙ one.if-present-then-width-eq8.is))
+                | inr one ↦ one.word-is ∙ ap (λ it. replicate it 0) wide
+                    ∙ sym (ap (λ p. lane (λ it. it) w (cond p (some (word w self.values row)) none)) (sym present-is ∙ one.if-present-then-width-eq8.is)) ] in
+              it.values-is ∙ added ∙ (λ k. roomed k ++ word-is k)
+          | inr it ↦
+              let wide : 4 ≡ w = grind (auto, width-is, fixed-width self.ty self.len (length self.values) (grind auto), it.if-width-eq8.is, way.if-width-eq0-2.is) in
+              let added : it.borrow-extend_from_slice-else-width-eq8.new ≡ known.if-len-eq0.values ++ it.if-present-else-width-eq8.word = grind only (auto, it.extend_from_slice-else-width-eq8.ensures.value) in
+              let word-is : it.if-present-else-width-eq8.word ≡ lane (λ it. it) w cell = elim it.if-present-else-width-eq8.branch [
+                  inl one ↦
+                    let held : one.deref-then-present-2.result.now ≡ self.values = grind auto in
+                    one.word-is ∙ one.word32-word.ensures.value ∙ (λ k. word (wide k) (held k) row)
+                    ∙ sym (ap (λ p. lane (λ it. it) w (cond p (some (word w self.values row)) none)) (sym present-is ∙ one.if-present-else-width-eq8.is))
+                | inr one ↦ one.word-is ∙ ap (λ it. replicate it 0) wide
+                    ∙ sym (ap (λ p. lane (λ it. it) w (cond p (some (word w self.values row)) none)) (sym present-is ∙ one.if-present-else-width-eq8.is)) ] in
+              it.values-is ∙ added ∙ (λ k. roomed k ++ word-is k)
+          ] ∙ sym more-words ∙ sym (ap (λ s. cond s (bitmap (bitmap_len (suc n)) (trues ++ [ mark ])) (lanes (λ it. it) w (cells ++ [ cell ]))) words)
+    ] in
+  let new-full : known.if-not-present.dense ≡ dense (cells ++ [ cell ]) = elim known.if-not-present.branch [
+      inl way ↦ way.dense-is ∙ sym (dense-join cells [ cell ] ∙ ap (λ p. dense cells && (is_there (cond p (some (word w self.values row)) none) && true)) (sym present-is ∙ way.if-not-present.is) ∙ and-false (dense cells))
+    | inr way ↦ way.dense-is ∙ full-is ∙ sym (dense-join cells [ cell ] ∙ ap (λ p. dense cells && (is_there (cond p (some (word w self.values row)) none) && true)) (sym present-is ∙ way.if-not-present.is) ∙ and-true (dense cells))
+    ] in
+  let grew : length (rows ++ [ row ]) ≡ suc n = length-append rows [ row ] ∙ omega (len-is) in
+  let next : known.in-Some.field-0 ≡ suc n = grind auto in
+  let later = rows_where (row_chosen known.args.mask.now) ((i + 1) * 8) ((length known.args.mask.now.values - (i + 1)) * 8) in
+  let took : Took self sparse (rows ++ [ row ]) known.in-Some.field-0 known.after-if-sparse.validity known.if-width-eq0-2.values known.if-not-present.dense =
+    ( next ∙ sym grew
+    , new-validity ∙ (λ k. cond sparse (bitmap (bitmap_len (sym grew k)) (sym (words-more self rows row) k)) [])
+    , new-full ∙ sym (ap dense (words-more self rows row))
+    , new-values ∙ (λ k. cond (eqb w 0) (bitmap (bitmap_len (sym grew k)) (sym (trues-more self rows row) k)) (lanes (λ it. it) w (sym (words-more self rows row) k))) ) in
+  let bits-are = byte-rows known.loop-bits.bits (i * 8) known.trailing_zeros.result low in
+  let rows-are : (rows ++ [ row ]) ++ (rows_where (λ it. bit_at known.bits.result (it - i * 8)) (i * 8) 8 ++ later) ≡ _ =
+    join-assoc rows [ row ] _ ∙ (λ k. rows ++ (known.row.is k ∷ (rows_where (λ it. bit_at (known.bits.is k) (it - i * 8)) (i * 8) 8 ++ later)))
+      ∙ sym (ap (λ it. rows ++ (it ++ later)) bits-are) ∙ split in
+  let words-size : eqb w 0 ≡ false → length known.if-len-eq0.values ≡ n * w = λ words.
+    ap length (roomy-values ∙ ap (λ s. cond s (old-trues ++ gap) old-words) words)
+      ∙ sym (ap length (values-now ∙ ap (λ s. cond s old-trues old-words) words))
+      ∙ grown.1 ∙ (λ k. cond (eqb (width-is k) 0) (bitmap_len n) (n * width-is k)) ∙ ap (λ s. cond s (bitmap_len n) (n * w)) words in
+  let step = suc-mul n w in
+  let size : length known.if-width-eq0-2.values ≡ cond (eqb w 0) (bitmap_len (suc n)) (suc n * w) = elim known.if-width-eq0-2.branch [
+      inl way ↦
+        let bits : eqb w 0 ≡ true = let is = sym width-is ∙ way.if-width-eq0-2.is in grind only is in
+        ap length (new-values ∙ ap (λ s. cond s (bitmap (bitmap_len (suc n)) (trues ++ [ mark ])) (lanes (λ it. it) w (cells ++ [ cell ]))) bits)
+          ∙ bitmap-length (bitmap_len (suc n)) (trues ++ [ mark ]) ∙ sym (ap (λ s. cond s (bitmap_len (suc n)) (suc n * w)) bits)
+    | inr way ↦
+        let words : eqb w 0 ≡ false = let is = way.if-width-eq0-2.is in grind only (is, width-is) in
+        let old = words-size words in
+        ap length way.values-is ∙ elim way.if-width-eq8.branch [
+            inl it ↦
+              let wide : 8 ≡ w = sym it.if-width-eq8.is ∙ width-is in
+              let one : length it.if-present-then-width-eq8.word ≡ 8 = elim it.if-present-then-width-eq8.branch [
+                  inl one ↦ ap length one.word-is ∙ one.word64-word.range-length | inr one ↦ ap length one.word-is ∙ length-replicate 8 0 ] in
+              let added : it.borrow-extend_from_slice.new ≡ known.if-len-eq0.values ++ it.if-present-then-width-eq8.word = grind only (auto, it.extend_from_slice.ensures.value) in
+              let both = ap length added ∙ length-append known.if-len-eq0.values it.if-present-then-width-eq8.word in
+              ap length it.values-is ∙ both ∙ (λ k. old k + (one ∙ wide) k) ∙ sym step
+          | inr it ↦
+              let wide : 4 ≡ w = grind (auto, width-is, fixed-width self.ty self.len (length self.values) (grind auto), it.if-width-eq8.is, way.if-width-eq0-2.is) in
+              let one : length it.if-present-else-width-eq8.word ≡ 4 = elim it.if-present-else-width-eq8.branch [
+                  inl one ↦ ap length one.word-is ∙ one.word32-word.range-length | inr one ↦ ap length one.word-is ∙ length-replicate 4 0 ] in
+              let added : it.borrow-extend_from_slice-else-width-eq8.new ≡ known.if-len-eq0.values ++ it.if-present-else-width-eq8.word = grind only (auto, it.extend_from_slice-else-width-eq8.ensures.value) in
+              let both = ap length added ∙ length-append known.if-len-eq0.values it.if-present-else-width-eq8.word in
+              ap length it.values-is ∙ both ∙ (λ k. old k + (one ∙ wide) k) ∙ sym step
+          ] ∙ sym (ap (λ s. cond s (bitmap_len (suc n)) (suc n * w)) words)
+    ] in
+  let mask-size : length known.after-if-sparse.validity ≡ cond sparse (bitmap_len (suc n)) 0 = ap length new-validity ∙ either sparse (bitmap (bitmap_len (suc n)) (cells ++ [ cell ])) (bitmap-length (bitmap_len (suc n)) (cells ++ [ cell ])) in
+  let grows : Grown sparse known.width-width.result known.in-Some.field-0 known.after-if-sparse.validity known.if-width-eq0-2.values =
+    ( mask-size ∙ sym (ap (λ it. cond sparse (bitmap_len it) 0) next)
+    , size ∙ sym (λ k. cond (eqb (width-is k) 0) (bitmap_len (next k)) (next k * width-is k)) ) in
+  (grows, grind auto, grind auto, (rows ++ [ row ], took, rows-are)) where
+  either : (it : Bool) (list : List ℕ) {n : ℕ} → length list ≡ n → length (cond it list []) ≡ cond it n 0
+  either true _ is = is
+  either false _ _ = refl
+
+pub compact-impl-CompactColumn-3-filter-returns {𝓁} : compact-impl-CompactColumn-3-filter-returns-goal {𝓁}
+compact-impl-CompactColumn-3-filter-returns known =
+  let self = known.args.self.now in
+  let mask = known.args.mask.now in
+  let bytes = length mask.values in
+  let i = known.loop-i-2.i in
+  let (_, (rows, (len-is, validity-is, full-is, values-is), split)) = known.loop-i-2.invariant in
+  let sized : length mask.values ≡ bitmap_len mask.len = grind auto in
+  let past : (bytes - i) * 8 ≡ 0 = grind auto in
+  let same-len : mask.len ≡ self.len = known.if-len-len.is in
+  let kind : eqb (type_code mask.ty) 5 ≡ true = grind auto in
+  let lens : eqb mask.len self.len ≡ true = grind only same-len in
+  let taken : rows ≡ rows_where (row_chosen mask) 0 self.len =
+    sym (join-nil rows) ∙ sym (ap (λ it. rows ++ rows_where (row_chosen mask) (i * 8) it) past) ∙ split ∙ all-rows mask bytes (bytes-hold mask.len bytes sized)
+      ∙ ap (rows_where (row_chosen mask) 0) same-len in
+  let cells = words_at self rows in
+  let bits = bitmap (bitmap_len (length rows)) cells in
+  let marks : known.if-dense.validity ≡ cond (dense cells) [] bits = elim known.if-dense.branch [
+      inl way ↦ way.validity-is ∙ way.new-validity.ensures.value ∙ ap (λ it. cond it [] bits) (sym (sym full-is ∙ way.if-dense.is))
+    | inr way ↦
+        let part : dense cells ≡ false = sym full-is ∙ way.if-dense.is in
+        let had : known.sparse.result ≡ true = sparse-of known.sparse.result (λ no-bits.
+          let empty : length self.validity ≡ 0 = grind (auto, no-bits) in
+          let never = sym (all-dense self rows empty) ∙ part in grind only never) in
+        way.validity-is ∙ validity-is ∙ ap (λ it. cond it bits []) had ∙ ap (λ it. cond it [] bits) (sym part)
+    ] in
+  ap Ok (λ k. record { ty = self.ty; len = len-is k; validity = marks k; values = values-is k }) ∙ ap (λ it. Ok (rows_taken self it)) taken
+    ∙ sym (ap (λ it. cond it (Ok (rows_taken self (rows_where (row_chosen mask) 0 self.len))) (Err (compact-CompactError.MaskLength self.len mask.len))) lens)
+    ∙ sym (ap (λ it. cond it (cond (eqb mask.len self.len) (Ok (rows_taken self (rows_where (row_chosen mask) 0 self.len))) (Err (compact-CompactError.MaskLength self.len mask.len))) (Err compact-CompactError.TypeMismatch)) kind) where
+  sparse-of : (it : Bool) → (it ≡ false → ⊥) → it ≡ true
+  sparse-of true _ = refl
+  sparse-of false never = absurd (never refl)
