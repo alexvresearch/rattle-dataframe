@@ -1,9 +1,7 @@
 
 use crate::DataFrame;
 use floats::{count, plain, Float};
-use std::collections::VecDeque;
 use std::num::casts::FloatCast;
-use std::ops::{Add, Sub};
 
 #[derive(Debug, PartialEq, Drop)]
 pub struct ZeroWindow;
@@ -47,28 +45,26 @@ impl<T: Drop> DataFrame<T> {
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<i128>>, ZeroWindow>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        ensures shape {
-            elim result [
-              Ok frame ↦ specs.WindowShape width self.now.rows frame.rows
-            | Err _ ↦ width ≡ 0
-            ]
+        ensures {
+            specs.RollingOf (F-Fn.post value) (λ values out. out ≡ specs.rolled width (specs.signed_window width values) 0 values)
+              width self.now.rows result
         }
     {
-        self.rolling(width, value, 0i128, |n| n as i128, |total| total)
+        if width == 0 { return Err(ZeroWindow); }
+        Ok(DataFrame::new(signed_sums(&self.select(value).into_rows(), width)))
     }
 
     pub fn rolling_sum_u64<F: Drop + Fn(&T) -> u64>(
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<u128>>, ZeroWindow>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        ensures shape {
-            elim result [
-              Ok frame ↦ specs.WindowShape width self.now.rows frame.rows
-            | Err _ ↦ width ≡ 0
-            ]
+        ensures {
+            specs.RollingOf (F-Fn.post value) (λ values out. out ≡ specs.rolled width (specs.unsigned_window width values) 0 values)
+              width self.now.rows result
         }
     {
-        self.rolling(width, value, 0u128, |n| n as u128, |total| total)
+        if width == 0 { return Err(ZeroWindow); }
+        Ok(DataFrame::new(unsigned_sums(&self.select(value).into_rows(), width)))
     }
 
     /// Convert the exact total to f64 only after the window is complete.
@@ -76,64 +72,120 @@ impl<T: Drop> DataFrame<T> {
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<f64>>, ZeroWindow>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        ensures shape {
-            elim result [
-              Ok frame ↦ specs.WindowShape width self.now.rows frame.rows
-            | Err _ ↦ width ≡ 0
-            ]
+        ensures {
+            specs.RollingOf (F-Fn.post value) (λ values out. specs.RolledMeans width (specs.signed_window width values) 0 values out)
+              width self.now.rows result
         }
     {
-        self.rolling(width, value, 0i128, |n| n as i128, |total| {
-            let total: Float = FloatCast::cast(total);
-            plain(total / count(width))
-        })
+        if width == 0 { return Err(ZeroWindow); }
+        Ok(DataFrame::new(signed_means(&self.select(value).into_rows(), width)))
     }
 
     pub fn rolling_mean_u64<F: Drop + Fn(&T) -> u64>(
         &self, width: usize, value: F,
     ) -> Result<DataFrame<Option<f64>>, ZeroWindow>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        ensures shape {
-            elim result [
-              Ok frame ↦ specs.WindowShape width self.now.rows frame.rows
-            | Err _ ↦ width ≡ 0
-            ]
+        ensures {
+            specs.RollingOf (F-Fn.post value) (λ values out. specs.RolledMeans width (λ n. pos (specs.unsigned_window width values n)) 0 values out)
+              width self.now.rows result
         }
     {
-        self.rolling(width, value, 0u128, |n| n as u128, |total| {
-            let total: Float = FloatCast::cast(total);
-            plain(total / count(width))
-        })
+        if width == 0 { return Err(ZeroWindow); }
+        Ok(DataFrame::new(unsigned_means(&self.select(value).into_rows(), width)))
     }
+}
 
-    fn rolling<N: Drop + Copy, A: Drop + Copy + Add<Output = A> + Sub<Output = A>, U: Drop,
-               F: Drop + Fn(&T) -> N, W: Drop + Fn(N) -> A, G: Drop + Fn(A) -> U>(
-        &self, width: usize, value: F, mut total: A, widen: W, finish: G,
-    ) -> Result<DataFrame<Option<U>>, ZeroWindow>
-        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-        requires widen_fits { (arguments : _) → W-Fn.pre widen arguments }
-        requires finish_fits { (arguments : _) → G-Fn.pre finish arguments }
-        ensures shape {
-            elim result [
-              Ok frame ↦ specs.WindowShape width self.now.rows frame.rows
-            | Err _ ↦ width ≡ 0
-            ]
-        }
-    {
-        if width == 0 {
-            return Err(ZeroWindow);
-        }
-        let mut window = VecDeque::new();
-        let mut rows = Vec::with_capacity(self.len());
-        for row in self.rows() {
-            if window.len() == width {
-                total = total - widen(window.pop_front().unwrap());
-            }
-            let n = value(row);
-            window.push_back(n);
-            total = total + widen(n);
-            rows.push(if window.len() == width { Some(finish(total)) } else { None });
-        }
-        Ok(DataFrame::new(rows))
+/// Move the window one value on: value i enters, and the one `width` places before it leaves.
+#[inline(always)]
+fn signed_step(values: &[i64], width: usize, i: usize, total: i128) -> i128
+    requires here { i < length values.now }
+    requires some { 0 < width }
+    requires before { total ≡ specs.signed_window width values.now i }
+    ensures { result ≡ specs.signed_window width values.now (i + 1) }
+{
+    let left = if width <= i { total - (values[i - width] as i128) } else { total };
+    left + (values[i] as i128)
+}
+
+#[inline(always)]
+fn unsigned_step(values: &[u64], width: usize, i: usize, total: u128) -> u128
+    requires here { i < length values.now }
+    requires some { 0 < width }
+    requires before { total ≡ specs.unsigned_window width values.now i }
+    ensures { result ≡ specs.unsigned_window width values.now (i + 1) }
+{
+    let left = if width <= i { total - (values[i - width] as u128) } else { total };
+    left + (values[i] as u128)
+}
+
+fn signed_sums(values: &[i64], width: usize) -> Vec<Option<i128>>
+    requires some { 0 < width }
+    ensures { result ≡ specs.rolled width (specs.signed_window width values.now) 0 values.now }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut total = 0i128;
+    let mut i = 0usize;
+    for _value in values {
+        total = signed_step(values, width, i, total);
+        i += 1;
+        out.push(if width <= i { Some(total) } else { None });
     }
+    out
+}
+
+fn unsigned_sums(values: &[u64], width: usize) -> Vec<Option<u128>>
+    requires some { 0 < width }
+    ensures { result ≡ specs.rolled width (specs.unsigned_window width values.now) 0 values.now }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut total = 0u128;
+    let mut i = 0usize;
+    for _value in values {
+        total = unsigned_step(values, width, i, total);
+        i += 1;
+        out.push(if width <= i { Some(total) } else { None });
+    }
+    out
+}
+
+fn signed_means(values: &[i64], width: usize) -> Vec<Option<f64>>
+    requires some { 0 < width }
+    ensures { specs.RolledMeans width (specs.signed_window width values.now) 0 values.now result }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut total = 0i128;
+    let mut i = 0usize;
+    let size = count(width);
+    for _value in values {
+        total = signed_step(values, width, i, total);
+        i += 1;
+        if width <= i {
+            let sum: Float = FloatCast::cast(total);
+            out.push(Some(plain(sum / size)));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
+fn unsigned_means(values: &[u64], width: usize) -> Vec<Option<f64>>
+    requires some { 0 < width }
+    ensures { specs.RolledMeans width (λ n. pos (specs.unsigned_window width values.now n)) 0 values.now result }
+{
+    let mut out = Vec::with_capacity(values.len());
+    let mut total = 0u128;
+    let mut i = 0usize;
+    let size = count(width);
+    for _value in values {
+        total = unsigned_step(values, width, i, total);
+        i += 1;
+        if width <= i {
+            let sum: Float = FloatCast::cast(total);
+            out.push(Some(plain(sum / size)));
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }
