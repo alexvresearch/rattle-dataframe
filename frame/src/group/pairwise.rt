@@ -1,37 +1,62 @@
-
+use super::numeric::Lane;
 use crate::{DataFrame, FloatError, FloatSummary, GroupBy};
-use floats::{count, float, plain, Float};
-
-#[derive(Drop)]
-struct Lane {
-    sum: Float,
-    min: f64,
-    max: f64,
-}
+use floats::{finite, float, Float};
 
 impl Lane {
-    fn empty() -> Self {
-        Self { sum: float(0.0), min: f64::INFINITY, max: f64::NEG_INFINITY }
-    }
-
     #[inline(always)]
-    fn push(&mut self, n: f64) {
-        self.sum = self.sum + float(n);
-        if n < self.min { self.min = n; }
-        if n > self.max { self.max = n; }
-    }
-
-    fn merge(self, other: Self) -> Self {
+    fn plus(self, n: Float) -> Self
+        ensures { result ≡ specs.lane_plus self n }
+    {
         Self {
-            sum: self.sum + other.sum,
-            min: self.min.min(other.min),
-            max: self.max.max(other.max),
+            sum: self.sum + n,
+            min: if n < self.min { n } else { self.min },
+            max: if self.max < n { n } else { self.max },
         }
     }
+
+    fn merge(self, other: Self) -> Self
+        ensures { result ≡ specs.merged self other }
+    {
+        Self { sum: self.sum + other.sum, min: self.min.min(other.min), max: self.max.max(other.max) }
+    }
+}
+
+/// The lane of all four, unless it has a value that is not finite.
+fn joined(a: Lane, b: Lane, c: Lane, d: Lane) -> Result<Lane, FloatError>
+    ensures { result ≡ specs.joined a b c d }
+{
+    // Adding finite inputs to one lane can overflow to infinity, but never
+    // produce NaN. Check before merging, where opposite overflows can meet.
+    if a.sum.is_nan() || b.sum.is_nan() || c.sum.is_nan() || d.sum.is_nan() {
+        return Err(FloatError::NonFinite);
+    }
+    let all = a.merge(b).merge(c.merge(d));
+    if !finite(all.min) || !finite(all.max) {
+        return Err(FloatError::NonFinite);
+    }
+    if !finite(all.sum) {
+        return Err(FloatError::Overflow);
+    }
+    Ok(all)
+}
+
+/// The last values, up to three, go to one lane each.
+fn last<T: Drop, F: Drop + Fn(&T) -> f64>(left: &[T], value: &F, a: Lane, b: Lane, c: Lane, d: Lane) -> Result<Lane, FloatError>
+    requires value_fits { (arguments : _) → F-Fn.pre value.now arguments }
+    requires few { length left.now < 4 }
+    ensures { specs.Lanes (F-Fn.post value.now) left.now a b c d result }
+{
+    let [w, rest @ ..] = left else { return joined(a, b, c, d); };
+    let a = a.plus(float(value(w)));
+    let [x, rest @ ..] = rest else { return joined(a, b, c, d); };
+    let b = b.plus(float(value(x)));
+    let [y, ..] = rest else { return joined(a, b, c, d); };
+    joined(a, b, c.plus(float(value(y))), d)
 }
 
 fn pairwise<T: Drop, F: Drop + Fn(&T) -> f64>(rows: &[T], value: F) -> Result<Option<FloatSummary>, FloatError>
     requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures { specs.PairwiseOf (F-Fn.post value) rows.now result }
 {
     if rows.is_empty() {
         return Ok(None);
@@ -40,36 +65,18 @@ fn pairwise<T: Drop, F: Drop + Fn(&T) -> f64>(rows: &[T], value: F) -> Result<Op
     let mut b = Lane::empty();
     let mut c = Lane::empty();
     let mut d = Lane::empty();
-    let mut i = 0usize;
-    while rows.len() - i >= 4 {
-        a.push(value(&rows[i]));
-        b.push(value(&rows[i + 1]));
-        c.push(value(&rows[i + 2]));
-        d.push(value(&rows[i + 3]));
-        i += 4;
+    let mut left = rows;
+    while let [w, x, y, z, rest @ ..] = left {
+        a = a.plus(float(value(w)));
+        b = b.plus(float(value(x)));
+        c = c.plus(float(value(y)));
+        d = d.plus(float(value(z)));
+        left = rest;
     }
-    let left = rows.len() - i;
-    if left > 0 { a.push(value(&rows[i])); }
-    if left > 1 { b.push(value(&rows[i + 1])); }
-    if left > 2 { c.push(value(&rows[i + 2])); }
-
-    // Adding finite inputs to one lane can overflow to infinity, but never
-    // produce NaN. Check before merging, where opposite overflows can meet.
-    if plain(a.sum).is_nan() || plain(b.sum).is_nan() || plain(c.sum).is_nan() || plain(d.sum).is_nan() {
-        return Err(FloatError::NonFinite);
+    match last(left, &value, a, b, c, d) {
+        Ok(all) => Ok(Some(all.summary(rows.len()))),
+        Err(error) => Err(error),
     }
-    let total = a.merge(b).merge(c.merge(d));
-    if !total.min.is_finite() || !total.max.is_finite() {
-        return Err(FloatError::NonFinite);
-    }
-    let sum = plain(total.sum);
-    if !sum.is_finite() {
-        return Err(FloatError::Overflow);
-    }
-    Ok(Some(FloatSummary {
-        count: rows.len(), sum, min: total.min, max: total.max,
-        mean: plain(total.sum / count(rows.len())),
-    }))
 }
 
 impl<T: Drop> DataFrame<T> {
@@ -80,6 +87,7 @@ impl<T: Drop> DataFrame<T> {
         &self, value: F,
     ) -> Result<Option<FloatSummary>, FloatError>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.PairwiseOf (F-Fn.post value) self.now.rows result }
     {
         pairwise(self.rows(), value)
     }
@@ -92,15 +100,11 @@ impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
         &self, value: F,
     ) -> Result<DataFrame<(K, FloatSummary)>, (K, FloatError)>
         requires value_fits { (arguments : _) → F-Fn.pre value arguments }
-    {
-        let mut output = Vec::with_capacity(self.groups.len());
-        for (key, rows) in &self.groups {
-            let stats = pairwise(rows.as_slice(), |row| value(*row))
-                .map_err(|err| (key.clone(), err))?;
-            if let Some(stats) = stats {
-                output.push((key.clone(), stats));
-            }
+        ensures {
+            specs.Tried K-Clone.is_clone (λ rows found. specs.PairwiseOf (λ row n. F-Fn.post value row.now n) rows.now found)
+              self.now.groups [] (specs.rows_of result)
         }
-        Ok(DataFrame::new(output))
+    {
+        self.tried(|rows| pairwise(rows, |row| value(*row)))
     }
 }

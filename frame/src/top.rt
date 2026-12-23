@@ -2,41 +2,67 @@ use crate::DataFrame;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+ghost { from RattleGenerated.Prelude use ◌∷◌ };
+ghost { from native.List use length, take };
+ghost { from std.Path use ◌≡◌ };
+
+/// Keep an item if it is among the `limit` smallest so far. The greatest kept item is at the root.
+#[inline]
+fn keep_low<I: Drop + Ord>(best: &mut BinaryHeap<I>, item: I, limit: usize)
+    ensures {
+        (dropped items : _) → specs.Kept I-Ord.cmp limit best.old dropped items
+        → (out : _) × specs.Kept I-Ord.cmp limit best.new out (item ∷ items)
+    }
+{
+    if best.len() < limit { best.push(item); return; }
+    let lower = match best.peek() {
+        Some(worst) => item < *worst,
+        None => return,
+    };
+    if !lower { return; }
+    best.pop();
+    best.push(item);
+}
+
 impl<T: Drop> DataFrame<T> {
     /// Borrow up to k rows with the largest keys, largest first. Ties keep input order.
     pub fn top_k_by<K: Drop + Ord, F: Drop + Fn(&T) -> K>(&self, k: usize, key: F) -> DataFrame<&T>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures { specs.Highest K-Ord.cmp (F-Fn.post key) k self.now.rows result.rows }
     {
-        self.bottom_k_by(k, |row| Reverse(key(row)))
+        let mut best = BinaryHeap::with_capacity(k.min(self.rows.len()));
+        let mut index = 0usize;
+        while index < self.rows.len() {
+            keep_low(&mut best, (Reverse(key(&self.rows[index])), index), k);
+            index += 1;
+        }
+        let kept = best.into_sorted_vec();
+        DataFrame::new(rows_of(&self.rows, &kept))
     }
 
     /// Borrow up to k rows with the smallest keys, smallest first. Ties keep input order.
     pub fn bottom_k_by<K: Drop + Ord, F: Drop + Fn(&T) -> K>(&self, k: usize, key: F) -> DataFrame<&T>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures { specs.Lowest K-Ord.cmp (F-Fn.post key) k self.now.rows result.rows }
     {
-        let limit = k.min(self.len());
-        if limit == 0 {
-            return DataFrame::new(Vec::new());
-        }
-        // Keep the worst retained row at the root. Only the key reverses for top k.
-        let mut best = BinaryHeap::with_capacity(limit);
+        let mut best = BinaryHeap::with_capacity(k.min(self.rows.len()));
         let mut index = 0usize;
         while index < self.rows.len() {
-            let item = (key(&self.rows[index]), index);
-            if best.len() < limit {
-                best.push(item);
-            } else if best.peek().is_some_and(|worst| item < *worst) {
-                best.pop();
-                best.push(item);
-            }
+            keep_low(&mut best, (key(&self.rows[index]), index), k);
             index += 1;
         }
-        let mut rows = Vec::with_capacity(limit);
-        for (_, index) in best.into_sorted_vec() {
-            if let Some(row) = self.rows.get(index) {
-                rows.push(row);
-            }
-        }
-        DataFrame::new(rows)
+        let kept = best.into_sorted_vec();
+        DataFrame::new(rows_of(&self.rows, &kept))
     }
+}
+
+fn rows_of<'a, T: Drop, K: Drop>(rows: &'a [T], places: &[(K, usize)]) -> Vec<&'a T>
+    ensures { specs.InRange (length rows.now) places.now → specs.RowsAt rows.now places.now result }
+{
+    let mut out = Vec::with_capacity(places.len());
+    for (_, index) in places {
+        let Some(row) = rows.get(*index) else { return out; };
+        out.push(row);
+    }
+    out
 }
