@@ -1,88 +1,187 @@
-use super::{CompactColumn, DataType, ExprError, build, valid};
-use super::super::{NumericType, cast as convert};
-use crate::compact::bitmap_len;
-use crate::temporal::{CalendarUnit, date_bucket, timestamp_bucket};
-use floats::{double, single};
-use std::borrow::Cow;
-use std::marker::Unconditional;
-use std::num::casts::FloatCast;
+//! Steps on one column.
 
-// Check named operands when pushed, before any operation can mask a bad value.
-pub(super) fn check_finite(c: &CompactColumn) -> Result<(), ExprError> {
+use super::{CompactColumn, DataType, ExprError};
+use super::cells::{Cell, bits, build, byte, flags_of, valid, words, words_of};
+use super::super::NumericType;
+use super::super::cast::Convert;
+use super::super::run::Real;
+use calendar::{CalendarUnit, TimeUnit, date_bucket, timestamp_bucket};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌*◌, ◌/◌, ◌<◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ℕ, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use false };
+ghost { from Rattle.calendar.specs use StartsPeriod, StartsPeriodOfTick };
+ghost { from Rattle.calendar.types use CalendarUnit as Period, TimeUnit as Tick };
+ghost { from RattleIntegers.Integer use ℤ };
+ghost { from std.Path use ◌≡◌ };
+
+/// The first present row with a NaN or an infinity.
+fn first_bad<T: Cell<W> + Real, const W: usize>(c: &CompactColumn) -> Option<usize>
+    requires width { (0 < W) × (length c.now.values ≡ c.now.len * W) }
+    ensures { result ≡ specs.first_bad T-Real.finite 0 (specs.cells_in T-Cell.read W c.now) }
+{
     let mask = c.validity();
-    let index = match c.data_type() {
-        DataType::Float32 => c.values().as_chunks::<4>().0.iter().enumerate()
-            .position(|(i, &v)| valid(mask, i) && !f32::from_le_bytes(v).is_finite()),
-        DataType::Float64 => c.values().as_chunks::<8>().0.iter().enumerate()
-            .position(|(i, &v)| valid(mask, i) && !f64::from_le_bytes(v).is_finite()),
+    let xs = words::<W>(c);
+    let n = xs.len();
+    for i in 0..n {
+        if valid(mask, i) && !T::from_word(xs[i]).finite() { return Some(i); }
+    }
+    None
+}
+
+/// Named columns are checked when pushed, before any operation can mask a bad value.
+pub(super) fn check_finite(c: &CompactColumn) -> Result<(), ExprError>
+    ensures {
+        elim result [ Ok _ ↦ specs.bad_row (specs.stands_for c.now) ≡ None | Err error ↦ Err error ≡ specs.loaded (specs.stands_for c.now) ]
+    }
+{
+    let found = match c.data_type() {
+        DataType::Float32 => first_bad::<f32, 4>(c),
+        DataType::Float64 => first_bad::<f64, 8>(c),
         _ => None,
     };
-    if let Some(i) = index { return Err(ExprError::NonFinite(i)); }
-    Ok(())
-}
-
-pub(super) fn nulls(c: &CompactColumn, invert: bool) -> Result<CompactColumn, ExprError> {
-    let values = if c.validity().is_empty() {
-        vec![if invert { 0 } else { 255 }; bitmap_len(c.len())]
-    } else {
-        c.validity().iter().map(|&byte| if invert { !byte } else { byte }).collect()
-    };
-    Ok(build(DataType::Boolean, c.len(), Vec::new(), values))
-}
-
-fn widen(x: f32) -> f64 { FloatCast::cast(x) }
-fn narrow(x: f64) -> f32 { FloatCast::cast(x) }
-
-fn map<const W: usize, const V: usize, F: Drop + Fn([u8; W]) -> Option<[u8; V]> + Unconditional>(
-    c: &CompactColumn, ty: DataType, f: F,
-) -> Result<CompactColumn, ExprError> {
-    let mut out = Vec::with_capacity(c.len().saturating_mul(V));
-    for (i, &word) in c.values().as_chunks::<W>().0.iter().enumerate() {
-        let bytes = if valid(c.validity(), i) {
-            f(word).ok_or(ExprError::CastOutOfRange(i))?
-        } else { [0; V] };
-        out.extend_from_slice(&bytes);
+    match found {
+        Some(row) => return Err(ExprError::NonFinite(row)),
+        None => return Ok(()),
     }
-    Ok(build(ty, c.len(), c.validity().to_vec(), out))
 }
 
-pub(super) fn bucket(c: &CompactColumn, period: CalendarUnit) -> Result<CompactColumn, ExprError> {
-    match c.data_type() {
-        DataType::Date32 => map(c, DataType::Int64, |v|
-            Some(date_bucket(i32::from_le_bytes(v), period).to_le_bytes())),
-        DataType::Timestamp(unit, _) => map(c, DataType::Int64, |v|
-            Some(timestamp_bucket(i64::from_le_bytes(v), unit, period).to_le_bytes())),
+/// Which rows are absent, or which are present.
+pub(super) fn nulls(c: &CompactColumn, absent: bool) -> CompactColumn
+    ensures shape { result.len ≡ c.now.len }
+    ensures rows { specs.stands_for result ≡ specs.null_flags absent (specs.stands_for c.now) }
+{
+    let values = bits(c.len(), |i| {
+        let there = byte(c.validity(), c.len(), i);
+        if absent { !there } else { there }
+    });
+    flags_of(c.len(), Vec::new(), values)
+}
+
+/// One row's word in the new type, or zeros if it's absent.
+#[inline(always)]
+fn cast_word<T: Cell<W> + Convert<U>, U: Cell<V>, const W: usize, const V: usize>(
+    there: bool, word: [u8; W], row: usize,
+) -> Result<[u8; V], ExprError>
+    ensures {
+        specs.cast_cell T-Convert.converted (specs.if_there there (T-Cell.read word)) row
+          ≡ elim result [ Ok made ↦ Ok (specs.if_there there (U-Cell.read made)) | Err error ↦ Err error ]
+    }
+{
+    if !there { return Ok([0u8; V]); }
+    match T::from_word(word).convert() {
+        Some(value) => return Ok(value.into_word()),
+        None => return Err(ExprError::CastOutOfRange(row)),
+    }
+}
+
+fn cast_words<T: Cell<W> + Convert<U>, U: Cell<V>, const W: usize, const V: usize>(
+    c: &CompactColumn, ty: DataType,
+) -> Result<CompactColumn, ExprError>
+    requires width { (0 < W) × (length c.now.values ≡ c.now.len * W) }
+    requires new { ((rows : ℕ) → specs.Fills ty rows (rows * V)) × (specs.type_code ty ≡ 5 → ⊥) }
+    ensures {
+        specs.cast_rows T-Convert.converted (specs.cells_in T-Cell.read W c.now)
+          ≡ elim result [ Ok made ↦ Ok (specs.cells_in U-Cell.read V made) | Err error ↦ Err error ]
+    }
+    ensures shape { elim result [ Ok made ↦ (made.ty ≡ ty) × (made.len ≡ c.now.len) | Err _ ↦ ⊤ ] }
+{
+    let mask = c.validity();
+    let xs = words::<W>(c);
+    let n = xs.len();
+    let mut out = Vec::with_capacity(n.saturating_mul(V));
+    for i in 0..n {
+        match cast_word::<T, U, W, V>(valid(mask, i), xs[i], i) {
+            Ok(made) => out.extend_from_slice(&made),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(words_of::<U, V>(ty, n, mask.to_vec(), out))
+}
+
+/// Cast a column to another numeric type.
+pub(super) fn cast(c: &CompactColumn, target: NumericType) -> Result<CompactColumn, ExprError>
+    requires other { specs.has_type target (specs.stands_for c.now) ≡ false }
+    ensures { specs.stood_for result ≡ specs.cast_column target (specs.stands_for c.now) }
+    ensures long { elim result [ Ok made ↦ made.len ≡ c.now.len | Err _ ↦ ⊤ ] }
+{
+    match (c.data_type(), target) {
+        (DataType::Int32, NumericType::Int64) => cast_words::<i32, i64, 4, 8>(c, DataType::Int64),
+        (DataType::Int32, NumericType::Float32) => cast_words::<i32, f32, 4, 4>(c, DataType::Float32),
+        (DataType::Int32, NumericType::Float64) => cast_words::<i32, f64, 4, 8>(c, DataType::Float64),
+        (DataType::Int64, NumericType::Int32) => cast_words::<i64, i32, 8, 4>(c, DataType::Int32),
+        (DataType::Int64, NumericType::Float32) => cast_words::<i64, f32, 8, 4>(c, DataType::Float32),
+        (DataType::Int64, NumericType::Float64) => cast_words::<i64, f64, 8, 8>(c, DataType::Float64),
+        (DataType::Float32, NumericType::Int32) => cast_words::<f32, i32, 4, 4>(c, DataType::Int32),
+        (DataType::Float32, NumericType::Int64) => cast_words::<f32, i64, 4, 8>(c, DataType::Int64),
+        (DataType::Float32, NumericType::Float64) => cast_words::<f32, f64, 4, 8>(c, DataType::Float64),
+        (DataType::Float64, NumericType::Int32) => cast_words::<f64, i32, 8, 4>(c, DataType::Int32),
+        (DataType::Float64, NumericType::Int64) => cast_words::<f64, i64, 8, 8>(c, DataType::Int64),
+        (DataType::Float64, NumericType::Float32) => cast_words::<f64, f32, 8, 4>(c, DataType::Float32),
         _ => Err(ExprError::TypeMismatch),
     }
 }
 
-pub(super) fn cast<'a>(
-    c: Cow<'a, CompactColumn>, target: NumericType,
-) -> Result<Cow<'a, CompactColumn>, ExprError> {
-    use DataType::{Int32, Int64, Float32, Float64};
-    let ty = match target {
-        NumericType::Int32 => Int32,
-        NumericType::Int64 => Int64,
-        NumericType::Float32 => Float32,
-        NumericType::Float64 => Float64,
-    };
-    if c.data_type() == ty { return Ok(c); }
-    Ok(Cow::Owned(match (c.data_type(), ty) {
-        (Int32, Int64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as i64).to_le_bytes()))?,
-        (Int32, Float32) => map(&c, ty, |v| Some(single(i32::from_le_bytes(v) as i64).to_le_bytes()))?,
-        (Int32, Float64) => map(&c, ty, |v| Some((i32::from_le_bytes(v) as f64).to_le_bytes()))?,
-        (Int64, Int32) => map(&c, ty, |v| Some(i32::try_from(i64::from_le_bytes(v)).ok()?.to_le_bytes()))?,
-        (Int64, Float32) => map(&c, ty, |v| Some(single(i64::from_le_bytes(v)).to_le_bytes()))?,
-        (Int64, Float64) => map(&c, ty, |v| Some(double(i64::from_le_bytes(v)).to_le_bytes()))?,
-        (Float32, Int32) => map(&c, ty, |v| Some(convert::int32(widen(f32::from_le_bytes(v)))?.to_le_bytes()))?,
-        (Float32, Int64) => map(&c, ty, |v| Some(convert::int64(widen(f32::from_le_bytes(v)))?.to_le_bytes()))?,
-        (Float32, Float64) => map(&c, ty, |v| Some((widen(f32::from_le_bytes(v))).to_le_bytes()))?,
-        (Float64, Int32) => map(&c, ty, |v| Some(convert::int32(f64::from_le_bytes(v))?.to_le_bytes()))?,
-        (Float64, Int64) => map(&c, ty, |v| Some(convert::int64(f64::from_le_bytes(v))?.to_le_bytes()))?,
-        (Float64, Float32) => map(&c, ty, |v| {
-            let x = narrow(f64::from_le_bytes(v));
-            if x.is_finite() { Some(x.to_le_bytes()) } else { None }
-        })?,
-        _ => return Err(ExprError::TypeMismatch),
-    }))
+/// Whether a column already has the type.
+pub(super) fn has_type(c: &CompactColumn, target: NumericType) -> bool
+    ensures { result ≡ specs.has_type target (specs.stands_for c.now) }
+{
+    match (c.data_type(), target) {
+        (DataType::Int32, NumericType::Int32) => true,
+        (DataType::Int64, NumericType::Int64) => true,
+        (DataType::Float32, NumericType::Float32) => true,
+        (DataType::Float64, NumericType::Float64) => true,
+        _ => false,
+    }
+}
+
+/// A day or a time that lies in a calendar period.
+trait Dated: Drop + Copy {
+    ghost Starts: { Tick → Period → Self → ℤ → Type 0 };
+
+    fn start(self, tick: TimeUnit, period: CalendarUnit) -> i64
+        ensures { Starts tick period self result };
+}
+
+impl Dated for i32 {
+    ghost Starts = { λ _ period day key. StartsPeriod period day key };
+
+    #[inline(always)]
+    fn start(self, tick: TimeUnit, period: CalendarUnit) -> i64 { date_bucket(self, period) }
+}
+
+impl Dated for i64 {
+    ghost Starts = { λ tick period ticks key. StartsPeriodOfTick tick period ticks key };
+
+    #[inline(always)]
+    fn start(self, tick: TimeUnit, period: CalendarUnit) -> i64 { timestamp_bucket(self, tick, period) }
+}
+
+fn starts<T: Cell<W> + Dated, const W: usize>(c: &CompactColumn, tick: TimeUnit, period: CalendarUnit) -> CompactColumn
+    requires width { (0 < W) × (length c.now.values ≡ c.now.len * W) }
+    ensures shape { (result.ty ≡ types.batch-DataType.Int64) × (result.len ≡ c.now.len) }
+    ensures rows { specs.EachKey (T-Dated.Starts tick period) (specs.cells_in T-Cell.read W c.now) (specs.cells_in specs.read_i64 8 result) }
+{
+    let mask = c.validity();
+    let xs = words::<W>(c);
+    let n = xs.len();
+    let mut out = Vec::with_capacity(n.saturating_mul(8));
+    for i in 0..n {
+        let made = if valid(mask, i) { T::from_word(xs[i]).start(tick, period).to_le_bytes() } else { [0u8; 8] };
+        out.extend_from_slice(&made);
+    }
+    words_of::<i64, 8>(DataType::Int64, n, mask.to_vec(), out)
+}
+
+/// The start of each row's calendar period, in days since 1970.
+pub(super) fn bucket(c: &CompactColumn, period: CalendarUnit) -> Result<CompactColumn, ExprError>
+    ensures { specs.Bucketed period (specs.stands_for c.now) (specs.stood_for result) }
+    ensures long { elim result [ Ok made ↦ made.len ≡ c.now.len | Err _ ↦ ⊤ ] }
+{
+    match c.data_type() {
+        DataType::Date32 => Ok(starts::<i32, 4>(c, TimeUnit::Second, period)),
+        DataType::Timestamp(tick, _) => Ok(starts::<i64, 8>(c, tick, period)),
+        _ => Err(ExprError::TypeMismatch),
+    }
 }

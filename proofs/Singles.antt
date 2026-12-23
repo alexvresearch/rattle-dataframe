@@ -1,0 +1,236 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Singles ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.dataframe.crate.needs use
+    expr-packed-unary-cast_words-loop-i-preserved-goal, expr-packed-unary-cast_words-returns-goal, expr-packed-unary-cast_words-returns-in-Err-goal,
+    expr-packed-unary-nulls-returns-clause-rows-goal, expr-packed-unary-starts-loop-i-preserved-goal, expr-packed-unary-starts-returns-clause-rows-goal
+from Rattle.dataframe.crate.proofs.Dispatch use shows
+from Rattle.dataframe.crate.proofs.Pairs use flipped, one-more-row
+from Rattle.dataframe.crate.proofs.Rows use each-get, each-long, each-same, map-each, read-each, try-error, try-same, word-before, word-last, words-long
+from Rattle.dataframe.crate.proofs.Unpacking use no-rows, step-of
+from Rattle.dataframe.specs use EachKey, Fills, absent, bit_at, bits_in, blank, cast_cell, cast_rows, cells_in, each_row, flag, if_there, lit, null_flags, of_cells, place_of, present, read_i64, readings, stands_for, try_rows, unpacked, word
+from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactColumn, expr-ExprError
+from Rattle.std.contracts use string-String-read-Hidden
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Target use address_space
+from native.Bool use eqb
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append-nil, append_assoc, map, ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Rows that are absent
+
+-- Types whose packed columns have rows.
+abbrev fixed : batch-DataType → Bool
+fixed batch-DataType.Binary = false
+fixed batch-DataType.Utf8 = false
+fixed batch-DataType.Categorical = false
+fixed _ = true
+
+is-fixed : (kind : batch-DataType) (rows bytes : ℕ) → Fills kind rows bytes → fixed kind ≡ true
+is-fixed batch-DataType.Int32 _ _ _ = refl
+is-fixed batch-DataType.Int64 _ _ _ = refl
+is-fixed batch-DataType.Date32 _ _ _ = refl
+is-fixed batch-DataType.Float32 _ _ _ = refl
+is-fixed batch-DataType.Float64 _ _ _ = refl
+is-fixed batch-DataType.Boolean _ _ _ = refl
+is-fixed (batch-DataType.Timestamp _ _) _ _ _ = refl
+is-fixed batch-DataType.Binary _ _ never = absurd never
+is-fixed batch-DataType.Utf8 _ _ never = absurd never
+is-fixed batch-DataType.Categorical _ _ never = absurd never
+
+abbrev known-cell : {A : Type 0} → Option (Option A) → Option A
+known-cell it = elim it [ None ↦ None | Some found ↦ found ]
+
+-- One flag for each row of any column.
+flags-each : (missing : Bool) {A : Type 0} (read : ℕ → A) (validity : List ℕ) (n : ℕ)
+  → map (λ it. Some (cond missing (absent it) (not (absent it)))) (readings read validity 0 n)
+    ≡ each_row n (λ row. Some (cond missing (not (present validity row)) (present validity row)))
+flags-each missing read validity n =
+  ap (map (λ it. Some (cond missing (absent it) (not (absent it))))) (read-each read validity n) ∙ map-each _ n _
+    ∙ each-same n _ _ (λ row _. there missing (present validity row) (read row))
+  where
+    there : {A : Type 0} (missing p : Bool) (it : A) → Some (cond missing (absent (cond p (Some it) None)) (not (absent (cond p (Some it) None)))) ≡ Some (cond missing (not p) p)
+    there true true _ = refl
+    there true false _ = refl
+    there false true _ = refl
+    there false false _ = refl
+
+flags-any : (missing : Bool) (column : compact-CompactColumn) (kind : batch-DataType)
+  → of_cells (λ _. map (λ it. Some (cond missing (absent it) (not (absent it))))) (unpacked (blank kind 0) column)
+    ≡ cond (fixed kind) (each_row column.len (λ row. Some (cond missing (not (present column.validity row)) (present column.validity row)))) []
+unfolding native.List.replicate
+flags-any missing column batch-DataType.Int32 = flags-each missing _ column.validity column.len
+flags-any missing column batch-DataType.Int64 = flags-each missing _ column.validity column.len
+flags-any missing column batch-DataType.Date32 = flags-each missing _ column.validity column.len
+flags-any missing column batch-DataType.Float32 = flags-each missing _ column.validity column.len
+flags-any missing column batch-DataType.Float64 = flags-each missing _ column.validity column.len
+flags-any missing column batch-DataType.Boolean = flags-each missing _ column.validity column.len
+flags-any missing column (batch-DataType.Timestamp _ _) = flags-each missing _ column.validity column.len
+flags-any _ _ batch-DataType.Binary = refl
+flags-any _ _ batch-DataType.Utf8 = refl
+flags-any _ _ batch-DataType.Categorical = refl
+
+pub expr-packed-unary-nulls-returns-clause-rows {𝓁} : expr-packed-unary-nulls-returns-clause-rows-goal {𝓁}
+expr-packed-unary-nulls-returns-clause-rows known =
+  let c = known.args.c.now in
+  let missing = known.args.absent in
+  let n = c.len in
+  let values = known.bits-values.result in
+  let size = known.len-2.ensures.value in
+  let first = known.len.ensures.value in
+  let made = known.flags_of.result in
+  let asked = (λ (at : ℕ). cond missing (not (lit c.validity c.len at)) (lit c.validity c.len at)) in
+  let bits-are = known.bits-values.ensures.rows asked (λ i out place small gave inside.
+      let call = gave.lower in
+      let p = lit c.validity c.len (i * 8 + place) in
+      let here : bit_at call.byte-there.result place ≡ p = call.byte-there.ensures place small ∙ (λ j. lit (call.validity.ensures j) (call.len.ensures j) (i * 8 + place)) in
+      ap (λ it. bit_at it place) call.self-returns ∙ elim call.if-absent.branch [
+        inl way ↦ ap (λ it. bit_at it place) way.value-is ∙ flipped call.byte-there.result place call.byte-there.range small ∙ ap not here ∙ ap (λ it. cond it (not p) p) (sym way.if-absent.is)
+      | inr way ↦ ap (λ it. bit_at it place) way.value-is ∙ here ∙ ap (λ it. cond it (not p) p) (sym way.if-absent.is) ]) in
+  let mask-is : known.new.result ≡ [] = known.new.ensures.value in
+  let rows-are : bits_in made ≡ each_row n (λ row. Some (cond missing (not (present c.validity row)) (present c.validity row))) =
+    known.flags_of.ensures.rows ∙ (λ i. readings (flag values) (mask-is i) 0 (size i)) ∙ read-each (flag values) [] n
+      ∙ each-same n _ _ (λ row less. ap Some (bits-are row (subst (λ it. row < it) (sym first) less)
+          ∙ ap (λ it. cond missing (not it) it) (at-place c.validity n row less))) in
+  let sized = known.ranges.c-invariant.sized in
+  shows made batch-DataType.Boolean known.flags_of.ensures.shape.0
+    ∙ ap batch-Column.Boolean (rows-are ∙ sym (flags-any missing c c.ty ∙ ap (λ it. cond it (each_row n (λ row. Some (cond missing (not (present c.validity row)) (present c.validity row)))) []) (is-fixed c.ty n _ sized.0)))
+  where
+    at-place : (validity : List ℕ) (n row : ℕ) → row < n → lit validity n row ≡ present validity row
+    at-place validity n row less = let place : place_of n row ≡ row = grind only less in ap (λ it. cond (eqb (length validity) 0) true (flag validity it)) place
+
+-- ---- Casts
+
+-- A cast of a column, row by row.
+cast-each : {A B : Type 0} (convert : A → Option B) (read : ℕ → A) (validity : List ℕ) (n : ℕ)
+  → cast_rows convert (readings read validity 0 n) ≡ try_rows n (λ row. cast_cell convert (if_there (present validity row) (read row)) row)
+cast-each convert read validity n =
+  let value = (λ (row : ℕ). if_there (present validity row) (read row)) in
+  ap (cast_rows convert) (read-each read validity n) ∙ ap (λ it. try_rows it (λ row. cast_cell convert (known-cell (get_elem? (each_row n value) row)) row)) (each-long n value)
+    ∙ try-same n _ _ (λ row less. ap (λ it. cast_cell convert (known-cell it) row) (each-get n value row less))
+
+word-here : {A : Type 0} (read : List ℕ → A) (width : ℕ) (xs : List (List ℕ)) (c : compact-CompactColumn) (i : ℕ) (it : List ℕ)
+  → ((row : ℕ) → row < c.len → get_elem? xs row ≡ Some (word width c.values row)) → i < c.len → get_elem? xs i ≡ Some it → word width c.values i ≡ it
+word-here read width xs c i it each less is = let both = sym (each i less) ∙ is in grind only both
+
+pub expr-packed-unary-cast_words-returns-in-Err {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → expr-packed-unary-cast_words-returns-in-Err-goal {𝓁}
+expr-packed-unary-cast_words-returns-in-Err generics known =
+  let c = known.args.c.now in
+  let i = known.loop-i.i in
+  let convert = generics.T-Convert.converted in
+  let read = generics.T-Cell.read in
+  let less : i < c.len = grind (auto, known.loop-i-test.is, known.words-xs.ensures.sized) in
+  let word-is = word-here read generics.W known.words-xs.result.now c i known.element-xs.value known.words-xs.ensures.rows less known.element-xs.is in
+  let there : known.valid.result ≡ present c.validity i = known.valid.ensures.value ∙ ap (λ it. present it i) known.validity-mask.ensures.value in
+  cast-each convert (λ row. read (word generics.W c.values row)) c.validity c.len
+    ∙ try-error (λ row. cast_cell convert (if_there (present c.validity row) (read (word generics.W c.values row))) row) c.len i _ known.in-Err.field-0 known.loop-i.invariant.1
+        ((λ j. cast_cell convert (if_there (sym there j) (read (word-is j))) i) ∙ known.cast_word.ensures.value
+          ∙ ap (λ it. elim it [ Ok made ↦ Ok (if_there known.valid.result (generics.U-Cell.read made)) | Err error ↦ Err error ]) known.in-Err.is) less
+
+pub expr-packed-unary-cast_words-loop-i-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → expr-packed-unary-cast_words-loop-i-preserved-goal {𝓁}
+expr-packed-unary-cast_words-loop-i-preserved generics known =
+  let c = known.args.c.now in
+  let i = known.loop-i.i in
+  let convert = generics.T-Convert.converted in
+  let read = generics.T-Cell.read in
+  let made = known.in-Ok.field-0 in
+  let less : i < c.len = grind (auto, known.loop-i-test.is, known.words-xs.ensures.sized) in
+  let word-is = word-here read generics.W known.words-xs.result.now c i known.element-xs.value known.words-xs.ensures.rows less known.element-xs.is in
+  let there : known.valid.result ≡ present c.validity i = known.valid.ensures.value ∙ ap (λ it. present it i) known.validity-mask.ensures.value in
+  let (clones, copied, new) = known.extend_from_slice.ensures.value in
+  let copies : clones ≡ made = all_equal same made clones copied in
+  let step : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (known.loop-i-test.is, known.len-n.range)) in
+  one-more-row (λ row. cast_cell convert (if_there (present c.validity row) (read (word generics.W c.values row))) row) generics.U-Cell.read generics.V i _ c.validity
+    known.loop-i.out made known.borrow-extend_from_slice.new known.loop-i.invariant.0 (known.cast_word.range-variants.Ok made known.in-Ok.is).0
+    (new ∙ ap (λ it. known.loop-i.out ++ it) copies) step known.loop-i.invariant.1
+    ((λ j. cast_cell convert (if_there (sym there j) (read (word-is j))) i) ∙ known.cast_word.ensures.value
+      ∙ ap (λ it. elim it [ Ok made ↦ Ok (if_there known.valid.result (generics.U-Cell.read made)) | Err error ↦ Err error ]) known.in-Ok.is
+      ∙ ap (λ it. Ok (if_there it (generics.U-Cell.read made))) there)
+
+pub expr-packed-unary-cast_words-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → expr-packed-unary-cast_words-returns-goal {𝓁}
+expr-packed-unary-cast_words-returns generics known =
+  let c = known.args.c.now in
+  let read = generics.T-Cell.read in
+  let done : known.loop-i.i ≡ known.len-n.result = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let size : known.len-n.result ≡ c.len = known.len-n.ensures.value ∙ known.words-xs.ensures.sized in
+  let mask-is : known.to_vec.result ≡ c.validity = grind (auto, known.validity-mask.ensures.value) in
+  cast-each generics.T-Convert.converted (λ row. read (word generics.W c.values row)) c.validity c.len
+    ∙ sym (ap (λ it. try_rows it (λ row. cast_cell generics.T-Convert.converted (if_there (present c.validity row) (read (word generics.W c.values row))) row)) (done ∙ size))
+    ∙ known.loop-i.invariant.1
+    ∙ ap Ok ((λ j. readings (λ row. generics.U-Cell.read (word generics.V known.loop-i.out row)) (sym mask-is j) 0 (done j)) ∙ sym known.words_of.ensures.rows)
+
+-- ---- Calendar periods
+
+keyed-end : {A : Type 0} (Fine : A → ℤ → Type 0) → EachKey Fine [] []
+keyed-end _ = record {}
+
+pub expr-packed-unary-starts-loop-i-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → expr-packed-unary-starts-loop-i-preserved-goal {𝓁}
+expr-packed-unary-starts-loop-i-preserved generics known =
+  let c = known.args.c.now in
+  let i = known.loop-i.i in
+  let W = generics.W in
+  let read = generics.T-Cell.read in
+  let old = known.loop-i.out in
+  let made = known.if-valid.made in
+  let all = known.borrow-extend_from_slice.new in
+  let Fine = generics.T-Dated.Starts known.args.tick known.args.period in
+  let cells-here = (λ (row : ℕ). read (word W c.values row)) in
+  let less : i < c.len = grind (auto, known.loop-i-test.is, known.words-xs.ensures.sized) in
+  let there : known.valid.result ≡ present c.validity i = known.valid.ensures.value ∙ ap (λ it. present it i) known.validity-mask.ensures.value in
+  let (clones, copied, new) = known.extend_from_slice.ensures.value in
+  let copies : clones ≡ made = all_equal same made clones copied in
+  let whole : all ≡ old ++ made = new ∙ ap (λ it. old ++ it) copies in
+  let size : length made ≡ 8 = known.ranges-if-valid.made-length in
+  let long = known.loop-i.invariant.0 in
+  let step : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt (omega (known.loop-i-test.is, known.len-n.range)) in
+  let up : (i + 1) % address_space known.target ≡ suc i = step ∙ omega in
+  let row-in = (λ (bytes : List ℕ) (row : ℕ). cond (present c.validity row) (Some (read_i64 (word 8 bytes row))) None) in
+  -- The keys so far, with this row's.
+  let grown : readings (λ row. read_i64 (word 8 all row)) c.validity 0 (suc i)
+      ≡ readings (λ row. read_i64 (word 8 old row)) c.validity 0 i ++ [ cond (present c.validity i) (Some (read_i64 made)) None ] =
+    ap (λ it. readings (λ row. read_i64 (word 8 it row)) c.validity 0 (suc i)) whole ∙ read-each _ c.validity (suc i)
+      ∙ (λ j. (each-same i (row-in (old ++ made)) (row-in old) (λ row before. ap (λ it. cond (present c.validity row) (Some (read_i64 it)) None) (word-before 8 row i old made long before))
+          ∙ sym (read-each _ c.validity i)) j ++ [ cond (present c.validity i) (Some (read_i64 (word-last 8 i old made long size j))) None ]) in
+  let mine : (rest : List (Option ℤ)) → EachKey Fine (readings cells-here c.validity (i + 1) (c.len - (i + 1))) rest
+      → EachKey Fine (cond (present c.validity i) (Some (cells-here i)) None ∷ readings cells-here c.validity (i + 1) (c.len - (i + 1)))
+          (cond (present c.validity i) (Some (read_i64 made)) None ∷ rest) = λ rest later. elim known.if-valid.branch [
+      inl way ↦
+        let on : true ≡ present c.validity i = sym way.if-valid.is ∙ there in
+        let word-is = word-here read W known.words-xs.result.now c i way.element-xs.value known.words-xs.ensures.rows less way.element-xs.is in
+        let key-is : read_i64 made ≡ way.start.result = ap read_i64 way.made-is ∙ grind (auto, way.to_le_bytes-made.ensures.value) in
+        let fine : Fine (cells-here i) (read_i64 made) = subst (λ it. Fine (cells-here i) it) (sym key-is)
+          (subst (λ it. Fine it way.start.result) (way.from_word.ensures.value ∙ ap read (sym word-is)) way.start.ensures.value) in
+        subst (λ p. EachKey Fine (cond p (Some (cells-here i)) None ∷ readings cells-here c.validity (i + 1) (c.len - (i + 1))) (cond p (Some (read_i64 made)) None ∷ rest)) on (fine, later)
+    | inr way ↦
+        let off : false ≡ present c.validity i = sym way.if-valid.is ∙ there in
+        subst (λ p. EachKey Fine (cond p (Some (cells-here i)) None ∷ readings cells-here c.validity (i + 1) (c.len - (i + 1))) (cond p (Some (read_i64 made)) None ∷ rest)) off later ] in
+  ( ap length whole ∙ words-long 8 i old made long size ∙ ap (λ it. it * 8) (sym step)
+  , λ rest later.
+      let later : EachKey Fine (readings cells-here c.validity (i + 1) (c.len - (i + 1))) rest = subst (λ it. EachKey Fine (readings cells-here c.validity it (c.len - it)) rest) step later in
+      let one = cond (present c.validity i) (Some (read_i64 made)) None in
+      let before = known.loop-i.invariant.1 (one ∷ rest) (subst (λ it. EachKey Fine it (one ∷ rest)) (sym (step-of cells-here c.validity i c.len less)) (mine rest later)) in
+      subst (EachKey Fine (cells_in read W c)) (sym (append_assoc _ [ one ] rest) ∙ ap (λ it. it ++ rest) (sym (ap (readings (λ row. read_i64 (word 8 all row)) c.validity 0) up ∙ grown))) before )
+
+pub expr-packed-unary-starts-returns-clause-rows {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → expr-packed-unary-starts-returns-clause-rows-goal {𝓁}
+expr-packed-unary-starts-returns-clause-rows generics known =
+  let c = known.args.c.now in
+  let read = generics.T-Cell.read in
+  let Fine = generics.T-Dated.Starts known.args.tick known.args.period in
+  let out = known.loop-i.out in
+  let done : known.loop-i.i ≡ known.len-n.result = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let size : known.len-n.result ≡ c.len = known.len-n.ensures.value ∙ known.words-xs.ensures.sized in
+  let mask-is : known.to_vec.result ≡ c.validity = grind (auto, known.validity-mask.ensures.value) in
+  let none-left = no-rows (λ row. read (word generics.W c.values row)) c.validity known.loop-i.i c.len (omega (done, size)) in
+  let all = known.loop-i.invariant.1 [] (subst (λ it. EachKey Fine it []) (sym none-left) (keyed-end Fine)) in
+  subst (EachKey Fine (cells_in read generics.W c))
+    (append-nil _ ∙ (λ j. readings (λ row. read_i64 (word 8 out row)) (sym mask-is j) 0 (done j)) ∙ sym known.words_of.ensures.rows) all
