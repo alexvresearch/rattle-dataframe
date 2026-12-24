@@ -1,0 +1,250 @@
+//! Which columns and rows of a file a scan can do without.
+
+use super::steps::{Memory, Operation, views};
+use super::{Scan, ScanError, ScanPlan};
+use super::steps::{apply, rooms, spent};
+use crate::batch::{DataType, same_name, same_type};
+use crate::expr::Expr;
+use crate::{Agg, RecordBatch, Window, parquet};
+use std::collections::BTreeSet;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from std.Bool use cond };
+ghost { from std.List use [], map };
+
+/// The columns that the steps so far read from a file, and those that they made.
+#[derive(Drop)]
+struct Needs<'a> {
+    needed: BTreeSet<&'a str>,
+    added: BTreeSet<&'a str>,
+}
+
+impl<'a> Needs<'a> {
+    fn new() -> Self
+        ensures { result ≡ specs.no_needs }
+    {
+        Self { needed: BTreeSet::new(), added: BTreeSet::new() }
+    }
+
+    fn want(&mut self, name: &'a str)
+        ensures { self.new ≡ specs.wanting name.now self.old }
+    {
+        if !self.added.contains(name) { self.needed.insert(name); }
+    }
+
+    fn make(&mut self, name: &'a str)
+        ensures { self.new ≡ specs.making name.now self.old }
+    {
+        self.added.insert(name);
+    }
+
+    fn want_all(&mut self, names: &'a [String])
+        ensures { self.new ≡ specs.wanting_all names.now self.old }
+    {
+        for name in names { self.want(name.as_str()); }
+    }
+
+    fn read_by(&mut self, expr: &'a Expr)
+        ensures { self.new ≡ specs.wanting_all (specs.names_read expr.now.steps) self.old }
+    {
+        for name in expr.input_names() { self.want(name); }
+    }
+
+    fn windows(&mut self, windows: &'a [Window])
+        ensures { self.new ≡ specs.making_all (map (λ it. it.output) windows.now) (specs.wanting_all (map (λ it. it.input) windows.now) self.old) }
+    {
+        for window in windows { self.want(window.input.as_str()); }
+        for window in windows { self.make(window.output.as_str()); }
+    }
+
+    fn aggs(&mut self, aggs: &'a [Agg])
+        ensures { self.new ≡ specs.making_all (map (λ it. it.output) aggs.now) (specs.wanting_all (specs.inputs_of aggs.now) self.old) }
+    {
+        for agg in aggs {
+            if let Some(name) = &agg.input { self.want(name.as_str()); }
+        }
+        for agg in aggs { self.make(agg.output.as_str()); }
+    }
+
+    fn step(&mut self, operation: &'a Operation)
+        ensures { self.new ≡ specs.needs_of operation.now self.old }
+    {
+        match operation {
+            Operation::Filter(expr) => self.read_by(expr),
+            Operation::WithExpr(name, expr) => {
+                self.read_by(expr);
+                self.make(name.as_str());
+            }
+            Operation::Window(keys, windows) => {
+                self.want_all(keys);
+                self.windows(windows);
+            }
+            Operation::TimeWindow(keys, time, _, aggs, _) => {
+                self.want(time.as_str());
+                self.want_all(keys);
+                self.aggs(aggs);
+            }
+            Operation::Select(_) | Operation::SelectBy(_) | Operation::Join(_) | Operation::AsOf(_) | Operation::Limit(_) => {}
+        }
+    }
+}
+
+/// The names that a selection keeps.
+fn chosen<'a>(operation: &'a Operation, memory: &'a Memory) -> Option<&'a [String]>
+    ensures { (history : _) → specs.Recalls operation.now memory.now history → elim result [ None ↦ None | Some it ↦ Some it.now ] ≡ specs.names_chosen operation.now history }
+{
+    match operation {
+        Operation::Select(names) => Some(names),
+        Operation::SelectBy(_) => match memory {
+            Memory::Names(names) => Some(names),
+            _ => Some(&[]),
+        },
+        _ => None,
+    }
+}
+
+// The columns that a join makes depend on all columns to its left.
+fn is_join(operation: &Operation) -> bool
+    ensures { result ≡ specs.is_join operation.now }
+{
+    match operation {
+        Operation::Join(_) | Operation::AsOf(_) => true,
+        _ => false,
+    }
+}
+
+/// The first selection settles which columns are read. Without one, all of them are.
+fn narrowed<'a>(operations: &'a [Operation], memories: &'a [Memory]) -> Option<BTreeSet<&'a str>>
+    ensures { (histories : _) → specs.AllRecall operations.now memories.now histories → result ≡ specs.columns_needed operations.now histories specs.no_needs }
+{
+    let mut needs = Needs::new();
+    let mut steps = operations;
+    let mut kept = memories;
+    while !steps.is_empty() && !kept.is_empty() {
+        if let Some(names) = chosen(&steps[0], &kept[0]) {
+            needs.want_all(names);
+            return Some(needs.needed);
+        }
+        if is_join(&steps[0]) { return None; }
+        needs.step(&steps[0]);
+        steps = &steps[1..];
+        kept = &kept[1..];
+    }
+    None
+}
+
+fn names_in(table: &RecordBatch) -> Vec<String>
+    ensures { result ≡ specs.names_in table.now.columns }
+{
+    let mut out = Vec::with_capacity(table.columns().len());
+    for (name, _) in table.columns() { out.push(name.clone()); }
+    out
+}
+
+fn names_among(needed: &BTreeSet<&str>, table: &RecordBatch) -> Vec<String>
+    ensures { result ≡ specs.names_among needed.now table.now.columns }
+{
+    let mut out = Vec::new();
+    for (name, _) in table.columns() {
+        if needed.contains(name.as_str()) { out.push(name.clone()); }
+    }
+    out
+}
+
+/// The columns of `table` that the steps need.
+pub(super) fn inputs(operations: &[Operation], memories: &[Memory], table: &RecordBatch) -> Vec<String>
+    ensures { (histories : _) → specs.AllRecall operations.now memories.now histories → result ≡ specs.inputs operations.now histories table.now.columns }
+{
+    let Some(needed) = narrowed(operations, memories) else { return names_in(table); };
+    let mut names = names_among(&needed, table);
+    // A constant-only projection still needs a row count.
+    if names.is_empty() && let Some((name, _)) = table.columns().first() { names.push(name.clone()); }
+    names
+}
+
+/// The rows that the filters in front can let through, if they tell.
+pub(super) fn range(operations: &[Operation]) -> Option<(&str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ specs.range_of operations.now None }
+{
+    let mut range: Option<(&str, DataType, i64, i64)> = None;
+    for operation in operations {
+        let Operation::Filter(expr) = operation else { return range; };
+        let Some(next) = expr.bounds() else { return range; };
+        let Some(both) = narrower(range, next) else { return range; };
+        range = Some(both);
+    }
+    range
+}
+
+fn narrower<'a>(past: Option<(&'a str, DataType, i64, i64)>, next: (&'a str, DataType, i64, i64)) -> Option<(&'a str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ specs.narrower (specs.range_now past) (next.0.now, (next.1, (next.2, next.3))) }
+{
+    let Some((name, ty, low, high)) = past else { return Some(next); };
+    let (key, kind, least, most) = next;
+    if !same_name(name, key) || !same_type(ty, kind) { return None; }
+    Some((name, ty, if least <= low { low } else { least }, if high <= most { high } else { most }))
+}
+
+/// No number lies between these.
+fn is_impossible(range: Option<(&str, DataType, i64, i64)>) -> bool
+    ensures { result ≡ specs.is_impossible (specs.range_now range) }
+{
+    match range {
+        Some((_, _, low, high)) => !(low <= high),
+        None => false,
+    }
+}
+
+// The footer refuses a range without numbers.
+pub(super) fn possible(range: Option<(&str, DataType, i64, i64)>) -> Option<(&str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ cond (specs.is_impossible (specs.range_now range)) None (specs.range_now range) }
+{
+    if is_impossible(range) { None } else { range }
+}
+
+fn shown(range: Option<(&str, DataType, i64, i64)>) -> Option<(String, i64, i64)>
+    ensures { result ≡ specs.range_shown (specs.range_now range) }
+{
+    match range {
+        Some((name, _, low, high)) => Some((name.to_string(), low, high)),
+        None => None,
+    }
+}
+
+fn candidates(plan: &parquet::Plan, idle: bool) -> Vec<usize>
+    ensures { result ≡ cond idle [] (specs.group_indices plan.now.groups) }
+{
+    if idle { Vec::new() } else { plan.group_indices() }
+}
+
+impl Scan {
+    /// Try the steps on the columns of a file, and plan which parts of it to read.
+    pub(super) fn prepare(&self, metadata: parquet::Metadata<'_>, state: &mut [Memory]) -> Result<(parquet::Plan, ScanPlan), ScanError>
+        ensures {
+            (histories : _) → specs.AllRecall self.now.operations state.old histories
+              → let table = specs.blank_table 0 metadata.columns.names.fields in
+                (made : specs.Scanned) × (after : _) × specs.Passes self.now.operations histories table made after × elim made [
+                    Err error ↦ result ≡ Err error
+                  | Ok out ↦ specs.AllRecall self.now.operations state.new after
+                      × (elim result [ Ok it ↦ Ok (specs.plan_now it.0, specs.explained it.1) | Err error ↦ Err error ]
+                          ≡ specs.scan_plan metadata.scope metadata.start (metadata.file, specs.columns_now metadata.columns) self.now.operations after table out)
+                  ]
+        }
+    {
+        let operations = self.operations.as_slice();
+        let table = metadata.empty_batch();
+        let output_schema = apply(operations, state, metadata.empty_batch())?;
+        let read_columns = inputs(operations, state, &table);
+        let range = range(operations);
+        let plan = match metadata.plan(Some(&views(&read_columns)), possible(range)) {
+            Ok(plan) => plan,
+            Err(error) => return Err(ScanError::Parquet(error)),
+        };
+        let done = spent(operations, state);
+        let candidate_groups = candidates(&plan, is_impossible(range) || done);
+        let limits = rooms(operations, state);
+        let range = shown(range);
+        let output_columns = names_in(&output_schema);
+        Ok((plan, ScanPlan { read_columns, output_columns, candidate_groups, limits, range, output_schema }))
+    }
+}

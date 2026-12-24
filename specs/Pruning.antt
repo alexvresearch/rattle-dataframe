@@ -1,0 +1,168 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, ℕ
+from Rattle.dataframe.specs.Columns use Names, Table, is_used, same_name, using
+from Rattle.dataframe.specs.ParquetPlans use PlanNow, Range, group_indices, plan_in
+from Rattle.dataframe.specs.ParquetSchemas use ColumnsNow
+from Rattle.dataframe.specs.Requests use Aggs
+from Rattle.dataframe.specs.Scans use History, rooms, spent
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.specs.Selectors use resolved
+from Rattle.dataframe.specs.ThriftBytes use Thrift
+from Rattle.dataframe.types use batch-Column, batch-DataType, expr-Comparison, expr-Step, parquet-reader-Budget, scan-ScanError, scan-ScanPlan, scan-pruning-Needs, scan-steps-Operation
+from RattleIntegers.Integer use leb_ℤ, pos, negsuc, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use map
+
+-- Which columns and rows of a file a scan can do without.
+
+-- ---- Columns
+
+abbrev pub no_needs : scan-pruning-Needs
+no_needs = record { needed = []; added = [] }
+
+-- A name that an earlier step made is not read from the file.
+abbrev pub wanting : List ℕ → scan-pruning-Needs → scan-pruning-Needs
+wanting name needs = cond (is_used name needs.added) needs (record { needed = using name needs.needed; added = needs.added })
+
+abbrev pub making : List ℕ → scan-pruning-Needs → scan-pruning-Needs
+making name needs = record { needed = needs.needed; added = using name needs.added }
+
+abbrev pub wanting_all : List (List ℕ) → scan-pruning-Needs → scan-pruning-Needs
+wanting_all [] needs = needs
+wanting_all (name ∷ rest) needs = wanting_all rest (wanting name needs)
+
+abbrev pub making_all : List (List ℕ) → scan-pruning-Needs → scan-pruning-Needs
+making_all [] needs = needs
+making_all (name ∷ rest) needs = making_all rest (making name needs)
+
+-- The columns that an expression reads.
+abbrev pub names_read : List expr-Step → List (List ℕ)
+names_read [] = []
+names_read (expr-Step.Name name ∷ rest) = name ∷ names_read rest
+names_read (_ ∷ rest) = names_read rest
+
+abbrev pub inputs_of : Aggs → List (List ℕ)
+inputs_of [] = []
+inputs_of (agg ∷ rest) = elim agg.input [ None ↦ inputs_of rest | Some name ↦ name ∷ inputs_of rest ]
+
+-- What a step reads, and the columns that it makes.
+abbrev pub needs_of : scan-steps-Operation → scan-pruning-Needs → scan-pruning-Needs
+needs_of (scan-steps-Operation.Filter expr) needs = wanting_all (names_read expr.steps) needs
+needs_of (scan-steps-Operation.WithExpr name expr) needs = making name (wanting_all (names_read expr.steps) needs)
+needs_of (scan-steps-Operation.Window keys windows) needs = making_all (map (λ it. it.output) windows) (wanting_all (map (λ it. it.input) windows) (wanting_all keys needs))
+needs_of (scan-steps-Operation.TimeWindow keys time _ aggs _) needs = making_all (map (λ it. it.output) aggs) (wanting_all (inputs_of aggs) (wanting_all keys (wanting time needs)))
+needs_of _ needs = needs
+
+-- The names that a selector took from the first table.
+abbrev pub names_chosen : scan-steps-Operation → History → Option (List (List ℕ))
+names_chosen (scan-steps-Operation.Select names) _ = Some names
+names_chosen (scan-steps-Operation.SelectBy selector) history = Some (elim history.0 [ [] ↦ [] | first ∷ _ ↦ elim (resolved selector.rules first) [ Ok names ↦ names | Err _ ↦ [] ] ])
+names_chosen _ _ = None
+
+-- The columns that a join makes depend on all columns to its left.
+abbrev pub is_join : scan-steps-Operation → Bool
+is_join (scan-steps-Operation.Join _) = true
+is_join (scan-steps-Operation.AsOf _) = true
+is_join _ = false
+
+-- The first selection settles which columns are read. Without one, all of them are.
+abbrev pub columns_needed : List scan-steps-Operation → List History → scan-pruning-Needs → Option Names
+columns_needed (operation ∷ rest) (history ∷ histories) needs = elim (names_chosen operation history) [
+    Some names ↦ Some (wanting_all names needs).needed
+  | None ↦ cond (is_join operation) None (columns_needed rest histories (needs_of operation needs))
+  ]
+columns_needed _ _ _ = None
+
+abbrev pub names_in : Table → List (List ℕ)
+names_in table = map (λ it. it.0) table
+
+abbrev pub names_among : Names → Table → List (List ℕ)
+names_among _ [] = []
+names_among needed (column ∷ rest) = cond (is_used column.0 needed) (column.0 ∷ names_among needed rest) (names_among needed rest)
+
+-- Some column is always read, as it tells the number of rows.
+abbrev pub or_first : Table → List (List ℕ) → List (List ℕ)
+or_first (column ∷ _) [] = [ column.0 ]
+or_first _ names = names
+
+abbrev pub inputs : List scan-steps-Operation → List History → Table → List (List ℕ)
+inputs operations histories table = elim (columns_needed operations histories no_needs) [ None ↦ names_in table | Some needed ↦ or_first table (names_among needed table) ]
+
+-- ---- Rows
+
+-- An integer to compare with, and the least and greatest one of its type.
+abbrev pub Scale : Type 0
+Scale = batch-DataType × ℤ × ℤ × ℤ
+
+abbrev pub scale_of : batch-Column → Option Scale
+scale_of (batch-Column.Int32 (Some value ∷ _)) = Some (batch-DataType.Int32, value, negsuc 2147483647, pos 2147483647)
+scale_of (batch-Column.Int64 (Some value ∷ _)) = Some (batch-DataType.Int64, value, negsuc 9223372036854775807, pos 9223372036854775807)
+scale_of _ = None
+
+abbrev pub flipped : expr-Comparison → expr-Comparison
+flipped expr-Comparison.Lt = expr-Comparison.Gt
+flipped expr-Comparison.Le = expr-Comparison.Ge
+flipped expr-Comparison.Gt = expr-Comparison.Lt
+flipped expr-Comparison.Ge = expr-Comparison.Le
+flipped op = op
+
+-- The numbers that pass. No number lies from 1 to 0.
+abbrev pub let_through : expr-Comparison → (value least most : ℤ) → Option (ℤ × ℤ)
+let_through expr-Comparison.Eq value _ _ = Some (value, value)
+let_through expr-Comparison.Ne _ _ _ = None
+let_through expr-Comparison.Le value least _ = Some (least, value)
+let_through expr-Comparison.Ge value _ most = Some (value, most)
+let_through expr-Comparison.Lt value least _ = Some (cond (leb_ℤ value least) (pos 1, pos 0) (least, value -ℤ pos 1))
+let_through expr-Comparison.Gt value _ most = Some (cond (leb_ℤ most value) (pos 1, pos 0) (value +ℤ pos 1, most))
+
+abbrev pub bounded : List ℕ → batch-Column → expr-Comparison → Option Range
+bounded name column op = elim (scale_of column) [
+    None ↦ None
+  | Some scale ↦ elim (let_through op scale.1 scale.2 scale.3) [ None ↦ None | Some ends ↦ Some (name, (scale.0, ends)) ]
+  ]
+
+-- Only a column compared with a number tells which rows can pass.
+abbrev pub bounds_of : List expr-Step → Option Range
+bounds_of (expr-Step.Name name ∷ expr-Step.Literal column ∷ expr-Step.Compare op ∷ []) = bounded name column op
+bounds_of (expr-Step.Literal column ∷ expr-Step.Name name ∷ expr-Step.Compare op ∷ []) = bounded name column (flipped op)
+bounds_of _ = None
+
+abbrev pub both : (one other : Range) → Option Range
+both (name, (type, (low, high))) (key, (kind, (least, most))) = cond (same_name name key && same_type type kind)
+  (Some (name, (type, (cond (leb_ℤ least low) low least, cond (leb_ℤ high most) high most)))) None
+
+abbrev pub narrower : Option Range → Range → Option Range
+narrower None next = Some next
+narrower (Some past) next = both past next
+
+-- The filters in front of all other steps, as long as they are about one column.
+abbrev pub range_of : List scan-steps-Operation → Option Range → Option Range
+range_of (scan-steps-Operation.Filter expr ∷ rest) past = elim (bounds_of expr.steps) [
+    None ↦ past
+  | Some next ↦ elim (narrower past next) [ None ↦ past | Some range ↦ range_of rest (Some range) ]
+  ]
+range_of _ past = past
+
+abbrev pub is_impossible : Option Range → Bool
+is_impossible None = false
+is_impossible (Some (_, (_, (low, high)))) = not (leb_ℤ low high)
+
+-- ---- The plan of a scan
+
+abbrev pub Explained : Type 0
+Explained = List (List ℕ) × List (List ℕ) × List ℕ × List ℕ × Option (List ℕ × ℤ × ℤ) × Table
+
+abbrev pub explained : scan-ScanPlan → Explained
+explained it = (it.read_columns, it.output_columns, it.candidate_groups, it.limits, it.range, it.output_schema.columns)
+
+abbrev pub range_shown : Option Range → Option (List ℕ × ℤ × ℤ)
+range_shown None = None
+range_shown (Some (name, (_, ends))) = Some (name, ends.0, ends.1)
+
+-- `table` has the columns of the file, and `out` those that the scan makes of them.
+abbrev pub scan_plan : parquet-reader-Budget → (start : ℕ) → Thrift × ColumnsNow → List scan-steps-Operation → List History → (table out : Table) → Result (PlanNow × Explained) scan-ScanError
+scan_plan scope start file operations histories table out =
+  let read = inputs operations histories table in let range = range_of operations None in
+  elim (plan_in scope start file (Some read) (cond (is_impossible range) None range)) [
+    Err error ↦ Err (scan-ScanError.Parquet error)
+  | Ok plan ↦ Ok (plan, (read, names_in out, cond (is_impossible range || spent operations histories) [] (group_indices plan.1.1), rooms operations histories, range_shown range, out))
+  ]

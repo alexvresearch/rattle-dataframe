@@ -1,6 +1,7 @@
 mod sources;
 mod grouped;
 mod files;
+mod pruning;
 mod joins;
 mod running;
 mod reads;
@@ -10,12 +11,10 @@ pub use grouped::GroupedScan;
 
 use crate::{Agg, Closed, TimeWindow};
 use crate::{ReportError, BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
-use crate::batch::DataType;
 use running::Executor;
-use steps::{apply, owned, rooms, start, Fresh, Memory, Operation};
+use steps::{owned, start, Fresh, Operation};
 use std::fmt;
 use std::io::{Read, Seek};
-use std::collections::BTreeSet;
 
 ghost { from Rattle.dataframe.types use scan-steps-Operation as Op, time_window-Closed as Closed };
 ghost { from RattleGenerated.Prelude use Err, Ok };
@@ -156,90 +155,6 @@ impl Scan {
         self.then(Operation::Limit(rows))
     }
 
-    // The first projection fixes the schema visible to all later operations.
-    // Include dependencies read before that point, excluding computed names.
-    fn inputs(&self, schema: &RecordBatch, state: &[Memory]) -> Vec<String> {
-        let mut needed = BTreeSet::new();
-        let mut added = BTreeSet::new();
-        for (i, op) in self.operations.iter().enumerate() {
-            match op {
-                Operation::Select(_) | Operation::SelectBy(_) => {
-                    let names = match op {
-                        Operation::Select(names) => names.as_slice(),
-                        _ => match state.get(i) { Some(Memory::Names(names)) => names.as_slice(), _ => &[] },
-                    };
-                    for name in names {
-                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
-                    }
-                    let mut inputs = Vec::new();
-                    for (name, _) in schema.columns() {
-                        if needed.contains(name.as_str()) { inputs.push(name.clone()); }
-                    }
-                    // A constant-only projection still needs a row count.
-                    if inputs.is_empty() && let Some((name, _)) = schema.columns().first() { inputs.push(name.clone()); }
-                    return inputs;
-                }
-                Operation::Window(keys, specs) => {
-                    for name in keys.iter().chain(specs.iter().map(|w| &w.input)) {
-                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
-                    }
-                    for spec in specs { added.insert(spec.output.as_str()); }
-                }
-                Operation::TimeWindow(keys, time, _, aggs, _) => {
-                    if !added.contains(time.as_str()) { needed.insert(time.as_str()); }
-                    for name in keys.iter().chain(aggs.iter().filter_map(|a| a.input.as_ref())) {
-                        if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
-                    }
-                    for agg in aggs { added.insert(agg.output.as_str()); }
-                }
-                Operation::Filter(expr) | Operation::WithExpr(_, expr) => {
-                    for name in expr.input_names() {
-                        if !added.contains(name) { needed.insert(name); }
-                    }
-                    if let Operation::WithExpr(name, _) = op { added.insert(name.as_str()); }
-                }
-                // Suffixes depend on every name in the left schema. An earlier
-                // explicit projection still narrows the physical read above.
-                Operation::AsOf(_) | Operation::Join(_) => break,
-                Operation::Limit(_) => {}
-            }
-        }
-        schema.columns().iter().map(|(name, _)| name.clone()).collect()
-    }
-
-    fn range(&self) -> Option<(&str, DataType, i64, i64)> {
-        let mut range = None;
-        for op in &self.operations {
-            let Operation::Filter(expr) = op else { break; };
-            let Some((key, ty, lo, hi)) = expr.bounds() else { break; };
-            if let Some((name, kind, low, high)) = range {
-                if key != name || kind != ty { break; }
-                range = Some((key, ty, lo.max(low), hi.min(high)));
-            } else {
-                range = Some((key, ty, lo, hi));
-            }
-        }
-        range
-    }
-
-    fn prepare(&self, metadata: parquet::Metadata<'_>, state: &mut [Memory]) -> Result<(parquet::Plan, ScanPlan), ScanError> {
-        let schema = metadata.empty_batch();
-        let output_schema = apply(&self.operations, state, schema.clone())?;
-        let read_columns = self.inputs(&schema, state);
-        let limits = rooms(&self.operations, state);
-        let output_columns = output_schema.columns().iter().map(|(name, _)| name.clone()).collect();
-        let names: Vec<&str> = read_columns.iter().map(|s| s.as_str()).collect();
-        let bounds = self.range();
-        let impossible = bounds.is_some_and(|(_, _, lo, hi)| lo > hi);
-        let range = bounds.map(|(name, _, lo, hi)| (name.to_string(), lo, hi));
-        let plan = metadata.plan(Some(&names), if impossible { None } else { bounds })
-            .map_err(ScanError::Parquet)?;
-        let candidate_groups = if impossible || limits.contains(&0) {
-            Vec::new()
-        } else { plan.group_indices() };
-        Ok((plan, ScanPlan { read_columns, output_columns, candidate_groups, limits, range, output_schema }))
-    }
-
     /// Read the footer and validate the full query without fetching a data page.
     pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
@@ -249,14 +164,31 @@ impl Scan {
 
     pub fn visit_parquet<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, mut visit: F,
-    ) -> Result<usize, ScanError> {
-        let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
-        let mut exec = self.executor(&mut visit);
-        let (plan, info) = self.prepare(footer.parse().map_err(ScanError::Parquet)?, &mut exec.state)?;
-        if self.emit_schema && !(exec.visit)(info.output_schema) { return Ok(0); }
-        if info.candidate_groups.is_empty() { return Ok(0); }
-        plan.visit(reader, &mut |batch| exec.accept(batch)).map_err(ScanError::Parquet)?;
-        exec.finish()
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansOne self.now
+                (λ run read last. specs.ReadsParquet F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.now run reader.old read reader.new last) visit result end
+              × F-Drop.dropped end
+        }
+    {
+        self.scan_parquet(reader, &mut visit)
+    }
+
+    fn scan_parquet<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: &mut F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.ScansOne self.now
+              (λ run read last. specs.ReadsParquet F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.now run reader.old read reader.new last) visit.old result visit.new
+        }
+    {
+        let mut exec = self.executor(visit);
+        match exec.read_parquet(reader) {
+            Ok(()) => exec.finish(),
+            Err(error) => exec.refuse(error),
+        }
     }
 
     pub fn collect_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<Vec<RecordBatch>, ScanError> {

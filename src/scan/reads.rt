@@ -1,6 +1,6 @@
 //! Reading a source while its tables go through the steps of a scan.
 
-use super::{Executor, ScanError};
+use super::{Executor, ScanError, ScanPlan};
 use crate::{RecordBatch, Schema, arrow, csv, jsonl, parquet};
 use std::io::{Read, Seek};
 
@@ -208,6 +208,51 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         match self.read_entries(fit, reader, &fields, kept, definitions, records) {
             Ok(_) => Ok(()),
             Err(error) => Err(ScanError::Arrow(error)),
+        }
+    }
+
+    /// Try the steps on the columns of a Parquet file. None if no part of it is to be read.
+    fn begin_parquet(&mut self, metadata: parquet::Metadata<'_>) -> Result<Option<parquet::Plan>, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F)
+                × specs.BeginsParquet F-FnMut.post scan metadata.scope metadata.start (metadata.file, specs.columns_now metadata.columns) run
+                    (elim result [ Ok it ↦ Ok (specs.planned_now it) | Err error ↦ Err error ]) after
+                × elim result [ Err _ ↦ (self.new.visit.old ≡ run.visitor) × (self.new.visit.new ≡ last) | Ok _ ↦ specs.RunsAs scan last self.new after ]
+        }
+    {
+        let (plan, info) = match self.scan.prepare(metadata, &mut self.state) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(error),
+        };
+        let ScanPlan { candidate_groups, output_schema, .. } = info;
+        self.announce(output_schema);
+        if self.halted() || candidate_groups.is_empty() { return Ok(None); }
+        Ok(Some(plan))
+    }
+
+    /// Read the parts of a Parquet file that the scan needs.
+    pub(super) fn read_parquet<R: Drop + Read + Seek>(&mut self, reader: &mut R) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsParquet F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) scan run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let footer = match parquet::open(reader) {
+            Ok(footer) => footer,
+            Err(error) => return Err(ScanError::Parquet(error)),
+        };
+        let metadata = match footer.parse() {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(ScanError::Parquet(error)),
+        };
+        let Some(plan) = self.begin_parquet(metadata)? else { return Ok(()); };
+        match self.read_groups(None, reader, plan) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(ScanError::Parquet(error)),
         }
     }
 }

@@ -1,39 +1,80 @@
 use super::{Column, Comparison, Expr, Step};
 use crate::batch::DataType;
 
-impl Expr {
-    pub(crate) fn input_names(&self) -> Vec<&str> {
-        self.steps.iter().filter_map(|step| match step {
-            Step::Name(name) => Some(name.as_str()),
+ghost { from RattleGenerated.Prelude use None, Some };
+
+/// An integer to compare with, and the least and greatest one of its type.
+fn scale(column: &Column) -> Option<(DataType, i64, i64, i64)>
+    ensures { result ≡ specs.scale_of column.now }
+{
+    match column {
+        Column::Int32(v) => match v.first() {
+            Some(Some(value)) => Some((DataType::Int32, *value as i64, i32::MIN as i64, i32::MAX as i64)),
             _ => None,
-        }).collect()
+        },
+        Column::Int64(v) => match v.first() {
+            Some(Some(value)) => Some((DataType::Int64, *value, i64::MIN, i64::MAX)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn flipped(op: Comparison) -> Comparison
+    ensures { result ≡ specs.flipped op }
+{
+    match op {
+        Comparison::Lt => Comparison::Gt,
+        Comparison::Le => Comparison::Ge,
+        Comparison::Gt => Comparison::Lt,
+        Comparison::Ge => Comparison::Le,
+        Comparison::Eq => Comparison::Eq,
+        Comparison::Ne => Comparison::Ne,
+    }
+}
+
+/// The numbers that pass, from the first to the second.
+fn passing(op: Comparison, value: i64, least: i64, most: i64) -> Option<(i64, i64)>
+    ensures { result ≡ specs.let_through op value least most }
+{
+    match op {
+        Comparison::Eq => Some((value, value)),
+        Comparison::Ne => None,
+        Comparison::Le => Some((least, value)),
+        Comparison::Ge => Some((value, most)),
+        Comparison::Lt => if value <= least { Some((1, 0)) } else { Some((least, value - 1)) },
+        Comparison::Gt => if most <= value { Some((1, 0)) } else { Some((value + 1, most)) },
+    }
+}
+
+fn bounded<'a>(name: &'a str, column: &Column, op: Comparison) -> Option<(&'a str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ specs.bounded name.now column.now op }
+{
+    let Some((ty, value, least, most)) = scale(column) else { return None; };
+    let Some((low, high)) = passing(op, value, least, most) else { return None; };
+    Some((name, ty, low, high))
+}
+
+impl Expr {
+    pub(crate) fn input_names(&self) -> Vec<&str>
+        ensures { specs.contents_of result ≡ specs.names_read self.now.steps }
+    {
+        let mut out: Vec<&str> = Vec::new();
+        for step in &self.steps {
+            if let Step::Name(name) = step { out.push(name.as_str()); }
+        }
+        out
     }
 
     // Only a direct integer comparison is safe to prune. Casts and arithmetic
     // can fail on rows that a later comparison would discard.
-    pub(crate) fn bounds(&self) -> Option<(&str, DataType, i64, i64)> {
-        use Comparison::{Eq, Ne, Lt, Gt, Le, Ge};
-        let (key, literal, op) = match self.steps.as_slice() {
-            [Step::Name(key), Step::Literal(value), Step::Compare(op)] => (key, value, *op),
-            [Step::Literal(value), Step::Name(key), Step::Compare(op)] => (key, value, match op {
-                Lt => Gt, Le => Ge, Gt => Lt, Ge => Le, _ => *op,
-            }),
-            _ => return None,
-        };
-        let (ty, value, min, max) = match literal {
-            Column::Int32(v) => (DataType::Int32, (*v.first()?)? as i64, i32::MIN as i64, i32::MAX as i64),
-            Column::Int64(v) => (DataType::Int64, (*v.first()?)?, i64::MIN, i64::MAX),
-            _ => return None,
-        };
-        let (lo, hi) = match op {
-            Eq => (value, value),
-            Ne => return None,
-            Le => (min, value),
-            Ge => (value, max),
-            Lt if value > min => (min, value.saturating_sub(1)),
-            Gt if value < max => (value.saturating_add(1), max),
-            _ => (1, 0),
-        };
-        Some((key, ty, lo, hi))
+    pub(crate) fn bounds(&self) -> Option<(&str, DataType, i64, i64)>
+        ensures { specs.range_now result ≡ specs.bounds_of self.now.steps }
+    {
+        match self.steps.as_slice() {
+            [Step::Name(name), Step::Literal(column), Step::Compare(op)] => bounded(name.as_str(), column, *op),
+            [Step::Literal(column), Step::Name(name), Step::Compare(op)] => bounded(name.as_str(), column, flipped(*op)),
+            _ => None,
+        }
     }
 }
