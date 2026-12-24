@@ -1,0 +1,218 @@
+use crate::bits::Bits;
+use crate::copies::copy;
+use crate::cursor::Cursor;
+use crate::huffman::Codes;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌^◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from std.Bool use true };
+ghost { from std.List use [], ◌++◌ };
+ghost { from native.List use length, replicate, take };
+ghost { from std.Path use ◌≡◌ };
+
+/// The least length for each symbol from 257 up, and how many more bits say
+/// how much to add.
+pub(crate) const LENGTHS: [(usize, usize); 29] = [
+    (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2),
+    (31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0),
+];
+
+/// The same for distances, from symbol 0.
+pub(crate) const DISTANCES: [(usize, usize); 30] = [
+    (1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5), (129, 6),
+    (193, 6), (257, 7), (385, 7), (513, 8), (769, 8), (1025, 9), (1537, 9), (2049, 10), (3073, 10), (4097, 11), (6145, 11),
+    (8193, 12), (12289, 12), (16385, 13), (24577, 13),
+];
+
+/// A length or a distance, after its symbol.
+#[inline(always)]
+fn step(steps: &[(usize, usize)], symbol: usize, bits: &mut Bits<'_>) -> Option<usize>
+    requires { specs.small_steps steps.now ≡ true }
+    ensures { elim result [ Some it ↦ Some (it, specs.ahead bits.new) | None ↦ None ] ≡ specs.step_in steps.now symbol (specs.ahead bits.old) }
+{
+    if symbol >= steps.len() { return None; }
+    let (base, extra) = steps[symbol];
+    let more = bits.number(extra)?;
+    Some(base + more)
+}
+
+/// The length and the distance of a copy.
+fn pair(distances: &Option<Codes>, symbol: usize, bits: &mut Bits<'_>) -> Option<(usize, usize)>
+    requires { 256 < symbol }
+    ensures { elim result [ Some it ↦ Some (it, specs.ahead bits.new) | None ↦ None ] ≡ specs.pair_in (specs.distances_now distances.now) symbol (specs.ahead bits.old) }
+{
+    let len = step(&LENGTHS, symbol - 257, bits)?;
+    let code = match distances {
+        Some(codes) => codes.symbol(bits)?,
+        None => return None,
+    };
+    let back = step(&DISTANCES, code, bits)?;
+    Some((len, back))
+}
+
+/// The symbols of a block, up to its end.
+fn symbols(literals: &Codes, distances: &Option<Codes>, bits: &mut Bits<'_>, out: &mut Vec<u8>, start: usize, limit: usize) -> Option<()>
+    requires { length out.old ≤ limit }
+    ensures out {
+        elim result [ Some _ ↦ Some (out.new, specs.ahead bits.new) | None ↦ None ]
+          ≡ specs.symbols_from (length (specs.ahead bits.old)) limit start (specs.rows_now literals.now) (specs.distances_now distances.now) out.old (specs.ahead bits.old)
+    }
+    ensures room { length out.new ≤ limit }
+{
+    loop {
+        let symbol = literals.symbol(bits)?;
+        if symbol == 256 { return Some(()); }
+        if symbol < 256 {
+            if limit <= out.len() { return None; }
+            out.push(symbol as u8);
+        } else {
+            let (len, back) = pair(distances, symbol, bits)?;
+            if back > out.len().saturating_sub(start) || len > limit - out.len() { return None; }
+            copy(out, back, len);
+        }
+    }
+}
+
+/// Add a width this many times.
+fn add(widths: &mut Vec<u8>, count: usize, width: u8)
+    requires { length widths.old + count ≤ 2 ^ 16 }
+    ensures { widths.new ≡ widths.old ++ replicate count width }
+{
+    let len = widths.len() + count;
+    widths.resize(len, width);
+}
+
+fn fixed() -> Option<(Codes, Option<Codes>)>
+    ensures { elim result [ Some it ↦ Some (specs.pair_now it) | None ↦ None ] ≡ specs.fixed_pair }
+{
+    let mut widths = Vec::with_capacity(288);
+    add(&mut widths, 144, 8);
+    add(&mut widths, 112, 9);
+    add(&mut widths, 24, 7);
+    add(&mut widths, 8, 8);
+    let literals = Codes::new(&widths, false)?;
+    Some((literals, Codes::new(&[5; 32], false)))
+}
+
+/// The order in which the widths of the code for widths come.
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+fn small_widths(count: usize, bits: &mut Bits<'_>) -> Option<[u8; 19]>
+    requires { count ≤ 19 }
+    ensures { elim result [ Some it ↦ Some (it, specs.ahead bits.new) | None ↦ None ] ≡ specs.small_widths (take count specs.width_order) (replicate 19 0) (specs.ahead bits.old) }
+{
+    let mut made = [0u8; 19];
+    let mut i = 0;
+    while i < count {
+        let width = bits.number(3)?;
+        made[ORDER[i]] = width as u8;
+        i += 1;
+    }
+    Some(made)
+}
+
+/// What a symbol of the code for widths stands for: a width, and how often it
+/// comes.
+fn width_run(symbol: usize, made: &[u8], bits: &mut Bits<'_>) -> Option<(u8, usize)>
+    ensures run { elim result [ Some it ↦ Some (it, specs.ahead bits.new) | None ↦ None ] ≡ specs.width_run symbol made.now (specs.ahead bits.old) }
+{
+    if symbol < 16 { return Some((symbol as u8, 1)); }
+    if symbol == 16 {
+        if made.is_empty() { return None; }
+        let last = made[made.len() - 1];
+        let more = bits.number(2)?;
+        return Some((last, more + 3));
+    }
+    if symbol == 17 {
+        let more = bits.number(3)?;
+        return Some((0, more + 3));
+    }
+    let more = bits.number(7)?;
+    Some((0, more + 11))
+}
+
+fn widths(codes: &Codes, total: usize, bits: &mut Bits<'_>) -> Option<Vec<u8>>
+    requires { total ≤ 2 ^ 16 }
+    ensures widths {
+        elim result [ Some it ↦ Some (it, specs.ahead bits.new) | None ↦ None ]
+          ≡ specs.widths_from (length (specs.ahead bits.old) + 1) total (specs.rows_now codes.now) [] (specs.ahead bits.old)
+    }
+    ensures all { (it : _) → result ≡ Some it → length it ≡ total }
+{
+    let mut made: Vec<u8> = Vec::with_capacity(total);
+    while made.len() < total {
+        let symbol = codes.symbol(bits)?;
+        let (width, count) = width_run(symbol, &made, bits)?;
+        if count > total - made.len() { return None; }
+        add(&mut made, count, width);
+    }
+    Some(made)
+}
+
+fn split(widths: &[u8], literals: usize, distances: usize) -> Option<(Codes, Option<Codes>)>
+    requires { (257 ≤ literals) × (literals ≤ 286) × (distances ≤ 32) × (length widths.now ≡ literals + distances) × (1 ≤ distances) }
+    ensures { elim result [ Some it ↦ Some (specs.pair_now it) | None ↦ None ] ≡ specs.pair_of literals distances widths.now }
+{
+    if widths[256] == 0 { return None; }
+    let codes = Codes::new(&widths[..literals], true)?;
+    if distances == 1 && widths[literals] == 0 { return Some((codes, None)); }
+    let far = Codes::new(&widths[literals..], true)?;
+    Some((codes, Some(far)))
+}
+
+fn dynamic(bits: &mut Bits<'_>) -> Option<(Codes, Option<Codes>)>
+    ensures { elim result [ Some it ↦ Some (specs.pair_now it, specs.ahead bits.new) | None ↦ None ] ≡ specs.dynamic_in (specs.ahead bits.old) }
+{
+    let literals = bits.number(5)? + 257;
+    let distances = bits.number(5)? + 1;
+    let count = bits.number(4)? + 4;
+    if literals > 286 { return None; }
+    let small = small_widths(count, bits)?;
+    let codes = Codes::new(&small, false)?;
+    let widths = widths(&codes, literals + distances, bits)?;
+    split(&widths, literals, distances)
+}
+
+/// A block of bytes as they are.
+fn stored(bits: &mut Bits<'_>, out: &mut Vec<u8>, limit: usize) -> Option<()>
+    requires { length out.old ≤ limit }
+    ensures out { elim result [ Some _ ↦ Some (out.new, specs.ahead bits.new) | None ↦ None ] ≡ specs.stored_step limit out.old (specs.bytes_left (specs.ahead bits.old)) }
+    ensures room { length out.new ≤ limit }
+{
+    let mut cursor = Cursor { rest: bits.bytes() };
+    let size = cursor.number(2)?;
+    let turned = cursor.number(2)?;
+    if size as u64 + turned as u64 != 65535 || size as usize > limit - out.len() { return None; }
+    let part = cursor.take(size as usize)?;
+    out.extend_from_slice(part);
+    *bits = Bits::new(cursor.rest);
+    Some(())
+}
+
+fn block(kind: usize, bits: &mut Bits<'_>, out: &mut Vec<u8>, start: usize, limit: usize) -> Option<()>
+    requires { length out.old ≤ limit }
+    ensures out { elim result [ Some _ ↦ Some (out.new, specs.ahead bits.new) | None ↦ None ] ≡ specs.block_step limit start out.old kind (specs.ahead bits.old) }
+    ensures room { length out.new ≤ limit }
+{
+    if kind == 0 { return stored(bits, out, limit); }
+    let (literals, distances) = if kind == 1 { fixed()? } else if kind == 2 { dynamic(bits)? } else { return None; };
+    symbols(&literals, &distances, bits, out, start, limit)
+}
+
+/// All blocks, up to the last.
+pub(crate) fn inflate(bits: &mut Bits<'_>, out: &mut Vec<u8>, limit: usize) -> Option<()>
+    requires { length out.old ≤ limit }
+    ensures out {
+        elim result [ Some _ ↦ Some (out.new, specs.ahead bits.new) | None ↦ None ]
+          ≡ specs.blocks_from (length (specs.ahead bits.old)) limit (length out.old) out.old (specs.ahead bits.old)
+    }
+    ensures room { length out.new ≤ limit }
+{
+    let start = out.len();
+    loop {
+        let last = bits.number(1)?;
+        let kind = bits.number(2)?;
+        block(kind, bits, out, start, limit)?;
+        if last != 0 { return Some(()); }
+    }
+}

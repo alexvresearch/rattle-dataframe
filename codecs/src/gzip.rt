@@ -1,0 +1,79 @@
+use crate::bits::Bits;
+use crate::crc::crc32;
+use crate::cursor::Cursor;
+use crate::inflate::inflate;
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// Go past a zero byte.
+fn after_zero(cursor: &mut Cursor<'_>) -> Option<()>
+    ensures { elim result [ Some _ ↦ Some cursor.new.rest.now | None ↦ None ] ≡ specs.after_zero cursor.old.rest.now }
+{
+    loop {
+        if cursor.byte()? == 0 { return Some(()); }
+    }
+}
+
+fn after_extra(cursor: &mut Cursor<'_>) -> Option<()>
+    ensures { elim result [ Some _ ↦ Some cursor.new.rest.now | None ↦ None ] ≡ specs.after_extra cursor.old.rest.now }
+{
+    let size = cursor.number(2)?;
+    cursor.take(size as usize)?;
+    Some(())
+}
+
+fn after_check(whole: &[u8], cursor: &mut Cursor<'_>) -> Option<()>
+    ensures { elim result [ Some _ ↦ Some cursor.new.rest.now | None ↦ None ] ≡ specs.after_check whole.now cursor.old.rest.now }
+{
+    let len = whole.len().saturating_sub(cursor.rest.len());
+    let sum = cursor.number(2)?;
+    if crc32(&whole[..len]) % 65536 != sum { return None; }
+    Some(())
+}
+
+fn header(cursor: &mut Cursor<'_>) -> Option<()>
+    ensures { elim result [ Some _ ↦ Some cursor.new.rest.now | None ↦ None ] ≡ specs.after_header cursor.old.rest.now }
+{
+    let whole = cursor.rest;
+    let start = cursor.take(10)?;
+    let flags = start[3];
+    if start[0] != 31 || start[1] != 139 || start[2] != 8 || flags >= 32 { return None; }
+    if flags / 4 % 2 == 1 { after_extra(cursor)?; }
+    if flags / 8 % 2 == 1 { after_zero(cursor)?; }
+    if flags / 16 % 2 == 1 { after_zero(cursor)?; }
+    if flags / 2 % 2 == 1 { after_check(whole, cursor)?; }
+    Some(())
+}
+
+fn member(cursor: &mut Cursor<'_>, out: &mut Vec<u8>, limit: usize) -> Option<()>
+    requires { length out.old ≤ limit }
+    ensures out { elim result [ Some _ ↦ Some (out.new, cursor.new.rest.now) | None ↦ None ] ≡ specs.member_step limit out.old cursor.old.rest.now }
+    ensures room { length out.new ≤ limit }
+{
+    header(cursor)?;
+    let start = out.len();
+    let mut bits = Bits::new(cursor.rest);
+    inflate(&mut bits, out, limit)?;
+    cursor.rest = bits.bytes();
+    let sum = cursor.number(4)?;
+    let size = cursor.number(4)?;
+    let from = start.min(out.len());
+    if crc32(&out[from..]) != sum || ((out.len() - from) % 0x1_0000_0000) as u32 != size { return None; }
+    Some(())
+}
+
+/// The bytes of one GZIP member or more, if there are `expected` in all.
+pub fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.gzip_out expected input.now }
+{
+    let mut cursor = Cursor { rest: input };
+    let mut out = Vec::new();
+    loop {
+        member(&mut cursor, &mut out, expected)?;
+        if cursor.rest.is_empty() { break; }
+    }
+    if out.len() == expected { Some(out) } else { None }
+}
