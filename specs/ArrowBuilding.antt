@@ -1,0 +1,152 @@
+from RattleGenerated.Prelude use List, [], true, false, ◌∷◌, length, ℕ
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe.specs.Columns use Table, type_of
+from Rattle.dataframe.types use batch-DataType
+from Rattle.calendar.types use TimeUnit, TimeZone
+from native.Bool use eqb
+from native.List use drop, replicate, take
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+-- FlatBuffers as the Arrow writer lays them out. Every function gives all bytes so far.
+
+abbrev pub gap : (to n : ℕ) → ℕ
+gap to n = cond (eqb (n % to) 0) 0 (to - n % to)
+
+abbrev pub evened : (to : ℕ) → List ℕ → List ℕ
+evened to bytes = bytes ++ replicate (gap to (length bytes)) 0
+
+abbrev pub with_at : (at : ℕ) → (value bytes : List ℕ) → List ℕ
+with_at at value bytes = take at bytes ++ (value ++ drop (at + length value) bytes)
+
+-- Its low 32 bits.
+abbrev pub low_word : ℕ → List ℕ
+low_word value = little_endian 4 (value % 4294967296)
+
+-- A reference holds the distance to its target.
+abbrev pub referring : (slot target : ℕ) → List ℕ → List ℕ
+referring slot target bytes = with_at slot (low_word (target - slot)) bytes
+
+abbrev pub halves : List ℕ → List ℕ
+halves [] = []
+halves (value ∷ rest) = little_endian 2 value ++ halves rest
+
+-- First the list that says where each field is, then the table, which starts with the distance back to the list.
+abbrev pub table_list : (fields : List ℕ) → (size : ℕ) → List ℕ → List ℕ
+table_list fields size bytes = ((bytes ++ little_endian 2 (length fields * 2 + 4)) ++ little_endian 2 size) ++ halves fields
+
+abbrev pub table_body : (list size : ℕ) → List ℕ → List ℕ
+table_body list size bytes = (bytes ++ low_word (length bytes - list)) ++ replicate (size - 4) 0
+
+abbrev pub with_table : (fields : List ℕ) → (size : ℕ) → List ℕ → List ℕ
+with_table fields size bytes = table_body (length (evened 2 bytes)) size (evened 8 (table_list fields size (evened 2 bytes)))
+
+-- Where a table of this size starts if it was just added.
+abbrev pub last_table : (size : ℕ) → List ℕ → ℕ
+last_table size bytes = length bytes - size
+
+-- A vector's length is four bytes past a multiple of eight, so its items are at one.
+abbrev pub spaced : List ℕ → List ℕ
+spaced bytes = cond (eqb (length bytes % 8) 0) (bytes ++ replicate 4 0) bytes
+
+abbrev pub vector_from : (slot count : ℕ) → List ℕ → List ℕ
+vector_from slot count bytes = referring slot (length bytes) bytes ++ low_word count
+
+abbrev pub with_vector : (slot count : ℕ) → List ℕ → List ℕ
+with_vector slot count bytes = vector_from slot count (spaced (evened 4 bytes))
+
+-- ---- Types
+
+abbrev pub Tabled : Type 0
+Tabled = List ℕ × ℕ
+
+abbrev pub integer_from : (bits at : ℕ) → List ℕ → Tabled
+integer_from bits at bytes = (with_at (at + 8) (1 ∷ []) (with_at (at + 4) (bits ∷ []) bytes), at)
+
+abbrev pub with_integer : (bits : ℕ) → List ℕ → Tabled
+with_integer bits bytes = integer_from bits (last_table 12 (with_table (4 ∷ (8 ∷ [])) 12 bytes)) (with_table (4 ∷ (8 ∷ [])) 12 bytes)
+
+abbrev pub coded_at : (code at : ℕ) → List ℕ → Tabled
+coded_at code at bytes = (with_at (at + 4) (code ∷ []) bytes, at)
+
+abbrev pub with_code : (code : ℕ) → List ℕ → Tabled
+with_code code bytes = coded_at code (last_table 8 (with_table (4 ∷ []) 8 bytes)) (with_table (4 ∷ []) 8 bytes)
+
+abbrev pub utc_from : (code at : ℕ) → List ℕ → Tabled
+utc_from code at bytes = (with_vector (at + 8) 3 (with_at (at + 4) (code ∷ []) bytes) ++ (85 ∷ (84 ∷ (67 ∷ (0 ∷ [])))), at)
+
+abbrev pub with_utc : (code : ℕ) → List ℕ → Tabled
+with_utc code bytes = utc_from code (last_table 12 (with_table (4 ∷ (8 ∷ [])) 12 bytes)) (with_table (4 ∷ (8 ∷ [])) 12 bytes)
+
+abbrev pub with_plain : List ℕ → Tabled
+with_plain bytes = (with_table [] 4 bytes, last_table 4 (with_table [] 4 bytes))
+
+abbrev pub arrow_unit : TimeUnit → ℕ
+arrow_unit TimeUnit.Second = 0
+arrow_unit TimeUnit.Millisecond = 1
+arrow_unit TimeUnit.Microsecond = 2
+arrow_unit TimeUnit.Nanosecond = 3
+
+abbrev pub with_type : batch-DataType → List ℕ → Tabled
+with_type batch-DataType.Int32 bytes = with_integer 32 bytes
+with_type batch-DataType.Int64 bytes = with_integer 64 bytes
+with_type batch-DataType.Float32 bytes = with_code 1 bytes
+with_type batch-DataType.Float64 bytes = with_code 2 bytes
+with_type batch-DataType.Date32 bytes = with_code 0 bytes
+with_type (batch-DataType.Timestamp unit TimeZone.Utc) bytes = with_utc (arrow_unit unit) bytes
+with_type (batch-DataType.Timestamp unit TimeZone.Naive) bytes = with_code (arrow_unit unit) bytes
+with_type batch-DataType.Boolean bytes = with_plain bytes
+with_type batch-DataType.Binary bytes = with_plain bytes
+with_type batch-DataType.Utf8 bytes = with_plain bytes
+with_type batch-DataType.Categorical bytes = with_plain bytes
+
+abbrev pub arrow_tag : batch-DataType → ℕ
+arrow_tag batch-DataType.Int32 = 2
+arrow_tag batch-DataType.Int64 = 2
+arrow_tag batch-DataType.Float32 = 3
+arrow_tag batch-DataType.Float64 = 3
+arrow_tag batch-DataType.Date32 = 8
+arrow_tag (batch-DataType.Timestamp _ _) = 10
+arrow_tag batch-DataType.Boolean = 6
+arrow_tag batch-DataType.Binary = 4
+arrow_tag batch-DataType.Utf8 = 5
+arrow_tag batch-DataType.Categorical = 5
+
+-- ---- Schemas
+
+abbrev pub field_type : (at : ℕ) → Tabled → List ℕ
+field_type at (bytes, detail) = referring (at + 12) detail bytes
+
+abbrev pub field_name : (at : ℕ) → (name : List ℕ) → List ℕ → List ℕ
+field_name at name bytes = (with_vector (at + 4) (length name) bytes ++ name) ++ (0 ∷ [])
+
+abbrev pub field_from : (at slot : ℕ) → (name : List ℕ) → batch-DataType → List ℕ → List ℕ
+field_from at slot name type bytes =
+  field_type at (with_type type (field_name at name (with_at (at + 9) (arrow_tag type ∷ []) (with_at (at + 8) (1 ∷ []) (referring slot at bytes)))))
+
+abbrev pub field_table : List ℕ → List ℕ
+field_table bytes = with_table (4 ∷ (8 ∷ (9 ∷ (12 ∷ [])))) 16 bytes
+
+abbrev pub with_field : (slot : ℕ) → (name : List ℕ) → batch-DataType → List ℕ → List ℕ
+with_field slot name type bytes = field_from (last_table 16 (field_table bytes)) slot name type (field_table bytes)
+
+abbrev pub with_fields : (slot : ℕ) → Table → List ℕ → List ℕ
+with_fields _ [] bytes = bytes
+with_fields slot (first ∷ rest) bytes = with_fields (slot + 4) rest (with_field slot first.0 (type_of first.1) bytes)
+
+abbrev pub packed_heading : (at : ℕ) → List ℕ → Tabled
+packed_heading at bytes = (with_vector (at + 8) 1 bytes ++ little_endian 8 2, at)
+
+abbrev pub with_heading : (compressed : Bool) → List ℕ → Tabled
+with_heading true bytes = packed_heading (last_table 12 (with_table (0 ∷ (4 ∷ (0 ∷ (8 ∷ [])))) 12 bytes)) (with_table (0 ∷ (4 ∷ (0 ∷ (8 ∷ [])))) 12 bytes)
+with_heading false bytes = (with_table (0 ∷ (4 ∷ [])) 8 bytes, last_table 8 (with_table (0 ∷ (4 ∷ [])) 8 bytes))
+
+abbrev pub schema_fields : Table → List ℕ → List ℕ
+schema_fields columns bytes = with_fields (length bytes) columns (bytes ++ replicate (4 * length columns) 0)
+
+abbrev pub schema_from : (slot : ℕ) → Table → Tabled → List ℕ
+schema_from slot columns (bytes, at) = schema_fields columns (with_vector (at + 4) (length columns) (referring slot at bytes))
+
+abbrev pub with_schema : (slot : ℕ) → Table → (compressed : Bool) → List ℕ → List ℕ
+with_schema slot columns compressed bytes = schema_from slot columns (with_heading compressed bytes)

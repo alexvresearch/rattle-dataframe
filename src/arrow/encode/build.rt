@@ -1,0 +1,231 @@
+//! FlatBuffers written from the front. A reference is filled in once what it
+//! refers to has a place.
+
+use crate::arrow::{BINARY, BOOL, DATE, FLOAT, INT, TEXT, TIMESTAMP};
+use crate::batch::DataType;
+use crate::{Column, TimeUnit, TimeZone};
+
+ghost { from native.List use replicate };
+
+/// Add zeros up to a multiple of `to`.
+pub(super) fn align(bytes: &mut Vec<u8>, to: usize)
+    requires small { (0 < to) × (to ≤ 8) }
+    ensures { bytes.new ≡ specs.evened to bytes.old }
+{
+    let over = bytes.len() % to;
+    if over != 0 { bytes.extend_from_slice(&[0u8; 8][..to - over]); }
+}
+
+/// The low 32 bits. What needs more is refused when the message is done.
+fn low(value: usize) -> [u8; 4]
+    ensures { result ≡ specs.low_word value }
+{
+    ((value % 4294967296) as u32).to_le_bytes()
+}
+
+/// Replace the bytes from `at` on.
+pub(super) fn set(bytes: &mut Vec<u8>, at: usize, value: &[u8])
+    requires inside { at + length value.now ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.with_at at value.now bytes.old }
+    ensures long { length bytes.new ≡ length bytes.old }
+{
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+/// Fill in the reference at `slot`: how far on its target is.
+pub(super) fn link(bytes: &mut Vec<u8>, slot: usize, target: usize)
+    requires inside { slot + 4 ≤ length bytes.old }
+    requires onward { slot ≤ target }
+    ensures { bytes.new ≡ specs.referring slot target bytes.old }
+    ensures long { length bytes.new ≡ length bytes.old }
+{
+    set(bytes, slot, &low(target - slot));
+}
+
+fn halves(bytes: &mut Vec<u8>, values: &[u16])
+    ensures { bytes.new ≡ bytes.old ++ specs.halves values.now }
+{
+    let mut rest = values;
+    while !rest.is_empty() {
+        bytes.extend_from_slice(&rest[0].to_le_bytes());
+        rest = &rest[1..];
+    }
+}
+
+/// Add a table: where its fields are, then `size` bytes for them. Return where it starts.
+pub(super) fn table(bytes: &mut Vec<u8>, fields: &[u16], size: usize) -> usize
+    requires few { length fields.now ≤ 4 }
+    requires sized { (4 ≤ size) × (size ≤ 32) }
+    ensures { bytes.new ≡ specs.with_table fields.now size bytes.old }
+    ensures place { result + size ≡ length bytes.new }
+    ensures after { length bytes.old ≤ result }
+{
+    align(bytes, 2);
+    let list = bytes.len();
+    bytes.extend_from_slice(&((fields.len() * 2 + 4) as u16).to_le_bytes());
+    bytes.extend_from_slice(&(size as u16).to_le_bytes());
+    halves(bytes, fields);
+    align(bytes, 8);
+    let start = bytes.len();
+    bytes.extend_from_slice(&low(start - list));
+    bytes.extend_from_slice(&[0u8; 28][..size - 4]);
+    start
+}
+
+/// Start a vector for the reference at `slot`. Its items come next, at a multiple of eight.
+pub(super) fn vector(bytes: &mut Vec<u8>, slot: usize, count: usize)
+    requires inside { slot + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.with_vector slot count bytes.old }
+    ensures longer { length bytes.old + 4 ≤ length bytes.new }
+{
+    align(bytes, 4);
+    if bytes.len() % 8 == 0 { bytes.extend_from_slice(&[0u8; 4]); }
+    let start = bytes.len();
+    link(bytes, slot, start);
+    bytes.extend_from_slice(&low(count));
+}
+
+fn tag(ty: DataType) -> u8
+    ensures { result ≡ specs.arrow_tag ty }
+{
+    match ty {
+        DataType::Int32 | DataType::Int64 => INT,
+        DataType::Float32 | DataType::Float64 => FLOAT,
+        DataType::Date32 => DATE,
+        DataType::Timestamp(_, _) => TIMESTAMP,
+        DataType::Binary => BINARY,
+        DataType::Utf8 | DataType::Categorical => TEXT,
+        DataType::Boolean => BOOL,
+    }
+}
+
+fn unit_code(unit: TimeUnit) -> u8
+    ensures { result ≡ specs.arrow_unit unit }
+{
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    }
+}
+
+/// An integer type: signed, with this many bits.
+fn integer(bytes: &mut Vec<u8>, bits: u8) -> usize
+    ensures { (bytes.new, result) ≡ specs.with_integer bits bytes.old }
+    ensures inside { (length bytes.old ≤ result) × (result ≤ length bytes.new) }
+{
+    let start = table(bytes, &[4, 8], 12);
+    set(bytes, start + 4, &[bits]);
+    set(bytes, start + 8, &[1]);
+    start
+}
+
+/// A type that has one code to say.
+pub(super) fn coded(bytes: &mut Vec<u8>, code: u8) -> usize
+    ensures { (bytes.new, result) ≡ specs.with_code code bytes.old }
+    ensures inside { (length bytes.old ≤ result) × (result ≤ length bytes.new) }
+{
+    let start = table(bytes, &[4], 8);
+    set(bytes, start + 4, &[code]);
+    start
+}
+
+fn in_utc(bytes: &mut Vec<u8>, code: u8) -> usize
+    ensures { (bytes.new, result) ≡ specs.with_utc code bytes.old }
+    ensures inside { (length bytes.old ≤ result) × (result ≤ length bytes.new) }
+{
+    let start = table(bytes, &[4, 8], 12);
+    set(bytes, start + 4, &[code]);
+    vector(bytes, start + 8, 3);
+    bytes.extend_from_slice(b"UTC\0");
+    start
+}
+
+/// Describe a type. Return where its table starts.
+fn detail(bytes: &mut Vec<u8>, ty: DataType) -> usize
+    ensures { (bytes.new, result) ≡ specs.with_type ty bytes.old }
+    ensures inside { (length bytes.old ≤ result) × (result ≤ length bytes.new) }
+{
+    match ty {
+        DataType::Int32 => return integer(bytes, 32),
+        DataType::Int64 => return integer(bytes, 64),
+        DataType::Float32 => return coded(bytes, 1),
+        DataType::Float64 => return coded(bytes, 2),
+        // Milliseconds are the default for dates. Days have to be written out.
+        DataType::Date32 => return coded(bytes, 0),
+        DataType::Timestamp(unit, TimeZone::Utc) => return in_utc(bytes, unit_code(unit)),
+        DataType::Timestamp(unit, TimeZone::Naive) => return coded(bytes, unit_code(unit)),
+        DataType::Boolean | DataType::Binary | DataType::Utf8 | DataType::Categorical => return table(bytes, &[], 4),
+    }
+}
+
+/// Add a field for the reference at `slot`. Every field may hold nulls.
+fn field(bytes: &mut Vec<u8>, slot: usize, name: &str, ty: DataType)
+    requires inside { slot + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.with_field slot name.now ty bytes.old }
+    ensures longer { length bytes.old ≤ length bytes.new }
+{
+    let start = table(bytes, &[4, 8, 9, 12], 16);
+    link(bytes, slot, start);
+    set(bytes, start + 8, &[1]);
+    set(bytes, start + 9, &[tag(ty)]);
+    vector(bytes, start + 4, name.len());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let detail = detail(bytes, ty);
+    link(bytes, start + 12, detail);
+}
+
+/// Room for this many references.
+fn places(bytes: &mut Vec<u8>, count: usize)
+    ensures { bytes.new ≡ bytes.old ++ replicate (4 * count) 0 }
+{
+    let mut left = count;
+    while left > 0 {
+        bytes.extend_from_slice(&[0u8; 4]);
+        left -= 1;
+    }
+}
+
+fn fields(bytes: &mut Vec<u8>, slot: usize, columns: &[(String, Column)])
+    requires inside { slot + 4 * length columns.now ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.with_fields slot columns.now bytes.old }
+    ensures longer { length bytes.old ≤ length bytes.new }
+{
+    let mut rest = columns;
+    let mut slot = slot;
+    while !rest.is_empty() {
+        let (name, column) = &rest[0];
+        field(bytes, slot, name, column.data_type());
+        slot += 4;
+        rest = &rest[1..];
+    }
+}
+
+/// The schema's own table. If the batches are compressed, it says so.
+fn heading(bytes: &mut Vec<u8>, compressed: bool) -> usize
+    ensures { (bytes.new, result) ≡ specs.with_heading compressed bytes.old }
+    ensures inside { (length bytes.old ≤ result) × (result + 8 ≤ length bytes.new) }
+{
+    if !compressed { return table(bytes, &[0, 4], 8); }
+    let start = table(bytes, &[0, 4, 0, 8], 12);
+    vector(bytes, start + 8, 1);
+    bytes.extend_from_slice(&2u64.to_le_bytes());
+    start
+}
+
+/// Add the schema for the reference at `slot`.
+pub(super) fn schema(bytes: &mut Vec<u8>, slot: usize, columns: &[(String, Column)], compressed: bool)
+    requires inside { slot + 4 ≤ length bytes.old }
+    requires few { length columns.now ≤ 65536 }
+    ensures { bytes.new ≡ specs.with_schema slot columns.now compressed bytes.old }
+    ensures longer { length bytes.old ≤ length bytes.new }
+{
+    let start = heading(bytes, compressed);
+    link(bytes, slot, start);
+    vector(bytes, start + 4, columns.len());
+    let first = bytes.len();
+    places(bytes, columns.len());
+    fields(bytes, first, columns);
+}

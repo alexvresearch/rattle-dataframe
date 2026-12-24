@@ -1,0 +1,174 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use max, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe.specs.ArrowBodies use BodyGoes, BodyNow, is_packed
+from Rattle.dataframe.specs.ArrowBuilding use Tabled, evened, last_table, referring, with_at, with_code, with_plain, with_schema, with_table, with_vector
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.Columns use Table, height, nulls, of_cells, same_name
+from Rattle.dataframe.specs.Assembly use wire_type
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use arrow-Block, arrow-Budget, arrow-Compression, arrow-Error, batch-RecordBatch
+from native.Bool use ltb
+from native.List use replicate
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Arrow streams and files as they are written.
+
+-- ---- Messages
+
+-- Four bytes to the root, the list of its fields, and the root with version 4, a kind and the body's size.
+-- The place for the header is at 24.
+abbrev pub message_start : (tag size : ℕ) → List ℕ
+message_start tag size = (16 ∷ 0 ∷ 0 ∷ 0 ∷ 12 ∷ 0 ∷ 24 ∷ 0 ∷ 4 ∷ 0 ∷ 6 ∷ 0 ∷ 8 ∷ 0 ∷ 16 ∷ 0 ∷ 12 ∷ 0 ∷ 0 ∷ 0 ∷ 4 ∷ 0 ∷ tag ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])
+  ++ little_endian 8 size
+
+abbrev pub message_from : (out metadata : List ℕ) → Result (List ℕ) arrow-Error
+message_from out metadata = cond (ltb 2147483647 (length metadata)) (Err arrow-Error.LimitExceeded)
+  (Ok (((out ++ replicate 4 255) ++ little_endian 4 (length metadata)) ++ metadata))
+
+abbrev pub with_message : (out metadata : List ℕ) → Result (List ℕ) arrow-Error
+with_message out metadata = message_from out (evened 8 metadata)
+
+-- ---- Batches
+
+abbrev pub config_for : arrow-Compression → List ℕ → Tabled
+config_for arrow-Compression.Zstd bytes = with_code 1 bytes
+config_for _ bytes = with_plain bytes
+
+abbrev pub record_config : (at : ℕ) → Tabled → Tabled
+record_config at (bytes, config) = (referring (at + 24) config bytes, at)
+
+abbrev pub packed_record : arrow-Compression → List ℕ → Tabled
+packed_record codec bytes = record_config (last_table 28 bytes) (config_for codec bytes)
+
+abbrev pub with_record : arrow-Compression → List ℕ → Tabled
+with_record arrow-Compression.None bytes = (with_table (8 ∷ 16 ∷ 20 ∷ []) 24 bytes, last_table 24 (with_table (8 ∷ 16 ∷ 20 ∷ []) 24 bytes))
+with_record arrow-Compression.Lz4 bytes = packed_record arrow-Compression.Lz4 (with_table (8 ∷ 16 ∷ 20 ∷ 24 ∷ []) 28 bytes)
+with_record arrow-Compression.Zstd bytes = packed_record arrow-Compression.Zstd (with_table (8 ∷ 16 ∷ 20 ∷ 24 ∷ []) 28 bytes)
+
+abbrev pub nodes_of : (rows : ℕ) → Table → List ℕ
+nodes_of _ [] = []
+nodes_of rows (first ∷ rest) = (little_endian 8 rows ++ little_endian 8 (of_cells (λ _. nulls) first.1)) ++ nodes_of rows rest
+
+abbrev pub spans_of : List (ℕ × ℕ) → List ℕ
+spans_of [] = []
+spans_of (first ∷ rest) = (little_endian 8 first.0 ++ little_endian 8 first.1) ++ spans_of rest
+
+abbrev pub batch_from : (rows : ℕ) → Table → List (ℕ × ℕ) → Tabled → List ℕ
+batch_from rows columns buffers (bytes, at) =
+  with_vector (at + 20) (length buffers) (with_vector (at + 16) (length columns) (with_at (at + 8) (little_endian 8 rows) (referring 24 at bytes)) ++ nodes_of rows columns)
+    ++ spans_of buffers
+
+abbrev pub batch_metadata : (rows : ℕ) → Table → arrow-Compression → List (ℕ × ℕ) → (size : ℕ) → List ℕ
+batch_metadata rows columns codec buffers size = batch_from rows columns buffers (with_record codec (message_start 3 size))
+
+-- Where a batch starts, the length of its metadata with what comes before, and of its body.
+abbrev pub Spot : Type 0
+Spot = ℕ × (ℕ × ℕ)
+
+-- The body has the columns' buffers. The metadata says where.
+abbrev pub BatchGoes : arrow-Compression → (room : ℕ) → (before : List ℕ) → Table → Result Spot arrow-Error → (room_after : ℕ) → (after : List ℕ) → Type 0
+BatchGoes codec room before columns result room_after after =
+  (first : Result ⊤ arrow-Error) × ((body : BodyNow) × (BodyGoes codec ([], ([], room)) columns first body
+    × elim first as (λ _. Type 0) [
+        Err error ↦ result ≡ Err error
+      | Ok _ ↦ elim (with_message before (batch_metadata (height columns) columns codec body.1.0 (length body.0))) as (λ _. Type 0) [
+          Err error ↦ result ≡ Err error
+        | Ok made ↦ (result ≡ Ok (length before, (length made - length before, length body.0))) × ((after ≡ made ++ body.0) × (room_after ≡ body.1.1))
+        ]
+      ]))
+
+abbrev pub same_shape : (left right : Table) → Bool
+same_shape [] [] = true
+same_shape [] (_ ∷ _) = false
+same_shape (_ ∷ _) [] = false
+same_shape (left ∷ lefts) (right ∷ rights) = same_name left.0 right.0 && (same_type (wire_type left.1) (wire_type right.1) && same_shape lefts rights)
+
+abbrev pub Batches : Type 0
+Batches = List batch-RecordBatch
+
+abbrev pub block_of : Spot → arrow-Block
+block_of it = record { offset = it.0; metadata = it.1.0; body = it.1.1 }
+
+-- One batch after another. The compressed ones share their room.
+abbrev pub BatchesGo : arrow-Compression → (room : ℕ) → (before : List ℕ) → (columns : Table) → Batches → (blocks : List arrow-Block) → Result (List arrow-Block) arrow-Error → (after : List ℕ) → Type 0
+BatchesGo _ _ before _ [] blocks result after = (result ≡ Ok blocks) × (after ≡ before)
+BatchesGo codec room before columns (batch ∷ rest) blocks result after = cond (same_shape batch.columns columns)
+  ((one : Result Spot arrow-Error) × ((room_next : ℕ) × ((mid : List ℕ) × (BatchGoes codec room before batch.columns one room_next mid
+    × elim one as (λ _. Type 0) [
+        Err error ↦ result ≡ Err error
+      | Ok spot ↦ BatchesGo codec room_next mid columns rest (blocks ++ (block_of spot ∷ [])) result after
+      ]))))
+  (result ≡ Err arrow-Error.SchemaMismatch)
+
+-- ---- Limits
+
+abbrev pub names_long : Table → ℕ
+names_long [] = 0
+names_long (first ∷ rest) = length first.0 + names_long rest
+
+-- How many cells, bytes of names and bytes of compressed buffers are left.
+abbrev pub BudgetNow : Type 0
+BudgetNow = ℕ × (ℕ × ℕ)
+
+abbrev pub budget_now : arrow-Budget → BudgetNow
+budget_now it = (it.cells, (it.names, it.buffer_bytes))
+
+abbrev pub after_taking : BudgetNow → (rows columns names : ℕ) → Result BudgetNow arrow-Error
+after_taking (cells, (named, bytes)) rows columns names = cond (ltb cells (max rows 1 * columns)) (Err arrow-Error.LimitExceeded)
+  (cond (ltb named names) (Err arrow-Error.LimitExceeded) (Ok (cells - max rows 1 * columns, (named - names, bytes))))
+
+abbrev pub all_within : Batches → (columns names : ℕ) → BudgetNow → Result ⊤ arrow-Error
+all_within [] _ _ _ = Ok tt
+all_within (first ∷ rest) columns names budget = on_ok (after_taking budget (height first.columns) columns names) (all_within rest columns names)
+
+-- ---- Streams and files
+
+abbrev pub blocks_of : List arrow-Block → List ℕ
+blocks_of [] = []
+blocks_of (first ∷ rest) = ((little_endian 8 first.offset ++ little_endian 8 first.metadata) ++ little_endian 8 first.body) ++ blocks_of rest
+
+abbrev pub footer_start : List ℕ
+footer_start = 16 ∷ 0 ∷ 0 ∷ 0 ∷ 12 ∷ 0 ∷ 16 ∷ 0 ∷ 4 ∷ 0 ∷ 8 ∷ 0 ∷ 0 ∷ 0 ∷ 12 ∷ 0 ∷ 12 ∷ 0 ∷ 0 ∷ 0 ∷ 4 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub footer_bytes : Table → List arrow-Block → (compressed : Bool) → List ℕ
+footer_bytes columns blocks compressed = with_vector 28 (length blocks) (with_schema 24 columns compressed footer_start) ++ blocks_of blocks
+
+abbrev pub magic : List ℕ
+magic = 65 ∷ 82 ∷ 82 ∷ 79 ∷ 87 ∷ 49 ∷ []
+
+abbrev pub footer_from : (bytes out : List ℕ) → Result (List ℕ) arrow-Error
+footer_from bytes out = cond (ltb 2147483647 (length bytes)) (Err arrow-Error.LimitExceeded) (Ok (((out ++ bytes) ++ little_endian 4 (length bytes)) ++ magic))
+
+abbrev pub with_footer : Table → List arrow-Block → (compressed : Bool) → List ℕ → Result (List ℕ) arrow-Error
+with_footer columns blocks compressed out = footer_from (footer_bytes columns blocks compressed) out
+
+abbrev pub file_start : (file : Bool) → List ℕ
+file_start file = cond file (magic ++ (0 ∷ 0 ∷ [])) []
+
+abbrev pub opened : (file : Bool) → Table → arrow-Compression → Result (List ℕ) arrow-Error
+opened file columns codec = with_message (file_start file) (with_schema 24 columns (is_packed codec) (message_start 1 0))
+
+abbrev pub end_mark : List ℕ
+end_mark = 255 ∷ 255 ∷ 255 ∷ 255 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub closed_file : (file : Bool) → Table → arrow-Compression → List arrow-Block → List ℕ → Result (List ℕ) arrow-Error
+closed_file file columns codec blocks body = cond file (with_footer columns blocks (is_packed codec) (body ++ end_mark)) (Ok (body ++ end_mark))
+
+-- The schema, all batches, the end mark, and a footer for a file.
+abbrev pub ArrowBody : (file : Bool) → arrow-Compression → Table → Batches → Result (List ℕ) arrow-Error → Type 0
+ArrowBody file codec columns batches result =
+  elim (opened file columns codec) as (λ _. Type 0) [
+    Err error ↦ result ≡ Err error
+  | Ok start ↦ (blocks : Result (List arrow-Block) arrow-Error) × ((body : List ℕ) × (BatchesGo codec 268435456 start columns batches [] blocks body
+      × elim blocks as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok blocks ↦ result ≡ closed_file file columns codec blocks body ]))
+  ]
+
+abbrev pub ArrowWritten : (file : Bool) → arrow-Compression → Batches → Result (List ℕ) arrow-Error → Type 0
+ArrowWritten _ _ [] result = result ≡ Err arrow-Error.MissingSchema
+ArrowWritten file codec (first ∷ rest) result = cond (ltb 65536 (length first.columns) || ltb 1048576 (names_long first.columns)) (result ≡ Err arrow-Error.LimitExceeded)
+  (elim (all_within (first ∷ rest) (length first.columns) (names_long first.columns) (16777216, (67108864, 268435456))) as (λ _. Type 0) [
+    Err error ↦ result ≡ Err error
+  | Ok _ ↦ ArrowBody file codec first.columns (first ∷ rest) result
+  ])

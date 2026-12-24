@@ -1,0 +1,153 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Bits use of_f32 as f32_bits
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.dataframe.specs.ArrowBuilding use evened
+from Rattle.dataframe.specs.Columns use Table, nulls
+from Rattle.dataframe.specs.Compact use bitmap_len
+from Rattle.dataframe.specs.Packing use bitmap, lanes, true_rows
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-encode-body-Body, batch-Column
+from Rattle.lz4.specs use IsFrame as Lz4Frame
+from Rattle.zstd.specs use IsFrame as ZstdFrame
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use ◌++◌
+
+-- The buffers of a batch, and how a codec stores them.
+
+-- ---- What the buffers hold
+
+abbrev pub validity_bits : {A : Type 0} → List (Option A) → List ℕ
+validity_bits rows = cond (eqb (nulls rows) 0) [] (bitmap (bitmap_len (length rows)) rows)
+
+abbrev pub fixed_buffers : {A : Type 0} → (A → List ℕ) → (width : ℕ) → List (Option A) → List (List ℕ)
+fixed_buffers write width rows = validity_bits rows ∷ (lanes write width rows ∷ [])
+
+abbrev pub boolean_buffers : List (Option Bool) → List (List ℕ)
+boolean_buffers rows = validity_bits rows ∷ (bitmap (bitmap_len (length rows)) (true_rows rows) ∷ [])
+
+abbrev pub Rows : Type 0
+Rows = List (Option (List ℕ))
+
+-- Borrowed rows as rows.
+abbrev pub lent : List (Option (RefValue (List ℕ))) → Rows
+lent [] = []
+lent (None ∷ rest) = None ∷ lent rest
+lent (Some it ∷ rest) = Some it.now ∷ lent rest
+
+abbrev pub label_rows : (labels : List (List ℕ)) → List (Option ℕ) → Rows
+label_rows _ [] = []
+label_rows labels (None ∷ rest) = None ∷ label_rows labels rest
+label_rows labels (Some code ∷ rest) = Some (get_or labels code []) ∷ label_rows labels rest
+
+abbrev pub rows_long : Rows → ℕ
+rows_long [] = 0
+rows_long (None ∷ rest) = rows_long rest
+rows_long (Some text ∷ rest) = length text + rows_long rest
+
+abbrev pub row_ends : (at : ℕ) → Rows → List ℕ
+row_ends _ [] = []
+row_ends at (None ∷ rest) = little_endian 4 at ++ row_ends at rest
+row_ends at (Some text ∷ rest) = little_endian 4 (at + length text) ++ row_ends (at + length text) rest
+
+abbrev pub rows_joined : Rows → List ℕ
+rows_joined [] = []
+rows_joined (None ∷ rest) = rows_joined rest
+rows_joined (Some text ∷ rest) = text ++ rows_joined rest
+
+abbrev pub texts_long : List (Option (RefValue (List ℕ))) → ℕ
+texts_long rows = rows_long (lent rows)
+
+abbrev pub text_ends : (at : ℕ) → List (Option (RefValue (List ℕ))) → List ℕ
+text_ends at rows = row_ends at (lent rows)
+
+abbrev pub texts_joined : List (Option (RefValue (List ℕ))) → List ℕ
+texts_joined rows = rows_joined (lent rows)
+
+abbrev pub Buffers : Type 0
+Buffers = Result (List (List ℕ)) arrow-Error
+
+-- An end has 31 bits.
+abbrev pub text_buffers : Rows → Buffers
+text_buffers rows = cond (ltb 2147483647 (rows_long rows)) (Err arrow-Error.LimitExceeded)
+  (Ok (validity_bits rows ∷ ((little_endian 4 0 ++ row_ends 0 rows) ∷ (rows_joined rows ∷ []))))
+
+abbrev pub column_buffers : batch-Column → Buffers
+column_buffers (batch-Column.Int32 rows) = Ok (fixed_buffers (λ it. little_endian 4 (unsigned 32 it)) 4 rows)
+column_buffers (batch-Column.Date32 rows) = Ok (fixed_buffers (λ it. little_endian 4 (unsigned 32 it)) 4 rows)
+column_buffers (batch-Column.Int64 rows) = Ok (fixed_buffers (λ it. little_endian 8 (unsigned 64 it)) 8 rows)
+column_buffers (batch-Column.Timestamp _ _ rows) = Ok (fixed_buffers (λ it. little_endian 8 (unsigned 64 it)) 8 rows)
+column_buffers (batch-Column.Float32 rows) = Ok (fixed_buffers (λ it. little_endian 4 (f32_bits it)) 4 rows)
+column_buffers (batch-Column.Float64 rows) = Ok (fixed_buffers (λ it. little_endian 8 (to_bits it)) 8 rows)
+column_buffers (batch-Column.Boolean rows) = Ok (boolean_buffers rows)
+column_buffers (batch-Column.Binary rows) = text_buffers rows
+column_buffers (batch-Column.Utf8 rows) = text_buffers rows
+column_buffers (batch-Column.Categorical it) = text_buffers (label_rows it.labels it.codes)
+
+-- ---- How they are stored
+
+abbrev pub FrameOf : arrow-Compression → (frame raw : List ℕ) → Type 0
+FrameOf arrow-Compression.None _ _ = ⊥
+FrameOf arrow-Compression.Lz4 frame raw = Lz4Frame frame raw
+FrameOf arrow-Compression.Zstd frame raw = ZstdFrame frame raw
+
+-- The raw length and a frame, or all ones and the raw bytes if no shorter frame was found.
+abbrev pub framed_or_raw : (frame raw : List ℕ) → List ℕ
+framed_or_raw frame raw = cond (ltb (length frame) (length raw)) (little_endian 8 (length raw) ++ frame) (little_endian 8 18446744073709551615 ++ raw)
+
+abbrev pub FramedBy : arrow-Compression → (raw stored : List ℕ) → Type 0
+FramedBy _ [] stored = stored ≡ []
+FramedBy codec (first ∷ rest) stored = (frame : List ℕ) × FrameOf codec frame (first ∷ rest) × (stored ≡ framed_or_raw frame (first ∷ rest))
+
+abbrev pub Stores : arrow-Compression → (raw stored : List ℕ) → Type 0
+Stores arrow-Compression.None raw stored = stored ≡ raw
+Stores arrow-Compression.Lz4 raw stored = FramedBy arrow-Compression.Lz4 raw stored
+Stores arrow-Compression.Zstd raw stored = FramedBy arrow-Compression.Zstd raw stored
+
+abbrev pub is_packed : arrow-Compression → Bool
+is_packed arrow-Compression.None = false
+is_packed arrow-Compression.Lz4 = true
+is_packed arrow-Compression.Zstd = true
+
+-- The data so far, where each buffer starts and its length, and how many more bytes may be compressed.
+abbrev pub BodyNow : Type 0
+BodyNow = List ℕ × (List (ℕ × ℕ) × ℕ)
+
+abbrev pub body_now : arrow-encode-body-Body → BodyNow
+body_now it = (it.data, (it.buffers, it.room))
+
+abbrev pub room_after : arrow-Compression → (room size : ℕ) → Option ℕ
+room_after arrow-Compression.None room _ = Some room
+room_after arrow-Compression.Lz4 room size = cond (ltb room size) None (Some (room - size))
+room_after arrow-Compression.Zstd room size = cond (ltb room size) None (Some (room - size))
+
+abbrev pub with_buffer : BodyNow → (stored : List ℕ) → (room : ℕ) → BodyNow
+with_buffer (bytes, (buffers, _)) stored room = (evened 8 (bytes ++ stored), (buffers ++ ((length bytes, length stored) ∷ []), room))
+
+abbrev pub ClosesIn : arrow-Compression → BodyNow → (raw : List ℕ) → Option ℕ → Result ⊤ arrow-Error → BodyNow → Type 0
+ClosesIn _ _ _ None result _ = result ≡ Err arrow-Error.LimitExceeded
+ClosesIn codec before raw (Some room) result after = (result ≡ Ok tt) × ((stored : List ℕ) × (Stores codec raw stored × (after ≡ with_buffer before stored room)))
+
+-- One more buffer.
+abbrev pub Closes : arrow-Compression → BodyNow → (raw : List ℕ) → Result ⊤ arrow-Error → BodyNow → Type 0
+Closes codec before raw result after = ClosesIn codec before raw (room_after codec before.1.1 (length raw)) result after
+
+-- All of these buffers, or an error at the first that has no room.
+abbrev pub Goes : arrow-Compression → BodyNow → List (List ℕ) → Result ⊤ arrow-Error → BodyNow → Type 0
+Goes _ before [] result after = (result ≡ Ok tt) × (after ≡ before)
+Goes codec before (raw ∷ []) result after = Closes codec before raw result after
+Goes codec before (raw ∷ (next ∷ rest)) result after = (mid : BodyNow) × ((first : Result ⊤ arrow-Error) × (Closes codec before raw first mid
+  × elim first as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok _ ↦ Goes codec mid (next ∷ rest) result after ]))
+
+abbrev pub BuffersGo : arrow-Compression → BodyNow → Buffers → Result ⊤ arrow-Error → BodyNow → Type 0
+BuffersGo _ _ (Err error) result _ = result ≡ Err error
+BuffersGo codec before (Ok buffers) result after = Goes codec before buffers result after
+
+abbrev pub BodyGoes : arrow-Compression → BodyNow → Table → Result ⊤ arrow-Error → BodyNow → Type 0
+BodyGoes _ before [] result after = (result ≡ Ok tt) × (after ≡ before)
+BodyGoes codec before (column ∷ rest) result after = (mid : BodyNow) × ((first : Result ⊤ arrow-Error) × (BuffersGo codec before (column_buffers column.1) first mid
+  × elim first as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok _ ↦ BodyGoes codec mid rest result after ]))

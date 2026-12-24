@@ -1,0 +1,276 @@
+//! A batch's buffers, one after another, each from a multiple of eight on.
+
+use super::build::align;
+use crate::arrow::{Compression, Error};
+use crate::compact::{bit_of, bitmap_len, lane};
+use crate::{Categorical, Column};
+
+const MAX_TEXT: usize = i32::MAX as usize;
+
+/// One bit for each row that is there, the first row's the lowest.
+fn mask<T: Drop>(rows: &[Option<T>]) -> u8
+    requires few { length rows.now ≤ 8 }
+    ensures { result ≡ specs.byte_of rows.now }
+{
+    let mut mask = 0u8;
+    let mut left = rows.len();
+    while left > 0 {
+        left -= 1;
+        mask = mask * 2 + bit_of(&rows[left]);
+    }
+    mask
+}
+
+fn bits<T: Drop>(out: &mut Vec<u8>, rows: &[Option<T>])
+    ensures { out.new ≡ out.old ++ specs.bitmap (specs.bitmap_len (length rows.now)) rows.now }
+{
+    let mut rest = rows;
+    while !rest.is_empty() {
+        let (first, after) = rest.split_at(rest.len().min(8));
+        out.push(mask(first));
+        rest = after;
+    }
+}
+
+/// One bit for each row that holds true.
+fn trues(rows: &[Option<bool>]) -> u8
+    requires few { length rows.now ≤ 8 }
+    ensures { result ≡ specs.byte_of (specs.true_rows rows.now) }
+{
+    let mut mask = 0u8;
+    let mut left = rows.len();
+    while left > 0 {
+        left -= 1;
+        mask = mask * 2 + match rows[left] { Some(true) => 1, _ => 0 };
+    }
+    mask
+}
+
+fn truths(out: &mut Vec<u8>, rows: &[Option<bool>])
+    ensures { out.new ≡ out.old ++ specs.bitmap (specs.bitmap_len (length rows.now)) (specs.true_rows rows.now) }
+{
+    let mut rest = rows;
+    while !rest.is_empty() {
+        let (first, after) = rest.split_at(rest.len().min(8));
+        out.push(trues(first));
+        rest = after;
+    }
+}
+
+/// Every row's bytes, zeros for the ones that aren't there.
+fn lanes<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(out: &mut Vec<u8>, rows: &[Option<T>], bytes: &F)
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    ensures longer { length out.old ≤ length out.new }
+    ensures exact {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
+          out.new ≡ out.old ++ specs.lanes write W rows.now
+    }
+{
+    for row in rows { out.extend_from_slice(&lane(row, bytes)); }
+}
+
+/// How long the texts are together, if 31 bits can say it.
+fn texts_long(rows: &[Option<&[u8]>]) -> Option<usize>
+    ensures { result ≡ cond (ltb 2147483647 (specs.texts_long rows.now)) None (Some (specs.texts_long rows.now)) }
+{
+    let mut total = 0usize;
+    for row in rows {
+        if let Some(text) = row {
+            if text.len() > MAX_TEXT - total { return None; }
+            total += text.len();
+        }
+    }
+    Some(total)
+}
+
+/// Where each text ends.
+fn ends(out: &mut Vec<u8>, rows: &[Option<&[u8]>])
+    requires short { specs.texts_long rows.now ≤ 2147483647 }
+    ensures { out.new ≡ out.old ++ specs.text_ends 0 rows.now }
+{
+    let mut at = 0usize;
+    for row in rows {
+        if let Some(text) = row { at += text.len(); }
+        out.extend_from_slice(&(at as u32).to_le_bytes());
+    }
+}
+
+fn texts(out: &mut Vec<u8>, rows: &[Option<&[u8]>])
+    ensures { out.new ≡ out.old ++ specs.texts_joined rows.now }
+{
+    for row in rows {
+        if let Some(text) = row { out.extend_from_slice(text); }
+    }
+}
+
+fn of_strings(rows: &[Option<String>]) -> Vec<Option<&[u8]>>
+    ensures { specs.lent result ≡ rows.now }
+{
+    let mut all = Vec::with_capacity(rows.len());
+    for row in rows { all.push(match row { Some(text) => Some(text.as_bytes()), None => None }); }
+    all
+}
+
+fn of_bytes(rows: &[Option<Vec<u8>>]) -> Vec<Option<&[u8]>>
+    ensures { specs.lent result ≡ rows.now }
+{
+    let mut all = Vec::with_capacity(rows.len());
+    for row in rows { all.push(match row { Some(text) => Some(text.as_slice()), None => None }); }
+    all
+}
+
+fn of_labels(rows: &Categorical) -> Vec<Option<&[u8]>>
+    ensures { specs.lent result ≡ specs.label_rows rows.now.labels rows.now.codes }
+{
+    let mut all = Vec::with_capacity(rows.len());
+    for code in rows.codes() { all.push(match code { Some(code) => Some(rows.label(*code).as_bytes()), None => None }); }
+    all
+}
+
+pub(super) fn is_packed(codec: Compression) -> bool
+    ensures { result ≡ specs.is_packed codec }
+{
+    match codec {
+        Compression::None => false,
+        Compression::Lz4 | Compression::Zstd => true,
+    }
+}
+
+/// Add a buffer as the codec stores it. The raw bytes stay if a frame isn't shorter.
+fn store(codec: Compression, raw: &[u8], out: &mut Vec<u8>)
+    ensures { (stored : List ℕ) × specs.Stores codec raw.now stored × (out.new ≡ out.old ++ stored) }
+{
+    if raw.is_empty() { return; }
+    let frame = match codec {
+        Compression::Lz4 => ::lz4::encode_frame(raw),
+        Compression::Zstd => ::zstd::encode(raw),
+        Compression::None => {
+            out.extend_from_slice(raw);
+            return;
+        }
+    };
+    if frame.len() < raw.len() {
+        out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        out.extend_from_slice(&frame);
+    } else {
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+        out.extend_from_slice(raw);
+    }
+}
+
+#[derive(Drop)]
+pub(super) struct Body {
+    pub(super) data: Vec<u8>,
+    /// Where each buffer starts and how long it is, without its padding.
+    pub(super) buffers: Vec<(usize, usize)>,
+    /// How many more bytes may be compressed.
+    pub(super) room: usize,
+    codec: Compression,
+}
+
+impl Body {
+    pub(super) fn new(codec: Compression, room: usize) -> Self
+        ensures { (specs.body_now result ≡ ([], ([], room))) × (result.codec ≡ codec) }
+    {
+        Self { data: Vec::new(), buffers: Vec::new(), room, codec }
+    }
+
+    /// End the buffer that started at `start`.
+    fn finish(&mut self, start: usize) -> Result<(), Error>
+        requires inside { start ≤ length self.old.data }
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes {
+            (before raw : List ℕ) → self.old.data ≡ before ++ raw → length before ≡ start →
+              specs.Closes self.old.codec (before, (self.old.buffers, self.old.room)) raw result (specs.body_now self.new)
+        }
+    {
+        if is_packed(self.codec) {
+            let raw = self.data.split_off(start);
+            if raw.len() > self.room { return Err(Error::LimitExceeded); }
+            self.room -= raw.len();
+            store(self.codec, &raw, &mut self.data);
+        }
+        self.buffers.push((start, self.data.len() - start));
+        align(&mut self.data, 8);
+        Ok(())
+    }
+
+    /// The bitmap of the rows that are there. It's left out if all are.
+    fn validity<T: Drop>(&mut self, rows: &[Option<T>], nulls: usize) -> Result<(), Error>
+        requires nulls { nulls ≡ specs.nulls rows.now }
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes { specs.Closes self.old.codec (specs.body_now self.old) (specs.validity_bits rows.now) result (specs.body_now self.new) }
+    {
+        let start = self.data.len();
+        if nulls != 0 { bits(&mut self.data, rows); }
+        self.finish(start)
+    }
+
+    fn fixed<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(&mut self, rows: &[Option<T>], nulls: usize, bytes: F) -> Result<(), Error>
+        requires bytes_fits { (arguments : _) → F-Fn.pre bytes arguments }
+        requires nulls { nulls ≡ specs.nulls rows.now }
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes {
+            (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes it out → out ≡ write it) →
+              specs.Goes self.old.codec (specs.body_now self.old) (specs.fixed_buffers write W rows.now) result (specs.body_now self.new)
+        }
+    {
+        self.validity(rows, nulls)?;
+        let start = self.data.len();
+        lanes(&mut self.data, rows, &bytes);
+        self.finish(start)
+    }
+
+    fn booleans(&mut self, rows: &[Option<bool>], nulls: usize) -> Result<(), Error>
+        requires nulls { nulls ≡ specs.nulls rows.now }
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes { specs.Goes self.old.codec (specs.body_now self.old) (specs.boolean_buffers rows.now) result (specs.body_now self.new) }
+    {
+        self.validity(rows, nulls)?;
+        let start = self.data.len();
+        truths(&mut self.data, rows);
+        self.finish(start)
+    }
+
+    fn variable(&mut self, rows: &[Option<&[u8]>], nulls: usize) -> Result<(), Error>
+        requires nulls { nulls ≡ specs.nulls (specs.lent rows.now) }
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes { specs.BuffersGo self.old.codec (specs.body_now self.old) (specs.text_buffers (specs.lent rows.now)) result (specs.body_now self.new) }
+    {
+        if texts_long(rows).is_none() { return Err(Error::LimitExceeded); }
+        self.validity(rows, nulls)?;
+        let start = self.data.len();
+        self.data.extend_from_slice(&[0u8; 4]);
+        ends(&mut self.data, rows);
+        self.finish(start)?;
+        let start = self.data.len();
+        texts(&mut self.data, rows);
+        self.finish(start)
+    }
+
+    fn column(&mut self, column: &Column) -> Result<(), Error>
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes { specs.BuffersGo self.old.codec (specs.body_now self.old) (specs.column_buffers column.now) result (specs.body_now self.new) }
+    {
+        let nulls = column.null_count();
+        match column {
+            Column::Int32(rows) | Column::Date32(rows) => return self.fixed(rows, nulls, i32::to_le_bytes),
+            Column::Int64(rows) | Column::Timestamp(_, _, rows) => return self.fixed(rows, nulls, i64::to_le_bytes),
+            Column::Float32(rows) => return self.fixed(rows, nulls, f32::to_le_bytes),
+            Column::Float64(rows) => return self.fixed(rows, nulls, f64::to_le_bytes),
+            Column::Boolean(rows) => return self.booleans(rows, nulls),
+            Column::Categorical(rows) => return self.variable(&of_labels(rows), nulls),
+            Column::Utf8(rows) => return self.variable(&of_strings(rows), nulls),
+            Column::Binary(rows) => return self.variable(&of_bytes(rows), nulls),
+        }
+    }
+
+    pub(super) fn columns(&mut self, columns: &[(String, Column)]) -> Result<(), Error>
+        ensures codec { self.new.codec ≡ self.old.codec }
+        ensures goes { specs.BodyGoes self.old.codec (specs.body_now self.old) columns.now result (specs.body_now self.new) }
+    {
+        if columns.is_empty() { return Ok(()); }
+        self.column(&columns[0].1)?;
+        self.columns(&columns[1..])
+    }
+}
