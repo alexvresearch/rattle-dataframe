@@ -1,14 +1,15 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
 from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.dataframe.specs.Csv use Row, first_record, header_of, order_mark, in_quotes, is_break, is_closed, is_special, any_of, is_quote, skip_feed
+from Rattle.dataframe.specs.Csv use Row, RowResult, first_record, header_of, order_mark, in_quotes, is_break, is_closed, is_special, any_of, is_quote, skip_feed
 from Rattle.dataframe.specs.Texts use without_prefix
-from Rattle.dataframe.types use csv-CsvError, csv-State, csv-visit-Framed, csv-visit-Input, csv-visit-VisitError
+from Rattle.dataframe.types use csv-CsvError, csv-State, csv-visit-Framed, csv-visit-Input, csv-visit-VisitError, csv-typed-ReadError
+from Rattle.dataframe.specs.Visits use Visits
 from RattleOwnership.References use RefValue
 from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.std.specs.System.Io.Streams use IsFailure, Reading, Received, Tries
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, take
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, not
 from std.List use ◌++◌
 from std.Logic use ◌⊎◌
 
@@ -63,7 +64,7 @@ mod _ {S : Type 0} (reads : Reading S ℕ) where
   Streamed before got after true = (middle : S) × Received reads before got middle × Tries reads middle (Ok 0) after
 
   -- It failed, or claimed to have read more bytes than it was lent. `Stuck` is about what it gave before.
-  abbrev pub Broken : (Stuck : List ℕ → Type 0) → (before after : S) → Type 0
+  abbrev pub Broken {κ} : (Stuck : List ℕ → Type κ) → (before after : S) → Type κ
   Broken Stuck before after = (got : List ℕ) × (middle : S) × Received reads before got middle × Stuck got
     × (((error : ℕ) × Tries reads middle (Err error) after × IsFailure error)
       ⊎ ((old new : List ℕ) × (count : ℕ) × reads middle old new (Ok count) after × (length new < count)))
@@ -74,7 +75,7 @@ mod _ {S : Type 0} (reads : Reading S ℕ) where
   Advances true before got after now = (got ≡ []) × (after ≡ before) × (now ≡ true)
 
   -- What holds of the bytes that were read, unless the reader broke.
-  abbrev pub Fetches : (Stuck : List ℕ → Type 0) → (broke ended : Bool) (before after : S) (ended_now : Bool) → (List ℕ → Type 0) → Type 0
+  abbrev pub Fetches {κ} : (Stuck : List ℕ → Type κ) → (broke ended : Bool) (before after : S) (ended_now : Bool) → (List ℕ → Type κ) → Type κ
   Fetches Stuck true ended before after _ _ = (ended ≡ false) × Broken Stuck before after
   Fetches _ false ended before after now Holds = (got : List ℕ) × Advances ended before got after now × Holds got
 
@@ -163,3 +164,61 @@ TellsMark bytes None = (without_prefix order_mark bytes ≡ bytes) × RunsOn byt
 
 abbrev pub IsNothing : List ℕ → Type 0
 IsNothing got = got ≡ []
+
+abbrev pub no_batches : {E : Type 0} → Result ℕ (csv-visit-VisitError E)
+no_batches = Err csv-visit-VisitError.ZeroBatchSize
+
+-- What the next record is, and the text after it.
+abbrev pub csv_next : {E : Type 0} (number : ℕ) → List ℕ → Result (Row × List ℕ) (csv-visit-VisitError E)
+csv_next number text = elim (record_fault number text) [
+    Some error ↦ Err error
+  | None ↦ elim (first_record text) [ Ok found ↦ Ok found | Err field ↦ Err (csv-visit-VisitError.Csv (csv-CsvError.InvalidQuote number field)) ]
+  ]
+
+abbrev pub visit_error : {E : Type 0} → csv-typed-ReadError E → csv-visit-VisitError E
+visit_error (csv-typed-ReadError.Csv error) = csv-visit-VisitError.Csv error
+visit_error (csv-typed-ReadError.Conversion number error) = csv-visit-VisitError.Conversion number error
+
+-- The names, and whatever is made of the text after them.
+mod _ {𝓁} {S E : Type 0} (visits : (width : ℕ) → List ℕ → Result ℕ (csv-visit-VisitError E) → S → Type 𝓁) (stuck : List ℕ → Type 0) (start : S) where
+  pub data Headed : List ℕ → Result ℕ (csv-visit-VisitError E) → S → Type 𝓁 where
+    headed : {text rest : List ℕ} {columns : Row} {result : Result ℕ (csv-visit-VisitError E)} {end : S}
+      → stream_header {E = E} text ≡ Ok (columns, rest) → visits (length columns) rest result end → Headed text result end
+    header_wrong : {text : List ℕ} {error : csv-visit-VisitError E} → stream_header text ≡ Err error → Headed text (Err error) start
+    header_unread : {text : List ℕ} → stuck (without_prefix order_mark text) → Headed text (Err csv-visit-VisitError.Io) start
+
+-- The caller's two functions, and the rows of the batch so far.
+abbrev pub Batching : (F V T : Type 0) → Type 0
+Batching F V T = F × (V × List T)
+
+mod _ {𝓁} {F V T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (shows : V → List T → Bool → V → Type 𝓁) (width : ℕ) where
+  -- One record becomes one more row, or an error.
+  abbrev pub AddsRow : Batching F V T → (number : ℕ) → Row → Option (csv-visit-VisitError E) → Batching F V T → Type 𝓁
+  AddsRow (f, (v, rows)) number row None (g, (w, more)) = (w ≡ v) × ((made : T) × (more ≡ rows ++ (made ∷ [])) × RowResult step width number f row (Ok made) g)
+  AddsRow (f, (v, rows)) number row (Some error) (g, (w, more)) = (w ≡ v) × (more ≡ rows) × ((why : csv-typed-ReadError E) × (error ≡ visit_error why) × RowResult step width number f row (Err why) g)
+
+  -- The caller sees the rows, and the next batch starts empty.
+  abbrev pub ShowsRows : Batching F V T → Bool → Batching F V T → Type 𝓁
+  ShowsRows (f, (v, rows)) goes (g, (w, more)) = (g ≡ f) × (more ≡ []) × shows v rows goes w
+
+-- The text that a broken reader stopped in.
+abbrev pub Torn : (broke : Bool) → List ℕ → Type 0
+Torn broke text = (broke ≡ true) × RunsOn text
+
+-- Every record in order, in batches of `size` rows. The last batch may be smaller.
+abbrev pub RowVisits {𝓁} : {F V T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (shows : V → List T → Bool → V → Type 𝓁) (size limit : ℕ) (broke : Bool)
+  → Batching F V T → (number delivered width : ℕ) → List ℕ → Result ℕ (csv-visit-VisitError E) → Batching F V T → Type 𝓁
+RowVisits step shows size limit broke start number delivered width =
+  Visits csv_next (AddsRow step shows width) (λ it. not (eqb (length it.1.1) 0)) (λ it. eqb (length it.1.1) size) (ShowsRows step shows width) limit csv-visit-VisitError.Io (Torn broke) start number delivered
+
+-- All that `visit_with` makes of a text.
+abbrev pub VisitsRows {𝓁} : {F V T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (shows : V → List T → Bool → V → Type 𝓁) (size limit : ℕ) (broke : Bool)
+  → F → V → List ℕ → Result ℕ (csv-visit-VisitError E) → Batching F V T → Type 𝓁
+VisitsRows step shows size limit broke f v = Headed (RowVisits step shows size limit broke (f, (v, [])) 2 0) (Torn broke) (f, (v, []))
+
+-- What a call gives, whatever the reader has left when it returns. If the reader
+-- broke, no whole record that it gave is left out.
+abbrev pub Visited {𝓁} : {S C E : Type 0} (reads : Reading S ℕ) (makes : (broke : Bool) → List ℕ → Result ℕ E → C → Type 𝓁) (broke : Bool) (before after : S) → Result ℕ E → C → Type 𝓁
+Visited reads makes broke before after result end =
+  (ended : Bool) × Fetches reads (λ got. makes true got result end) broke false before after ended
+    (λ got. (more : List ℕ) → (ended ≡ true → more ≡ []) → makes false (got ++ more) result end)
