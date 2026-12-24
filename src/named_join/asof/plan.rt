@@ -1,0 +1,236 @@
+//! What a time join keeps of the right table, and of the left rows so far.
+
+use super::GroupAsOfError;
+use super::order::{OrderFault, Timed};
+use super::trails::{Cursor, Trails};
+use super::super::{JoinError, MISSING, Part, gather, part};
+use crate::batch::{cell, same_type};
+use crate::keys::KeyIndex;
+use crate::report::owned;
+use crate::{AsOfStrategy, Column, DataType, RecordBatch};
+use std::collections::BTreeSet;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use drop, length };
+ghost { from std.Bool use Bool, cond };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Debug, Drop)]
+pub(super) struct Plan {
+    keys: Vec<String>,
+    time: String,
+    kind: DataType,
+    strategy: AsOfStrategy,
+    tolerance: Option<u64>,
+    index: KeyIndex,
+    trails: Trails,
+}
+
+/// The left rows so far. Every key has a cursor.
+#[derive(Clone, Debug, Drop)]
+pub(super) struct Stream {
+    timed: Timed,
+    cursors: Vec<Cursor>,
+    rows: usize,
+}
+
+impl Plan {
+    pub(super) fn new(right: &RecordBatch, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<(Self, Stream), GroupAsOfError>
+        ensures {
+            elim result [
+                Err error ↦ specs.right_side (map (λ it. it.now) keys.now) time.now right.now.columns ≡ Err error
+              | Ok made ↦ (made.0.keys ≡ map (λ it. it.now) keys.now) × (made.0.time ≡ time.now) × (made.0.strategy ≡ strategy) × (made.0.tolerance ≡ tolerance)
+                  × (side : _) × specs.AsOfSince side [] right.now.columns made.0 made.1 ]
+        }
+    {
+        let Some(clock) = right.column(time) else { return Err(GroupAsOfError::Join(JoinError::MissingRight(time.to_string()))); };
+        let Some(times) = whole_cells(clock) else { return Err(GroupAsOfError::InvalidTime(time.to_string())); };
+        let fields = match right_fields(right, keys, time) { Ok(fields) => fields, Err(error) => return Err(GroupAsOfError::Join(error)) };
+        let mut timed = match Timed::new(&fields) { Ok(timed) => timed, Err(at) => return Err(GroupAsOfError::UnsupportedKey(keys[at].to_string())) };
+        let fresh = timed.clone();
+        let (ids, ticks) = match timed.take(&fields, times) { Ok(made) => made, Err(fault) => return Err(right_fault(fault)) };
+        let index = timed.index;
+        let trails = Trails::new(&ids, ticks, index.len());
+        let plan = Self { keys: owned(keys), time: time.to_string(), kind: clock.data_type(), strategy, tolerance, index, trails };
+        Ok((plan, Stream { timed: fresh, cursors: Vec::new(), rows: 0 }))
+    }
+
+    /// Join another left table, and give the state for the next one.
+    pub(super) fn apply(&self, stream: Stream, left: RecordBatch, right: &RecordBatch) -> Result<(RecordBatch, Stream), GroupAsOfError>
+        requires open { (side : _) × (past : _) × specs.AsOfSince side past right.now.columns self.now stream }
+        ensures {
+            (side : _) (past : _) → specs.AsOfSince side past right.now.columns self.now stream
+              → elim result [
+                  Err error ↦ specs.asof_next self.now.keys self.now.time self.now.strategy self.now.tolerance side right.now.columns past left.columns ≡ Err error
+                | Ok made ↦ (specs.asof_next self.now.keys self.now.time self.now.strategy self.now.tolerance side right.now.columns past left.columns ≡ Ok made.0.columns)
+                    × specs.AsOfSince side (past ++ [ left.columns ]) right.now.columns self.now made.1 ]
+        }
+    {
+        let Stream { mut timed, mut cursors, rows } = stream;
+        let Some(end) = rows.checked_add(left.len()) else { return Err(GroupAsOfError::RowCountOverflow); };
+        let times = left_times(&left, &self.time, self.kind)?;
+        let fields = left_fields(&left, &self.keys, &self.index)?;
+        let shared = key_names(&self.keys, &self.time);
+        let outputs = match left.output_names(right, &shared, "_right") { Ok(names) => names, Err(error) => return Err(GroupAsOfError::Join(error)) };
+        let (ids, ticks) = match timed.take(&fields, times) { Ok(made) => made, Err(fault) => return Err(left_fault(rows, fault)) };
+        let found = self.matched(&mut cursors, &fields, &ids, &ticks);
+        let table = beside(left, right, outputs, &found)?;
+        Ok((table, Stream { timed, cursors, rows: end }))
+    }
+
+    /// The right row for each left row.
+    fn matched(&self, cursors: &mut Vec<Cursor>, fields: &[&Column], ids: &[usize], ticks: &[i64]) -> Vec<usize>
+        requires types { map specs.wire_of self.now.index.types ≡ map (λ it. specs.wire_type it.now) fields.now }
+        requires ready { specs.Ready self.now.index }
+        ensures {
+            (side : _) (seen : _) → specs.PlanHolds side self.now
+              → map Some ids.now ≡ specs.numbers_from seen (specs.row_keys (map (λ it. it.now) fields.now) 0 (length ids.now)) → length ticks.now ≡ length ids.now
+              → specs.CursorsFollow (specs.is_forward self.now.strategy) side self.now.trails seen cursors.old
+              → (result ≡ specs.matched_rows self.now.strategy self.now.tolerance side (specs.row_keys (map (λ it. it.now) fields.now) 0 (length ids.now)) ticks.now)
+                  × specs.CursorsFollow (specs.is_forward self.now.strategy) side self.now.trails
+                      (specs.with_all seen (specs.row_keys (map (λ it. it.now) fields.now) 0 (length ids.now))) cursors.new
+        }
+    {
+        let mut found = Vec::with_capacity(ids.len());
+        let mut row = 0;
+        while row < ids.len() && row < ticks.len() {
+            let id = ids[row];
+            if id == cursors.len() { cursors.push(Cursor::new(self.start(fields, row))); }
+            found.push(if id < cursors.len() { self.trails.step(&mut cursors[id], ticks[row], self.strategy, self.tolerance) } else { MISSING });
+            row += 1;
+        }
+        found
+    }
+
+    /// Where the right rows with the key of this left row start.
+    fn start(&self, fields: &[&Column], row: usize) -> usize
+        requires types { map specs.wire_of self.now.index.types ≡ map (λ it. specs.wire_type it.now) fields.now }
+        requires ready { specs.Ready self.now.index }
+        ensures {
+            (side : _) → specs.PlanHolds side self.now
+              → specs.Trail self.now.trails.ticks self.now.trails.next result (specs.partners (specs.side_keys side) side.2 (specs.key_at (map (λ it. it.now) fields.now) row))
+        }
+    {
+        if !all_there(fields, row) { return MISSING; }
+        match self.index.lookup(fields, row) { Some(id) => self.trails.head(id), None => MISSING }
+    }
+}
+
+/// If no part of a row's key is null.
+fn all_there(fields: &[&Column], row: usize) -> bool
+    ensures { result ≡ specs.all_there (specs.key_at (map (λ it. it.now) fields.now) row) }
+{
+    let Some((column, rest)) = fields.split_first() else { return true; };
+    match part(column, row) { Part::Never | Part::Null => false, _ => all_there(rest, row) }
+}
+
+/// The cells of a column that can be a time.
+fn whole_cells(column: &Column) -> Option<Vec<Option<i64>>>
+    ensures { result ≡ specs.whole_cells column.now }
+{
+    match column {
+        Column::Int32(cells) | Column::Date32(cells) => Some(widened(cells)),
+        Column::Int64(cells) | Column::Timestamp(_, _, cells) => Some(cells.to_vec()),
+        _ => None,
+    }
+}
+
+fn widened(cells: &[Option<i32>]) -> Vec<Option<i64>>
+    ensures { result ≡ cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for it in cells { all.push(match it { Some(n) => Some(*n as i64), None => None }); }
+    all
+}
+
+fn right_fields<'a>(right: &'a RecordBatch, names: &[&str], time: &str) -> Result<Vec<&'a Column>, JoinError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok fields ↦ Ok (map (λ it. it.now) fields) ]
+          ≡ specs.right_fields (specs.using time.now []) (map (λ it. it.now) names.now) right.now.columns
+    }
+{
+    let mut used = BTreeSet::new();
+    used.insert(time);
+    let mut fields = Vec::with_capacity(names.len());
+    for &name in names {
+        if !used.insert(name) { return Err(JoinError::DuplicateRightKey(name.to_string())); }
+        let Some(column) = right.column(name) else { return Err(JoinError::MissingRight(name.to_string())); };
+        fields.push(column);
+    }
+    Ok(fields)
+}
+
+fn left_times(left: &RecordBatch, time: &str, kind: DataType) -> Result<Vec<Option<i64>>, GroupAsOfError>
+    ensures { result ≡ specs.left_times time.now kind left.now.columns }
+{
+    let Some(clock) = left.column(time) else { return Err(GroupAsOfError::Join(JoinError::MissingLeft(time.to_string()))); };
+    if !same_type(clock.data_type(), kind) { return Err(unlike_types(time)); }
+    match whole_cells(clock) { Some(times) => Ok(times), None => Err(GroupAsOfError::InvalidTime(time.to_string())) }
+}
+
+fn left_fields<'a>(left: &'a RecordBatch, names: &[String], index: &KeyIndex) -> Result<Vec<&'a Column>, GroupAsOfError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok fields ↦ Ok (map (λ it. it.now) fields) ]
+          ≡ specs.left_fields names.now index.now.types left.now.columns
+    }
+{
+    left_typed(left, names, index.types())
+}
+
+fn left_typed<'a>(left: &'a RecordBatch, names: &[String], kinds: &[DataType]) -> Result<Vec<&'a Column>, GroupAsOfError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok fields ↦ Ok (map (λ it. it.now) fields) ]
+          ≡ specs.left_fields names.now kinds.now left.now.columns
+    }
+{
+    let mut fields = Vec::with_capacity(names.len());
+    let mut at = 0;
+    while at < names.len() && at < kinds.len() {
+        let name = &names[at];
+        let Some(column) = left.column(name) else { return Err(GroupAsOfError::Join(JoinError::MissingLeft(name.clone()))); };
+        if !same_type(column.wire_type(), kinds[at]) { return Err(unlike_types(name)); }
+        fields.push(column);
+        at += 1;
+    }
+    Ok(fields)
+}
+
+fn unlike_types(name: &str) -> GroupAsOfError
+    ensures { result ≡ specs.unlike_types name.now }
+{
+    GroupAsOfError::Join(JoinError::TypeMismatch { left: name.to_string(), right: name.to_string() })
+}
+
+/// The names that both tables have for the same thing.
+fn key_names<'a>(names: &'a [String], time: &'a str) -> BTreeSet<&'a str>
+    ensures { result ≡ specs.key_names names.now (specs.using time.now []) }
+{
+    let mut used = BTreeSet::new();
+    used.insert(time);
+    for name in names { used.insert(name.as_str()); }
+    used
+}
+
+fn beside(left: RecordBatch, right: &RecordBatch, outputs: Vec<Option<String>>, rows: &[usize]) -> Result<RecordBatch, GroupAsOfError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ] ≡ specs.beside outputs rows.now left.columns right.now.columns
+    }
+{
+    let mut columns = left.into_columns();
+    gather::gather_right(&mut columns, outputs, right.columns(), rows);
+    match RecordBatch::new(columns) { Ok(table) => Ok(table), Err(error) => Err(GroupAsOfError::Join(JoinError::Batch(error))) }
+}
+
+fn right_fault(fault: (usize, OrderFault)) -> GroupAsOfError
+    ensures { result ≡ specs.right_fault fault }
+{
+    match fault { (row, OrderFault::Null) => GroupAsOfError::NullRight(row), (row, OrderFault::Unsorted) => GroupAsOfError::UnsortedRight(row) }
+}
+
+fn left_fault(before: usize, fault: (usize, OrderFault)) -> GroupAsOfError
+    requires { before + fault.0 < 18446744073709551616 }
+    ensures { result ≡ specs.left_fault before fault }
+{
+    match fault { (row, OrderFault::Null) => GroupAsOfError::NullLeft(before + row), (row, OrderFault::Unsorted) => GroupAsOfError::UnsortedLeft(before + row) }
+}

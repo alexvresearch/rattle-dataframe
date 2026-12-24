@@ -1,17 +1,21 @@
 from Rattle.core.specs.Numbers.Int use magnitude
 from Rattle.dataframe.specs.Buckets use is_before, newest_time
-from Rattle.dataframe.specs.Joins use missing, same_parts
-from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, place_among, with_all
+from Rattle.dataframe.specs.Assembly use checked_names, right_columns, right_names, table_at, wire_type
+from Rattle.dataframe.specs.Columns use Names, Table, checked, column_of, height, is_used, type_of, using
+from Rattle.dataframe.specs.Joins use missing, same_parts, whole_cells
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, float_at, place_among, row_keys, with_all
 from Rattle.dataframe.specs.Reductions use paired
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.specs.WindowTables use rows_in
 from Rattle.dataframe.specs.Windows use EachKeeps, over
-from Rattle.dataframe.types use named_join-asof-order-OrderFault, named_join-asof-order-Timed, named_join-asof-trails-Cursor, named_join-asof-trails-Trails
+from Rattle.dataframe.types use batch-Column, batch-DataType, named_join-JoinError, named_join-asof-GroupAsOf, named_join-asof-GroupAsOfError, named_join-asof-plan-Plan, named_join-asof-plan-Stream, named_join-asof-order-OrderFault, named_join-asof-order-Timed, named_join-asof-trails-Cursor, named_join-asof-trails-Trails, report-ReportError
 from Rattle.frame.specs use passes
 pub from Rattle.frame.specs use is_forward
 from Rattle.frame.types use asof-AsOfStrategy
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌+◌, ℕ, ⊤
 from Prim.Native.Nat use ◌<◌, ◌≤◌
 from RattleIntegers.Integer use ℤ, ◌-ℤ◌, ◌≤ℤ◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond
 from std.List use map, ◌++◌
@@ -109,3 +113,197 @@ Resumes strict trails steps cursor =
   Trail trails.ticks trails.next cursor.head steps
     × (passed : Option Step) × (ahead : List Step) × Stands trails.ticks cursor.before passed × Trail trails.ticks trails.next cursor.after ahead
     × ((tick : ℤ) → cursor.last ≤ℤ tick → passing strict tick passed ahead ≡ passing strict tick None steps)
+
+-- ---- The right table
+
+abbrev pub all_there : List Part → Bool
+all_there [] = true
+all_there (None ∷ _) = false
+all_there (Some _ ∷ rest) = all_there rest
+
+-- The rows with this key, and their times.
+abbrev pub steps_at : (key : List Part) → (at : ℕ) → (keys : List (List Part)) → (ticks : List ℤ) → List Step
+steps_at key at (one ∷ keys) (tick ∷ ticks) = cond (same_parts key one) ((at, tick) ∷ steps_at key (at + 1) keys ticks) (steps_at key (at + 1) keys ticks)
+steps_at _ _ _ _ = []
+
+-- The right rows that a key matches. A key with a null matches nothing.
+abbrev pub partners : (keys : List (List Part)) → (ticks : List ℤ) → (key : List Part) → List Step
+partners keys ticks key = cond (all_there key) (steps_at key 0 keys ticks) []
+
+abbrev pub unjoined : named_join-JoinError → named_join-asof-GroupAsOfError
+unjoined error = named_join-asof-GroupAsOfError.Join error
+
+-- The key columns of the right table. A name may come once, and not be the one of the times.
+abbrev pub right_fields : (used : Names) → List (List ℕ) → Table → Result (List batch-Column) named_join-JoinError
+right_fields _ [] _ = Ok []
+right_fields used (name ∷ names) table = cond (is_used name used) (Err (named_join-JoinError.DuplicateRightKey name))
+  (elim (column_of name table) [
+      None ↦ Err (named_join-JoinError.MissingRight name)
+    | Some column ↦ elim (right_fields (using name used) names table) [ Err error ↦ Err error | Ok rest ↦ Ok (column ∷ rest) ]
+    ])
+
+abbrev pub right_fault : ℕ × named_join-asof-order-OrderFault → named_join-asof-GroupAsOfError
+right_fault (row, named_join-asof-order-OrderFault.Null) = named_join-asof-GroupAsOfError.NullRight row
+right_fault (row, named_join-asof-order-OrderFault.Unsorted) = named_join-asof-GroupAsOfError.UnsortedRight row
+
+abbrev pub left_fault : (before : ℕ) → ℕ × named_join-asof-order-OrderFault → named_join-asof-GroupAsOfError
+left_fault before (row, named_join-asof-order-OrderFault.Null) = named_join-asof-GroupAsOfError.NullLeft (before + row)
+left_fault before (row, named_join-asof-order-OrderFault.Unsorted) = named_join-asof-GroupAsOfError.UnsortedLeft (before + row)
+
+-- What the join reads of the right table: the type of the times, the key columns, and the times.
+abbrev pub Side : Type 0
+Side = batch-DataType × List batch-Column × List ℤ
+
+abbrev pub side_keys : Side → List (List Part)
+side_keys (_, columns, ticks) = row_keys columns 0 (length ticks)
+
+-- The times of the right rows, once their columns are there.
+abbrev pub right_ticks : List (List ℕ) → (kind : batch-DataType) → (columns : List batch-Column) → (times : List (Option ℤ)) → Result Side named_join-asof-GroupAsOfError
+right_ticks names kind columns times = elim (float_at 0 columns) [
+    Some at ↦ Err (named_join-asof-GroupAsOfError.UnsupportedKey (get_or names at []))
+  | None ↦ elim (ordered_ticks [] [] (row_keys columns 0 (length times)) times) [
+      Err fault ↦ Err (right_fault fault)
+    | Ok ticks ↦ Ok (kind, columns, ticks)
+    ]
+  ]
+
+abbrev pub right_side : List (List ℕ) → (time : List ℕ) → Table → Result Side named_join-asof-GroupAsOfError
+right_side names time table = elim (column_of time table) [
+    None ↦ Err (unjoined (named_join-JoinError.MissingRight time))
+  | Some clock ↦ elim (whole_cells clock) [
+      None ↦ Err (named_join-asof-GroupAsOfError.InvalidTime time)
+    | Some times ↦ elim (right_fields (using time []) names table) [
+        Err error ↦ Err (unjoined error)
+      | Ok columns ↦ right_ticks names (type_of clock) columns times
+      ]
+    ]
+  ]
+
+-- ---- The left tables
+
+abbrev pub unlike_types : List ℕ → named_join-asof-GroupAsOfError
+unlike_types name = unjoined (named_join-JoinError.TypeMismatch name name)
+
+abbrev pub left_times : (time : List ℕ) → (kind : batch-DataType) → Table → Result (List (Option ℤ)) named_join-asof-GroupAsOfError
+left_times time kind table = elim (column_of time table) [
+    None ↦ Err (unjoined (named_join-JoinError.MissingLeft time))
+  | Some clock ↦ cond (same_type (type_of clock) kind)
+      (elim (whole_cells clock) [ None ↦ Err (named_join-asof-GroupAsOfError.InvalidTime time) | Some times ↦ Ok times ])
+      (Err (unlike_types time))
+  ]
+
+abbrev pub left_fields : List (List ℕ) → (kinds : List batch-DataType) → Table → Result (List batch-Column) named_join-asof-GroupAsOfError
+left_fields (name ∷ names) (kind ∷ kinds) table = elim (column_of name table) [
+    None ↦ Err (unjoined (named_join-JoinError.MissingLeft name))
+  | Some column ↦ cond (same_type (wire_type column) kind)
+      (elim (left_fields names kinds table) [ Err error ↦ Err error | Ok rest ↦ Ok (column ∷ rest) ])
+      (Err (unlike_types name))
+  ]
+left_fields _ _ _ = Ok []
+
+-- The key columns and the times of a left table.
+abbrev pub left_side : List (List ℕ) → (time : List ℕ) → Side → Table → Result (List batch-Column × List (Option ℤ)) named_join-asof-GroupAsOfError
+left_side names time side table = elim (left_times time side.0 table) [
+    Err error ↦ Err error
+  | Ok times ↦ elim (left_fields names (map wire_type side.1) table) [ Err error ↦ Err error | Ok columns ↦ Ok (columns, times) ]
+  ]
+
+-- The keys and the times of the rows of all left tables so far.
+abbrev pub came_keys : List (List ℕ) → (time : List ℕ) → Side → List Table → List (List Part)
+came_keys _ _ _ [] = []
+came_keys names time side (table ∷ rest) = elim (left_side names time side table) [ Err _ ↦ [] | Ok it ↦ row_keys it.0 0 (length it.1) ] ++ came_keys names time side rest
+
+abbrev pub came_times : List (List ℕ) → (time : List ℕ) → Side → List Table → List (Option ℤ)
+came_times _ _ _ [] = []
+came_times names time side (table ∷ rest) = elim (left_side names time side table) [ Err _ ↦ [] | Ok it ↦ it.1 ] ++ came_times names time side rest
+
+-- The right row for each left row.
+abbrev pub matched_rows : asof-AsOfStrategy → (tolerance : Option ℕ) → Side → (keys : List (List Part)) → (ticks : List ℤ) → List ℕ
+matched_rows strategy tolerance side (key ∷ keys) (tick ∷ ticks) =
+  nearest_row strategy tolerance (partners (side_keys side) side.2 key) tick ∷ matched_rows strategy tolerance side keys ticks
+matched_rows _ _ _ _ _ = []
+
+abbrev pub key_names : List (List ℕ) → Names → Names
+key_names [] used = used
+key_names (name ∷ names) used = key_names names (using name used)
+
+abbrev pub right_suffix : List ℕ
+right_suffix = [ 95, 114, 105, 103, 104, 116 ]
+
+-- The left table with the columns of the right rows that it matched.
+abbrev pub beside : List (Option (List ℕ)) → (rows : List ℕ) → (left right : Table) → Result Table named_join-asof-GroupAsOfError
+beside outputs rows left right = elim (checked (left ++ right_columns outputs (table_at rows right))) [
+    Err error ↦ Err (unjoined (named_join-JoinError.Batch error))
+  | Ok table ↦ Ok table
+  ]
+
+-- The join of a left table that comes after those of `past`.
+abbrev pub asof_part : List (List ℕ) → (time : List ℕ) → asof-AsOfStrategy → (tolerance : Option ℕ) → Side → (right : Table) → (past : List Table) → (left : Table)
+  → Result Table named_join-asof-GroupAsOfError
+asof_part names time strategy tolerance side right past left = elim (left_side names time side left) [
+    Err error ↦ Err error
+  | Ok it ↦ elim (checked_names left (right_names right_suffix (key_names names (using time [])) left right)) [
+      Err error ↦ Err (unjoined error)
+    | Ok outputs ↦ elim (ordered_ticks (came_keys names time side past) (came_times names time side past) (row_keys it.0 0 (length it.1)) it.1) [
+        Err fault ↦ Err (left_fault (rows_in past) fault)
+      | Ok ticks ↦ beside outputs (matched_rows strategy tolerance side (row_keys it.0 0 (length it.1)) ticks) left right
+      ]
+    ]
+  ]
+
+abbrev pub asof_next : List (List ℕ) → (time : List ℕ) → asof-AsOfStrategy → (tolerance : Option ℕ) → Side → (right : Table) → (past : List Table) → (left : Table)
+  → Result Table named_join-asof-GroupAsOfError
+asof_next names time strategy tolerance side right past left = cond (ltb (rows_in past + height left) 18446744073709551616)
+  (asof_part names time strategy tolerance side right past left)
+  (Err named_join-asof-GroupAsOfError.RowCountOverflow)
+
+-- Each left row with the right row of its key that is nearest in time.
+abbrev pub asof_joined : List (List ℕ) → (time : List ℕ) → asof-AsOfStrategy → (tolerance : Option ℕ) → (right left : Table) → Result Table named_join-asof-GroupAsOfError
+asof_joined names time strategy tolerance right left = elim (right_side names time right) [
+    Err error ↦ Err error
+  | Ok side ↦ asof_next names time strategy tolerance side right [] left
+  ]
+
+abbrev pub asof_error : report-ReportError → named_join-asof-GroupAsOfError
+asof_error (report-ReportError.TypeMismatch name) = named_join-asof-GroupAsOfError.UnsupportedKey name
+asof_error (report-ReportError.SchemaMismatch name) = unlike_types name
+asof_error _ = named_join-asof-GroupAsOfError.Failed
+
+-- ---- What is kept
+
+abbrev pub head_of : named_join-asof-trails-Trails → Option ℕ → ℕ
+head_of trails id = elim id [ None ↦ missing | Some id ↦ get_or trails.heads id missing ]
+
+-- The plan was made for this right table.
+abbrev pub PlanHolds : Side → named_join-asof-plan-Plan → Type 0
+PlanHolds side plan =
+  (plan.kind ≡ side.0) × (plan.index.types ≡ map wire_type side.1) × (length plan.keys ≡ length side.1) × Ready plan.index
+    × (seen : List (List Part)) × (limit : ℕ) × Knows seen limit plan.index
+    × ((key : List Part) → Trail plan.trails.ticks plan.trails.next (head_of plan.trails (place_among 0 key seen)) (steps_at key 0 (side_keys side) side.2))
+
+-- There is a cursor for each left key so far.
+abbrev pub CursorsFollow : (strict : Bool) → Side → named_join-asof-trails-Trails → (seen : List (List Part)) → List named_join-asof-trails-Cursor → Type 0
+CursorsFollow strict side trails seen cursors = (length cursors ≡ length seen)
+  × ((id : ℕ) (cursor : named_join-asof-trails-Cursor) → get_elem? cursors id ≡ Some cursor → Resumes strict trails (partners (side_keys side) side.2 (get_or seen id [])) cursor)
+
+abbrev pub StreamHolds : Side → named_join-asof-plan-Plan → List Table → named_join-asof-plan-Stream → Type 0
+StreamHolds side plan past stream =
+  (stream.rows ≡ rows_in past) × (stream.timed.index.types ≡ map wire_type side.1) × (stream.timed.index.mixed ≡ true)
+    × TimedHolds (came_keys plan.keys plan.time side past) (came_times plan.keys plan.time side past) (rows_in past) stream.timed
+    × CursorsFollow (is_forward plan.strategy) side plan.trails (with_all [] (came_keys plan.keys plan.time side past)) stream.cursors
+
+abbrev pub AsOfSince : Side → List Table → (right : Table) → named_join-asof-plan-Plan → named_join-asof-plan-Stream → Type 0
+AsOfSince side past right plan stream = (right_side plan.keys plan.time right ≡ Ok side) × PlanHolds side plan × StreamHolds side plan past stream
+
+abbrev pub AsOfAfter : Side → List Table → named_join-asof-GroupAsOf → Type 0
+AsOfAfter side past state = elim state.stream [ None ↦ ⊥ | Some stream ↦ AsOfSince side past state.source.right.columns state.source.plan stream ]
+
+abbrev pub IsPlanFor : List (List ℕ) → (time : List ℕ) → asof-AsOfStrategy → (tolerance : Option ℕ) → (right : Table) → named_join-asof-GroupAsOf → Type 0
+IsPlanFor names time strategy tolerance right state =
+  let plan = state.source.plan in
+  (plan.keys ≡ names) × (plan.time ≡ time) × (plan.strategy ≡ strategy) × (plan.tolerance ≡ tolerance) × (state.source.right.columns ≡ right)
+
+abbrev pub plan_next : named_join-asof-GroupAsOf → Side → (past : List Table) → (left : Table) → Result Table named_join-asof-GroupAsOfError
+plan_next state side past left =
+  let plan = state.source.plan in
+  asof_next plan.keys plan.time plan.strategy plan.tolerance side state.source.right.columns past left

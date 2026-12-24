@@ -1,12 +1,16 @@
 mod order;
+mod plan;
 mod trails;
 
-use super::{BatchError, Column, JoinError, MISSING, RecordBatch, gather};
-use crate::{AsOfStrategy, DataType, ReportError};
-use crate::batch::cell;
-use crate::report::{KeyIndex, present};
-use std::collections::BTreeSet;
+use super::{BatchError, JoinError, RecordBatch};
+use crate::{AsOfStrategy, ReportError};
+use plan::{Plan, Stream};
 use std::sync::Arc;
+
+ghost { from Rattle.dataframe.types use named_join-JoinError as named_join_JoinError, named_join-asof-GroupAsOfError as named_join_asof_GroupAsOfError };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
 
 /// Ordering and null errors identify zero-based positions on the indicated side.
 /// Left positions span all successful batches and the failing batch.
@@ -24,203 +28,32 @@ pub enum GroupAsOfError {
 }
 
 impl From<JoinError> for GroupAsOfError {
+    ghost from_gives = { λ error result. result ≡ named_join_asof_GroupAsOfError.Join error };
+
     fn from(error: JoinError) -> Self { Self::Join(error) }
 }
 
 impl From<BatchError> for GroupAsOfError {
+    ghost from_gives = { λ error result. result ≡ named_join_asof_GroupAsOfError.Join (named_join_JoinError.Batch error) };
+
     fn from(error: BatchError) -> Self { Self::Join(JoinError::Batch(error)) }
 }
 
 impl From<ReportError> for GroupAsOfError {
+    ghost from_gives = { λ error result. result ≡ specs.asof_error error };
+
     fn from(error: ReportError) -> Self {
         match error {
             ReportError::TypeMismatch(name) => Self::UnsupportedKey(name),
-            ReportError::SchemaMismatch(name) => mismatch(&name).into(),
+            ReportError::SchemaMismatch(name) => Self::Join(JoinError::TypeMismatch { left: name.clone(), right: name }),
             _ => Self::Failed,
         }
     }
 }
 
-fn mismatch(name: &str) -> JoinError {
-    JoinError::TypeMismatch { left: name.to_string(), right: name.to_string() }
-}
-
-#[derive(Drop)]
-enum Clock<'a> {
-    Narrow(&'a [Option<i32>]),
-    Wide(&'a [Option<i64>]),
-}
-
-impl<'a> Clock<'a> {
-    fn new(column: &'a Column, name: &str) -> Result<Self, GroupAsOfError> {
-        match column {
-            Column::Int32(v) | Column::Date32(v) => Ok(Self::Narrow(v)),
-            Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(Self::Wide(v)),
-            _ => Err(GroupAsOfError::InvalidTime(name.to_string())),
-        }
-    }
-
-    fn at(&self, row: usize) -> Option<i64> {
-        match self {
-            Self::Narrow(v) => cell(v, row).map(|x| x as i64),
-            Self::Wide(v) => cell(v, row),
-        }
-    }
-}
-
-#[derive(Debug, Drop)]
-struct Link {
-    tick: i64,
-    next: usize,
-}
-
-#[derive(Debug, Drop)]
-struct Index {
-    keys: Vec<String>,
-    types: Vec<DataType>,
-    time: String,
-    clock: DataType,
-    strategy: AsOfStrategy,
-    tolerance: u64,
-    groups: KeyIndex,
-    heads: Vec<usize>,
-    links: Vec<Link>,
-    payload: Vec<usize>,
-}
-
-#[derive(Clone, Debug, Drop)]
-struct Cursor {
-    before: usize,
-    after: usize,
-    last: i64,
-}
-
-impl Cursor {
-    fn step(&mut self, index: &Index, tick: i64) -> usize {
-        self.last = tick;
-        while self.after != MISSING {
-            let Some(link) = index.links.get(self.after) else { break };
-            if link.tick > tick || link.tick == tick && index.strategy == AsOfStrategy::Forward { break; }
-            self.before = self.after;
-            self.after = link.next;
-        }
-        let distance = |row: usize| index.links.get(row).map_or(u64::MAX, |link| tick.abs_diff(link.tick));
-        let best = match index.strategy {
-            AsOfStrategy::Backward => self.before,
-            AsOfStrategy::Forward => self.after,
-            AsOfStrategy::Nearest => {
-                if self.before == MISSING { self.after }
-                else if self.after == MISSING || distance(self.before) <= distance(self.after) { self.before }
-                else { self.after }
-            }
-        };
-        if best == MISSING || distance(best) > index.tolerance { MISSING } else { best }
-    }
-}
-
-#[derive(Clone, Debug, Default, Drop)]
-struct Stream {
-    cursors: Vec<Cursor>,
-    // Left-only partitions still need monotonicity checks across batches.
-    unmatched: Option<KeyIndex>,
-    last: Vec<i64>,
-    probe: Vec<Option<i64>>,
-    rows: usize,
-    failed: bool,
-}
-
-impl Index {
-    fn new(right: &RecordBatch, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>)
-        -> Result<Self, GroupAsOfError>
-    {
-        let clock = right.column(time).ok_or_else(|| JoinError::MissingRight(time.to_string()))?;
-        let ticks = Clock::new(clock, time)?;
-        let mut shared = BTreeSet::new();
-        shared.insert(time);
-        let mut fields = Vec::new();
-        for &key in keys {
-            if !shared.insert(key) { return Err(JoinError::DuplicateRightKey(key.to_string()).into()); }
-            fields.push(right.column(key).ok_or_else(|| JoinError::MissingRight(key.to_string()))?);
-        }
-        let names: Vec<_> = keys.iter().map(|name| name.to_string()).collect();
-        let mut groups = KeyIndex::new(&names, &fields)?;
-        groups.check(&names, &fields)?;
-        // Link interleaved rows in place. One link per right row, no sort
-        // or per-partition row arrays. A null partition has no matchable head.
-        let mut heads = Vec::new();
-        let mut tails: Vec<usize> = Vec::new();
-        let mut links: Vec<Link> = Vec::with_capacity(right.len());
-        for row in 0..right.len() {
-            let tick = ticks.at(row).ok_or(GroupAsOfError::NullRight(row))?;
-            let id = if fields.is_empty() { 0 } else { groups.group_id(&fields, row)? };
-            if let Some(last) = tails.get_mut(id) {
-                let tail = links.get_mut(*last).ok_or(GroupAsOfError::Failed)?;
-                if tick < tail.tick { return Err(GroupAsOfError::UnsortedRight(row)); }
-                tail.next = row;
-                *last = row;
-            } else {
-                heads.push(if fields.iter().all(|v| present(v, row)) { row } else { MISSING });
-                tails.push(row);
-            }
-            links.push(Link { tick, next: MISSING });
-        }
-        if keys.is_empty() && heads.is_empty() { heads.push(MISSING); }
-        let mut payload = Vec::new();
-        for (i, (name, _)) in right.columns().iter().enumerate() {
-            if !shared.contains(&name.as_str()) { payload.push(i); }
-        }
-        Ok(Self {
-            keys: names, types: fields.iter().map(|v| v.wire_type()).collect(),
-            time: time.to_string(), clock: clock.data_type(), strategy, tolerance: tolerance.unwrap_or(u64::MAX),
-            groups, heads, links, payload,
-        })
-    }
-
-    fn apply(&self, state: &mut Stream, left: RecordBatch, right: &RecordBatch)
-        -> Result<RecordBatch, GroupAsOfError>
-    {
-        let end = state.rows.checked_add(left.len()).ok_or(GroupAsOfError::RowCountOverflow)?;
-        let clock = left.column(&self.time).ok_or_else(|| JoinError::MissingLeft(self.time.clone()))?;
-        if clock.data_type() != self.clock { return Err(mismatch(&self.time).into()); }
-        let ticks = Clock::new(clock, &self.time)?;
-        let mut fields = Vec::new();
-        for (key, kind) in self.keys.iter().zip(&self.types) {
-            let column = left.column(key).ok_or_else(|| JoinError::MissingLeft(key.clone()))?;
-            if column.wire_type() != *kind { return Err(mismatch(key).into()); }
-            fields.push(column);
-        }
-        let outputs = output_names(&left, right, &self.payload)?;
-        if state.unmatched.is_none() { state.unmatched = Some(KeyIndex::partitions(&self.keys, &fields)?); }
-        let unmatched = state.unmatched.as_mut().ok_or(GroupAsOfError::Failed)?;
-        if state.cursors.is_empty() && !left.is_empty() {
-            state.cursors = self.heads.iter().map(|&after| Cursor { before: MISSING, after, last: i64::MIN }).collect();
-        }
-        let mut rows = Vec::with_capacity(left.len());
-        for row in 0..left.len() {
-            let global = state.rows + row;
-            let tick = ticks.at(row).ok_or(GroupAsOfError::NullLeft(global))?;
-            let id = if fields.is_empty() { Some(0) } else { self.groups.lookup(&fields, row, &mut state.probe) };
-            if let Some(id) = id {
-                let cursor = state.cursors.get_mut(id).ok_or(GroupAsOfError::Failed)?;
-                if tick < cursor.last { return Err(GroupAsOfError::UnsortedLeft(global)); }
-                rows.push(cursor.step(self, tick));
-            } else {
-                let id = unmatched.group_id(&fields, row)?;
-                if id == state.last.len() { state.last.push(i64::MIN); }
-                let last = state.last.get_mut(id).ok_or(GroupAsOfError::Failed)?;
-                if tick < *last { return Err(GroupAsOfError::UnsortedLeft(global)); }
-                *last = tick;
-                rows.push(MISSING);
-            }
-        }
-        state.rows = end;
-        materialize(left, right, &self.payload, outputs, &rows)
-    }
-}
-
 #[derive(Debug, Drop)]
 struct Source {
-    index: Index,
+    plan: Plan,
     right: RecordBatch,
 }
 
@@ -229,137 +62,70 @@ struct Source {
 #[derive(Clone, Debug, Drop)]
 pub struct GroupAsOf {
     source: Arc<Source>,
-    stream: Stream,
+    /// Nothing after an error.
+    stream: Option<Stream>,
+
+    ghost open: { elim stream [ None ↦ ⊤ | Some stream ↦ (side : _) × (past : _) × specs.AsOfSince side past source.right.columns source.plan stream ] },
 }
 
 impl GroupAsOf {
-    pub fn new(right: RecordBatch, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>)
-        -> Result<Self, GroupAsOfError>
+    pub fn new(right: RecordBatch, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError>
+        ensures {
+            elim result [
+                Err error ↦ specs.right_side (map (λ it. it.now) keys.now) time.now right.columns ≡ Err error
+              | Ok made ↦ specs.IsPlanFor (map (λ it. it.now) keys.now) time.now strategy tolerance right.columns made × (side : _) × specs.AsOfAfter side [] made ]
+        }
     {
-        let index = Index::new(&right, keys, time, strategy, tolerance)?;
-        Ok(Self { source: Arc::new(Source { index, right }), stream: Stream::default() })
+        let (plan, stream) = Plan::new(&right, keys, time, strategy, tolerance)?;
+        Ok(Self { source: Arc::new(Source { plan, right }), stream: Some(stream) })
     }
 
     /// Append matching right payloads. A failed update invalidates this cursor.
-    pub fn update(&mut self, left: RecordBatch) -> Result<RecordBatch, GroupAsOfError> {
-        if self.stream.failed { return Err(GroupAsOfError::Failed); }
-        let result = self.source.index.apply(&mut self.stream, left, &self.source.right);
-        if result.is_err() { self.stream.failed = true; }
-        result
-    }
-}
-
-fn output_names(left: &RecordBatch, right: &RecordBatch, payload: &[usize]) -> Result<Vec<String>, GroupAsOfError> {
-    let mut names = BTreeSet::new();
-    let mut outputs = Vec::new();
-    for &i in payload {
-        let Some((name, _)) = right.columns().get(i) else { return Err(GroupAsOfError::Failed); };
-        let out = if left.column(name).is_some() { format!("{}_right", name) } else { name.clone() };
-        if left.column(&out).is_some() || !names.insert(out.clone()) {
-            return Err(JoinError::NameCollision(out).into());
+    pub fn update(&mut self, left: RecordBatch) -> Result<RecordBatch, GroupAsOfError>
+        ensures same { self.new.source ≡ self.old.source }
+        ensures broken { self.old.stream ≡ None → (result ≡ Err named_join_asof_GroupAsOfError.Failed) × (self.new.stream ≡ None) }
+        ensures told {
+            (side : _) (past : _) → specs.AsOfAfter side past self.old
+              → elim result [
+                  Err error ↦ (specs.plan_next self.old side past left.columns ≡ Err error) × (self.new.stream ≡ None)
+                | Ok table ↦ (specs.plan_next self.old side past left.columns ≡ Ok table.columns) × specs.AsOfAfter side (past ++ [ left.columns ]) self.new ]
         }
-        outputs.push(out);
+    {
+        let Some(stream) = self.stream.take() else { return Err(GroupAsOfError::Failed); };
+        let (table, stream) = self.source.plan.apply(stream, left, &self.source.right)?;
+        self.stream = Some(stream);
+        Ok(table)
     }
-    Ok(outputs)
-}
-
-fn materialize(left: RecordBatch, right: &RecordBatch, payload: &[usize], outputs: Vec<String>, rows: &[usize])
-    -> Result<RecordBatch, GroupAsOfError>
-{
-    let mut columns = left.into_columns();
-    for (name, &i) in outputs.into_iter().zip(payload) {
-        let Some((_, column)) = right.columns().get(i) else { return Err(GroupAsOfError::Failed); };
-        columns.push((name, gather::gather(column, rows)));
-    }
-    Ok(RecordBatch::new(columns)?)
-}
-
-// A globally ordered backward join needs only the latest right row
-// for each nearby key. On sparse keys or any ordering failure, restart
-// on the per-key index, which also produces precise validation errors.
-fn sweep<K: Drop + Copy + Into<i64>>(lk: &[Option<K>], rk: &[Option<K>], lt: &[Option<i64>],
-                              rt: &[Option<i64>], tolerance: u64) -> Option<Vec<usize>> {
-    let size = rk.len().clamp(256, 65536);
-    let mut last = vec![MISSING; size];
-    let first = rk.iter().flatten().next().copied()?.into();
-    let base = first.wrapping_sub((size / 2) as i64);
-    let mut rows = Vec::with_capacity(lt.len());
-    let mut prev = i64::MIN;
-    let mut right_prev = i64::MIN;
-    let mut j = 0usize;
-    for (i, t) in lt.iter().enumerate() {
-        let t = (*t)?;
-        if t < prev { return None; }
-        prev = t;
-        while j < rt.len() {
-            let r = cell(rt, j)?;
-            if r > t { break; }
-            if r < right_prev { return None; }
-            right_prev = r;
-            if let Some(k) = cell(rk, j) {
-                *last.get_mut(k.into().wrapping_sub(base).cast_unsigned() as usize)? = j;
-            }
-            j += 1;
-        }
-        let mut hit = MISSING;
-        if let Some(k) = cell(lk, i) {
-            if let Some(&idx) = last.get(k.into().wrapping_sub(base).cast_unsigned() as usize) {
-                if idx != MISSING && (tolerance == u64::MAX || t.abs_diff(cell(rt, idx)?) <= tolerance) { hit = idx; }
-            }
-        }
-        rows.push(hit);
-    }
-    for &tick in rt.get(j..).unwrap_or(&[]) {
-        let r = tick?;
-        if r < right_prev { return None; }
-        right_prev = r;
-    }
-    Some(rows)
-}
-
-fn ordered(left: &RecordBatch, right: &RecordBatch, keys: &[&str], time: &str,
-           strategy: AsOfStrategy, tolerance: Option<u64>) -> Option<(Vec<usize>, Vec<usize>)> {
-    if strategy != AsOfStrategy::Backward || keys.len() != 1 { return None; }
-    let key = *keys.first()?;
-    if key == time { return None; }
-    let a = left.column(time)?;
-    let b = right.column(time)?;
-    if a.data_type() != b.data_type() { return None; }
-    let Clock::Wide(lt) = Clock::new(a, time).ok()? else { return None; };
-    let Clock::Wide(rt) = Clock::new(b, time).ok()? else { return None; };
-    let limit = tolerance.unwrap_or(u64::MAX);
-    let rows = match (left.column(key)?, right.column(key)?) {
-        (Column::Int64(x), Column::Int64(y)) => sweep(x, y, lt, rt, limit)?,
-        (Column::Int32(x), Column::Int32(y)) => sweep(x, y, lt, rt, limit)?,
-        _ => return None,
-    };
-    let mut payload = Vec::new();
-    for (i, (name, _)) in right.columns().iter().enumerate() {
-        if name != time && name != key { payload.push(i); }
-    }
-    Some((rows, payload))
 }
 
 impl RecordBatch {
     /// Match within equal non-null keys, or globally for no keys. Tolerance is inclusive.
-    pub fn asof_join_by(&self, right: &Self, keys: &[&str], time: &str,
-                        strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError> {
-        if let Some((rows, payload)) = ordered(self, right, keys, time, strategy, tolerance) {
-            let names = output_names(self, right, &payload)?;
-            return materialize(self.clone(), right, &payload, names, &rows);
+    pub fn asof_join_by(&self, right: &Self, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError>
+        ensures {
+            elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ]
+              ≡ specs.asof_joined (map (λ it. it.now) keys.now) time.now strategy tolerance right.now.columns self.now.columns
         }
-        let index = Index::new(right, keys, time, strategy, tolerance)?;
-        index.apply(&mut Stream::default(), self.clone(), right)
+    {
+        joined(self.clone(), right, keys, time, strategy, tolerance)
     }
 
     /// Move left columns into the result without copying them.
-    pub fn into_asof_join_by(self, right: Self, keys: &[&str], time: &str,
-                             strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError> {
-        if let Some((rows, payload)) = ordered(&self, &right, keys, time, strategy, tolerance) {
-            let names = output_names(&self, &right, &payload)?;
-            return materialize(self, &right, &payload, names, &rows);
+    pub fn into_asof_join_by(self, right: Self, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<Self, GroupAsOfError>
+        ensures {
+            elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ]
+              ≡ specs.asof_joined (map (λ it. it.now) keys.now) time.now strategy tolerance right.columns self.columns
         }
-        let index = Index::new(&right, keys, time, strategy, tolerance)?;
-        index.apply(&mut Stream::default(), self, &right)
+    {
+        joined(self, &right, keys, time, strategy, tolerance)
     }
+}
+
+fn joined(left: RecordBatch, right: &RecordBatch, keys: &[&str], time: &str, strategy: AsOfStrategy, tolerance: Option<u64>) -> Result<RecordBatch, GroupAsOfError>
+    ensures {
+        elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ]
+          ≡ specs.asof_joined (map (λ it. it.now) keys.now) time.now strategy tolerance right.now.columns left.columns
+    }
+{
+    let (plan, stream) = Plan::new(right, keys, time, strategy, tolerance)?;
+    match plan.apply(stream, left, right) { Ok((table, _)) => Ok(table), Err(error) => Err(error) }
 }
