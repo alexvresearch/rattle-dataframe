@@ -3,7 +3,6 @@ use super::visit::Input;
 use super::{CsvError, VisitError, check_width, next_fields};
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, temporal};
 use std::io::Read;
-use std::marker::Unconditional;
 
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum CsvType {
@@ -23,7 +22,9 @@ pub enum BatchReadError {
     Conversion { record: usize, field: usize },
 }
 
-fn source_error(err: VisitError<BatchReadError>) -> BatchReadError {
+fn source_error(err: VisitError<BatchReadError>) -> BatchReadError
+    ensures { result ≡ specs.batch_error err }
+{
     match err {
         VisitError::ZeroBatchSize => BatchReadError::ZeroBatchSize,
         VisitError::Io => BatchReadError::Io,
@@ -34,59 +35,157 @@ fn source_error(err: VisitError<BatchReadError>) -> BatchReadError {
     }
 }
 
-fn new_columns(schema: &[(&str, CsvType)]) -> Vec<(String, Column)> {
-    schema.iter().map(|&(name, kind)| {
-        let column = match kind {
-            CsvType::Int32 => Column::Int32(Vec::new()),
-            CsvType::Int64 => Column::Int64(Vec::new()),
-            CsvType::Float32 => Column::Float32(Vec::new()),
-            CsvType::Float64 => Column::Float64(Vec::new()),
-            CsvType::Boolean => Column::Boolean(Vec::new()),
-            CsvType::Utf8 => Column::Utf8(Vec::new()),
-            CsvType::Date32 => Column::Date32(Vec::new()),
-            CsvType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
-        };
-        (String::from(name), column)
-    }).collect()
+fn new_column(kind: CsvType) -> Column
+    ensures { result ≡ specs.csv_column kind }
+{
+    match kind {
+        CsvType::Int32 => Column::Int32(Vec::new()),
+        CsvType::Int64 => Column::Int64(Vec::new()),
+        CsvType::Float32 => Column::Float32(Vec::new()),
+        CsvType::Float64 => Column::Float64(Vec::new()),
+        CsvType::Boolean => Column::Boolean(Vec::new()),
+        CsvType::Utf8 => Column::Utf8(Vec::new()),
+        CsvType::Date32 => Column::Date32(Vec::new()),
+        CsvType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
+    }
 }
 
-pub(crate) fn empty_batch(schema: &[(&str, CsvType)]) -> Result<RecordBatch, BatchReadError> {
-    RecordBatch::new(new_columns(schema)).map_err(BatchReadError::Schema)
+fn new_columns(schema: &[(&str, CsvType)]) -> Vec<(String, Column)>
+    ensures { result ≡ specs.csv_columns schema.now }
+{
+    let mut columns = Vec::with_capacity(schema.len());
+    let mut i = 0usize;
+    while i < schema.len() {
+        let (name, kind) = schema[i];
+        columns.push((String::from(name), new_column(kind)));
+        i += 1;
+    }
+    columns
 }
 
-fn nullable<T: Drop, F: Drop + Fn(&str) -> Option<T> + Unconditional>(values: &mut Vec<Option<T>>, text: &str, parse: F) -> Option<()> {
-    values.push(if text.is_empty() { None } else { Some(parse(text)?) });
-    Some(())
+pub(crate) fn empty_batch(schema: &[(&str, CsvType)]) -> Result<RecordBatch, BatchReadError>
+    ensures { elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.schema_checked (specs.csv_columns schema.now) }
+{
+    batch_of(new_columns(schema))
 }
 
-fn append(column: &mut Column, text: &str) -> Option<()> {
-    match column {
-        Column::Int32(v) => nullable(v, text, |s| s.parse::<i32>().ok()),
-        Column::Int64(v) => nullable(v, text, |s| s.parse::<i64>().ok()),
-        Column::Float32(v) => nullable(v, text, |s| s.parse::<f32>().ok().filter(|x| x.is_finite())),
-        Column::Float64(v) => nullable(v, text, |s| s.parse::<f64>().ok().filter(|x| x.is_finite())),
-        Column::Boolean(v) => nullable(v, text, |s| s.parse::<bool>().ok()),
-        Column::Date32(v) => nullable(v, text, |s| temporal::parse_date(s).ok()),
-        Column::Timestamp(unit, zone, v) => nullable(v, text, |s| temporal::parse_timestamp(s, *unit, *zone).ok()),
-        Column::Utf8(v) => {
-            v.push(Some(String::from(text)));
-            Some(())
+fn int32(text: &str) -> Option<i32>
+    ensures { specs.Parsed specs.Int32Of text.now result }
+{
+    match text.parse::<i32>() { Ok(value) => Some(value), Err(_) => None }
+}
+
+fn int64(text: &str) -> Option<i64>
+    ensures { specs.Parsed specs.Int64Of text.now result }
+{
+    match text.parse::<i64>() { Ok(value) => Some(value), Err(_) => None }
+}
+
+fn float32(text: &str) -> Option<f32>
+    ensures { specs.Parsed (specs.FloatOf specs.single) text.now result }
+{
+    match text.parse::<f32>() { Ok(value) => if value.is_finite() { Some(value) } else { None }, Err(_) => None }
+}
+
+fn float64(text: &str) -> Option<f64>
+    ensures { specs.Parsed (specs.FloatOf specs.double) text.now result }
+{
+    match text.parse::<f64>() { Ok(value) => if value.is_finite() { Some(value) } else { None }, Err(_) => None }
+}
+
+fn boolean(text: &str) -> Option<bool>
+    ensures { specs.Parsed (λ text it. text ≡ specs.bool_text it) text.now result }
+{
+    match text.parse::<bool>() { Ok(value) => Some(value), Err(_) => None }
+}
+
+fn day(text: &str) -> Option<i32>
+    ensures { specs.Parsed specs.DayOf text.now result }
+{
+    match temporal::parse_date(text) { Ok(value) => Some(value), Err(_) => None }
+}
+
+fn tick(text: &str, unit: TimeUnit, zone: TimeZone) -> Option<i64>
+    ensures { specs.Parsed (specs.TickOf unit zone) text.now result }
+{
+    match temporal::parse_timestamp(text, unit, zone) { Ok(value) => Some(value), Err(_) => None }
+}
+
+// A null for an empty text, or else the value that was read from it, if any.
+fn push<T: Drop>(cells: &mut Vec<Option<T>>, text: &str, value: Option<T>) -> bool
+    ensures { specs.Pushed cells.old text.now value result cells.new }
+{
+    if text.is_empty() {
+        cells.push(None);
+        return true;
+    }
+    match value {
+        Some(value) => {
+            cells.push(Some(value));
+            true
         }
-        _ => None,
+        None => false,
+    }
+}
+
+fn append(column: &mut Column, text: &str) -> bool
+    ensures { specs.CellResult column.old text.now result column.new }
+{
+    match column {
+        Column::Int32(cells) => push(cells, text, int32(text)),
+        Column::Int64(cells) => push(cells, text, int64(text)),
+        Column::Float32(cells) => push(cells, text, float32(text)),
+        Column::Float64(cells) => push(cells, text, float64(text)),
+        Column::Boolean(cells) => push(cells, text, boolean(text)),
+        Column::Date32(cells) => push(cells, text, day(text)),
+        Column::Timestamp(unit, zone, cells) => push(cells, text, tick(text, *unit, *zone)),
+        Column::Utf8(cells) => {
+            cells.push(Some(String::from(text)));
+            true
+        }
+        _ => false,
     }
 }
 
 /// Read named columns in exact header order. Empty cells are null except in
 /// Utf8, where they are empty strings. Return false to stop after a batch.
-pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
     reader: &mut R, schema: &[(&str, CsvType)], batch_rows: usize, visit: F,
-) -> Result<usize, BatchReadError> {
+) -> Result<usize, BatchReadError>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures no_rows { batch_rows ≡ 0 → (result ≡ specs.no_size) × (reader.new ≡ reader.old) }
+    ensures no_schema {
+        (error : _) → 0 < batch_rows → specs.schema_checked (specs.csv_columns schema.now) ≡ Err error
+          → (result ≡ Err error) × (reader.new ≡ reader.old)
+    }
+    ensures visits {
+        (columns : _) → 0 < batch_rows → specs.schema_checked (specs.csv_columns schema.now) ≡ Ok columns
+          → (end : F) × specs.Visited R-Read.read_gives
+              (λ broke. specs.VisitsBatches F-FnMut.post schema.now batch_rows (2 ^ usize_bits - 1) false broke visit)
+              (specs.is_unread result) reader.old reader.new result end
+          × F-Drop.dropped end
+    }
+{
     visit_typed(reader, schema, batch_rows, false, visit)
 }
 
-pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
     reader: &mut R, schema: &[(&str, CsvType)], batch_rows: usize, schema_only: bool, mut visit: F,
-) -> Result<usize, BatchReadError> {
+) -> Result<usize, BatchReadError>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures no_rows { batch_rows ≡ 0 → (result ≡ specs.no_size) × (reader.new ≡ reader.old) }
+    ensures no_schema {
+        (error : _) → 0 < batch_rows → specs.schema_checked (specs.csv_columns schema.now) ≡ Err error
+          → (result ≡ Err error) × (reader.new ≡ reader.old)
+    }
+    ensures visits {
+        (columns : _) → 0 < batch_rows → specs.schema_checked (specs.csv_columns schema.now) ≡ Ok columns
+          → (end : F) × specs.Visited R-Read.read_gives
+              (λ broke. specs.VisitsBatches F-FnMut.post schema.now batch_rows (2 ^ usize_bits - 1) schema_only broke visit)
+              (specs.is_unread result) reader.old reader.new result end
+          × F-Drop.dropped end
+    }
+{
     if batch_rows == 0 {
         return Err(BatchReadError::ZeroBatchSize);
     }
@@ -114,10 +213,11 @@ pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool +
                 Ok(found) => found,
                 Err(field) => return Err(BatchReadError::Csv(CsvError::InvalidQuote { record, field })),
             };
-            match &decoded {
-                Some(row) => append_row(&mut columns, record, &borrowed(row))?,
-                None => append_row(&mut columns, record, &fields)?,
-            }
+            let added = match &decoded {
+                Some(row) => append_row(&mut columns, record, &borrowed(row)),
+                None => append_row(&mut columns, record, &fields),
+            };
+            added?;
             record = record.saturating_add(1);
             pos = next;
             count += 1;
@@ -135,14 +235,18 @@ pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool +
     Ok(delivered)
 }
 
-fn batch_of(columns: Vec<(String, Column)>) -> Result<RecordBatch, BatchReadError> {
+fn batch_of(columns: Vec<(String, Column)>) -> Result<RecordBatch, BatchReadError>
+    ensures { elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.schema_checked columns }
+{
     match RecordBatch::new(columns) {
         Ok(batch) => return Ok(batch),
         Err(error) => return Err(BatchReadError::Schema(error)),
     }
 }
 
-fn check_header(schema: &[(&str, CsvType)], names: &[String]) -> Result<(), BatchReadError> {
+fn check_header(schema: &[(&str, CsvType)], names: &[String]) -> Result<(), BatchReadError>
+    ensures { result ≡ specs.header_checked schema.now names.now }
+{
     match check_width(1, schema.len(), names.len()) {
         Ok(_) => {}
         Err(error) => return Err(BatchReadError::Csv(error)),
@@ -158,14 +262,16 @@ fn check_header(schema: &[(&str, CsvType)], names: &[String]) -> Result<(), Batc
 }
 
 // One cell more for each column.
-fn append_row(columns: &mut Vec<(String, Column)>, record: usize, row: &[&str]) -> Result<(), BatchReadError> {
-    match check_width(record, columns.len(), row.len()) {
+fn append_row(columns: &mut Vec<(String, Column)>, number: usize, row: &[&str]) -> Result<(), BatchReadError>
+    ensures { specs.RowAdded number columns.old (specs.text_row row.now) (specs.append_fault result) columns.new }
+{
+    match check_width(number, columns.len(), row.len()) {
         Ok(_) => {}
         Err(error) => return Err(BatchReadError::Csv(error)),
     }
     let mut i = 0usize;
     while i < columns.len() {
-        if append(&mut columns[i].1, row[i]).is_none() { return Err(BatchReadError::Conversion { record, field: i + 1 }); }
+        if !append(&mut columns[i].1, row[i]) { return Err(BatchReadError::Conversion { record: number, field: i + 1 }); }
         i += 1;
     }
     Ok(())
