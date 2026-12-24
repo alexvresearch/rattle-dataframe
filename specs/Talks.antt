@@ -1,0 +1,99 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.dataframe.specs.CsvStreams use Broken, Streamed
+from Rattle.std.specs.System.Io.Seeking use Seeking
+from Rattle.std.specs.System.Io.Streams use Giving, Reading
+from Rattle.std.types use io-seek-SeekFrom as SeekFrom
+from RattleIntegers.Integer use pos
+from native.Bool use ltb
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌⊎◌
+
+-- What a function asks of a reader and of the caller's visitor, and what it makes of
+-- each answer. This holds for every reader, also if its bytes change while it is read.
+
+pub data Question (X : Type 0) : Type 0 where
+  -- The next `size` bytes. Fewer come only at the end.
+  piece : (size : ℕ) → Question X
+  -- Go to this byte.
+  going : (at : ℕ) → Question X
+  -- Go to the end, and tell where that is.
+  ending : Question X
+  -- Tell the place.
+  placing : Question X
+  -- Show the caller this, who says whether to go on.
+  showing : X → Question X
+
+-- `None` and `false` are for a reader that failed.
+abbrev pub Answer : {X : Type 0} → Question X → Type 0
+Answer (piece _) = Option (List ℕ)
+Answer (going _) = Bool
+Answer ending = Option ℕ
+Answer placing = Option ℕ
+Answer (showing _) = Bool
+
+pub data Talk (X A : Type 0) : Type 0 where
+  done : A → Talk X A
+  ask : (question : Question X) → (Answer question → Talk X A) → Talk X A
+
+abbrev pub followed : {X A B : Type 0} → Talk X A → (A → Talk X B) → Talk X B
+followed (done it) next = next it
+followed (ask question then_) next = ask question (λ answer. followed (then_ answer) next)
+
+-- Go on with what was made, or stop at the error.
+abbrev pub with_ok : {X A B E : Type 0} → (A → Talk X (Result B E)) → Result A E → Talk X (Result B E)
+with_ok next (Ok it) = next it
+with_ok _ (Err error) = done (Err error)
+
+abbrev pub trying : {X A B E : Type 0} → Talk X (Result A E) → (A → Talk X (Result B E)) → Talk X (Result B E)
+trying talk next = followed talk (with_ok next)
+
+-- ---- Answers
+
+abbrev pub Fetched : {S : Type 0} → Reading S ℕ → (size : ℕ) → (before : S) → Option (List ℕ) → (after : S) → Type 0
+Fetched reads size before (Some got) after = (length got ≤ size) × Streamed reads before got after (ltb (length got) size)
+Fetched reads size before None after = Broken reads (λ got. length got < size) before after
+
+-- A place that this machine can't count to is a failure.
+abbrev pub ToldPlace : {S : Type 0} → (bits : ℕ) → Giving S ℕ → (before : S) → Option ℕ → (after : S) → Type 0
+ToldPlace _ gives before (Some at) after = gives before (Ok at) after
+ToldPlace bits gives before None after = (answer : Result ℕ ℕ) × gives before answer after × ((at : ℕ) → answer ≡ Ok at → 2 ^ bits ≤ at)
+
+abbrev pub to_end : {S : Type 0} → Seeking S → Giving S ℕ
+to_end seeks before = seeks before (SeekFrom.End (pos 0))
+
+abbrev pub Went : {S : Type 0} → Seeking S → (at : ℕ) → (before : S) → Bool → (after : S) → Type 0
+Went seeks at before true after = (now : ℕ) × seeks before (SeekFrom.Start at) (Ok now) after
+Went seeks at before false after = (error : ℕ) × seeks before (SeekFrom.Start at) (Err error) after
+
+-- What a reader answers. One that can't seek is never asked to.
+mod _ {X S : Type 0} (reads : Reading S ℕ) where
+  abbrev pub Streams : (question : Question X) → S → Answer question → S → Type 0
+  Streams (piece size) before answer after = Fetched reads size before answer after
+  Streams _ _ _ _ = ⊥
+
+mod _ {X S : Type 0} (bits : ℕ) (reads : Reading S ℕ) (seeks : Seeking S) (tells : Giving S ℕ) where
+  abbrev pub Seekers : (question : Question X) → S → Answer question → S → Type 0
+  Seekers (piece size) before answer after = Fetched reads size before answer after
+  Seekers (going at) before answer after = Went seeks at before answer after
+  Seekers ending before answer after = ToldPlace bits (to_end seeks) before answer after
+  Seekers placing before answer after = ToldPlace bits tells before answer after
+  Seekers (showing _) _ _ _ = ⊥
+
+mod _ {𝓁} {X S V : Type 0} (answers : (question : Question X) → S → Answer question → S → Type 0) (shows : V → X → Bool → V → Type 𝓁) where
+  -- The reader and the visitor together. A question moves only one of them.
+  pub data Meets : (question : Question X) → S × V → Answer question → S × V → Type 𝓁 where
+    by_reader : {question : Question X} {s t : S} {v : V} {answer : Answer question} → answers question s answer t → Meets question (s, v) answer (t, v)
+    by_visitor : {it : X} {s : S} {v w : V} {goes : Bool} → shows v it goes w → Meets (showing it) (s, v) goes (s, w)
+
+mod _ {𝓁} {X W : Type 0} (answers : (question : Question X) → W → Answer question → W → Type 𝓁) where
+  -- The talk was held, and this came of it.
+  pub data Happens {A : Type 0} : Talk X A → W → A → W → Type 𝓁 where
+    talk_done : {it : A} {w : W} → Happens (done it) w it w
+    talk_ask : {question : Question X} {next : Answer question → Talk X A} {before middle after : W} {answer : Answer question} {result : A}
+      → answers question before answer middle → Happens (next answer) middle result after → Happens (ask question next) before result after
+
+  -- Turns, each from where the one before it left off, until one gives the result.
+  pub data Turns {K A : Type 0} (turn : K → Talk X (K ⊎ A)) : K → W → A → W → Type 𝓁 where
+    last_turn : {k : K} {before after : W} {result : A} → Happens (turn k) before (inr result) after → Turns turn k before result after
+    one_turn : {k next : K} {before middle after : W} {result : A} → Happens (turn k) before (inl next) middle → Turns turn next middle result after → Turns turn k before result after

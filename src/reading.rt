@@ -1,0 +1,139 @@
+//! What the Arrow and Parquet readers ask of a source. A source that claims more bytes than it
+//! was lent has failed too.
+
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+
+ghost { from Prim.Native.Nat use min };
+ghost { from native.List use drop, take };
+ghost { from std.List use ◌++◌ };
+ghost { from native.Bool use eqb };
+
+/// One read that gave something, or zero bytes at the end. Interruptions don't count.
+/// None if the source failed.
+pub(crate) fn pull<R: Drop + Read>(reader: &mut R, space: &mut [u8]) -> Option<usize>
+    requires { 0 < length space.old }
+    ensures {
+        elim result as (λ _. Type 0) [
+          Some n ↦ (n ≤ length space.new) × specs.Streamed R-Read.read_gives reader.old (take n space.new) reader.new (eqb n 0)
+        | None ↦ specs.Broken R-Read.read_gives specs.IsNothing reader.old reader.new
+        ]
+    }
+{
+    let room = space.len();
+    loop {
+        match reader.read(space) {
+            Ok(n) => {
+                if n > room { return None; }
+                return Some(n);
+            }
+            Err(error) => {
+                if !matches!(error.kind(), ErrorKind::Interrupted) { return None; }
+            }
+        }
+    }
+}
+
+fn lesser(one: usize, other: usize) -> usize
+    ensures { result ≡ min one other }
+{
+    if one < other { one } else { other }
+}
+
+fn grow(bytes: &mut Vec<u8>, more: usize)
+    requires { length bytes.old + more < 2 ^ usize_bits }
+    ensures { (zeros : List ℕ) × (length zeros ≡ more) × (bytes.new ≡ bytes.old ++ zeros) }
+{
+    bytes.resize(bytes.len() + more, 0);
+}
+
+/// Make room for at most 64 KiB more, and pull into it.
+fn extend<R: Drop + Read>(reader: &mut R, bytes: &mut Vec<u8>, filled: usize, len: usize) -> Option<usize>
+    requires inside { filled ≤ length bytes.old }
+    requires short { length bytes.old ≤ len }
+    requires more { filled < len }
+    ensures keeps { (length bytes.new ≤ len) × (take filled bytes.new ≡ take filled bytes.old) }
+    ensures {
+        elim result as (λ _. Type 0) [
+          Some n ↦ (filled + n ≤ length bytes.new) × specs.Streamed R-Read.read_gives reader.old (take n (drop filled bytes.new)) reader.new (eqb n 0)
+        | None ↦ specs.Broken R-Read.read_gives specs.IsNothing reader.old reader.new
+        ]
+    }
+{
+    if filled == bytes.len() { grow(bytes, lesser(len - filled, 65536)); }
+    pull(reader, &mut bytes[filled..])
+}
+
+/// Read `len` bytes, or fewer at the end. This reuses the bytes' storage, and grows it in steps,
+/// so a large declared length alone reserves little. None if the source failed.
+pub(crate) fn fetch<R: Drop + Read>(reader: &mut R, bytes: &mut Vec<u8>, len: usize) -> Option<()>
+    ensures {
+        specs.Fetched R-Read.read_gives len reader.old (elim result [ Some _ ↦ Some bytes.new | None ↦ None ]) reader.new
+    }
+{
+    bytes.truncate(len);
+    let mut filled = 0;
+    while filled < len {
+        let n = extend(reader, bytes, filled, len)?;
+        if n == 0 {
+            bytes.truncate(filled);
+            return Some(());
+        }
+        filled += n;
+    }
+    Some(())
+}
+
+/// Read past `len` bytes. False if the source ends before that, and None if it failed.
+pub(crate) fn skip<R: Drop + Read>(reader: &mut R, len: usize) -> Option<bool>
+    ensures {
+        elim result as (λ _. Type 0) [
+          Some whole ↦ (got : List ℕ) × specs.Fetched R-Read.read_gives len reader.old (Some got) reader.new × (whole ≡ eqb (length got) len)
+        | None ↦ specs.Fetched R-Read.read_gives len reader.old None reader.new
+        ]
+    }
+{
+    let mut space = [0; 4096];
+    let mut left = len;
+    while left > 0 {
+        let n = pull(reader, &mut space[..lesser(left, 4096)])?;
+        if n == 0 { return Some(false); }
+        left -= n;
+    }
+    Some(true)
+}
+
+/// Go to a byte. False if the source failed.
+pub(crate) fn go_to<R: Drop + Seek>(reader: &mut R, at: usize) -> bool
+    ensures { specs.Went R-Seek.seek_gives at reader.old result reader.new }
+{
+    match reader.seek(SeekFrom::Start(at as u64)) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn counted(at: u64) -> Option<usize>
+    ensures { elim result as (λ _. Type 0) [ Some it ↦ it ≡ at | None ↦ 2 ^ usize_bits ≤ at ] }
+{
+    if at > usize::MAX as u64 { None } else { Some(at as usize) }
+}
+
+/// Go to the end, and tell how many bytes there are.
+pub(crate) fn go_to_end<R: Drop + Seek>(reader: &mut R) -> Option<usize>
+    ensures { specs.ToldPlace usize_bits (specs.to_end R-Seek.seek_gives) reader.old result reader.new }
+{
+    match reader.seek(SeekFrom::End(0)) {
+        Ok(at) => counted(at),
+        Err(_) => None,
+    }
+}
+
+/// Tell the place.
+pub(crate) fn place<R: Drop + Seek>(reader: &mut R) -> Option<usize>
+    ensures { specs.ToldPlace usize_bits R-Seek.stream_position_gives reader.old result reader.new }
+{
+    match reader.stream_position() {
+        Ok(at) => counted(at),
+        Err(_) => None,
+    }
+}
