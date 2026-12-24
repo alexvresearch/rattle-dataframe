@@ -1,0 +1,284 @@
+//! What each calculation keeps of the values of a group, and what it gives in the end.
+
+use super::Op;
+use crate::{Column, DataType};
+use crate::grouped_window::{Fault, Rule, plains, run};
+use crate::time_window::{Cells, can_calculate, cells_for, is_integer};
+use floats::{Float, count, finite, wide};
+use std::fmt;
+
+ghost { from Prim.Native.Nat use suc, ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from RattleIntegers.Integer use pos };
+ghost { from native.Bool use eqb };
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// The rows with a value.
+#[derive(Clone, Copy, Debug, Drop)]
+struct Counting;
+
+impl Rule<Option<()>> for Counting {
+    type State = i64;
+    type Out = ();
+    type Fault = Fault;
+
+    ghost after = { λ _. specs.count_after };
+    ghost Keeps = { λ _ past state. state ≡ pos (specs.value_count past) };
+
+    fn start(&self) -> i64 { 0 }
+
+    fn step(&self, state: &mut i64, value: Option<()>) -> Result<(), Fault> {
+        if value.is_none() { return Ok(()); }
+        let Some(more) = state.checked_add(1) else { return Err(Fault::Overflow); };
+        *state = more;
+        Ok(())
+    }
+}
+
+type Total = (i128, usize);
+
+/// The exact sum. It has to fit 64 bits after every row, unless it is for a mean.
+#[derive(Clone, Copy, Debug, Drop)]
+struct Adding { mean: bool }
+
+impl Rule<Option<i64>> for Adding {
+    type State = Total;
+    type Out = ();
+    type Fault = Fault;
+
+    ghost after = { λ rule. specs.sum_after rule.mean };
+    ghost Keeps = { λ rule past state. (state ≡ specs.longs_out past) × specs.FitsLong rule.mean state };
+
+    fn start(&self) -> Total { (0, 0) }
+
+    fn step(&self, state: &mut Total, value: Option<i64>) -> Result<(), Fault> {
+        let Some(value) = value else { return Ok(()); };
+        let Some(sum) = state.0.checked_add(value as i128) else { return Err(Fault::Overflow); };
+        if !self.mean && i64::try_from(sum).is_err() { return Err(Fault::Overflow); }
+        let Some(seen) = state.1.checked_add(1) else { return Err(Fault::Overflow); };
+        *state = (sum, seen);
+        Ok(())
+    }
+}
+
+/// The least or the greatest value. The first one stays when another is equal.
+#[derive(Clone, Copy, Debug, Drop)]
+struct Extreme { least: bool }
+
+impl Rule<Option<i64>> for Extreme {
+    type State = Option<i64>;
+    type Out = ();
+    type Fault = Fault;
+
+    ghost after = { λ _ _ _. Ok tt };
+    ghost Keeps = { λ rule past state. state ≡ specs.best_so_far (specs.better specs.less_long rule.least) None past };
+
+    fn start(&self) -> Option<i64> { None }
+
+    fn step(&self, state: &mut Option<i64>, value: Option<i64>) -> Result<(), Fault> {
+        let Some(value) = value else { return Ok(()); };
+        let wins = match *state { None => true, Some(best) => if self.least { value < best } else { best < value } };
+        if wins { *state = Some(value); }
+        Ok(())
+    }
+}
+
+type RealTotal = (Float, Float, usize);
+
+/// Neumaier's sum: the total, what rounding took from it, and the number of values.
+#[derive(Clone, Copy, Debug, Drop)]
+struct RealAdding;
+
+impl Rule<Option<Float>> for RealAdding {
+    type State = RealTotal;
+    type Out = ();
+    type Fault = Fault;
+
+    ghost after = { λ _. specs.real_after };
+    ghost Keeps = { λ _ past state. state ≡ specs.real_total_of past };
+
+    fn start(&self) -> RealTotal { (count(0), count(0), 0) }
+
+    fn step(&self, state: &mut RealTotal, value: Option<Float>) -> Result<(), Fault> {
+        let Some(value) = value else { return Ok(()); };
+        if !finite(value) { return Err(Fault::NonFinite); }
+        let (sum, lost, seen) = *state;
+        let next = sum + value;
+        // The larger one of the two keeps its digits, so what is lost is the other's.
+        let kept = if sum.abs() >= value.abs() { (sum - next) + value } else { (value - next) + sum };
+        let lost = lost + kept;
+        if !finite(next + lost) { return Err(Fault::Overflow); }
+        let Some(seen) = seen.checked_add(1) else { return Err(Fault::Overflow); };
+        *state = (next, lost, seen);
+        Ok(())
+    }
+}
+
+/// The same as `Extreme` for floats, which have to be finite.
+#[derive(Clone, Copy, Debug, Drop)]
+struct RealExtreme { least: bool }
+
+impl Rule<Option<Float>> for RealExtreme {
+    type State = Option<Float>;
+    type Out = ();
+    type Fault = Fault;
+
+    ghost after = { λ _ _. specs.finite_after };
+    ghost Keeps = { λ rule past state. state ≡ specs.best_so_far (specs.better specs.less_real rule.least) None past };
+
+    fn start(&self) -> Option<Float> { None }
+
+    fn step(&self, state: &mut Option<Float>, value: Option<Float>) -> Result<(), Fault> {
+        let Some(value) = value else { return Ok(()); };
+        if !finite(value) { return Err(Fault::NonFinite); }
+        let wins = match *state { None => true, Some(best) => if self.least { value < best } else { best < value } };
+        if wins { *state = Some(value); }
+        Ok(())
+    }
+}
+
+/// One state for each group.
+#[derive(Drop)]
+enum TallyState {
+    Count(Vec<i64>),
+    Sum(Adding, Vec<Total>),
+    Best(Extreme, Vec<Option<i64>>),
+    RealSum(Vec<RealTotal>),
+    RealBest(RealExtreme, Vec<Option<Float>>),
+}
+
+/// What one calculation keeps between batches.
+#[derive(Drop)]
+pub(crate) struct Tally {
+    kind: DataType,
+    op: Op,
+    state: TallyState,
+}
+
+impl fmt::Debug for Tally {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tally").field("kind", &self.kind).field("op", &self.op).finish_non_exhaustive()
+    }
+}
+
+impl Tally {
+    /// A tally without rows, unless the calculation needs numbers and the column has none.
+    pub(crate) fn new(op: Op, kind: DataType) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ specs.can_calculate op kind ≡ Bool.false
+              | Some it ↦ (specs.can_calculate op kind ≡ Bool.true) × (it.kind ≡ kind) × (it.op ≡ op)
+                  × specs.Tallied op [] it.state (specs.no_cells op kind) ]
+        }
+    {
+        if !can_calculate(op, kind) { return None; }
+        let whole = is_integer(kind);
+        let state = match op {
+            Op::Count | Op::Size => TallyState::Count(Vec::new()),
+            Op::Sum => if whole { TallyState::Sum(Adding { mean: false }, Vec::new()) } else { TallyState::RealSum(Vec::new()) },
+            Op::Mean => if whole { TallyState::Sum(Adding { mean: true }, Vec::new()) } else { TallyState::RealSum(Vec::new()) },
+            Op::Min => if whole { TallyState::Best(Extreme { least: true }, Vec::new()) } else { TallyState::RealBest(RealExtreme { least: true }, Vec::new()) },
+            Op::Max => if whole { TallyState::Best(Extreme { least: false }, Vec::new()) } else { TallyState::RealBest(RealExtreme { least: false }, Vec::new()) },
+        };
+        Some(Self { kind, op, state })
+    }
+
+    /// Take the rows of another batch, or give the first one that can't be taken.
+    pub(crate) fn push(&mut self, input: &Column, groups: usize, ids: &[usize]) -> Option<(usize, Fault)>
+        requires below { specs.AllBelow groups ids.now }
+        requires long { specs.cells input.now ≡ length ids.now }
+        ensures same { (self.new.kind ≡ self.old.kind) × (self.new.op ≡ self.old.op) }
+        ensures told {
+            (past : _) (before : _) → specs.Tallied self.old.op past self.old.state before → specs.AlikeCells before (specs.report_cells self.old.op input.now)
+              → (result ≡ specs.tally_fault eqb self.old.op past ids.now before (specs.report_cells self.old.op input.now))
+                  × (elim result [ Some _ ↦ ⊤ | None ↦ specs.Tallied self.old.op (past ++ ids.now) self.new.state (specs.joined_cells before (specs.report_cells self.old.op input.now)) ])
+        }
+        ensures row { elim result [ Some fault ↦ fault.0 ≤ length ids.now | None ↦ ⊤ ] }
+    {
+        let cells = report_cells(self.op, input);
+        self.state.push(cells, groups, ids)
+    }
+
+    /// One value for each group.
+    pub(crate) fn finish(&self, groups: usize) -> Column
+        ensures told {
+            (past : _) (before : _) → specs.Tallied self.now.op past self.now.state before
+              → result ≡ specs.tally_column eqb self.now.op past before (specs.counted_from 0 groups)
+        }
+        ensures long { specs.cells result ≡ groups }
+    {
+        match &self.state {
+            TallyState::Count(all) => Column::Int64(each(all, 0, groups, |n| Some(n))),
+            TallyState::Sum(rule, all) => if rule.mean {
+                Column::Float64(plains(&each(all, (0, 0), groups, |it| if it.1 == 0 { None } else { Some(wide(it.0) / count(it.1)) })))
+            } else {
+                Column::Int64(each(all, (0, 0), groups, |it| if it.1 == 0 { None } else { i64::try_from(it.0).ok() }))
+            },
+            TallyState::Best(_, all) => Column::Int64(each(all, None, groups, |it| it)),
+            TallyState::RealSum(all) => {
+                let mean = matches!(self.op, Op::Mean);
+                Column::Float64(plains(&each(all, (count(0), count(0), 0), groups, |it| real_out(mean, it))))
+            }
+            TallyState::RealBest(_, all) => Column::Float64(plains(&each(all, None, groups, |it| it))),
+        }
+    }
+}
+
+impl TallyState {
+    fn push(&mut self, cells: Cells, groups: usize, ids: &[usize]) -> Option<(usize, Fault)>
+        requires below { specs.AllBelow groups ids.now }
+        requires long { specs.cells_long cells ≡ length ids.now }
+        ensures told {
+            (op : _) (past : _) (before : _) → specs.Tallied op past self.old before → specs.AlikeCells before cells
+              → (result ≡ specs.tally_fault eqb op past ids.now before cells)
+                  × (elim result [ Some _ ↦ ⊤ | None ↦ specs.Tallied op (past ++ ids.now) self.new (specs.joined_cells before cells) ])
+        }
+        ensures row { elim result [ Some fault ↦ fault.0 ≤ length ids.now | None ↦ ⊤ ] }
+    {
+        match (self, cells) {
+            (Self::Count(all), Cells::Marks(cells)) => run(&Counting, all, groups, ids, cells).err(),
+            (Self::Sum(rule, all), Cells::Longs(cells)) => run(rule, all, groups, ids, cells).err(),
+            (Self::Best(rule, all), Cells::Longs(cells)) => run(rule, all, groups, ids, cells).err(),
+            (Self::RealSum(all), Cells::Reals(cells)) => run(&RealAdding, all, groups, ids, cells).err(),
+            (Self::RealBest(rule, all), Cells::Reals(cells)) => run(rule, all, groups, ids, cells).err(),
+            _ => Some((0, Fault::Overflow)),
+        }
+    }
+}
+
+fn real_out(mean: bool, total: RealTotal) -> Option<Float>
+    ensures { result ≡ specs.float_out mean total }
+{
+    if total.2 == 0 { return None; }
+    let sum = total.0 + total.1;
+    Some(if mean { sum / count(total.2) } else { sum })
+}
+
+/// Every row counts for the size, also one without a value.
+fn report_cells(op: Op, input: &Column) -> Cells
+    ensures { result ≡ specs.report_cells op input.now }
+{
+    if matches!(op, Op::Size) { Cells::Marks(vec![Some(()); input.len()]) } else { cells_for(op, input) }
+}
+
+/// What `out` makes of each group's state. A group without one is as at the start.
+fn each<S: Copy + Drop, O: Drop, F: Drop + Fn(S) -> O>(all: &[S], start: S, groups: usize, out: F) -> Vec<O>
+    requires fits { (arguments : _) → F-Fn.pre out arguments }
+    ensures told {
+        (value : S → O) → ((state : S) (it : _) → F-Fn.post out state it → it ≡ value state)
+          → result ≡ map (λ id. value (get_or all.now id start)) (specs.counted_from 0 groups)
+    }
+    ensures long { length result ≡ groups }
+{
+    let mut results = Vec::with_capacity(groups);
+    let mut id = 0;
+    while id < groups {
+        let state = match all.get(id) { Some(it) => *it, None => start };
+        results.push(out(state));
+        id += 1;
+    }
+    results
+}

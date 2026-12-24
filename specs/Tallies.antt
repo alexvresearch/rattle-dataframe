@@ -1,0 +1,150 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.dataframe.specs.Columns use cells
+from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Reductions use float_out, mean_of, paired, total_of
+from Rattle.dataframe.specs.TimeTables use cells_for, is_count
+from Rattle.dataframe.specs.TimeWindows use better, less_long, less_real
+from Rattle.dataframe.specs.Windows use EachKeeps, mates, over, value_count, value_sum, zero_float
+from Rattle.dataframe.types use batch-Column, grouped_window-step-Fault, report-Op, report-tally-TallyState, time_window-history-Cells
+from Rattle.frame.specs use dropped, plus
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ, ⊤
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌
+from native.Bool use eqb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use map, ◌++◌
+
+-- What a report calculates for each group, from the values of its rows in order.
+
+abbrev pub Taken : Type 0
+Taken = Result ⊤ grouped_window-step-Fault
+
+abbrev pub if_fits : Bool → Taken
+if_fits true = Ok tt
+if_fits false = Err grouped_window-step-Fault.Overflow
+
+-- The number of values of a group stays below 2^64.
+abbrev pub one_more : {A : Type 0} → List (Option A) → Bool
+one_more past = ltb (suc (value_count past)) 18446744073709551616
+
+abbrev pub count_after : List (Option ⊤) → Option ⊤ → Taken
+count_after _ None = Ok tt
+count_after past (Some _) = if_fits (in_range 64 (pos (suc (value_count past))))
+
+-- A sum has to fit 64 bits after every row. For a mean, 128 bits are enough.
+abbrev pub sum_after : (mean : Bool) → List (Option ℤ) → Option ℤ → Taken
+sum_after _ _ None = Ok tt
+sum_after mean past (Some value) =
+  let sum = value_sum past +ℤ value in
+  if_fits ((in_range 128 sum && (mean || in_range 64 sum)) && one_more past)
+
+-- The first of the best values.
+abbrev pub best_so_far : {A : Type 0} → (better : A → A → Bool) → (best : Option A) → List (Option A) → Option A
+best_so_far _ best [] = best
+best_so_far better best (None ∷ rest) = best_so_far better best rest
+best_so_far better None (Some value ∷ rest) = best_so_far better (Some value) rest
+best_so_far better (Some best) (Some value ∷ rest) = best_so_far better (Some (cond (better value best) value best)) rest
+
+-- Neumaier's sum: the total, what rounding took from it, and the number of values.
+abbrev pub real_added : Float × Float × ℕ → Option Float → Float × Float × ℕ
+real_added state None = state
+real_added (sum, lost, count) (Some value) = (plus sum value, plus lost (dropped sum value), suc count)
+
+abbrev pub real_total_from : Float × Float × ℕ → List (Option Float) → Float × Float × ℕ
+real_total_from state [] = state
+real_total_from state (value ∷ rest) = real_total_from (real_added state value) rest
+
+abbrev pub real_total_of : List (Option Float) → Float × Float × ℕ
+real_total_of = real_total_from (zero_float, zero_float, 0)
+
+abbrev pub real_after : List (Option Float) → Option Float → Taken
+real_after _ None = Ok tt
+real_after past (Some value) = cond (is_finite value)
+  (let (sum, lost, count) = real_added (real_total_of past) (Some value) in if_fits (is_finite (plus sum lost) && ltb count 18446744073709551616))
+  (Err grouped_window-step-Fault.NonFinite)
+
+abbrev pub finite_after : Option Float → Taken
+finite_after None = Ok tt
+finite_after (Some value) = cond (is_finite value) (Ok tt) (Err grouped_window-step-Fault.NonFinite)
+
+-- ---- Whole columns
+
+-- Every row counts for the size, also one without a value.
+abbrev pub report_cells : report-Op → batch-Column → time_window-history-Cells
+report_cells report-Op.Size column = time_window-history-Cells.Marks (replicate (cells column) (Some tt))
+report_cells op column = cells_for op column
+
+abbrev pub fault_in : {A F : Type 0} → Result A F → Option F
+fault_in (Ok _) = None
+fault_in (Err fault) = Some fault
+
+-- The first row that a calculation can't take. Rows are told apart by their keys.
+abbrev pub over_group : {K A : Type 0} → (K → K → Bool) → (List (Option A) → Option A → Taken) → (past keys : List K) → (before now : List (Option A)) → Option (ℕ × grouped_window-step-Fault)
+over_group same after past keys before now = fault_in (over same after (paired past before) 0 (paired keys now))
+
+abbrev pub is_mean : report-Op → Bool
+is_mean report-Op.Mean = true
+is_mean _ = false
+
+abbrev pub is_extreme_op : report-Op → Bool
+is_extreme_op report-Op.Min = true
+is_extreme_op report-Op.Max = true
+is_extreme_op _ = false
+
+abbrev pub is_least : report-Op → Bool
+is_least report-Op.Min = true
+is_least _ = false
+
+abbrev pub tally_fault : {K : Type 0} → (K → K → Bool) → report-Op → (past keys : List K) → (before now : time_window-history-Cells) → Option (ℕ × grouped_window-step-Fault)
+tally_fault same op past keys (time_window-history-Cells.Marks before) (time_window-history-Cells.Marks now) = over_group same count_after past keys before now
+tally_fault same op past keys (time_window-history-Cells.Longs before) (time_window-history-Cells.Longs now) =
+  over_group same (cond (is_extreme_op op) (λ _ _. Ok tt) (sum_after (is_mean op))) past keys before now
+tally_fault same op past keys (time_window-history-Cells.Reals before) (time_window-history-Cells.Reals now) =
+  over_group same (cond (is_extreme_op op) (λ _. finite_after) real_after) past keys before now
+tally_fault _ _ _ _ _ _ = None
+
+-- What is given for the values of one group.
+abbrev pub marks_out : List (Option ⊤) → Option ℤ
+marks_out values = Some (pos (value_count values))
+
+abbrev pub longs_out : List (Option ℤ) → ℤ × ℕ
+longs_out values = (value_sum values, value_count values)
+
+-- One value for each of the groups in `seen`.
+abbrev pub tally_column : {K : Type 0} → (K → K → Bool) → report-Op → (keys : List K) → time_window-history-Cells → (seen : List K) → batch-Column
+tally_column same op keys (time_window-history-Cells.Marks values) seen = batch-Column.Int64 (map (λ key. marks_out (mates same key (paired keys values))) seen)
+tally_column same op keys (time_window-history-Cells.Longs values) seen =
+  cond (is_extreme_op op) (batch-Column.Int64 (map (λ key. best_so_far (better less_long (is_least op)) None (mates same key (paired keys values))) seen))
+    (cond (is_mean op) (batch-Column.Float64 (map (λ key. mean_of (longs_out (mates same key (paired keys values)))) seen))
+      (batch-Column.Int64 (map (λ key. total_of (longs_out (mates same key (paired keys values)))) seen)))
+tally_column same op keys (time_window-history-Cells.Reals values) seen =
+  cond (is_extreme_op op) (batch-Column.Float64 (map (λ key. best_so_far (better less_real (is_least op)) None (mates same key (paired keys values))) seen))
+    (batch-Column.Float64 (map (λ key. float_out (is_mean op) (real_total_of (mates same key (paired keys values)))) seen))
+
+abbrev pub counted_from : (at count : ℕ) → List ℕ
+counted_from _ zero = []
+counted_from at (suc count) = at ∷ counted_from (suc at) count
+
+-- ---- What is kept between batches
+
+abbrev pub KeepsCells : {A S : Type 0} → (List (Option A) → S → Type 0) → (past : List ℕ) → (before : List (Option A)) → List S → Type 0
+KeepsCells Keeps past before states = (length before ≡ length past) × EachKeeps Keeps (paired past before) states
+
+-- Every sum that is kept fits 64 bits, unless it is for a mean.
+abbrev pub FitsLong : (mean : Bool) → ℤ × ℕ → Type 0
+FitsLong mean state = (mean || in_range 64 state.0) ≡ true
+
+abbrev pub Tallied : report-Op → (past : List ℕ) → report-tally-TallyState → time_window-history-Cells → Type 0
+Tallied op past (report-tally-TallyState.Count states) (time_window-history-Cells.Marks before) =
+  (is_count op ≡ true) × KeepsCells (λ values state. state ≡ pos (value_count values)) past before states
+Tallied op past (report-tally-TallyState.Sum rule states) (time_window-history-Cells.Longs before) =
+  (is_count op ≡ false) × (is_extreme_op op ≡ false) × (rule.mean ≡ is_mean op) × KeepsCells (λ values state. (state ≡ longs_out values) × FitsLong rule.mean state) past before states
+Tallied op past (report-tally-TallyState.Best rule states) (time_window-history-Cells.Longs before) =
+  (is_extreme_op op ≡ true) × (rule.least ≡ is_least op) × KeepsCells (λ values state. state ≡ best_so_far (better less_long rule.least) None values) past before states
+Tallied op past (report-tally-TallyState.RealSum states) (time_window-history-Cells.Reals before) =
+  (is_count op ≡ false) × (is_extreme_op op ≡ false) × KeepsCells (λ values state. state ≡ real_total_of values) past before states
+Tallied op past (report-tally-TallyState.RealBest rule states) (time_window-history-Cells.Reals before) =
+  (is_extreme_op op ≡ true) × (rule.least ≡ is_least op) × KeepsCells (λ values state. state ≡ best_so_far (better less_real rule.least) None values) past before states
+Tallied _ _ _ _ = ⊥

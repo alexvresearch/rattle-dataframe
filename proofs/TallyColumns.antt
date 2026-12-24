@@ -1,0 +1,356 @@
+from RattleGenerated.Prelude use ThisTarget
+mod TallyColumns ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ, pos
+from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
+from Rattle.dataframe.crate.needs use report-tally-each-loop-id-preserved-goal, report-tally-each-returns-clause-long-goal, report-tally-each-returns-clause-told-goal, report-tally-impl-Tally-finish-returns-clause-told-goal, report-tally-impl-TallyState-push-returns-clause-told-goal, report-tally-report_cells-returns-goal
+from Rattle.dataframe.crate.proofs.Histories use paired-append
+from Rattle.dataframe.crate.proofs.TimeColumns use alike-sort, cells-sort
+from Rattle.dataframe.crate.proofs.WindowHelpers use got-or
+from Rattle.dataframe.specs use AlikeCells, EachKeeps, FitsLong, KeepsCells, Taken, Tallied, best_so_far, better, cells_for, cells_long, count_after, counted_from, fault_in, finite_after, float_out, in_range, is_count, is_extreme_op, is_least, is_mean, joined_cells, less_long, less_real, longs_out, mates, mean_of, over, paired, real_after, real_total_of, report_cells, sum_after, tally_column, tally_fault, total_of, value_count, zero_float
+from Rattle.dataframe.types use batch-Column, grouped_window-step-Fault, report-Op, report-tally-Adding, report-tally-Extreme, report-tally-RealExtreme, report-tally-TallyState, time_window-history-Cells
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.frame.specs use whole
+from Rattle.frame.specs use over as divided
+from RattleIeee.Float use binary64
+from RattleIeee.Convert use of_int
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, length-append, replicate
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Taking a batch
+
+-- What `run` tells.
+abbrev Ran : {A S : Type 0} → (Keeps : List A → S → Type 0) → (after : List A → A → Taken) → (ids : List ℕ) → (cells : List A) → (old new : List S) → Result (List ⊤) (ℕ × grouped_window-step-Fault) → Type 0
+Ran {A = A} Keeps after ids cells old new found = (past : List (ℕ × A)) → EachKeeps Keeps past old
+  → (found ≡ over eqb after past 0 (paired ids cells)) × elim found [ Err _ ↦ ⊤ | Ok _ ↦ EachKeeps Keeps (past ++ paired ids cells) new ]
+
+abbrev Told : List ℕ → time_window-history-Cells → (old new : report-tally-TallyState) → Option (ℕ × grouped_window-step-Fault) → Type 0
+Told ids cells old new result = (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) → Tallied op past old before → AlikeCells before cells
+  → (result ≡ tally_fault eqb op past ids before cells) × elim result [ some _ ↦ ⊤ | none ↦ Tallied op (past ++ ids) new (joined_cells before cells) ]
+
+fault-is : {A F : Type 0} (found : Result A F) (result : Option F) → result ≡ elim found [ Ok _ ↦ none | Err error ↦ some error ] → result ≡ fault_in found
+fault-is (Ok _) _ is = is
+fault-is (Err _) _ is = is
+
+fault-then : {A F K K' : Type 0} (found : Result A F) → (K → K') → elim found [ Err _ ↦ ⊤ | Ok _ ↦ K ] → elim (fault_in found) [ some _ ↦ ⊤ | none ↦ K' ]
+fault-then (Ok _) f k = f k
+fault-then (Err _) _ _ = tt
+
+kept : {A S : Type 0} (Keeps : List (Option A) → S → Type 0) (past ids : List ℕ) (before cells : List (Option A)) (new : List S) → length before ≡ length past → length cells ≡ length ids
+  → EachKeeps Keeps (paired past before ++ paired ids cells) new → KeepsCells Keeps (past ++ ids) (before ++ cells) new
+kept Keeps past ids before cells new long same keeps =
+  ( length-append before cells ∙ omega (long, same) ∙ sym (length-append past ids)
+  , subst (λ it. EachKeeps Keeps it new) (sym (paired-append past ids before cells long)) keeps )
+
+counts : (ids : List ℕ) (cells : List (Option ⊤)) (old new : List (ℤ)) (found : _) → length cells ≡ length ids
+  → Ran (λ values state. state ≡ pos (value_count values)) count_after ids cells old new found → Told ids (time_window-history-Cells.Marks cells) (report-tally-TallyState.Count old) (report-tally-TallyState.Count new) (fault_in found)
+counts ids cells old new found long ran op past (time_window-history-Cells.Marks before) (is, (same, keeps)) _ =
+  let (told, next) = ran (paired past before) keeps in
+  ( ap fault_in told
+  , fault-then found (λ after. (is, kept (λ values state. state ≡ pos (value_count values)) past ids before cells new same long after)) next )
+counts _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Longs _) never _ = absurd never
+counts _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Reals _) never _ = absurd never
+
+sums : (rule : report-tally-Adding) (ids : List ℕ) (cells : List (Option ℤ)) (old new : List (ℤ × ℕ)) (found : _) → length cells ≡ length ids
+  → Ran (λ values state. (state ≡ longs_out values) × FitsLong rule.mean state) (sum_after rule.mean) ids cells old new found → Told ids (time_window-history-Cells.Longs cells) (report-tally-TallyState.Sum rule old) (report-tally-TallyState.Sum rule new) (fault_in found)
+sums rule ids cells old new found long ran op past (time_window-history-Cells.Longs before) (is, plain, mean, (same, keeps)) _ =
+  let (told, next) = ran (paired past before) keeps in
+  ( ap fault_in told ∙ (λ i. fault_in (over eqb (cond (sym plain i) (λ _ _. Ok tt) (sum_after (mean i))) (paired past before) 0 (paired ids cells)))
+  , fault-then found (λ after. (is, plain, mean, kept (λ values state. (state ≡ longs_out values) × FitsLong rule.mean state) past ids before cells new same long after)) next )
+sums _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Marks _) never _ = absurd never
+sums _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Reals _) never _ = absurd never
+
+bests : (rule : report-tally-Extreme) (ids : List ℕ) (cells : List (Option ℤ)) (old new : List (Option ℤ)) (found : _) → length cells ≡ length ids
+  → Ran (λ values state. state ≡ best_so_far (better less_long rule.least) none values) (λ _ _. Ok tt) ids cells old new found → Told ids (time_window-history-Cells.Longs cells) (report-tally-TallyState.Best rule old) (report-tally-TallyState.Best rule new) (fault_in found)
+bests rule ids cells old new found long ran op past (time_window-history-Cells.Longs before) (top, least, (same, keeps)) _ =
+  let (told, next) = ran (paired past before) keeps in
+  ( ap fault_in told ∙ (λ i. fault_in (over eqb (cond (sym top i) (λ _ _. Ok tt) (sum_after (is_mean op))) (paired past before) 0 (paired ids cells)))
+  , fault-then found (λ after. (top, least, kept (λ values state. state ≡ best_so_far (better less_long rule.least) none values) past ids before cells new same long after)) next )
+bests _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Marks _) never _ = absurd never
+bests _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Reals _) never _ = absurd never
+
+real-sums : (ids : List ℕ) (cells : List (Option Float)) (old new : List (Float × Float × ℕ)) (found : _) → length cells ≡ length ids
+  → Ran (λ values state. state ≡ real_total_of values) real_after ids cells old new found → Told ids (time_window-history-Cells.Reals cells) (report-tally-TallyState.RealSum old) (report-tally-TallyState.RealSum new) (fault_in found)
+real-sums ids cells old new found long ran op past (time_window-history-Cells.Reals before) (is, plain, (same, keeps)) _ =
+  let (told, next) = ran (paired past before) keeps in
+  ( ap fault_in told ∙ (λ i. fault_in (over eqb (cond (sym plain i) (λ _. finite_after) real_after) (paired past before) 0 (paired ids cells)))
+  , fault-then found (λ after. (is, plain, kept (λ values state. state ≡ real_total_of values) past ids before cells new same long after)) next )
+real-sums _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Marks _) never _ = absurd never
+real-sums _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Longs _) never _ = absurd never
+
+real-bests : (rule : report-tally-RealExtreme) (ids : List ℕ) (cells : List (Option Float)) (old new : List (Option Float)) (found : _) → length cells ≡ length ids
+  → Ran (λ values state. state ≡ best_so_far (better less_real rule.least) none values) (λ _. finite_after) ids cells old new found → Told ids (time_window-history-Cells.Reals cells) (report-tally-TallyState.RealBest rule old) (report-tally-TallyState.RealBest rule new) (fault_in found)
+real-bests rule ids cells old new found long ran op past (time_window-history-Cells.Reals before) (top, least, (same, keeps)) _ =
+  let (told, next) = ran (paired past before) keeps in
+  ( ap fault_in told ∙ (λ i. fault_in (over eqb (cond (sym top i) (λ _. finite_after) real_after) (paired past before) 0 (paired ids cells)))
+  , fault-then found (λ after. (top, least, kept (λ values state. state ≡ best_so_far (better less_real rule.least) none values) past ids before cells new same long after)) next )
+real-bests _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Marks _) never _ = absurd never
+real-bests _ _ _ _ _ _ _ _ _ _ (time_window-history-Cells.Longs _) never _ = absurd never
+
+abbrev state-sort : report-tally-TallyState → ℕ
+state-sort (report-tally-TallyState.Count _) = 0
+state-sort (report-tally-TallyState.Sum _ _) = 1
+state-sort (report-tally-TallyState.Best _ _) = 1
+state-sort (report-tally-TallyState.RealSum _) = 2
+state-sort (report-tally-TallyState.RealBest _ _) = 2
+
+tallied-sort : (op : report-Op) (past : List ℕ) (state : report-tally-TallyState) (before : time_window-history-Cells) → Tallied op past state before → state-sort state ≡ cells-sort before
+tallied-sort _ _ (report-tally-TallyState.Count _) (time_window-history-Cells.Marks _) _ = refl
+tallied-sort _ _ (report-tally-TallyState.Count _) (time_window-history-Cells.Longs _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.Count _) (time_window-history-Cells.Reals _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.Sum _ _) (time_window-history-Cells.Marks _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.Sum _ _) (time_window-history-Cells.Longs _) _ = refl
+tallied-sort _ _ (report-tally-TallyState.Sum _ _) (time_window-history-Cells.Reals _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.Best _ _) (time_window-history-Cells.Marks _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.Best _ _) (time_window-history-Cells.Longs _) _ = refl
+tallied-sort _ _ (report-tally-TallyState.Best _ _) (time_window-history-Cells.Reals _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.RealSum _) (time_window-history-Cells.Marks _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.RealSum _) (time_window-history-Cells.Longs _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.RealSum _) (time_window-history-Cells.Reals _) _ = refl
+tallied-sort _ _ (report-tally-TallyState.RealBest _ _) (time_window-history-Cells.Marks _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.RealBest _ _) (time_window-history-Cells.Longs _) never = absurd never
+tallied-sort _ _ (report-tally-TallyState.RealBest _ _) (time_window-history-Cells.Reals _) _ = refl
+
+clash : (ids : List ℕ) (cells : time_window-history-Cells) (old new : report-tally-TallyState) (result : Option (ℕ × grouped_window-step-Fault)) → (state-sort old ≡ cells-sort cells → ⊥) → Told ids cells old new result
+clash ids cells old new result apart op past before keeps alike = absurd (apart (tallied-sort op past old before keeps ∙ alike-sort before cells alike))
+
+pub report-tally-impl-TallyState-push-returns-clause-told {𝓁} : report-tally-impl-TallyState-push-returns-clause-told-goal {𝓁}
+report-tally-impl-TallyState-push-returns-clause-told known =
+  let ids = known.args.ids.now in
+  let long = known.requires.long in
+  let whole-goal : Told ids known.args.cells known.args.self.old known.args.self.new known.after-match.value = elim known.after-match.branch [
+    inl way ↦ put way.in-Count.is way.in-Marks.is (sym (known.end-value-field-0 ∙ way.value-field-0-is)) (sym (way.value-is ∙ fault-is way.run.result way.err.result way.err.ensures.value))
+        (counts ids way.in-Marks.field-0 way.in-Count.field-0 way.borrow-all.new way.run.result (sym (ap cells_long (way.in-Marks.is)) ∙ long) way.run.ensures.value)
+    | inr (inl way) ↦ put way.in-Sum.is way.in-Longs.is (sym (known.end-value-field-0 ∙ way.value-field-0-is ∙ ap (λ it. report-tally-TallyState.Sum it way.borrow-all-in-Longs.new) way.end-rule)) (sym (way.value-is ∙ fault-is way.run-in-Longs.result way.err-in-Longs.result way.err-in-Longs.ensures.value))
+        (sums way.in-Sum.field-0 ids way.in-Longs.field-0 way.in-Sum.field-1 way.borrow-all-in-Longs.new way.run-in-Longs.result (sym (ap cells_long (way.in-Longs.is)) ∙ long) way.run-in-Longs.ensures.value)
+    | inr (inr (inl way)) ↦ put way.in-Best.is way.in-Longs-2.is (sym (known.end-value-field-0 ∙ way.value-field-0-is ∙ ap (λ it. report-tally-TallyState.Best it way.borrow-all-in-Longs-2.new) way.end-rule)) (sym (way.value-is ∙ fault-is way.run-in-Longs-2.result way.err-in-Longs-2.result way.err-in-Longs-2.ensures.value))
+        (bests way.in-Best.field-0 ids way.in-Longs-2.field-0 way.in-Best.field-1 way.borrow-all-in-Longs-2.new way.run-in-Longs-2.result (sym (ap cells_long (way.in-Longs-2.is)) ∙ long) way.run-in-Longs-2.ensures.value)
+    | inr (inr (inr (inl way))) ↦ put way.in-RealSum.is way.in-Reals.is (sym (known.end-value-field-0 ∙ way.value-field-0-is)) (sym (way.value-is ∙ fault-is way.run-in-Reals.result way.err-in-Reals.result way.err-in-Reals.ensures.value))
+        (real-sums ids way.in-Reals.field-0 way.in-RealSum.field-0 way.borrow-all-in-Reals.new way.run-in-Reals.result (sym (ap cells_long (way.in-Reals.is)) ∙ long) way.run-in-Reals.ensures.value)
+    | inr (inr (inr (inr (inl way)))) ↦ put way.in-RealBest.is way.in-Reals-2.is (sym (known.end-value-field-0 ∙ way.value-field-0-is ∙ ap (λ it. report-tally-TallyState.RealBest it way.borrow-all-in-Reals-2.new) way.end-rule)) (sym (way.value-is ∙ fault-is way.run-in-Reals-2.result way.err-in-Reals-2.result way.err-in-Reals-2.ensures.value))
+        (real-bests way.in-RealBest.field-0 ids way.in-Reals-2.field-0 way.in-RealBest.field-1 way.borrow-all-in-Reals-2.new way.run-in-Reals-2.result (sym (ap cells_long (way.in-Reals-2.is)) ∙ long) way.run-in-Reals-2.ensures.value)
+    | inr (inr (inr (inr (inr way)))) ↦ clash ids known.args.cells known.args.self.old known.args.self.new known.after-match.value (λ same. elim way.match.branch [
+        inl it ↦ elim it.in_default.is [ inl now ↦ absurd (omega (same, ap state-sort it.in-Count.is, ap cells-sort now.is)) | inr now ↦ absurd (omega (same, ap state-sort it.in-Count.is, ap cells-sort now.is)) ]
+      | inr (inl it) ↦ elim it.in_default-2.is [ inl now ↦ absurd (omega (same, ap state-sort it.in-Sum.is, ap cells-sort now.is)) | inr now ↦ absurd (omega (same, ap state-sort it.in-Sum.is, ap cells-sort now.is)) ]
+      | inr (inr (inl it)) ↦ elim it.in_default-3.is [ inl now ↦ absurd (omega (same, ap state-sort it.in-Best.is, ap cells-sort now.is)) | inr now ↦ absurd (omega (same, ap state-sort it.in-Best.is, ap cells-sort now.is)) ]
+      | inr (inr (inr (inl it))) ↦ elim it.in_default-4.is [ inl now ↦ absurd (omega (same, ap state-sort it.in-RealSum.is, ap cells-sort now.is)) | inr now ↦ absurd (omega (same, ap state-sort it.in-RealSum.is, ap cells-sort now.is)) ]
+      | inr (inr (inr (inr it))) ↦ elim it.in_default-5.is [ inl now ↦ absurd (omega (same, ap state-sort it.in-RealBest.is, ap cells-sort now.is)) | inr now ↦ absurd (omega (same, ap state-sort it.in-RealBest.is, ap cells-sort now.is)) ]
+      ])
+    ] in
+  whole-goal
+  where
+    put : {ids : List ℕ} {cells cells' : time_window-history-Cells} {old old' new new' : report-tally-TallyState} {result result' : Option (ℕ × grouped_window-step-Fault)}
+      → old ≡ old' → cells ≡ cells' → new' ≡ new → result' ≡ result → Told ids cells' old' new' result' → Told ids cells old new result
+    put {ids = ids} a b c d = subst (λ (it : time_window-history-Cells × report-tally-TallyState × report-tally-TallyState × Option (ℕ × grouped_window-step-Fault)). Told ids it.0 it.1 it.2 it.3) (λ i. (sym b i, sym a i, c i, d i))
+
+report-cells : (op : report-Op) (column : batch-Column) → (op ≡ report-Op.Size → ⊥) → cells_for op column ≡ report_cells op column
+report-cells report-Op.Sum _ _ = refl
+report-cells report-Op.Mean _ _ = refl
+report-cells report-Op.Count _ _ = refl
+report-cells report-Op.Size _ no-size = absurd (no-size refl)
+report-cells report-Op.Min _ _ = refl
+report-cells report-Op.Max _ _ = refl
+
+pub report-tally-report_cells-returns {𝓁} : report-tally-report_cells-returns-goal {𝓁}
+report-tally-report_cells-returns known = elim known.if-matches.branch [
+    inl way ↦ elim known.matches!match-op.branch [
+        inl size ↦ way.value-is ∙ ap time_window-history-Cells.Marks (grind with_exact_clones ∙ ap (λ n. replicate n (some tt)) way.vec!len.ensures.value) ∙ ap (λ op. report_cells op known.args.input.now) (sym size.matches!in-Size.is)
+      | inr size ↦ absurd (grind only (way.if-matches.is, size.value-is))
+      ]
+  | inr way ↦ way.value-is ∙ way.cells_for.ensures.value ∙ report-cells known.args.op known.args.input.now (λ size. elim known.matches!match-op.branch [
+        inl it ↦ absurd (grind only (way.if-matches.is, it.value-is))
+      | inr it ↦ absurd (grind (it.matches!in_default.is, size))
+      ])
+  ]
+
+-- ---- Giving the results
+
+counted-more : (at count : ℕ) → counted_from at (suc count) ≡ counted_from at count ++ [ at + count ]
+counted-more at zero = ap (λ it. [ it ]) omega
+counted-more at (suc count) = ap (λ it. at ∷ it) (counted-more (suc at) count ∙ ap (λ it. counted_from (suc at) count ++ [ it ]) omega)
+
+pub counted-long : (at count : ℕ) → length (counted_from at count) ≡ count
+counted-long _ zero = refl
+counted-long at (suc count) = ap suc (counted-long (suc at) count)
+
+map-same : {A B : Type 0} (f g : A → B) → ((it : A) → f it ≡ g it) → (list : List A) → map f list ≡ map g list
+map-same f g same [] = refl
+map-same f g same (it ∷ rest) = λ i. same it i ∷ map-same f g same rest i
+
+got-none : {A : Type 0} (list : List A) (i : ℕ) (d : A) → get_elem? list i ≡ none → get_or list i d ≡ d
+got-none [] _ _ _ = refl
+got-none (_ ∷ _) zero _ is = absurd (grind only is)
+got-none (_ ∷ rest) (suc i) d is = got-none rest i d is
+
+got-past : {A : Type 0} (list : List A) (i : ℕ) (d : A) → length list ≤ i → get_or list i d ≡ d
+got-past [] _ _ _ = refl
+got-past (_ ∷ _) zero _ few = absurd (omega few)
+got-past (_ ∷ rest) (suc i) d few = got-past rest i d (omega few)
+
+-- The state of a group gives what its values do.
+state-gives : {A S O : Type 0} (Keeps : List A → S → Type 0) (rows : List (ℕ × A)) (states : List S) (start : S) (value : S → O) (out : List A → O)
+  → ((values : List A) (state : S) → Keeps values state → value state ≡ out values) → value start ≡ out [] → EachKeeps Keeps rows states
+  → (id : ℕ) → value (get_or states id start) ≡ out (mates eqb id rows)
+state-gives {S = S} Keeps rows states start value out right first keeps id = split (get_elem? states id) refl (keeps id)
+  where
+    split : (it : Option S) → get_elem? states id ≡ it → elim it [ none ↦ mates eqb id rows ≡ [] | some state ↦ Keeps (mates eqb id rows) state ] → value (get_or states id start) ≡ out (mates eqb id rows)
+    split none p empty = ap value (got-none states id start p) ∙ first ∙ ap out (sym empty)
+    split (some state) p is = ap value (got-or states id start state p) ∙ right (mates eqb id rows) state is
+
+pub report-tally-each-loop-id-preserved {𝓁} : report-tally-each-loop-id-preserved-goal {𝓁}
+report-tally-each-loop-id-preserved generics known =
+  let (long, few, told) = known.loop-id.invariant in
+  let id = known.loop-id.id in
+  let all = known.args.all.now in
+  let next : suc id ≡ known.id.result = omega known.id.is in
+  let plain : id ≡ 0 + id = omega in
+  ( ap length known.push.ensures.value ∙ length-append known.loop-id.results [ known.out.result ] ∙ omega long
+  , omega known.loop-id-test.is
+  , (λ value right.
+      let state-is : known.match-get.state ≡ get_or all id known.args.start = elim known.match-get.branch [
+          inl way ↦ way.state-is ∙ sym (got-or all id known.args.start way.in-Some.field-0.now (grind (auto, known.get.ensures.value, way.in-Some.is)))
+        | inr way ↦ way.state-is ∙ sym (got-past all id known.args.start (grind (auto, known.get.ensures.value, way.in-None.is)))
+        ] in
+      known.push.ensures.value ∙ (λ i. told value right i ++ [ (right known.match-get.state known.out.result known.out.ensures.value ∙ ap value state-is) i ])
+        ∙ sym (map-append (λ id. value (get_or all id known.args.start)) (counted_from 0 id) [ id ])
+        ∙ ap (map (λ id. value (get_or all id known.args.start))) (ap (λ n. counted_from 0 id ++ [ n ]) plain ∙ sym (counted-more 0 id) ∙ ap (counted_from 0) next)) )
+
+pub report-tally-each-returns-clause-long {𝓁} : report-tally-each-returns-clause-long-goal {𝓁}
+report-tally-each-returns-clause-long generics known = omega (known.loop-id.invariant.0, known.loop-id.invariant.1, known.loop-id-test.is)
+
+pub report-tally-each-returns-clause-told {𝓁} : report-tally-each-returns-clause-told-goal {𝓁}
+report-tally-each-returns-clause-told generics known value right =
+  let done : known.loop-id.id ≡ known.args.groups = omega (known.loop-id.invariant.1, known.loop-id-test.is) in
+  known.loop-id.invariant.2 value right ∙ ap (λ n. map (λ id. value (get_or known.args.all.now id known.args.start)) (counted_from 0 n)) done
+
+-- The whole number of a sum, which fits when it was kept.
+abbrev long_out : ℤ × ℕ → Option ℤ
+long_out (_, zero) = none
+long_out (sum, suc _) = cond (in_range 64 sum) (some sum) none
+
+long-right : (values : List (Option ℤ)) (state : ℤ × ℕ) → (state ≡ longs_out values) × FitsLong false state → long_out state ≡ total_of (longs_out values)
+long-right values (sum, zero) (is, _) = ap total_of is
+long-right values (sum, suc n) (is, fits) = ap (λ it. cond it (some sum) none) fits ∙ ap total_of is
+
+counts-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (states : List ℤ) → Tallied op past (report-tally-TallyState.Count states) before → (seen : List ℕ)
+  → batch-Column.Int64 (map (λ id. some (get_or states id (pos 0))) seen) ≡ tally_column eqb op past before seen
+counts-out op past (time_window-history-Cells.Marks values) states (_, (_, keeps)) seen =
+  ap batch-Column.Int64 (map-same _ _ (state-gives (λ values state. state ≡ pos (value_count values)) (paired past values) states (pos 0) some (λ values. some (pos (value_count values))) (λ _ _ is. ap some is) refl keeps) seen)
+counts-out _ _ (time_window-history-Cells.Longs _) _ never _ = absurd never
+counts-out _ _ (time_window-history-Cells.Reals _) _ never _ = absurd never
+
+means-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (rule : report-tally-Adding) (states : List (ℤ × ℕ)) → rule.mean ≡ true → Tallied op past (report-tally-TallyState.Sum rule states) before → (seen : List ℕ)
+  → batch-Column.Float64 (map (λ id. mean_of (get_or states id (pos 0, 0))) seen) ≡ tally_column eqb op past before seen
+means-out op past (time_window-history-Cells.Longs values) rule states on (_, plain, mean, (_, keeps)) seen =
+  ap batch-Column.Float64 (map-same _ _ (state-gives (λ values state. (state ≡ longs_out values) × FitsLong rule.mean state) (paired past values) states (pos 0, 0) mean_of (λ values. mean_of (longs_out values)) (λ _ _ is. ap mean_of is.0) refl keeps) seen)
+    ∙ (λ i. cond (sym plain i) (batch-Column.Int64 (map (λ key. best_so_far (better less_long (is_least op)) none (mates eqb key (paired past values))) seen))
+        (cond ((sym on ∙ mean) i) (batch-Column.Float64 (map (λ key. mean_of (longs_out (mates eqb key (paired past values)))) seen))
+          (batch-Column.Int64 (map (λ key. total_of (longs_out (mates eqb key (paired past values)))) seen))))
+means-out _ _ (time_window-history-Cells.Marks _) _ _ _ never _ = absurd never
+means-out _ _ (time_window-history-Cells.Reals _) _ _ _ never _ = absurd never
+
+sums-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (rule : report-tally-Adding) (states : List (ℤ × ℕ)) → rule.mean ≡ false → Tallied op past (report-tally-TallyState.Sum rule states) before → (seen : List ℕ)
+  → batch-Column.Int64 (map (λ id. long_out (get_or states id (pos 0, 0))) seen) ≡ tally_column eqb op past before seen
+sums-out op past (time_window-history-Cells.Longs values) rule states off (_, plain, mean, (_, keeps)) seen =
+  ap batch-Column.Int64 (map-same _ _ (state-gives (λ values state. (state ≡ longs_out values) × FitsLong rule.mean state) (paired past values) states (pos 0, 0) long_out (λ values. total_of (longs_out values))
+      (λ values state is. long-right values state (is.0, subst (λ it. FitsLong it state) off is.1)) refl keeps) seen)
+    ∙ (λ i. cond (sym plain i) (batch-Column.Int64 (map (λ key. best_so_far (better less_long (is_least op)) none (mates eqb key (paired past values))) seen))
+        (cond ((sym off ∙ mean) i) (batch-Column.Float64 (map (λ key. mean_of (longs_out (mates eqb key (paired past values)))) seen))
+          (batch-Column.Int64 (map (λ key. total_of (longs_out (mates eqb key (paired past values)))) seen))))
+sums-out _ _ (time_window-history-Cells.Marks _) _ _ _ never _ = absurd never
+sums-out _ _ (time_window-history-Cells.Reals _) _ _ _ never _ = absurd never
+
+bests-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (rule : report-tally-Extreme) (states : List (Option ℤ)) → Tallied op past (report-tally-TallyState.Best rule states) before → (seen : List ℕ)
+  → batch-Column.Int64 (map (λ id. get_or states id none) seen) ≡ tally_column eqb op past before seen
+bests-out op past (time_window-history-Cells.Longs values) rule states (top, least, (_, keeps)) seen =
+  ap batch-Column.Int64 (map-same _ _ (state-gives (λ values state. state ≡ best_so_far (better less_long rule.least) none values) (paired past values) states none (λ it. it) (best_so_far (better less_long rule.least) none) (λ _ _ is. is) refl keeps) seen)
+    ∙ (λ i. cond (sym top i) (batch-Column.Int64 (map (λ key. best_so_far (better less_long (least i)) none (mates eqb key (paired past values))) seen))
+        (cond (is_mean op) (batch-Column.Float64 (map (λ key. mean_of (longs_out (mates eqb key (paired past values)))) seen))
+          (batch-Column.Int64 (map (λ key. total_of (longs_out (mates eqb key (paired past values)))) seen))))
+bests-out _ _ (time_window-history-Cells.Marks _) _ _ never _ = absurd never
+bests-out _ _ (time_window-history-Cells.Reals _) _ _ never _ = absurd never
+
+real-sums-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (states : List (Float × Float × ℕ)) → Tallied op past (report-tally-TallyState.RealSum states) before → (seen : List ℕ)
+  → batch-Column.Float64 (map (λ id. float_out (is_mean op) (get_or states id (zero_float, zero_float, 0))) seen) ≡ tally_column eqb op past before seen
+real-sums-out op past (time_window-history-Cells.Reals values) states (_, plain, (_, keeps)) seen =
+  ap batch-Column.Float64 (map-same _ _ (state-gives (λ values state. state ≡ real_total_of values) (paired past values) states (zero_float, zero_float, 0) (float_out (is_mean op)) (λ values. float_out (is_mean op) (real_total_of values)) (λ _ _ is. ap (float_out (is_mean op)) is) refl keeps) seen)
+    ∙ (λ i. cond (sym plain i) (batch-Column.Float64 (map (λ key. best_so_far (better less_real (is_least op)) none (mates eqb key (paired past values))) seen))
+        (batch-Column.Float64 (map (λ key. float_out (is_mean op) (real_total_of (mates eqb key (paired past values)))) seen)))
+real-sums-out _ _ (time_window-history-Cells.Marks _) _ never _ = absurd never
+real-sums-out _ _ (time_window-history-Cells.Longs _) _ never _ = absurd never
+
+real-bests-out : (op : report-Op) (past : List ℕ) (before : time_window-history-Cells) (rule : report-tally-RealExtreme) (states : List (Option Float)) → Tallied op past (report-tally-TallyState.RealBest rule states) before → (seen : List ℕ)
+  → batch-Column.Float64 (map (λ id. get_or states id none) seen) ≡ tally_column eqb op past before seen
+real-bests-out op past (time_window-history-Cells.Reals values) rule states (top, least, (_, keeps)) seen =
+  ap batch-Column.Float64 (map-same _ _ (state-gives (λ values state. state ≡ best_so_far (better less_real rule.least) none values) (paired past values) states none (λ it. it) (best_so_far (better less_real rule.least) none) (λ _ _ is. is) refl keeps) seen)
+    ∙ (λ i. cond (sym top i) (batch-Column.Float64 (map (λ key. best_so_far (better less_real (least i)) none (mates eqb key (paired past values))) seen))
+        (batch-Column.Float64 (map (λ key. float_out (is_mean op) (real_total_of (mates eqb key (paired past values)))) seen)))
+real-bests-out _ _ (time_window-history-Cells.Marks _) _ _ never _ = absurd never
+real-bests-out _ _ (time_window-history-Cells.Longs _) _ _ never _ = absurd never
+
+mean-made : (state : ℤ × ℕ) (it : Option Float) → ((state.1 ≡ 0) × (it ≡ none)) ⊎ ((state.1 ≡ 0 → ⊥) × (it ≡ some (divided (of_int binary64 state.0) (whole state.1)))) → it ≡ mean_of state
+mean-made (_, zero) _ (inl (_, is)) = is
+mean-made (_, zero) _ (inr (never, _)) = absurd (never refl)
+mean-made (_, suc _) _ (inl (never, _)) = absurd (omega never)
+mean-made (_, suc _) _ (inr (_, is)) = is
+
+long-made : (state : ℤ × ℕ) (it : Option ℤ) → ((state.1 ≡ 0) × (it ≡ none)) ⊎ ((state.1 ≡ 0 → ⊥) × (it ≡ cond (in_range 64 state.0) (some state.0) none)) → it ≡ long_out state
+long-made (_, zero) _ (inl (_, is)) = is
+long-made (_, zero) _ (inr (never, _)) = absurd (never refl)
+long-made (_, suc _) _ (inl (never, _)) = absurd (omega never)
+long-made (_, suc _) _ (inr (_, is)) = is
+
+pub report-tally-impl-Tally-finish-returns-clause-told {𝓁} : report-tally-impl-Tally-finish-returns-clause-told-goal {𝓁}
+report-tally-impl-Tally-finish-returns-clause-told known past before keeps =
+  let op = known.args.self.now.op in
+  let seen = counted_from 0 known.args.groups in
+  let kept-as : (it : report-tally-TallyState) → known.args.self.now.state ≡ it → Tallied op past it before = λ it is. subst (λ it. Tallied op past it before) is keeps in
+  elim known.match-state.branch [
+    inl way ↦ way.value-is ∙ ap batch-Column.Int64 (way.each.ensures.told some (λ state it gave. gave.lower.self-returns)) ∙ (λ i. batch-Column.Int64 (map (λ id. some (get_or (way.deref.ensures.value i) id (pos 0))) seen))
+      ∙ counts-out op past before way.in-Count.field-0 (kept-as _ way.in-Count.is) seen
+  | inr (inl way) ↦ way.value-is ∙ elim way.if-mean.branch [
+      inl on ↦ on.value-is ∙ ap batch-Column.Float64 (on.plains.ensures.value ∙ on.deref-then-mean-2.ensures.value ∙ on.each-then-mean.ensures.told mean_of (λ state it gave. mean-made state it (elim gave.lower.if-it-eq0.branch [
+          inl call ↦ inl (call.if-it-eq0.is, gave.lower.self-returns ∙ call.value-is)
+        | inr call ↦ inr (call.if-it-eq0.is, gave.lower.self-returns ∙ call.value-is ∙ (λ i. some (divided (call.wide.ensures.value i) (call.count.ensures.value i))))
+        ])))
+        ∙ (λ i. batch-Column.Float64 (map (λ id. mean_of (get_or (on.deref-then-mean.ensures.value i) id (pos 0, 0))) seen))
+        ∙ means-out op past before way.in-Sum.field-0 way.in-Sum.field-1 on.if-mean.is (kept-as _ way.in-Sum.is) seen
+    | inr off ↦ off.value-is ∙ ap batch-Column.Int64 (off.each-else-mean.ensures.told long_out (λ state it gave. long-made state it (elim gave.lower.if-it-eq0.branch [
+          inl call ↦ inl (call.if-it-eq0.is, gave.lower.self-returns ∙ call.value-is)
+        | inr call ↦ inr (call.if-it-eq0.is, gave.lower.self-returns ∙ call.value-is ∙ grind (auto, call.ok.ensures.value, call.try_from.ensures.value))
+        ])))
+        ∙ (λ i. batch-Column.Int64 (map (λ id. long_out (get_or (off.deref-else-mean.ensures.value i) id (pos 0, 0))) seen))
+        ∙ sums-out op past before way.in-Sum.field-0 way.in-Sum.field-1 off.if-mean.is (kept-as _ way.in-Sum.is) seen
+    ]
+  | inr (inr (inl way)) ↦ way.value-is ∙ ap batch-Column.Int64 (way.each-in-Best.ensures.told (λ it. it) (λ state it gave. gave.lower.self-returns))
+      ∙ (λ i. batch-Column.Int64 (map (λ id. get_or (way.deref-in-Best.ensures.value i) id none) seen))
+      ∙ bests-out op past before way.in-Best.field-0 way.in-Best.field-1 (kept-as _ way.in-Best.is) seen
+  | inr (inr (inr (inl way))) ↦
+      let mean-is : way.matches!match-op.mean ≡ is_mean op = elim way.matches!match-op.branch [
+          inl it ↦ it.mean-is ∙ sym (ap is_mean it.matches!in-Mean.is)
+        | inr it ↦ it.mean-is ∙ sym (not-mean op (λ is. absurd (grind (it.matches!in_default.is, is))))
+        ] in
+      way.value-is ∙ ap batch-Column.Float64 (way.plains-in-RealSum.ensures.value ∙ way.deref-in-RealSum-2.ensures.value
+          ∙ way.each-in-RealSum.ensures.told (float_out (is_mean op)) (λ state it gave. gave.lower.self-returns ∙ gave.lower.real_out.ensures ∙ ap (λ mean. float_out mean state) mean-is))
+        ∙ (λ i. batch-Column.Float64 (map (λ id. float_out (is_mean op) (get_or (way.deref-in-RealSum.ensures.value i) id (way.count.ensures.value i, way.count-in-RealSum.ensures.value i, 0))) seen))
+        ∙ real-sums-out op past before way.in-RealSum.field-0 (kept-as _ way.in-RealSum.is) seen
+  | inr (inr (inr (inr way))) ↦ way.value-is ∙ ap batch-Column.Float64 (way.plains-in-RealBest.ensures.value ∙ way.deref-in-RealBest-2.ensures.value ∙ way.each-in-RealBest.ensures.told (λ it. it) (λ state it gave. gave.lower.self-returns))
+      ∙ (λ i. batch-Column.Float64 (map (λ id. get_or (way.deref-in-RealBest.ensures.value i) id none) seen))
+      ∙ real-bests-out op past before way.in-RealBest.field-0 way.in-RealBest.field-1 (kept-as _ way.in-RealBest.is) seen
+  ]
+  where
+    not-mean : (op : report-Op) → (op ≡ report-Op.Mean → ⊥) → is_mean op ≡ false
+    not-mean report-Op.Sum _ = refl
+    not-mean report-Op.Mean no-mean = absurd (no-mean refl)
+    not-mean report-Op.Count _ = refl
+    not-mean report-Op.Size _ = refl
+    not-mean report-Op.Min _ = refl
+    not-mean report-Op.Max _ = refl
