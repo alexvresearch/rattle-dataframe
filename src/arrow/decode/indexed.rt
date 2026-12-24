@@ -1,0 +1,190 @@
+//! Files, whose footer tells where each message is.
+
+use super::kept::Kept;
+use super::message::{block_at, definitions, footer_root, metadata_len};
+use super::schema::{same_schema, schema, Field};
+use super::visit::{fields, whole, Scratch};
+use crate::arrow::flat::{size, wide, word, Table};
+use crate::arrow::{Error, BATCH};
+use crate::reading::{go_to, go_to_end, place};
+use crate::RecordBatch;
+use std::io::{Read, Seek};
+
+ghost { from std.List use map };
+
+const DICTIONARY: u8 = 2;
+
+fn whole_at<R: Drop + Read + Seek>(reader: &mut R, bytes: &mut Vec<u8>, at: usize, len: usize) -> Result<(), Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.whole_at at len) reader.old
+          (elim result [ Ok _ ↦ Ok bytes.new | Err error ↦ Err error ]) reader.new
+    }
+{
+    if !go_to(reader, at) { return Err(Error::Io); }
+    whole(reader, bytes, len)
+}
+
+/// Where the footer's prefix starts, and how long the footer is, from the file's last ten bytes.
+fn footer_place(total: usize, tail: &[u8]) -> Result<(usize, usize), Error>
+    ensures { result ≡ specs.footer_place total tail.now }
+{
+    if !tail.ends_with(b"ARROW1") { return Err(Error::InvalidMagic); }
+    let len = size(word(tail, 0)? as i64)?;
+    if len > 16 * 1024 * 1024 { return Err(Error::LimitExceeded); }
+    if total < 10 || total - 10 < len + 8 { return Err(Error::Truncated); }
+    let at = total - 10 - (len + 8);
+    if at < 8 || at % 8 != 0 { return Err(Error::InvalidMetadata); }
+    Ok((at, len))
+}
+
+/// The messages must end just before the footer.
+fn no_more(prefix: &[u8]) -> Result<(), Error>
+    ensures { result ≡ specs.no_more_messages prefix.now }
+{
+    if metadata_len(prefix)? != 0 { return Err(Error::InvalidMetadata); }
+    Ok(())
+}
+
+/// Where the messages end, and the footer.
+fn footer<'a, R: Drop + Read + Seek>(reader: &mut R, bytes: &'a mut Vec<u8>) -> Result<(usize, Table<'a>), Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) specs.footer_talk reader.old
+          (elim result [ Ok it ↦ Ok (it.0, specs.flat_of it.1) | Err error ↦ Err error ]) reader.new
+    }
+{
+    let Some(total) = go_to_end(reader) else { return Err(Error::Io) };
+    if total < 10 { return Err(Error::Truncated); }
+    whole_at(reader, bytes, total - 10, 10)?;
+    let (at, len) = footer_place(total, bytes)?;
+    whole_at(reader, bytes, at, 8)?;
+    no_more(bytes)?;
+    whole(reader, bytes, len)?;
+    Ok((at, footer_root(bytes)?))
+}
+
+/// Check that a block starts at `at`, and tell where it ends.
+fn tile(entries: &[u8], at: usize, end: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.tile entries.now at end }
+{
+    let block = block_at(entries)?;
+    if block.offset != at || block.metadata < 16 || block.metadata % 8 != 0 || block.body % 8 != 0 { return Err(Error::InvalidMetadata); }
+    if block.metadata > 16 * 1024 * 1024 + 8 || block.body > 256 * 1024 * 1024 { return Err(Error::LimitExceeded); }
+    if entries.len() < 24 || at > end || end - at < block.metadata + block.body { return Err(Error::InvalidMetadata); }
+    Ok(at + (block.metadata + block.body))
+}
+
+/// Whether the next block is a dictionary's. The one that starts earlier comes first.
+fn dictionary_first(definitions: &[u8], records: &[u8]) -> Result<bool, Error>
+    ensures { result ≡ specs.dictionary_first definitions.now records.now }
+{
+    if records.is_empty() { return Ok(true); }
+    if definitions.is_empty() { return Ok(false); }
+    let one = size(wide(definitions, 0)?)?;
+    let other = size(wide(records, 0)?)?;
+    Ok(one < other)
+}
+
+/// The blocks must fill the file from the schema up to the footer, each list in order.
+fn tiled(definitions: &[u8], records: &[u8], start: usize, end: usize) -> Result<(), Error>
+    ensures { result ≡ specs.tiled (length definitions.now + length records.now + 1) definitions.now records.now start end }
+{
+    let mut definitions = definitions;
+    let mut records = records;
+    let mut at = start;
+    while !definitions.is_empty() || !records.is_empty() {
+        if dictionary_first(definitions, records)? {
+            at = tile(definitions, at, end)?;
+            definitions = &definitions[24..];
+        } else {
+            at = tile(records, at, end)?;
+            records = &records[24..];
+        }
+    }
+    if at != end { return Err(Error::InvalidMetadata); }
+    Ok(())
+}
+
+fn matching(root: &Table<'_>, fields: &[Field<'_>]) -> Result<(), Error>
+    ensures { result ≡ specs.matching (specs.flat_of root.now) (map specs.field_now fields.now) }
+{
+    if !same_schema(&schema(&root.child(1)?)?, fields) { return Err(Error::SchemaMismatch); }
+    Ok(())
+}
+
+/// The entries of the dictionaries and of the batches.
+fn entries<'a>(root: &Table<'a>, start: usize, end: usize) -> Result<(&'a [u8], &'a [u8]), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it.0.now, it.1.now) | Err error ↦ Err error ] ≡ specs.entries_in (specs.flat_of root.now) start end
+    }
+{
+    let definitions = definitions(root)?;
+    let records = root.vector(3, 24)?;
+    tiled(definitions, records, start, end)?;
+    Ok((definitions, records))
+}
+
+/// Read a file's schema and check its footer.
+pub(crate) fn file_schema<'a, 'b, R: Drop + Read + Seek>(
+    reader: &mut R, metadata: &'a mut Vec<u8>, index: &'b mut Vec<u8>,
+) -> Result<(Vec<Field<'a>>, &'b [u8], &'b [u8]), Error>
+    ensures read {
+        specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) specs.file_schema_talk reader.old
+          (elim result [ Ok it ↦ Ok (map specs.field_now it.0, (it.1.now, it.2.now)) | Err error ↦ Err error ]) reader.new
+    }
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it.0) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
+    let (end, root) = footer(reader, index)?;
+    whole_at(reader, metadata, 0, 8)?;
+    if !metadata.starts_with(b"ARROW1") { return Err(Error::InvalidMagic); }
+    let fields = fields(reader, metadata)?;
+    matching(&root, &fields)?;
+    let Some(start) = place(reader) else { return Err(Error::Io) };
+    let (definitions, records) = entries(&root, start, end)?;
+    Ok((fields, definitions, records))
+}
+
+/// The message that an entry stands for.
+fn found<'a, R: Drop + Read + Seek>(reader: &mut R, scratch: &'a mut Scratch, entry: &[u8], tag: u8) -> Result<(Table<'a>, &'a [u8]), Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.entry_talk tag entry.now) reader.old
+          (elim result [ Ok it ↦ Ok (specs.flat_of it.0, it.1.now) | Err error ↦ Err error ]) reader.new
+    }
+{
+    let block = block_at(entry)?;
+    if !go_to(reader, block.offset) { return Err(Error::Io); }
+    let Some((kind, header, body)) = scratch.next(reader, Some(block))? else { return Err(Error::InvalidMetadata) };
+    if kind != tag { return Err(Error::InvalidMetadata); }
+    Ok((header, body))
+}
+
+impl Kept {
+    /// Load all dictionaries, which can come after the rows that use them.
+    pub(crate) fn load<R: Drop + Read + Seek>(&mut self, reader: &mut R, scratch: &mut Scratch, definitions: &[u8]) -> Result<(), Error>
+        ensures {
+            specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+              (specs.load_talk (length definitions.now / 24) definitions.now (specs.kept_now self.old)) reader.old
+              (elim result [ Ok _ ↦ Ok (specs.kept_now self.new) | Err error ↦ Err error ]) reader.new
+        }
+    {
+        let mut rest = definitions;
+        while rest.len() >= 24 {
+            let (header, body) = found(reader, scratch, rest, DICTIONARY)?;
+            self.define(&header, body, true)?;
+            rest = &rest[24..];
+        }
+        Ok(())
+    }
+
+    /// The batch of an entry.
+    pub(crate) fn rows_at<R: Drop + Read + Seek>(&mut self, reader: &mut R, fields: &[Field<'_>], scratch: &mut Scratch, entry: &[u8]) -> Result<RecordBatch, Error>
+        requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            specs.Happens (specs.Seekers {X = ⊤} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+              (specs.rows_talk (map specs.field_now fields.now) entry.now (specs.kept_now self.old)) reader.old
+              (elim result [ Ok it ↦ Ok (it.columns, specs.kept_now self.new) | Err error ↦ Err error ]) reader.new
+        }
+    {
+        let (header, body) = found(reader, scratch, entry, BATCH)?;
+        self.rows(fields, &header, body)
+    }
+}

@@ -1,11 +1,13 @@
 use super::buffers::{descriptor, field_nulls, layout, unpack, Buffer};
+use super::indexed::file_schema;
 use super::message::{block_at, header};
 use super::{visit, Budget, Error, Field, BATCH};
 use crate::arrow::Block;
 use crate::arrow::Compression;
 use crate::compact::{bitmap_len, size};
 use crate::{CompactBatch, CompactColumn};
-use std::io::{ErrorKind, Read, Seek};
+use crate::reading::{go_to, skip};
+use std::io::{Read, Seek};
 
 fn schema_size(fields: &[Field<'_>]) -> Result<usize, Error> {
     let mut names = 0usize;
@@ -19,18 +21,12 @@ fn schema_size(fields: &[Field<'_>]) -> Result<usize, Error> {
 
 // Gaps and alignment bytes need not be retained, even when the input declares
 // large amounts of padding. Never read past the current message.
-fn discard<R: Drop + Read>(reader: &mut R, mut len: usize) -> Result<(), Error> {
-    if len == 0 { return Ok(()); }
-    let mut scratch = [0u8; 4096];
-    while len != 0 {
-        let n = len.min(scratch.len());
-        let Some(part) = scratch.get_mut(..n) else { return Err(Error::Io); };
-        reader.read_exact(part).map_err(|e| {
-            if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
-        })?;
-        len = len.saturating_sub(n);
+fn discard<R: Drop + Read>(reader: &mut R, len: usize) -> Result<(), Error> {
+    match skip(reader, len) {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::Truncated),
+        None => Err(Error::Io),
     }
-    Ok(())
 }
 
 #[derive(Drop)]
@@ -57,7 +53,7 @@ impl<'a> Body<'a> {
         let mut data = if !compressed && spare.capacity() >= read &&
             spare.capacity() <= read.saturating_mul(2) { spare }
         else { Vec::zeroed(read.min(1024 * 1024)) };
-        if visit::read_bytes(reader, &mut data, read)? != read { return Err(Error::Truncated); }
+        visit::whole(reader, &mut data, read)?;
         discard(reader, len.saturating_sub(read))?;
         if compressed && len != 0 {
             data = match unpack(&data, budget, self.codec)? {
@@ -77,7 +73,7 @@ fn batch<R: Drop + Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>
 ) -> Result<CompactBatch, Error> {
     let (tag, table, len) = header(metadata)?;
     if tag != BATCH { return Err(Error::UnsupportedEncoding); }
-    if len > visit::MAX_BODY { return Err(Error::LimitExceeded); }
+    if len > 256 * 1024 * 1024 { return Err(Error::LimitExceeded); }
     if let Some(block) = indexed {
         if block.metadata != metadata.len().saturating_add(8) || block.body != len {
             return Err(Error::InvalidMetadata);
@@ -141,7 +137,7 @@ pub fn read_compact_file_reusing<R: Drop + Read + Seek>(
     let mut spare = previous.into_iter();
     let mut schema = Vec::new();
     let mut footer = Vec::new();
-    let (fields, defs, records) = visit::file_schema(reader, &mut schema, &mut footer)?;
+    let (fields, defs, records) = file_schema(reader, &mut schema, &mut footer)?;
     if !defs.is_empty() { return Err(Error::UnsupportedEncoding); }
     let names = schema_size(&fields)?;
     let mut result = Vec::new();
@@ -149,10 +145,9 @@ pub fn read_compact_file_reusing<R: Drop + Read + Seek>(
     let mut budget = Budget::new();
     for item in records.chunks_exact(24) {
         let block = block_at(item)?;
-        visit::seek(reader, block.offset)?;
-        let mut limited = reader.take(block.metadata.saturating_add(block.body) as u64);
-        if !visit::next_metadata(&mut limited, &mut metadata)? { return Err(Error::InvalidMetadata); }
-        result.push(batch(&mut limited, &metadata, Some(block), &fields, names, &mut budget, spare.next())?);
+        if !go_to(reader, block.offset) { return Err(Error::Io); }
+        if !visit::next_metadata(reader, &mut metadata)? { return Err(Error::InvalidMetadata); }
+        result.push(batch(reader, &metadata, Some(block), &fields, names, &mut budget, spare.next())?);
     }
     Ok(result)
 }

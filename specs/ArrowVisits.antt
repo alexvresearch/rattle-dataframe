@@ -1,0 +1,290 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use min, suc, zero, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Sequences.Search use ends_with, starts_with
+from Rattle.dataframe.specs.ArrowColumns use taking_buffer
+from Rattle.dataframe.specs.ArrowDictionaries use Shelf, by_id, defining, shelf_now
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, byte_field, child_of, flat_of, has_field, list_field, long_field, on_ok, size_of, wide_at, word_at
+from Rattle.dataframe.specs.ArrowMessages use block_in, definitions_in, footer_table, header_in, invalid, metadata_size
+from Rattle.dataframe.specs.ArrowReading use Supplies, all_dictionaries, batch_of, full_budget, whole_table
+from Rattle.dataframe.specs.ArrowSchemas use ArrowField, same_schema, schema_in
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow, budget_now, magic
+from Rattle.dataframe.specs.Columns use Table, is_blank
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.Talks use Question, Talk, ask, done, ending, followed, going, piece, placing, showing, trying, with_ok
+from Rattle.dataframe.specs.Visits use counted
+from Rattle.dataframe.types use arrow-Block, arrow-Error, arrow-flat-Table, arrow-decode-kept-Kept, arrow-decode-kept-Step, batch-RecordBatch
+from Rattle.std.specs.Collections.BTree use altered, entries, lookup
+from RattleIntegers.Integer use ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌
+
+-- Arrow streams and files that are read a message at a time.
+
+abbrev pub Asking : (X A : Type 0) → Type 0
+Asking X A = Talk X (Result A arrow-Error)
+
+abbrev pub gone_wrong : {X A : Type 0} → Asking X A
+gone_wrong = done (Err arrow-Error.Io)
+
+-- Exactly so many bytes.
+abbrev pub whole_piece : (size : ℕ) → Option (List ℕ) → Result (List ℕ) arrow-Error
+whole_piece _ None = Err arrow-Error.Io
+whole_piece size (Some got) = cond (ltb (length got) size) (Err arrow-Error.Truncated) (Ok got)
+
+abbrev pub whole_talk : {X : Type 0} → (size : ℕ) → Asking X (List ℕ)
+whole_talk size = ask (piece size) (λ got. done (whole_piece size got))
+
+-- The length of the metadata that comes after these bytes. A stream can end without a mark.
+abbrev pub announced : List ℕ → Result (Option ℕ) arrow-Error
+announced prefix = cond (is_blank prefix) (Ok None) (cond (ltb (length prefix) 8) (Err arrow-Error.Truncated)
+  (on_ok (metadata_size prefix) (λ len. cond (eqb len 0) (Ok None) (cond (ltb 16777216 len) (Err arrow-Error.LimitExceeded) (Ok (Some len))))))
+
+abbrev pub announced_talk : {X : Type 0} → Option ℕ → Asking X (Option (List ℕ))
+announced_talk None = done (Ok None)
+announced_talk (Some len) = trying (whole_talk len) (λ bytes. done (Ok (Some bytes)))
+
+abbrev pub prefix_talk : {X : Type 0} → Option (List ℕ) → Asking X (Option (List ℕ))
+prefix_talk None = gone_wrong
+prefix_talk (Some prefix) = with_ok announced_talk (announced prefix)
+
+-- The next message's metadata, or none at the end.
+abbrev pub metadata_talk : {X : Type 0} → Asking X (Option (List ℕ))
+metadata_talk = ask (piece 8) prefix_talk
+
+abbrev pub metadata_if : Bool → List ℕ → Option (List ℕ)
+metadata_if true bytes = Some bytes
+metadata_if false _ = None
+
+abbrev pub metadata_read : Result Bool arrow-Error → List ℕ → Result (Option (List ℕ)) arrow-Error
+metadata_read (Ok there) bytes = Ok (metadata_if there bytes)
+metadata_read (Err error) _ = Err error
+
+abbrev pub schema_opened : Option (List ℕ) → Result (List ArrowField) arrow-Error
+schema_opened None = Err arrow-Error.MissingSchema
+schema_opened (Some bytes) = on_ok (header_in bytes) (λ head. cond (eqb head.0 1 && eqb head.1.1 0) (schema_in head.1.0) (Err arrow-Error.MissingSchema))
+
+abbrev pub schema_talk : {X : Type 0} → Asking X (List ArrowField)
+schema_talk = trying metadata_talk (λ got. done (schema_opened got))
+
+abbrev pub schema_table : List ArrowField → Result Table arrow-Error
+schema_table fields = whole_table (map (λ (field : ArrowField). (field.0, blank field.1.0 0)) fields)
+
+-- A message's kind, header and body.
+abbrev pub Seen : Type 0
+Seen = ℕ × (FlatTable × List ℕ)
+
+abbrev pub as_expected : Option arrow-Block → (metadata body : ℕ) → Bool
+as_expected None _ _ = true
+as_expected (Some block) metadata body = not (ltb block.metadata 8) && (eqb (block.metadata - 8) metadata && eqb block.body body)
+
+abbrev pub header_expected : Option arrow-Block → List ℕ → Result (ℕ × (FlatTable × ℕ)) arrow-Error
+header_expected block metadata = on_ok (header_in metadata) (λ head. cond (as_expected block (length metadata) head.1.1)
+  (cond (ltb 268435456 head.1.1) (Err arrow-Error.LimitExceeded) (Ok head)) invalid)
+
+abbrev pub body_talk : {X : Type 0} → ℕ × (FlatTable × ℕ) → Asking X (Option Seen)
+body_talk head = trying (whole_talk head.1.1) (λ body. done (Ok (Some (head.0, (head.1.0, body)))))
+
+abbrev pub rest_talk : {X : Type 0} → Option arrow-Block → Option (List ℕ) → Asking X (Option Seen)
+rest_talk _ None = done (Ok None)
+rest_talk block (Some metadata) = with_ok body_talk (header_expected block metadata)
+
+abbrev pub message_talk : {X : Type 0} → Option arrow-Block → Asking X (Option Seen)
+message_talk block = trying metadata_talk (rest_talk block)
+
+-- What a reader's message shows, for a table that borrows its bytes.
+abbrev pub seen_message : Option (ℕ × arrow-flat-Table × RefValue (List ℕ)) → Option Seen
+seen_message None = None
+seen_message (Some it) = Some (it.0, (flat_of it.1, it.2.now))
+
+-- ---- What stays between messages
+
+-- What each dictionary took of the limits.
+abbrev pub Costs : Type 0
+Costs = List (ℤ × (ℕ × ℕ))
+
+abbrev pub KeptNow : Type 0
+KeptNow = (Shelf × ℕ) × (BudgetNow × Costs)
+
+abbrev pub kept_now : arrow-decode-kept-Kept → KeptNow
+kept_now it = (shelf_now it.dictionaries, (budget_now it.budget, entries it.costs))
+
+abbrev pub kept_from : List ArrowField → Result KeptNow arrow-Error
+kept_from fields = on_ok (all_dictionaries fields) (λ it. Ok (it, (full_budget, [])))
+
+abbrev pub cost_of : ℤ → Costs → ℕ × ℕ
+cost_of id costs = elim (lookup (by_id id) costs) as (λ _. ℕ × ℕ) [ Some it ↦ it | None ↦ (0, 0) ]
+
+abbrev pub refunded : ℕ × ℕ → BudgetNow → BudgetNow
+refunded cost (cells, (names, bytes)) = (min (cells + cost.0) 16777216, (names, min (bytes + cost.1) 268435456))
+
+abbrev pub charged : FlatTable → (len : ℕ) → BudgetNow → Result BudgetNow arrow-Error
+charged header len budget = on_ok (on_ok (child_of header 1) (λ meta. has_field meta 3)) (λ packed. cond packed (Ok budget) (taking_buffer budget len))
+
+abbrev pub cost_after : ℕ × ℕ → (before after : BudgetNow) → ℕ × ℕ
+cost_after cost before after = (min (cost.0 + (before.0 - after.0)) 16777216, min (cost.1 + (before.1.1 - after.1.1)) 268435456)
+
+abbrev pub costs_with : ℤ → ℕ × ℕ → Costs → Costs
+costs_with id cost costs = altered (by_id id) (Some (id, cost)) (Some cost) costs
+
+-- The dictionary is charged what its own message takes, after its old share is given back.
+abbrev pub defining_with : (id : ℤ) → FlatTable → (body : List ℕ) (file : Bool) → KeptNow → (cost : ℕ × ℕ) (budget : BudgetNow) → Result KeptNow arrow-Error
+defining_with id header body file (shelf, (_, costs)) cost budget = on_ok (charged header (length body) budget) (λ left.
+  on_ok (defining header body file shelf left) (λ it. Ok (it.0, (it.1, costs_with id (cost_after cost budget it.1) costs))))
+
+abbrev pub defining_kept : FlatTable → (body : List ℕ) (file : Bool) → KeptNow → Result KeptNow arrow-Error
+defining_kept header body file kept = on_ok (long_field header 0) (λ id. on_ok (byte_field header 2) (λ delta.
+  let cost = cost_of id kept.1.1 in
+  cond (eqb delta 0) (defining_with id header body file kept (0, 0) (refunded cost kept.1.0)) (defining_with id header body file kept cost kept.1.0)))
+
+abbrev pub rows_kept : List ArrowField → FlatTable → (body : List ℕ) → KeptNow → Result (Table × KeptNow) arrow-Error
+rows_kept fields header body (shelf, rest) = on_ok (batch_of fields header body (shelf.0, 67108864) full_budget) (λ it. Ok (it.0, (it.1.0, rest)))
+
+pub data Stepped : Type 0 where
+  stream_over : Stepped
+  stream_defined : Stepped
+  stream_rows : Table → Stepped
+
+abbrev pub step_now : arrow-decode-kept-Step → Stepped
+step_now arrow-decode-kept-Step.End = stream_over
+step_now arrow-decode-kept-Step.Defined = stream_defined
+step_now (arrow-decode-kept-Step.Rows batch) = stream_rows batch.columns
+
+abbrev pub stepping : List ArrowField → KeptNow → Seen → Result (Stepped × KeptNow) arrow-Error
+stepping fields kept (tag, (header, body)) = cond (eqb tag 2) (on_ok (defining_kept header body false kept) (λ it. Ok (stream_defined, it)))
+  (cond (eqb tag 3) (on_ok (rows_kept fields header body kept) (λ it. Ok (stream_rows it.0, it.1))) (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub step_from : List ArrowField → KeptNow → Option Seen → Result (Stepped × KeptNow) arrow-Error
+step_from _ kept None = Ok (stream_over, kept)
+step_from fields kept (Some it) = stepping fields kept it
+
+abbrev pub step_talk : {X : Type 0} → List ArrowField → KeptNow → Asking X (Stepped × KeptNow)
+step_talk fields kept = trying (message_talk None) (λ it. done (step_from fields kept it))
+
+-- ---- Visiting a stream
+
+-- Before the schema, or between two messages with the number of batches so far.
+abbrev pub StreamStage : Type 0
+StreamStage = Option (List ArrowField × (KeptNow × ℕ))
+
+abbrev pub or_stop : {K A : Type 0} → Result (K ⊎ Result A arrow-Error) arrow-Error → K ⊎ Result A arrow-Error
+or_stop (Ok it) = it
+or_stop (Err error) = inr (Err error)
+
+abbrev pub stream_opened : Result (List ArrowField) arrow-Error → StreamStage ⊎ Result ℕ arrow-Error
+stream_opened fields = or_stop (on_ok fields (λ fields. on_ok (kept_from fields) (λ kept. Ok (inl (Some (fields, (kept, 0)))))))
+
+abbrev pub stream_stepped : (limit : ℕ) → List ArrowField → (count : ℕ) → Result (Stepped × KeptNow) arrow-Error → Talk Table (StreamStage ⊎ Result ℕ arrow-Error)
+stream_stepped _ _ _ (Err error) = done (inr (Err error))
+stream_stepped limit fields count (Ok (step, kept)) = elim step as (λ _. Talk Table (StreamStage ⊎ Result ℕ arrow-Error)) [
+    stream_over ↦ done (inr (Ok count))
+  | stream_defined ↦ done (inl (Some (fields, (kept, count))))
+  | stream_rows table ↦ ask (showing table) (λ goes. done (cond goes (inl (Some (fields, (kept, counted limit count)))) (inr (Ok (counted limit count)))))
+  ]
+
+abbrev pub stream_turn : (limit : ℕ) → StreamStage → Talk Table (StreamStage ⊎ Result ℕ arrow-Error)
+stream_turn _ None = followed schema_talk (λ it. done (stream_opened it))
+stream_turn limit (Some (fields, (kept, count))) = followed (step_talk fields kept) (stream_stepped limit fields count)
+
+-- The caller sees a batch with these columns.
+abbrev pub SeesTable {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → V → Table → Bool → V → Type 𝓁
+SeesTable shows before table goes after = (batch : batch-RecordBatch) × (batch.columns ≡ table) × shows before batch goes after
+
+-- ---- Visiting a file
+
+abbrev pub going_then : {X A : Type 0} → (at : ℕ) → Asking X A → Asking X A
+going_then at next = ask (going at) (λ there. cond there next gone_wrong)
+
+abbrev pub whole_at : {X : Type 0} → (at size : ℕ) → Asking X (List ℕ)
+whole_at at size = going_then at (whole_talk size)
+
+abbrev pub footer_place : (total : ℕ) (tail : List ℕ) → Result (ℕ × ℕ) arrow-Error
+footer_place total tail = cond (ends_with eqb tail magic) (on_ok (on_ok (word_at tail 0) size_of) (λ len. cond (ltb 16777216 len) (Err arrow-Error.LimitExceeded)
+  (cond (ltb total 10 || ltb (total - 10) (len + 8)) (Err arrow-Error.Truncated)
+    (cond (ltb (total - 10 - (len + 8)) 8 || not (eqb ((total - 10 - (len + 8)) % 8) 0)) invalid (Ok (total - 10 - (len + 8), len))))))
+  (Err arrow-Error.InvalidMagic)
+
+abbrev pub no_more_messages : List ℕ → Result ⊤ arrow-Error
+no_more_messages prefix = on_ok (metadata_size prefix) (λ len. cond (eqb len 0) (Ok tt) invalid)
+
+abbrev pub footer_after : {X : Type 0} → ℕ × ℕ → Asking X (ℕ × FlatTable)
+footer_after (at, len) = trying (whole_at at 8) (λ prefix. with_ok (λ _. trying (whole_talk len) (λ bytes. done (on_ok (footer_table bytes) (λ root. Ok (at, root))))) (no_more_messages prefix))
+
+abbrev pub footer_read : {X : Type 0} → Option ℕ → Asking X (ℕ × FlatTable)
+footer_read None = gone_wrong
+footer_read (Some total) = cond (ltb total 10) (done (Err arrow-Error.Truncated)) (trying (whole_at (total - 10) 10) (λ tail. with_ok footer_after (footer_place total tail)))
+
+-- Where the messages end, and the footer.
+abbrev pub footer_talk : {X : Type 0} → Asking X (ℕ × FlatTable)
+footer_talk = ask ending footer_read
+
+abbrev pub tile : (entries : List ℕ) (at end : ℕ) → Result ℕ arrow-Error
+tile list at end = on_ok (block_in list) (λ block. cond (not (eqb block.offset at) || (ltb block.metadata 16 || (not (eqb (block.metadata % 8) 0) || not (eqb (block.body % 8) 0)))) invalid
+  (cond (ltb 16777224 block.metadata || ltb 268435456 block.body) (Err arrow-Error.LimitExceeded)
+    (cond (ltb (length list) 24 || (ltb end at || ltb (end - at) (block.metadata + block.body))) invalid (Ok (at + (block.metadata + block.body))))))
+
+abbrev pub dictionary_first : (definitions records : List ℕ) → Result Bool arrow-Error
+dictionary_first definitions records = cond (is_blank records) (Ok true) (cond (is_blank definitions) (Ok false)
+  (on_ok (on_ok (wide_at definitions 0) size_of) (λ one. on_ok (on_ok (wide_at records 0) size_of) (λ other. Ok (ltb one other)))))
+
+-- The blocks fill the file from `at` to `end`, each list in order.
+abbrev pub tiled : (steps : ℕ) (definitions records : List ℕ) (at end : ℕ) → Result ⊤ arrow-Error
+tiled zero _ _ _ _ = invalid
+tiled (suc steps) definitions records at end = cond (is_blank definitions && is_blank records) (cond (eqb at end) (Ok tt) invalid)
+  (on_ok (dictionary_first definitions records) (λ first. cond first
+    (on_ok (tile definitions at end) (λ next. tiled steps (drop 24 definitions) records next end))
+    (on_ok (tile records at end) (λ next. tiled steps definitions (drop 24 records) next end))))
+
+abbrev pub matching : FlatTable → List ArrowField → Result ⊤ arrow-Error
+matching root fields = on_ok (on_ok (child_of root 1) schema_in) (λ other. cond (same_schema other fields) (Ok tt) (Err arrow-Error.SchemaMismatch))
+
+abbrev pub entries_in : FlatTable → (start end : ℕ) → Result (List ℕ × List ℕ) arrow-Error
+entries_in root start end = on_ok (definitions_in root) (λ definitions. on_ok (list_field root 3 24) (λ records.
+  on_ok (tiled (length definitions + length records + 1) definitions records start end) (λ _. Ok (definitions, records))))
+
+abbrev pub FileOpened : Type 0
+FileOpened = List ArrowField × (List ℕ × List ℕ)
+
+abbrev pub entries_from : List ArrowField → (end : ℕ) → FlatTable → Option ℕ → Result FileOpened arrow-Error
+entries_from _ _ _ None = Err arrow-Error.Io
+entries_from fields end root (Some start) = on_ok (entries_in root start end) (λ it. Ok (fields, it))
+
+-- The file's fields, and the entries of its dictionaries and batches.
+abbrev pub file_schema_after : {X : Type 0} → ℕ × FlatTable → Asking X FileOpened
+file_schema_after (end, root) = trying (whole_at 0 8) (λ front. cond (starts_with eqb front magic)
+  (trying schema_talk (λ fields. with_ok (λ _. ask placing (λ start. done (entries_from fields end root start))) (matching root fields))) (done (Err arrow-Error.InvalidMagic)))
+
+abbrev pub file_schema_talk : {X : Type 0} → Asking X FileOpened
+file_schema_talk = trying footer_talk file_schema_after
+
+abbrev pub of_kind : (tag : ℕ) → Option Seen → Result (FlatTable × List ℕ) arrow-Error
+of_kind _ None = invalid
+of_kind tag (Some (kind, it)) = cond (eqb kind tag) (Ok it) invalid
+
+abbrev pub entry_after : {X : Type 0} → (tag : ℕ) → arrow-Block → Asking X (FlatTable × List ℕ)
+entry_after tag block = going_then block.offset (trying (message_talk (Some block)) (λ it. done (of_kind tag it)))
+
+abbrev pub entry_talk : {X : Type 0} → (tag : ℕ) (entry : List ℕ) → Asking X (FlatTable × List ℕ)
+entry_talk tag entry = with_ok (entry_after tag) (block_in entry)
+
+abbrev pub load_talk : {X : Type 0} → (count : ℕ) (definitions : List ℕ) → KeptNow → Asking X KeptNow
+load_talk zero _ kept = done (Ok kept)
+load_talk (suc count) definitions kept = trying (entry_talk 2 definitions) (λ it. with_ok (load_talk count (drop 24 definitions)) (defining_kept it.0 it.1 true kept))
+
+abbrev pub rows_talk : {X : Type 0} → List ArrowField → (entry : List ℕ) → KeptNow → Asking X (Table × KeptNow)
+rows_talk fields entry kept = trying (entry_talk 3 entry) (λ it. done (rows_kept fields it.0 it.1 kept))
+
+abbrev pub records_talk : (left : ℕ) → List ArrowField → (records : List ℕ) → KeptNow → (count : ℕ) → Asking Table ℕ
+records_talk zero _ _ _ count = done (Ok count)
+records_talk (suc left) fields records kept count = trying (rows_talk fields records kept) (λ it. ask (showing it.0) (λ goes.
+  cond goes (records_talk left fields (drop 24 records) it.1 (count + 1)) (done (Ok (count + 1)))))
+
+abbrev pub visit_after : FileOpened → Asking Table ℕ
+visit_after (fields, (definitions, records)) = with_ok (λ kept. trying (load_talk (length definitions / 24) definitions kept) (λ kept.
+  records_talk (length records / 24) fields records kept 0)) (kept_from fields)
+
+abbrev pub file_visit : Asking Table ℕ
+file_visit = trying file_schema_talk visit_after

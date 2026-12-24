@@ -1,0 +1,139 @@
+//! What stays from one message of a visit to the next: the dictionaries, and what they take of
+//! the limits. A dictionary that is replaced gives its share back.
+
+use super::dictionary::Dictionaries;
+use super::rows::batch;
+use super::schema::Field;
+use super::visit::Scratch;
+use crate::arrow::flat::Table;
+use crate::arrow::{Budget, Error, BATCH};
+use crate::RecordBatch;
+use std::collections::BTreeMap;
+use std::io::Read;
+
+ghost { from Prim.Native.Nat use min };
+ghost { from std.List use map };
+
+const DICTIONARY: u8 = 2;
+
+#[derive(Drop)]
+pub(crate) struct Kept {
+    dictionaries: Dictionaries,
+    budget: Budget,
+    costs: BTreeMap<i64, (usize, usize)>,
+}
+
+/// What came of one message.
+#[derive(Drop)]
+pub(crate) enum Step {
+    End,
+    Defined,
+    Rows(RecordBatch),
+}
+
+/// The sum, but no more than `most`.
+fn up_to(one: usize, other: usize, most: usize) -> usize
+    ensures { result ≡ min (one + other) most }
+{
+    if one >= most || other >= most - one { most } else { one + other }
+}
+
+fn cost_of(costs: &BTreeMap<i64, (usize, usize)>, id: i64) -> (usize, usize)
+    ensures { result ≡ specs.cost_of id costs.now }
+{
+    match costs.get(&id) {
+        Some(cost) => *cost,
+        None => (0, 0),
+    }
+}
+
+/// Give back what a dictionary took.
+fn refund(budget: &mut Budget, cost: (usize, usize))
+    ensures { specs.budget_now budget.new ≡ specs.refunded cost (specs.budget_now budget.old) }
+{
+    budget.cells = up_to(budget.cells, cost.0, 16 * 1024 * 1024);
+    budget.buffer_bytes = up_to(budget.buffer_bytes, cost.1, 256 * 1024 * 1024);
+}
+
+/// Compressed buffers are charged when they are unpacked.
+fn charge(budget: &mut Budget, header: &Table<'_>, len: usize) -> Result<(), Error>
+    ensures {
+        elim result [ Ok _ ↦ Ok (specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.charged (specs.flat_of header.now) len (specs.budget_now budget.old)
+    }
+{
+    if header.child(1)?.present(3)? { Ok(()) } else { budget.take_buffer(len) }
+}
+
+impl Kept {
+    pub(crate) fn new(fields: &[Field<'_>]) -> Result<Self, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (specs.kept_now it) | Err error ↦ Err error ] ≡ specs.kept_from (map specs.field_now fields.now)
+        }
+    {
+        let dictionaries = Dictionaries::new(fields)?;
+        Ok(Self { dictionaries, budget: Budget::new(), costs: BTreeMap::new() })
+    }
+
+    pub(super) fn define(&mut self, header: &Table<'_>, body: &[u8], file: bool) -> Result<(), Error>
+        ensures {
+            elim result [ Ok _ ↦ Ok (specs.kept_now self.new) | Err error ↦ Err error ]
+              ≡ specs.defining_kept (specs.flat_of header.now) body.now file (specs.kept_now self.old)
+        }
+    {
+        let id = header.long(0)?;
+        let mut cost = cost_of(&self.costs, id);
+        if header.byte(2)? == 0 {
+            refund(&mut self.budget, cost);
+            cost = (0, 0);
+        }
+        let (cells, bytes) = (self.budget.cells, self.budget.buffer_bytes);
+        charge(&mut self.budget, header, body.len())?;
+        self.dictionaries.define(header, body, file, &mut self.budget)?;
+        let cells = up_to(cost.0, cells.saturating_sub(self.budget.cells), 16 * 1024 * 1024);
+        let bytes = up_to(cost.1, bytes.saturating_sub(self.budget.buffer_bytes), 256 * 1024 * 1024);
+        self.costs.insert(id, (cells, bytes));
+        Ok(())
+    }
+
+    /// Every batch has the full limits.
+    pub(super) fn rows(&mut self, fields: &[Field<'_>], header: &Table<'_>, body: &[u8]) -> Result<RecordBatch, Error>
+        requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            elim result [ Ok it ↦ Ok (it.columns, specs.kept_now self.new) | Err error ↦ Err error ]
+              ≡ specs.rows_kept (map specs.field_now fields.now) (specs.flat_of header.now) body.now (specs.kept_now self.old)
+        }
+    {
+        self.dictionaries.reset_expansion();
+        batch(fields, header, body, &mut self.dictionaries, &mut Budget::new())
+    }
+
+    fn take(&mut self, fields: &[Field<'_>], tag: u8, header: &Table<'_>, body: &[u8]) -> Result<Step, Error>
+        requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            elim result [ Ok it ↦ Ok (specs.step_now it, specs.kept_now self.new) | Err error ↦ Err error ]
+              ≡ specs.stepping (map specs.field_now fields.now) (specs.kept_now self.old) (tag, (specs.flat_of header.now, body.now))
+        }
+    {
+        if tag == DICTIONARY {
+            self.define(header, body, false)?;
+            Ok(Step::Defined)
+        } else if tag == BATCH {
+            Ok(Step::Rows(self.rows(fields, header, body)?))
+        } else {
+            Err(Error::UnsupportedEncoding)
+        }
+    }
+
+    /// Read one message of a stream.
+    pub(crate) fn advance<R: Drop + Read>(&mut self, reader: &mut R, fields: &[Field<'_>], scratch: &mut Scratch) -> Result<Step, Error>
+        requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            specs.Happens (specs.Streams {X = ⊤} R-Read.read_gives) (specs.step_talk (map specs.field_now fields.now) (specs.kept_now self.old)) reader.old
+              (elim result [ Ok it ↦ Ok (specs.step_now it, specs.kept_now self.new) | Err error ↦ Err error ]) reader.new
+        }
+    {
+        let Some((tag, header, body)) = scratch.next(reader, None)? else { return Ok(Step::End) };
+        self.take(fields, tag, &header, body)
+    }
+}

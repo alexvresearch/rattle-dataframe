@@ -8,12 +8,13 @@ pub use decode::packed::{read_compact_stream, read_compact_file,
     read_compact_stream_reusing, read_compact_file_reusing};
 pub use decode::integer::{read_integer_stream, IntegerTable};
 pub(crate) use decode::embedded_temporal;
-pub(crate) use decode::visit::{Input, stream as scan_stream, file as scan_file};
+pub(crate) use decode::indexed::file_schema;
+pub(crate) use decode::kept::{Kept, Step};
+pub(crate) use decode::visit::{fields, schema_batch, Scratch};
 mod flat;
 
 use crate::RecordBatch;
 use std::io::{Read, Seek};
-use std::marker::Unconditional;
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum Error {
@@ -148,23 +149,55 @@ pub fn read_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error>
 /// Limits per batch are 16 Mi cells, 16 MiB metadata, 256 MiB body and 256 MiB
 /// decoded compressed buffers. Expanded dictionary strings and bytes share
 /// 64 MiB per batch. Active dictionaries share 16 Mi cells and 256 MiB.
-pub fn visit_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-    reader: &mut R, mut visit: F,
-) -> Result<usize, Error> {
-    scan_stream(reader, false, |event| match event {
-        Input::Schema(_) => true,
-        Input::Rows(batch) => visit(batch),
-    })
+pub fn visit_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(reader: &mut R, mut visit: F) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Turns (specs.Meets (specs.Streams R-Read.read_gives) (specs.SeesTable F-FnMut.post)) (specs.stream_turn (2 ^ usize_bits - 1))
+            None (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
+    let mut metadata = Vec::new();
+    let fields = fields(reader, &mut metadata)?;
+    let mut kept = Kept::new(&fields)?;
+    let mut scratch = Scratch::new();
+    let mut count = 0usize;
+    loop {
+        match kept.advance(reader, &fields, &mut scratch)? {
+            Step::End => return Ok(count),
+            Step::Defined => {}
+            Step::Rows(batch) => {
+                count = count.saturating_add(1);
+                if !visit(batch) { return Ok(count); }
+            }
+        }
+    }
 }
 
 /// Visit records from a seekable file in footer order. Validate the footer
 /// (up to 16 MiB) and load dictionaries before reading the requested records.
 /// Each batch has the same bounds and callback semantics as visit_stream.
-pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-    reader: &mut R, mut visit: F,
-) -> Result<usize, Error> {
-    scan_file(reader, false, |event| match event {
-        Input::Schema(_) => true,
-        Input::Rows(batch) => visit(batch),
-    })
+pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(reader: &mut R, mut visit: F) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+            specs.file_visit (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
+    let mut metadata = Vec::new();
+    let mut index = Vec::new();
+    let (fields, definitions, records) = file_schema(reader, &mut metadata, &mut index)?;
+    let mut kept = Kept::new(&fields)?;
+    let mut scratch = Scratch::new();
+    kept.load(reader, &mut scratch, definitions)?;
+    let mut rest = records;
+    let mut count = 0usize;
+    while rest.len() >= 24 {
+        let batch = kept.rows_at(reader, &fields, &mut scratch, rest)?;
+        count += 1;
+        if !visit(batch) { return Ok(count); }
+        rest = &rest[24..];
+    }
+    Ok(count)
 }

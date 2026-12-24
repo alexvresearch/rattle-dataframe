@@ -1,22 +1,56 @@
 use super::{Scan, ScanError, Executor};
-use crate::{RecordBatch, arrow, csv, jsonl};
+use crate::{RecordBatch, Schema, arrow, csv, jsonl};
 use std::io::{Read, Seek};
 use std::marker::Unconditional;
 
 impl<'a, F: Drop + FnMut(RecordBatch) -> bool + Unconditional> Executor<'a, F> {
-    // Schema events validate the plan even for a zero limit or a stream
-    // with no record batches. They do not appear in the output.
-    fn ipc(&mut self, event: arrow::Input) -> bool {
-        match event {
-            arrow::Input::Schema(batch) => {
-                if let Err(error) = self.validate(&batch) {
-                    self.error = Some(error);
-                    return false;
-                }
-                !self.done()
-            }
-            arrow::Input::Rows(batch) => self.accept(batch),
+    // The schema validates the plan even for a zero limit or a stream with no batches. A list of
+    // files has its own schema, which every file must fit.
+    fn begin(&mut self, schema: Option<&Schema>, empty: &RecordBatch) -> bool {
+        self.error = match schema {
+            Some(schema) => schema.validate(empty).err().map(ScanError::Schema),
+            None => self.validate(empty).err(),
+        };
+        self.error.is_none() && !self.done()
+    }
+
+    fn take(&mut self, schema: Option<&Schema>, batch: RecordBatch) -> bool {
+        match schema {
+            Some(schema) => self.aligned(schema, batch),
+            None => self.accept(batch),
         }
+    }
+
+    pub(super) fn arrow_stream<R: Drop + Read>(&mut self, schema: Option<&Schema>, reader: &mut R) -> Result<(), arrow::Error> {
+        let mut metadata = Vec::new();
+        let fields = arrow::fields(reader, &mut metadata)?;
+        let mut kept = arrow::Kept::new(&fields)?;
+        if !self.begin(schema, &arrow::schema_batch(&fields)?) { return Ok(()); }
+        let mut scratch = arrow::Scratch::new();
+        loop {
+            match kept.advance(reader, &fields, &mut scratch)? {
+                arrow::Step::End => return Ok(()),
+                arrow::Step::Defined => {}
+                arrow::Step::Rows(batch) => if !self.take(schema, batch) { return Ok(()); },
+            }
+        }
+    }
+
+    pub(super) fn arrow_file<R: Drop + Read + Seek>(&mut self, schema: Option<&Schema>, reader: &mut R) -> Result<(), arrow::Error> {
+        let mut metadata = Vec::new();
+        let mut index = Vec::new();
+        let (fields, definitions, records) = arrow::file_schema(reader, &mut metadata, &mut index)?;
+        let mut kept = arrow::Kept::new(&fields)?;
+        if !self.begin(schema, &arrow::schema_batch(&fields)?) { return Ok(()); }
+        let mut scratch = arrow::Scratch::new();
+        kept.load(reader, &mut scratch, definitions)?;
+        let mut rest = records;
+        while rest.len() >= 24 {
+            let batch = kept.rows_at(reader, &fields, &mut scratch, rest)?;
+            if !self.take(schema, batch) { return Ok(()); }
+            rest = &rest[24..];
+        }
+        Ok(())
     }
 }
 
@@ -25,7 +59,7 @@ impl Scan {
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let mut exec = self.executor(visit);
-        arrow::scan_stream(reader, true, |event| exec.ipc(event)).map_err(ScanError::Arrow)?;
+        exec.arrow_stream(None, reader).map_err(ScanError::Arrow)?;
         exec.finish()
     }
 
@@ -33,7 +67,7 @@ impl Scan {
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let mut exec = self.executor(visit);
-        arrow::scan_file(reader, true, |event| exec.ipc(event)).map_err(ScanError::Arrow)?;
+        exec.arrow_file(None, reader).map_err(ScanError::Arrow)?;
         exec.finish()
     }
 
