@@ -1,0 +1,384 @@
+from RattleGenerated.Prelude use ThisTarget
+mod BucketCalls ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
+from Rattle.dataframe.crate.needs use time_window-impl-TimeWindow-new-returns-goal, time_window-resample-impl-Resample-append-returns-clause-told-goal, time_window-resample-impl-Resample-new-returns-goal, time_window-resample-settled-returns-goal, time_window-resample-take_table-returns-goal, time_window-resample-take_table-settled-requires-goal, time_window-resample-take_table-starts-requires-clause-counted-goal, time_window-resample-take_table-starts-requires-clause-ready-goal, time_window-resample-take_table-starts-requires-clause-times-goal, time_window-resample-take_table-starts-requires-clause-types-goal, time_window-resample-take_table-take_batch-requires-clause-inputs-goal, time_window-resample-take_table-take_batch-requires-clause-keys-goal, time_window-resample-take_table-take_batch-requires-clause-level-goal, time_window-resample-take_table-take_batch-requires-clause-open-goal
+from Rattle.dataframe.crate.proofs.Dispatch use kinds-same
+from Rattle.dataframe.crate.proofs.ReportCalls use all-long, plain-found, plain-long
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.dataframe.crate.proofs.Stepping use append-nil, append-three
+from Rattle.dataframe.crate.proofs.TimeCalls use clock-found, columns-long, from-ok, keys-next, now-of, ticks-next
+from Rattle.dataframe.crate.proofs.WindowCalls use keys-alike, level-of, map-twice, rows-more
+from Rattle.dataframe.crate.proofs.WindowHelpers use map-long
+from Rattle.dataframe.specs use Aggs, AllLong, Batch, BucketsKept, BucketsSince, ClocksFollow, ClocksFrom, ClocksGiven, ClocksHold, ClocksKept, GroupsKept, Starts, Table, batch_fault, batch_rows, bucket_batch, bucket_batches, bucket_fault, bucket_row_fault, bucket_starts, bucket_table_fault, clock_named, clock_type_fault, columns_named, first_clock_fault, height, key_type, keys_named, later_clock_fault, mismatch_at, missing, or_empty, or_no_clock, row_keys, rows_in, same_type, sources_named, start_column, start_fault, starts_or_none, ticks, ticks_named, type_of, with_all, wrapped_fault
+from Rattle.dataframe.types use batch-Column, batch-DataType, report-ReportError, report-groups-Groups, time_window-TimeWindowError, time_window-resample-Bound, time_window-resample-Resample, time_window-starts-Clocks, time_window-starts-StartFault
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIntegers.Integer use ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use get_or, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- What is grouped of many tables
+
+pub bucket-rows : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (before past : List Table) → batch_rows (bucket_batches names time width offset aggs before past) ≡ rows_in past
+bucket-rows _ _ _ _ _ _ [] = refl
+bucket-rows names time width offset aggs before (first ∷ rest) = ap (λ n. height first + n) (bucket-rows names time width offset aggs (before ++ [ first ]) rest)
+
+pub bucket-next : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (before past : List Table) (table : Table)
+  → bucket_batches names time width offset aggs before (past ++ [ table ]) ≡ bucket_batches names time width offset aggs before past ++ [ bucket_batch names time width offset aggs (before ++ past) table ]
+bucket-next names time width offset aggs before [] table = ap (λ it. [ bucket_batch names time width offset aggs it table ]) (sym (append-nil before))
+bucket-next names time width offset aggs before (first ∷ rest) table =
+  ap (λ it. bucket_batch names time width offset aggs before first ∷ it) (bucket-next names time width offset aggs (before ++ [ first ]) rest table
+    ∙ ap (λ it. bucket_batches names time width offset aggs (before ++ [ first ]) rest ++ [ bucket_batch names time width offset aggs it table ]) (append-three before [ first ] rest))
+
+-- ---- The clocks
+
+abbrev Settled : List (List ℕ) → (time : List ℕ) → (past : List Table) → (clock : batch-Column) → (keys : List batch-Column) → Result time_window-starts-Clocks report-ReportError → Type 0
+Settled names time past clock keys result = elim result [
+    Err error ↦ clock_type_fault names time past clock keys ≡ some error
+  | Ok clocks ↦ (clock_type_fault names time past clock keys ≡ none) × (clocks.kind ≡ type_of clock) × (clocks.index.types ≡ map type_of keys)
+      × ClocksFrom names time past clocks × ClocksFollow names time past clocks
+  ]
+
+abbrev First : List (List ℕ) → (clock : batch-Column) → (keys : List batch-Column) → Result time_window-starts-Clocks report-ReportError → Type 0
+First names clock keys result = elim result [
+    Err error ↦ first_clock_fault names keys ≡ some error
+  | Ok clocks ↦ (first_clock_fault names keys ≡ none) × (clocks.kind ≡ type_of clock) × (clocks.index.types ≡ map type_of keys) × ((time : List ℕ) → ClocksFollow names time [] clocks)
+  ]
+
+opened : (names : List (List ℕ)) (time : List ℕ) (clock : batch-Column) (keys : List batch-Column) (result : Result time_window-starts-Clocks report-ReportError) → First names clock keys result → Settled names time [] clock keys result
+opened _ _ _ _ (Err _) is = is
+opened _ time _ _ (Ok _) (fine, kind, types, follows) = (fine, kind, types, tt, follows time)
+
+abbrev kept-if : time_window-starts-Clocks → Option report-ReportError → Result time_window-starts-Clocks report-ReportError
+kept-if clocks result = elim result [ some error ↦ Err error | none ↦ Ok clocks ]
+
+alike : (names : List (List ℕ)) (time : List ℕ) (kind : batch-DataType) (types : List batch-DataType) (clock : batch-Column) (keys : List batch-Column) → length types ≡ length keys
+  → later_clock_fault names time kind types clock keys ≡ none → (kind ≡ type_of clock) × (types ≡ map type_of keys)
+alike names time kind types clock keys long is = split (same_type (type_of clock) kind) refl (mismatch_at false 0 types keys) refl
+  where
+    split : (one : Bool) → same_type (type_of clock) kind ≡ one → (two : Option ℕ) → mismatch_at false 0 types keys ≡ two → (kind ≡ type_of clock) × (types ≡ map type_of keys)
+    split false p _ _ = absurd (grind only (p, is))
+    split true p (some at) q = absurd (grind only (p, q, is))
+    split true p none q = (sym (kinds-same (type_of clock) kind p), keys-alike 0 types keys long q)
+
+continued : (names : List (List ℕ)) (time : List ℕ) (past : List Table) (clock : batch-Column) (keys : List batch-Column) (clocks : time_window-starts-Clocks) (result : Option report-ReportError) → length keys ≡ length names
+  → ClocksKept names time past (some clocks) → result ≡ later_clock_fault names time clocks.kind clocks.index.types clock keys → Settled names time past clock keys (kept-if clocks result)
+continued _ _ [] _ _ _ _ _ never _ = absurd never
+continued names time (first ∷ rest) clock keys clocks result long ((kind, types, many), follows) is = split result (is ∙ (λ i. later_clock_fault names time (kind i) (types i) clock keys)) is
+  where
+    split : (result : Option report-ReportError) → result ≡ clock_type_fault names time (first ∷ rest) clock keys → result ≡ later_clock_fault names time clocks.kind clocks.index.types clock keys
+      → Settled names time (first ∷ rest) clock keys (kept-if clocks result)
+    split (some _) told _ = sym told
+    split none told now =
+      let count = ap length types ∙ map-long type_of (or_empty (columns_named names first)) ∙ many ∙ sym long in
+      let same = alike names time clocks.kind clocks.index.types clock keys count (sym now) in
+      (sym told, same.0, same.1, (kind, types, many), follows)
+
+unmixed : (names : List (List ℕ)) (time : List ℕ) (past : List Table) (clocks : time_window-starts-Clocks) → ClocksKept names time past (some clocks) → clocks.index.mixed ≡ false
+unmixed _ _ [] _ never = absurd never
+unmixed _ _ (_ ∷ _) _ (_, (_, _, mixed, _, _, _, _)) = mixed
+
+pub time_window-resample-settled-returns {𝓁} : time_window-resample-settled-returns-goal {𝓁}
+time_window-resample-settled-returns known past kept =
+  let names = known.args.names.now in
+  let time = known.args.time.now in
+  let clock = known.args.clock.now in
+  let keys = now-of known.args.keys.now in
+  elim known.match-old.branch [
+    inl way ↦
+      let nothing : past ≡ [] = subst (ClocksKept names time past) way.in-None.is kept in
+      transport (λ i. Settled names time (sym nothing i) clock keys (sym way.value-is i)) (opened names time clock keys way.new.result way.new.ensures.value)
+  | inr way ↦
+      let clocks = way.in-Some.field-0 in
+      let held : ClocksKept names time past (some clocks) = subst (ClocksKept names time past) way.in-Some.is kept in
+      let long = map-long (λ (it : RefValue batch-Column). it.now) known.args.keys.now ∙ known.requires in
+      let made : Settled names time past clock keys (kept-if clocks way.changed.result) = continued names time past clock keys clocks way.changed.result long held (way.changed.ensures.value (unmixed names time past clocks held)) in
+      let same : kept-if clocks way.changed.result ≡ way.match-changed.value = elim way.match-changed.branch [
+          inl then ↦ ap (kept-if clocks) then.in-Some-changed.is ∙ sym then.value-is
+        | inr else ↦ ap (kept-if clocks) else.in-None-changed.is ∙ sym else.value-is
+        ] in
+      subst (Settled names time past clock keys) (same ∙ sym way.value-is) made
+  ]
+
+-- ---- What a table takes
+
+abbrev split-clocks : Option time_window-resample-Bound → Option time_window-starts-Clocks
+split-clocks bound = elim bound [ none ↦ none | some bound ↦ some bound.clocks ]
+
+abbrev split-groups : Option time_window-resample-Bound → Option report-groups-Groups
+split-groups bound = elim bound [ none ↦ none | some bound ↦ some bound.groups ]
+
+abbrev both-parts : Option time_window-resample-Bound → Option time_window-starts-Clocks × Option report-groups-Groups
+both-parts bound = elim bound [ none ↦ (none, none) | some bound ↦ (some bound.clocks, some bound.groups) ]
+
+parted : (bound : Option time_window-resample-Bound) → ((both-parts bound).0 ≡ split-clocks bound) × ((both-parts bound).1 ≡ split-groups bound)
+parted none = (refl, refl)
+parted (some _) = (refl, refl)
+
+clocks-of : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (past : List Table) (bound : Option time_window-resample-Bound) → BucketsKept names time width offset aggs past bound → ClocksKept names time past (split-clocks bound)
+clocks-of _ _ _ _ _ _ none is = is
+clocks-of _ _ _ _ _ _ (some _) (one, _) = one
+
+groups-of : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (past : List Table) (bound : Option time_window-resample-Bound) → BucketsKept names time width offset aggs past bound
+  → GroupsKept (names ++ [ time ]) aggs (bucket_batches names time width offset aggs [] past) (split-groups bound)
+groups-of names time width offset aggs _ none is = ap (bucket_batches names time width offset aggs []) is
+groups-of _ _ _ _ _ _ (some _) (_, two) = two
+
+pub time_window-resample-take_table-settled-requires {𝓁} : time_window-resample-take_table-settled-requires-goal {𝓁}
+time_window-resample-take_table-settled-requires known =
+  let names = known.args.names.now in
+  let table = known.args.batch.now.columns in
+  let keys = known.in-Ok-columns_named.field-0 in
+  let found = from-ok now-of known.columns_named.result (columns_named names table) keys known.in-Ok-columns_named.is known.columns_named.ensures.value in
+  ap length known.deref.ensures.value ∙ sym (map-long (λ (it : RefValue batch-Column). it.now) keys) ∙ columns-long names table (now-of keys) found
+
+-- What `settled` tells of the clocks of a table.
+settled-as : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (past : List Table) (bound : Option time_window-resample-Bound) (old : Option time_window-starts-Clocks) (clock : batch-Column) (keys' keys : List (RefValue batch-Column))
+  (result : Result time_window-starts-Clocks report-ReportError) (clocks : time_window-starts-Clocks)
+  → BucketsKept names time width offset aggs past bound → old ≡ split-clocks bound → keys' ≡ keys → result ≡ Ok clocks → ((past : List Table) → ClocksKept names time past old → Settled names time past clock (now-of keys') result)
+  → Settled names time past clock (now-of keys) (Ok clocks)
+settled-as names time width offset aggs past bound old clock keys' keys result clocks kept part same is told =
+  transport (λ i. Settled names time past clock (now-of (same i)) (is i)) (told past (subst (ClocksKept names time past) (sym part) (clocks-of names time width offset aggs past bound kept)))
+
+pub time_window-resample-take_table-starts-requires-clause-ready {𝓁} : time_window-resample-take_table-starts-requires-clause-ready-goal {𝓁}
+time_window-resample-take_table-starts-requires-clause-ready known =
+  let (past, (_, kept)) = known.requires.open in
+  let part = ap (λ it. it.0) known.parted-clocks.ensures.value ∙ (parted known.args.bound).0 in
+  let (_, _, _, _, (ready, _, _, _, _, _, _)) = settled-as known.args.names.now known.args.time.now known.args.grid.width known.args.grid.offset known.args.aggs.now past known.args.bound known.parted-clocks.result.0 known.in-Ok.field-0.now
+        known.deref.result.now known.in-Ok-columns_named.field-0 known.settled.result known.in-Ok-settled.field-0 kept part known.deref.ensures.value known.in-Ok-settled.is known.settled.ensures.value in
+  ready
+
+pub time_window-resample-take_table-starts-requires-clause-types {𝓁} : time_window-resample-take_table-starts-requires-clause-types-goal {𝓁}
+time_window-resample-take_table-starts-requires-clause-types known =
+  let (past, (_, kept)) = known.requires.open in
+  let keys = known.in-Ok-columns_named.field-0 in
+  let part = ap (λ it. it.0) known.parted-clocks.ensures.value ∙ (parted known.args.bound).0 in
+  let (_, _, types, _, (_, _, mixed, _, _, _, _)) = settled-as known.args.names.now known.args.time.now known.args.grid.width known.args.grid.offset known.args.aggs.now past known.args.bound known.parted-clocks.result.0 known.in-Ok.field-0.now
+        known.deref.result.now keys known.settled.result known.in-Ok-settled.field-0 kept part known.deref.ensures.value known.in-Ok-settled.is known.settled.ensures.value in
+  types ∙ sym (map-twice (λ (it : RefValue batch-Column). it.now) type_of keys) ∙ (λ i. map (λ (it : RefValue batch-Column). key_type (sym mixed i) it.now) (sym known.deref-2.ensures.value i))
+
+pub time_window-resample-take_table-starts-requires-clause-times {𝓁} : time_window-resample-take_table-starts-requires-clause-times-goal {𝓁}
+time_window-resample-take_table-starts-requires-clause-times known =
+  let table = known.args.batch.now.columns in
+  let time = known.args.time.now in
+  let clock = known.in-Ok.field-0.now in
+  let found = clock-found time table clock (from-ok (λ (it : RefValue batch-Column). it.now) known.clock_named.result (clock_named time table) known.in-Ok.field-0 known.in-Ok.is known.clock_named.ensures.value) in
+  ap length known.ticks.ensures.value ∙ found.1 ∙ level-of (height table) table time clock known.ranges.batch-invariant.level found.0 ∙ sym known.len.ensures.value
+
+pub time_window-resample-take_table-starts-requires-clause-counted {𝓁} : time_window-resample-take_table-starts-requires-clause-counted-goal {𝓁}
+time_window-resample-take_table-starts-requires-clause-counted known =
+  let (past, (rows-are, kept)) = known.requires.open in
+  let names = known.args.names.now in
+  let part = ap (λ it. it.0) known.parted-clocks.ensures.value ∙ (parted known.args.bound).0 in
+  let (_, _, _, _, (_, knows, _, _, _, _, _)) = settled-as names known.args.time.now known.args.grid.width known.args.grid.offset known.args.aggs.now past known.args.bound known.parted-clocks.result.0 known.in-Ok.field-0.now
+        known.deref.result.now known.in-Ok-columns_named.field-0 known.settled.result known.in-Ok-settled.field-0 kept part known.deref.ensures.value known.in-Ok-settled.is known.settled.ensures.value in
+  (with_all [] (keys_named names past), rows_in past, knows, transport (λ i. rows-are i + sym known.len.ensures.value i ≤ missing) known.requires.fits)
+
+-- ---- What the groups get
+
+pub time_window-resample-take_table-take_batch-requires-clause-keys {𝓁} : time_window-resample-take_table-take_batch-requires-clause-keys-goal {𝓁}
+time_window-resample-take_table-take_batch-requires-clause-keys known =
+  let names = known.args.names.now in
+  let table = known.args.batch.now.columns in
+  let keys = known.in-Ok-columns_named.field-0 in
+  let start : RefValue batch-Column = record { now = known.start_column-starts.result } in
+  let found = from-ok now-of known.columns_named.result (columns_named names table) keys known.in-Ok-columns_named.is known.columns_named.ensures.value in
+  let long = sym (map-long (λ (it : RefValue batch-Column). it.now) keys) ∙ columns-long names table (now-of keys) found in
+  ap length (known.deref-4.ensures.value ∙ known.push.ensures.value) ∙ length-append keys [ start ] ∙ ap (λ n. n + 1) long
+    ∙ sym (ap length (known.deref-3.ensures.value ∙ known.labels.ensures.value) ∙ length-append names [ known.args.time.now ])
+
+pub time_window-resample-take_table-take_batch-requires-clause-inputs {𝓁} : time_window-resample-take_table-take_batch-requires-clause-inputs-goal {𝓁}
+time_window-resample-take_table-take_batch-requires-clause-inputs known =
+  let table = known.args.batch.now.columns in
+  let time = known.args.time.now in
+  let aggs = known.args.aggs.now in
+  let inputs = known.in-Ok-sources_named.field-0 in
+  let found = from-ok now-of known.sources_named.result (sources_named time false aggs table) inputs known.in-Ok-sources_named.is known.sources_named.ensures.value in
+  ap length known.deref-5.ensures.value ∙ sym (map-long (λ (it : RefValue batch-Column). it.now) inputs) ∙ plain-long time table aggs (now-of inputs) (plain-found time aggs table (now-of inputs) found)
+
+pub time_window-resample-take_table-take_batch-requires-clause-level {𝓁} : time_window-resample-take_table-take_batch-requires-clause-level-goal {𝓁}
+time_window-resample-take_table-take_batch-requires-clause-level known =
+  let table = known.args.batch.now.columns in
+  let time = known.args.time.now in
+  let aggs = known.args.aggs.now in
+  let inputs = known.in-Ok-sources_named.field-0 in
+  let found = from-ok now-of known.sources_named.result (sources_named time false aggs table) inputs known.in-Ok-sources_named.is known.sources_named.ensures.value in
+  transport (λ i. AllLong (sym known.len-2.ensures.value i) (now-of (sym known.deref-5.ensures.value i)))
+    (all-long time table aggs (now-of inputs) known.ranges.batch-invariant.level (plain-found time aggs table (now-of inputs) found))
+
+pub time_window-resample-take_table-take_batch-requires-clause-open {𝓁} : time_window-resample-take_table-take_batch-requires-clause-open-goal {𝓁}
+time_window-resample-take_table-take_batch-requires-clause-open known =
+  let (past, (rows-are, kept)) = known.requires.open in
+  let names = known.args.names.now in
+  let time = known.args.time.now in
+  let width = known.args.grid.width in
+  let offset = known.args.grid.offset in
+  let aggs = known.args.aggs.now in
+  let batches = bucket_batches names time width offset aggs [] past in
+  let part = ap (λ it. it.1) known.parted-clocks.ensures.value ∙ (parted known.args.bound).1 in
+  ( batches
+  , rows-are ∙ sym (bucket-rows names time width offset aggs [] past)
+  , transport (λ i. GroupsKept (sym (known.deref-3.ensures.value ∙ known.labels.ensures.value) i) aggs batches (sym part i)) (groups-of names time width offset aggs past known.args.bound kept) )
+
+-- ---- What a table leaves
+
+clocks-more : (names : List (List ℕ)) (time : List ℕ) (past : List Table) (table : Table) (clock : batch-Column) (keys : List batch-Column) (old new : time_window-starts-Clocks)
+  → clock_named time table ≡ Ok clock → columns_named names table ≡ Ok keys → (old.kind ≡ type_of clock) → (old.index.types ≡ map type_of keys) → ClocksFrom names time past old
+  → (new.kind ≡ old.kind) × (new.index.types ≡ old.index.types) → ClocksHold (keys_named names past ++ row_keys keys 0 (height table)) (ticks_named time past ++ ticks clock) (rows_in past + height table) new
+  → ClocksKept names time (past ++ [ table ]) (some new)
+clocks-more names time past table clock keys old new a b kind types from (same-kind, same-types) holds =
+  split past from (transport (λ i. ClocksHold (sym (keys-next names past table keys b) i) (sym (ticks-next time past table clock (clock-found time table clock a).0) i) (sym (rows-more past table) i) new) holds)
+  where
+    split : (past : List Table) → ClocksFrom names time past old → ClocksFollow names time (past ++ [ table ]) new → ClocksKept names time (past ++ [ table ]) (some new)
+    split [] _ follows =
+      ( ( same-kind ∙ kind ∙ ap (λ it. type_of (or_no_clock it)) (sym a)
+        , same-types ∙ types ∙ ap (λ it. map type_of (or_empty it)) (sym b)
+        , ap (λ it. length (or_empty it)) b ∙ columns-long names table keys b )
+      , follows )
+    split (_ ∷ _) (first-kind, first-types, many) follows = ((same-kind ∙ first-kind, same-types ∙ first-types, many), follows)
+
+abbrev Took : (names : List (List ℕ)) → (time : List ℕ) → Aggs → (past : List Batch) → Batch → Result report-groups-Groups report-ReportError → Type 0
+Took names time aggs past batch result = elim result [
+    Err error ↦ batch_fault names time aggs past batch ≡ some error
+  | Ok groups ↦ (batch_fault names time aggs past batch ≡ none) × GroupsKept names aggs (past ++ [ batch ]) (some groups)
+  ]
+
+abbrev after-starts : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (past : List Table) (clock : batch-Column) (keys inputs : List batch-Column) (count : ℕ) → Starts → Option time_window-TimeWindowError
+after-starts names time width offset aggs past clock keys inputs count it = elim it [
+    Err fault ↦ some (start_fault (rows_in past + fault.0) fault.1)
+  | Ok starts ↦ wrapped_fault (batch_fault (names ++ [ time ]) time aggs (bucket_batches names time width offset aggs [] past) (keys ++ [ start_column clock starts ], inputs, count))
+  ]
+
+-- With columns, types and starts that are fine, only the groups can fail.
+fault-is : (names : List (List ℕ)) (time : List ℕ) (width offset : ℤ) (aggs : Aggs) (past : List Table) (table : Table) (clock : batch-Column) (keys inputs : List batch-Column) (starts : List (Option ℤ))
+  → clock_named time table ≡ Ok clock → columns_named names table ≡ Ok keys → sources_named time false aggs table ≡ Ok inputs → clock_type_fault names time past clock keys ≡ none
+  → bucket_starts names time width offset past keys (ticks clock) (height table) ≡ Ok starts
+  → bucket_table_fault names time width offset aggs past table
+    ≡ wrapped_fault (batch_fault (names ++ [ time ]) time aggs (bucket_batches names time width offset aggs [] past) (keys ++ [ start_column clock starts ], inputs, height table))
+fault-is names time width offset aggs past table clock keys inputs starts a b c d e =
+  ap (λ (it : Result batch-Column report-ReportError). elim it [
+      Err error ↦ some (time_window-TimeWindowError.Report error)
+    | Ok clock ↦ elim (columns_named names table) [
+        Err error ↦ some (time_window-TimeWindowError.Report error)
+      | Ok keys ↦ elim (sources_named time false aggs table) [
+          Err error ↦ some (time_window-TimeWindowError.Report error)
+        | Ok inputs ↦ bucket_row_fault names time width offset aggs past clock keys inputs (height table)
+        ]
+      ]
+    ]) a
+  ∙ ap (λ (it : Result (List batch-Column) report-ReportError). elim it [
+        Err error ↦ some (time_window-TimeWindowError.Report error)
+      | Ok keys ↦ elim (sources_named time false aggs table) [
+          Err error ↦ some (time_window-TimeWindowError.Report error)
+        | Ok inputs ↦ bucket_row_fault names time width offset aggs past clock keys inputs (height table)
+        ]
+      ]) b
+  ∙ ap (λ (it : Result (List batch-Column) report-ReportError). elim it [
+          Err error ↦ some (time_window-TimeWindowError.Report error)
+        | Ok inputs ↦ bucket_row_fault names time width offset aggs past clock keys inputs (height table)
+        ]) c
+  ∙ ap (λ (it : Option report-ReportError). elim it [
+      some error ↦ some (time_window-TimeWindowError.Report error)
+    | none ↦ after-starts names time width offset aggs past clock keys inputs (height table) (bucket_starts names time width offset past keys (ticks clock) (height table))
+    ]) d
+  ∙ ap (after-starts names time width offset aggs past clock keys inputs (height table)) e
+
+pub time_window-resample-take_table-returns {𝓁} : time_window-resample-take_table-returns-goal {𝓁}
+time_window-resample-take_table-returns known past (rows-are, kept) =
+  let names = known.args.names.now in
+  let time = known.args.time.now in
+  let width = known.args.grid.width in
+  let offset = known.args.grid.offset in
+  let aggs = known.args.aggs.now in
+  let table = known.args.batch.now.columns in
+  let clock = known.in-Ok.field-0.now in
+  let keys = known.in-Ok-columns_named.field-0 in
+  let inputs = known.in-Ok-sources_named.field-0 in
+  let starts = known.in-Ok-starts.field-0 in
+  let clocks = known.in-Ok-settled.field-0 in
+  let batches = bucket_batches names time width offset aggs [] past in
+  let start : RefValue batch-Column = record { now = known.start_column-starts.result } in
+  let a = from-ok (λ (it : RefValue batch-Column). it.now) known.clock_named.result (clock_named time table) known.in-Ok.field-0 known.in-Ok.is known.clock_named.ensures.value in
+  let b = from-ok now-of known.columns_named.result (columns_named names table) keys known.in-Ok-columns_named.is known.columns_named.ensures.value in
+  let c = from-ok now-of known.sources_named.result (sources_named time false aggs table) inputs known.in-Ok-sources_named.is known.sources_named.ensures.value in
+  let part-0 = ap (λ it. it.0) known.parted-clocks.ensures.value ∙ (parted known.args.bound).0 in
+  let part-1 = ap (λ it. it.1) known.parted-clocks.ensures.value ∙ (parted known.args.bound).1 in
+  let (fine, kind, types, from, follows) = settled-as names time width offset aggs past known.args.bound known.parted-clocks.result.0 clock known.deref.result.now keys known.settled.result clocks kept part-0 known.deref.ensures.value known.in-Ok-settled.is known.settled.ensures.value in
+  let small : rows_in past + known.len.result ≤ missing = transport (λ i. rows-are i + sym known.len.ensures.value i ≤ missing) known.requires.fits in
+  let gave : ClocksGiven names time width offset past (now-of keys) (ticks clock) (height table) (Ok starts) known.borrow-starts.new =
+        transport (λ i. ClocksGiven names time width offset past (now-of (known.deref-2.ensures.value i)) (known.ticks.ensures.value i) (known.len.ensures.value i) (known.in-Ok-starts.is i) known.borrow-starts.new)
+          (known.starts.ensures.told names time past follows small) in
+  let batch : Batch = (now-of keys ++ [ start_column clock starts ], now-of inputs, height table) in
+  let keys-are : now-of known.deref-4.result.now ≡ now-of keys ++ [ start_column clock starts ] =
+        ap now-of (known.deref-4.ensures.value ∙ known.push.ensures.value) ∙ map-append (λ (it : RefValue batch-Column). it.now) keys [ start ] ∙ ap (λ it. now-of keys ++ [ it ]) known.start_column-starts.ensures.value in
+  let labels-are = known.deref-3.ensures.value ∙ known.labels.ensures.value in
+  let groups-kept = transport (λ i. GroupsKept (sym labels-are i) aggs batches (sym part-1 i)) (groups-of names time width offset aggs past known.args.bound kept) in
+  let took : Took (names ++ [ time ]) time aggs batches batch known.take_batch.result =
+        transport (λ i. Took (labels-are i) time aggs batches (keys-are i, now-of (known.deref-5.ensures.value i), known.len-2.ensures.value i) known.take_batch.result)
+          (known.take_batch.ensures.value batches (rows-are ∙ sym (bucket-rows names time width offset aggs [] past)) groups-kept) in
+  let whole = fault-is names time width offset aggs past table clock (now-of keys) (now-of inputs) starts a b c fine (sym gave.0) in
+  let batch-is : batch ≡ bucket_batch names time width offset aggs past table =
+        (λ i. (now-of keys ++ [ start_column clock (starts_or_none (gave.0 i)) ], now-of inputs, height table))
+          ∙ (λ i. (or_empty (sym b i) ++ [ start_column (or_no_clock (sym a i)) (starts_or_none (bucket_starts names time width offset past (or_empty (sym b i)) (ticks (or_no_clock (sym a i))) (height table))) ], or_empty (sym c i), height table)) in
+  let Told : Result time_window-resample-Bound time_window-TimeWindowError → Type 0 = λ it. elim it [
+        Err error ↦ bucket_table_fault names time width offset aggs past table ≡ some error
+      | Ok bound ↦ (bucket_table_fault names time width offset aggs past table ≡ none) × BucketsKept names time width offset aggs (past ++ [ table ]) (some bound)
+      ] in
+  elim known.match-take_batch.branch [
+    inl way ↦
+      let (ok, new) = subst (Took (names ++ [ time ]) time aggs batches batch) way.in-Ok-take_batch.is took in
+      subst Told (sym way.value-is)
+        ( whole ∙ ap wrapped_fault ok
+        , ( clocks-more names time past table clock (now-of keys) clocks known.borrow-starts.new a b kind types from known.starts.ensures.same gave.1
+          , subst (λ it. GroupsKept (names ++ [ time ]) aggs it (some way.in-Ok-take_batch.field-0)) (ap (λ it. batches ++ [ it ]) batch-is ∙ sym (bucket-next names time width offset aggs [] past table)) new ) )
+  | inr way ↦ subst Told (sym way.value-is) (whole ∙ ap wrapped_fault (subst (Took (names ++ [ time ]) time aggs batches batch) way.in-Err-take_batch.is took))
+  ]
+
+-- ---- The whole state
+
+pub time_window-resample-impl-Resample-append-returns-clause-told {𝓁} : time_window-resample-impl-Resample-append-returns-clause-told-goal {𝓁}
+time_window-resample-impl-Resample-append-returns-clause-told known past since =
+  let state = known.args.self.old in
+  let table = known.args.batch.now.columns in
+  let rows = since.0 in
+  let small : rows_in past + height table < 18446744073709551616 = grind (auto, known.checked_add-end.ensures.value, known.in-Some.is, known.len.ensures.value, rows) in
+  let end-is : known.in-Some.field-0 ≡ rows_in past + height table = grind (auto, known.checked_add-end.ensures.value, known.in-Some.is, known.len.ensures.value, rows) in
+  let whole : bucket_fault state.keys state.time state.width state.offset state.aggs past table ≡ bucket_table_fault state.keys state.time state.width state.offset state.aggs past table =
+        ap (λ it. cond it (bucket_table_fault state.keys state.time state.width state.offset state.aggs past table) (some (time_window-TimeWindowError.Report report-ReportError.RowCountOverflow)))
+          (let fits : ltb (rows_in past + height table) 18446744073709551616 ≡ true = grind only small in fits) in
+  let Told : List (List ℕ) → List ℕ → Aggs → Result time_window-resample-Bound time_window-TimeWindowError → Type 0 = λ names time aggs result. elim result [
+        Err error ↦ bucket_table_fault names time state.width state.offset aggs past table ≡ some error
+      | Ok bound ↦ (bucket_table_fault names time state.width state.offset aggs past table ≡ none) × BucketsKept names time state.width state.offset aggs (past ++ [ table ]) (some bound)
+      ] in
+  let gave = transport (λ i. BucketsSince past (known.deref.ensures.value i) (known.deref-2.ensures.value i) state.width state.offset (known.deref-3.ensures.value i) state.rows (known.take-bound.ensures.value i)
+          → Told (known.deref.ensures.value i) (known.deref-2.ensures.value i) (known.deref-3.ensures.value i) known.take_table-bound.result) (known.take_table-bound.ensures.value past) since in
+  let (fine, kept) = subst (Told state.keys state.time state.aggs) known.in_ok-bound.is gave in
+  let New : time_window-resample-Resample → Type 0 = λ it. BucketsSince (past ++ [ table ]) it.keys it.time it.width it.offset it.aggs it.rows it.bound in
+  (whole ∙ fine, subst New (sym known.end-self) (end-is ∙ sym (rows-more past table), kept))
+
+pub time_window-resample-impl-Resample-new-returns {𝓁} : time_window-resample-impl-Resample-new-returns-goal {𝓁}
+time_window-resample-impl-Resample-new-returns known =
+  ( sym known.asked_fault.ensures.value ∙ known.in-None.is
+  , known.owned.ensures.value
+  , (let same : known.to_string.result ≡ known.args.time.now = grind (auto, known.to_string.ensures.value) in same)
+  , refl
+  , (let same : known.to_vec.result ≡ known.args.aggs.now = grind with_exact_clones in same)
+  , refl
+  , (refl, refl, (refl, refl)) )
+
+pub time_window-impl-TimeWindow-new-returns {𝓁} : time_window-impl-TimeWindow-new-returns-goal {𝓁}
+time_window-impl-TimeWindow-new-returns known =
+  ( sym known.asked_fault.ensures.value ∙ known.in-None.is
+  , known.owned.ensures.value
+  , (let same : known.to_string.result ≡ known.args.time.now = grind (auto, known.to_string.ensures.value) in same)
+  , refl
+  , (let same : known.to_vec.result ≡ known.args.aggs.now = grind with_exact_clones in same)
+  , refl
+  , (refl, refl, (refl, refl)) )

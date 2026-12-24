@@ -1,18 +1,21 @@
 from Rattle.core.specs.Numbers.Int use rem_euclid
 from Rattle.dataframe.specs.Columns use Table, height, type_of
 from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Groups use Batch, GroupsKept, batch_fault, batches_reported
+from Rattle.dataframe.specs.Requests use Aggs, columns_named, sources_named
 from Rattle.dataframe.specs.Joins use same_parts
 from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, float_at, mismatch_at, place_among, row_keys, with_all
 from Rattle.dataframe.specs.Reductions use paired
 from Rattle.dataframe.specs.Schemas use same_type
-from Rattle.dataframe.specs.TimeCalls use keys_named, ticks_named
+from Rattle.dataframe.specs.TimeCalls use clock_named, keys_named, or_empty, ticks, ticks_named
 from Rattle.dataframe.specs.WindowTables use rows_in
 from Rattle.dataframe.specs.Windows use EachKeeps, over
-from Rattle.dataframe.types use batch-Column, batch-DataType, report-ReportError, time_window-starts-Clocks, time_window-starts-StartFault
+from Rattle.dataframe.types use batch-Column, batch-DataType, report-ReportError, time_window-TimeWindowError, time_window-resample-Bound, time_window-resample-Resample, time_window-starts-Clocks, time_window-starts-StartFault
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌+◌, ℕ, ⊤
-from RattleIntegers.Integer use ℤ, ltb_ℤ, ◌-ℤ◌
+from RattleIntegers.Integer use ℤ, leb_ℤ, ltb_ℤ, ◌-ℤ◌
+from native.Bool use ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, ◌&&◌
 from std.List use map, ◌++◌
 
 -- Buckets of time.
@@ -64,3 +67,115 @@ abbrev pub ClocksGiven : List (List ℕ) → (time : List ℕ) → (width offset
 ClocksGiven names time width offset past keys times count result new =
   (result ≡ bucket_starts names time width offset past keys times count)
     × elim result [ Err _ ↦ ⊤ | Ok _ ↦ ClocksHold (keys_named names past ++ row_keys keys 0 count) (ticks_named time past ++ times) (rows_in past + count) new ]
+
+-- ---- Tables
+
+abbrev pub start_column : (clock : batch-Column) → List (Option ℤ) → batch-Column
+start_column (batch-Column.Timestamp unit zone _) starts = batch-Column.Timestamp unit zone starts
+start_column clock _ = clock
+
+abbrev pub start_fault : (row : ℕ) → time_window-starts-StartFault → time_window-TimeWindowError
+start_fault row time_window-starts-StartFault.NullTime = time_window-TimeWindowError.NullTimestamp row
+start_fault row time_window-starts-StartFault.Unsorted = time_window-TimeWindowError.Unsorted row
+start_fault row time_window-starts-StartFault.TooFar = time_window-TimeWindowError.BucketOverflow row
+
+abbrev pub or_no_clock : Result batch-Column report-ReportError → batch-Column
+or_no_clock (Ok clock) = clock
+or_no_clock (Err _) = batch-Column.Int64 []
+
+abbrev pub starts_or_none : Starts → List (Option ℤ)
+starts_or_none (Ok starts) = starts
+starts_or_none (Err _) = []
+
+-- What is grouped of a table: its keys and the start of each row's bucket, and what the calculations read.
+abbrev pub bucket_batch : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → Table → Batch
+bucket_batch names time width offset aggs past table =
+  let clock = or_no_clock (clock_named time table) in
+  let keys = or_empty (columns_named names table) in
+  (keys ++ [ start_column clock (starts_or_none (bucket_starts names time width offset past keys (ticks clock) (height table))) ], or_empty (sources_named time false aggs table), height table)
+
+abbrev pub bucket_batches : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → List Table → List Batch
+bucket_batches _ _ _ _ _ _ [] = []
+bucket_batches names time width offset aggs past (table ∷ rest) = bucket_batch names time width offset aggs past table ∷ bucket_batches names time width offset aggs (past ++ [ table ]) rest
+
+abbrev pub clock_type_fault : List (List ℕ) → (time : List ℕ) → (past : List Table) → (clock : batch-Column) → (keys : List batch-Column) → Option report-ReportError
+clock_type_fault names time [] clock keys = first_clock_fault names keys
+clock_type_fault names time (first ∷ _) clock keys =
+  later_clock_fault names time (type_of (or_no_clock (clock_named time first))) (map type_of (or_empty (columns_named names first))) clock keys
+
+abbrev pub wrapped_fault : Option report-ReportError → Option time_window-TimeWindowError
+wrapped_fault it = elim it [ Some error ↦ Some (time_window-TimeWindowError.Report error) | None ↦ None ]
+
+-- What is wrong with the rows of a table whose columns are there.
+abbrev pub bucket_row_fault : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → (clock : batch-Column) → (keys inputs : List batch-Column) → (count : ℕ) → Option time_window-TimeWindowError
+bucket_row_fault names time width offset aggs past clock keys inputs count = elim (clock_type_fault names time past clock keys) [
+    Some error ↦ Some (time_window-TimeWindowError.Report error)
+  | None ↦ elim (bucket_starts names time width offset past keys (ticks clock) count) [
+      Err fault ↦ Some (start_fault (rows_in past + fault.0) fault.1)
+    | Ok starts ↦ wrapped_fault (batch_fault (names ++ [ time ]) time aggs (bucket_batches names time width offset aggs [] past) (keys ++ [ start_column clock starts ], inputs, count))
+    ]
+  ]
+
+abbrev pub bucket_table_fault : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → Table → Option time_window-TimeWindowError
+bucket_table_fault names time width offset aggs past table = elim (clock_named time table) [
+    Err error ↦ Some (time_window-TimeWindowError.Report error)
+  | Ok clock ↦ elim (columns_named names table) [
+      Err error ↦ Some (time_window-TimeWindowError.Report error)
+    | Ok keys ↦ elim (sources_named time false aggs table) [
+        Err error ↦ Some (time_window-TimeWindowError.Report error)
+      | Ok inputs ↦ bucket_row_fault names time width offset aggs past clock keys inputs (height table)
+      ]
+    ]
+  ]
+
+-- What is wrong with a table that comes after those of `past`.
+abbrev pub bucket_fault : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → Table → Option time_window-TimeWindowError
+bucket_fault names time width offset aggs past table = cond (ltb (rows_in past + height table) 18446744073709551616)
+  (bucket_table_fault names time width offset aggs past table)
+  (Some (time_window-TimeWindowError.Report report-ReportError.RowCountOverflow))
+
+-- One row for each bucket of each key, in the order that they came.
+abbrev pub resampled : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (past : List Table) → Result Table time_window-TimeWindowError
+resampled names time width offset aggs past = elim (batches_reported (names ++ [ time ]) aggs (bucket_batches names time width offset aggs [] past)) [
+    Err error ↦ Err (time_window-TimeWindowError.Report error)
+  | Ok table ↦ Ok table
+  ]
+
+-- ---- What is kept between batches
+
+-- What the first table settled.
+abbrev pub ClocksOpened : List (List ℕ) → (time : List ℕ) → (first : Table) → time_window-starts-Clocks → Type 0
+ClocksOpened names time first clocks = (clocks.kind ≡ type_of (or_no_clock (clock_named time first)))
+  × (clocks.index.types ≡ map type_of (or_empty (columns_named names first))) × (length (or_empty (columns_named names first)) ≡ length names)
+
+abbrev pub ClocksFrom : List (List ℕ) → (time : List ℕ) → (past : List Table) → time_window-starts-Clocks → Type 0
+ClocksFrom _ _ [] _ = ⊤
+ClocksFrom names time (first ∷ _) clocks = ClocksOpened names time first clocks
+
+abbrev pub ClocksKept : List (List ℕ) → (time : List ℕ) → (past : List Table) → Option time_window-starts-Clocks → Type 0
+ClocksKept names time past clocks = elim clocks [
+    None ↦ past ≡ []
+  | Some clocks ↦ elim past [
+      [] ↦ ⊥
+    | first ∷ rest ↦ ClocksOpened names time first clocks × ClocksFollow names time (first ∷ rest) clocks
+    ]
+  ]
+
+abbrev pub BucketsKept : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → List Table → Option time_window-resample-Bound → Type 0
+BucketsKept names time width offset aggs past bound = elim bound [
+    None ↦ past ≡ []
+  | Some bound ↦ ClocksKept names time past (Some bound.clocks) × GroupsKept (names ++ [ time ]) aggs (bucket_batches names time width offset aggs [] past) (Some bound.groups)
+  ]
+
+abbrev pub BucketsSince : List Table → List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (rows : ℕ) → Option time_window-resample-Bound → Type 0
+BucketsSince past names time width offset aggs rows bound = (rows ≡ rows_in past) × BucketsKept names time width offset aggs past bound
+
+abbrev pub BucketsAfter : List Table → time_window-resample-Resample → Type 0
+BucketsAfter past state = (state.failed ≡ false) × (state.changed ≡ false) × BucketsSince past state.keys state.time state.width state.offset state.aggs state.rows state.bound
+
+abbrev pub IsBucketOpen : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → Aggs → (rows : ℕ) → Option time_window-resample-Bound → (broken : Bool) → Type 0
+IsBucketOpen _ _ _ _ _ _ _ true = ⊤
+IsBucketOpen names time width offset aggs rows bound false = (past : List Table) × BucketsSince past names time width offset aggs rows bound
+
+abbrev pub is_same : (one other : ℤ) → Bool
+is_same one other = leb_ℤ one other && leb_ℤ other one

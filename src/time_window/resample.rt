@@ -1,103 +1,227 @@
-use super::{Agg, Column, DataType, Plan, RecordBatch, ReportError, TimeWindowError};
-use crate::batch::cell;
-use crate::report::Measure;
+use super::{TimeWindowError, asked_fault};
+use super::starts::{Clocks, Grid, StartFault};
+use super::table::{clock_named, ticks};
+use crate::{Agg, Column, RecordBatch, ReportError};
+use crate::report::{Groups, columns_named, finish_table, owned, sources_named, take_batch};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from Rattle.dataframe.types use report-ReportError as report_ReportError, time_window-TimeWindowError as time_window_TimeWindowError };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from RattleIntegers.Integer use pos, ◌≤ℤ◌ };
+ghost { from std.Bool use Bool, cond, ◌||◌ };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// What the batches before left.
+#[derive(Debug, Drop)]
+struct Bound {
+    clocks: Clocks,
+    groups: Groups,
+}
 
 /// Nonempty, left-closed intervals in first-appearance order.
 /// The emitted timestamp is the left boundary in the source unit and zone.
 #[derive(Debug, Drop)]
 pub struct Resample {
-    plan: Plan,
+    keys: Vec<String>,
+    time: String,
+    width: i64,
     offset: i64,
-    current: Vec<usize>,
-    groups: Vec<usize>,
-    starts: Vec<Option<i64>>,
-    measures: Vec<Measure>,
+    aggs: Vec<Agg>,
+    rows: usize,
+    bound: Option<Bound>,
+    failed: bool,
+    /// The offset was set to something else after the first batch.
+    changed: bool,
+
+    ghost wide: { pos 1 ≤ℤ width },
+    /// It holds what some batches left, unless it failed or was changed.
+    ghost open: { specs.IsBucketOpen keys time width offset aggs rows bound (failed || changed) },
 }
 
 impl Resample {
-    pub fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError> {
+    pub fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError>
+        ensures {
+            elim result [
+                Err error ↦ specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ Some error
+              | Ok made ↦ (specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ None)
+                  × (made.keys ≡ map (λ it. it.now) keys.now) × (made.time ≡ time.now) × (made.width ≡ width) × (made.aggs ≡ aggs.now)
+                  × (made.offset ≡ pos 0) × specs.BucketsAfter [] made ]
+        }
+    {
+        if let Some(error) = asked_fault(keys, time, width, aggs) { return Err(error); }
         Ok(Self {
-            plan: Plan::new(keys, time, width, aggs)?, offset: 0,
-            current: Vec::new(), groups: Vec::new(), starts: Vec::new(), measures: Vec::new(),
+            keys: owned(keys), time: time.to_string(), width, offset: 0, aggs: aggs.to_vec(),
+            rows: 0, bound: None, failed: false, changed: false,
         })
     }
 
     /// Shift epoch alignment by this many ticks. Set before the first update.
-    pub fn offset(mut self, ticks: i64) -> Self {
-        if self.plan.bound.is_some() && self.offset != ticks { self.plan.changed = true; }
-        self.offset = ticks;
-        self
+    pub fn offset(self, ticks: i64) -> Self
+        ensures same { (result.keys ≡ self.keys) × (result.time ≡ self.time) × (result.width ≡ self.width) × (result.aggs ≡ self.aggs) × (result.offset ≡ ticks) × (result.failed ≡ self.failed) }
+        ensures told {
+            (past : _) → specs.BucketsAfter past self
+              → cond (specs.is_fresh past || specs.is_same self.offset ticks) (specs.BucketsAfter past result) (result.changed ≡ Bool.true)
+        }
+    {
+        let changed = self.changed || (self.bound.is_some() && self.offset != ticks);
+        let Self { keys, time, width, offset: _, aggs, rows, bound, failed, changed: _ } = self;
+        Self { keys, time, width, offset: ticks, aggs, rows, bound, failed, changed }
     }
 
     pub(crate) fn inputs(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.plan.keys.iter().map(|key| key.as_str()).collect();
-        names.push(&self.plan.time);
-        for agg in &self.plan.aggs {
-            if let Some(name) = agg.input.as_deref() {
-                if !names.contains(&name) { names.push(name); }
+        let mut names: Vec<&str> = Vec::with_capacity(self.keys.len());
+        for key in &self.keys { names.push(key.as_str()); }
+        names.push(self.time.as_str());
+        for agg in &self.aggs {
+            if let Some(name) = &agg.input {
+                if !names.contains(&name.as_str()) { names.push(name.as_str()); }
             }
         }
         names
     }
 
     pub(crate) fn validate_schema(&self, empty: &RecordBatch) -> Result<(), TimeWindowError> {
-        let keys: Vec<&str> = self.plan.keys.iter().map(|key| key.as_str()).collect();
-        Self::new(&keys, &self.plan.time, self.plan.width, &self.plan.aggs)?.offset(self.offset).update(empty)
+        let mut probe = Self {
+            keys: self.keys.clone(), time: self.time.clone(), width: self.width, offset: self.offset, aggs: self.aggs.clone(),
+            rows: 0, bound: None, failed: false, changed: false,
+        };
+        probe.update(empty)
     }
 
-    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError> {
+    /// Any error invalidates this state. The times of a batch are checked before its values.
+    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError>
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.time ≡ self.old.time) × (self.new.width ≡ self.old.width) × (self.new.offset ≡ self.old.offset) × (self.new.aggs ≡ self.old.aggs) }
+        ensures broken { self.old.failed ≡ Bool.true → (result ≡ Err (time_window_TimeWindowError.Report report_ReportError.Failed)) × (self.new.failed ≡ Bool.true) }
+        ensures started { self.old.failed ≡ Bool.false → self.old.changed ≡ Bool.true → (result ≡ Err time_window_TimeWindowError.Started) × (self.new.failed ≡ Bool.true) }
+        ensures told {
+            (past : _) → specs.BucketsAfter past self.old
+              → elim result [
+                  Err error ↦ (specs.bucket_fault self.old.keys self.old.time self.old.width self.old.offset self.old.aggs past batch.now.columns ≡ Some error) × (self.new.failed ≡ Bool.true)
+                | Ok _ ↦ (specs.bucket_fault self.old.keys self.old.time self.old.width self.old.offset self.old.aggs past batch.now.columns ≡ None) × specs.BucketsAfter (past ++ [ batch.now.columns ]) self.new ]
+        }
+    {
+        if self.failed { return Err(TimeWindowError::Report(ReportError::Failed)); }
+        if self.changed { self.failed = true; return Err(TimeWindowError::Started); }
+        self.failed = true;
         let result = self.append(batch);
-        if result.is_err() { self.plan.failed = true; }
+        if result.is_ok() { self.failed = false; }
         result
     }
 
-    fn append(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError> {
-        let input = self.plan.bind(batch, false)?;
-        let end = self.plan.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
-        let state = self.plan.bound.as_mut().ok_or(ReportError::Failed)?;
-        if self.measures.is_empty() {
-            for (agg, value) in self.plan.aggs.iter().zip(&input.values) {
-                self.measures.push(Measure::new(agg, *value)?);
-            }
+    fn append(&mut self, batch: &RecordBatch) -> Result<(), TimeWindowError>
+        requires marked { self.old.failed ≡ Bool.true }
+        requires open { (past : _) × specs.BucketsSince past self.old.keys self.old.time self.old.width self.old.offset self.old.aggs self.old.rows self.old.bound }
+        ensures same {
+            (self.new.keys ≡ self.old.keys) × (self.new.time ≡ self.old.time) × (self.new.width ≡ self.old.width) × (self.new.offset ≡ self.old.offset)
+              × (self.new.aggs ≡ self.old.aggs) × (self.new.failed ≡ self.old.failed) × (self.new.changed ≡ self.old.changed)
         }
-        let width = self.plan.width as i128;
-        for row in 0..batch.len() {
-            let global = self.plan.rows + row;
-            let (id, now, _) = state.position(&input, row, global, true)?;
-            // Sorted input permits one active bin per key, with no hash of
-            // (key, timestamp) and no scan over empty intervals.
-            let active = self.current.get(id).copied();
-            let start = active.and_then(|bin| cell(&self.starts, bin)).unwrap_or_default();
-            let mut bin = active.unwrap_or_default();
-            if active.is_none() || now as i128 >= start as i128 + width {
-                let delta = (now as i128 - self.offset as i128).rem_euclid(width);
-                let start = i64::try_from(now as i128 - delta).map_err(|_| TimeWindowError::BucketOverflow(global))?;
-                bin = self.starts.len();
-                if let Some(last) = self.current.get_mut(id) { *last = bin; } else { self.current.push(bin); }
-                self.starts.push(Some(start));
-                self.groups.push(id);
-            }
-            for ((agg, value), measure) in self.plan.aggs.iter().zip(&input.values).zip(&mut self.measures) {
-                measure.push(agg, *value, bin, row, global)?;
-            }
+        ensures told {
+            (past : _) → specs.BucketsSince past self.old.keys self.old.time self.old.width self.old.offset self.old.aggs self.old.rows self.old.bound
+              → elim result [
+                  Err error ↦ specs.bucket_fault self.old.keys self.old.time self.old.width self.old.offset self.old.aggs past batch.now.columns ≡ Some error
+                | Ok _ ↦ (specs.bucket_fault self.old.keys self.old.time self.old.width self.old.offset self.old.aggs past batch.now.columns ≡ None)
+                    × specs.BucketsSince (past ++ [ batch.now.columns ]) self.new.keys self.new.time self.new.width self.new.offset self.new.aggs self.new.rows self.new.bound ]
         }
-        self.plan.rows = end;
+    {
+        let Some(end) = self.rows.checked_add(batch.len()) else { return Err(TimeWindowError::Report(ReportError::RowCountOverflow)); };
+        let grid = Grid { width: self.width, offset: self.offset };
+        let bound = self.bound.take();
+        let bound = take_table(&self.keys, &self.time, grid, &self.aggs, self.rows, bound, batch)?;
+        self.bound = Some(bound);
+        self.rows = end;
         Ok(())
     }
 
-    pub fn finish(self) -> Result<RecordBatch, TimeWindowError> {
-        self.plan.check()?;
-        let state = self.plan.bound.ok_or(ReportError::NoBatches)?;
-        let DataType::Timestamp(unit, zone) = state.clock else { return Err(ReportError::Failed.into()); };
-        let mut columns = Vec::new();
-        if !self.plan.keys.is_empty() {
-            let labels = self.plan.keys.into_iter().zip(state.index.finish()?).collect();
-            columns = RecordBatch::new(labels)?.take(&self.groups)?.into_columns();
+    pub fn finish(self) -> Result<RecordBatch, TimeWindowError>
+        ensures broken { self.failed ≡ Bool.true → result ≡ Err (time_window_TimeWindowError.Report report_ReportError.Failed) }
+        ensures started { self.failed ≡ Bool.false → self.changed ≡ Bool.true → result ≡ Err time_window_TimeWindowError.Started }
+        ensures told {
+            (past : _) → specs.BucketsAfter past self
+              → elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ] ≡ specs.resampled self.keys self.time self.width self.offset self.aggs past
         }
-        columns.push((self.plan.time, Column::Timestamp(unit, zone, self.starts)));
-        for (agg, measure) in self.plan.aggs.into_iter().zip(self.measures) {
-            columns.push((agg.output, measure.finish(agg.op)));
-        }
-        Ok(RecordBatch::new(columns)?)
+    {
+        if self.failed { return Err(TimeWindowError::Report(ReportError::Failed)); }
+        if self.changed { return Err(TimeWindowError::Started); }
+        let Self { keys, time, width: _, offset: _, aggs, rows: _, bound, failed: _, changed: _ } = self;
+        let Some(bound) = bound else { return Err(TimeWindowError::Report(ReportError::NoBatches)); };
+        match finish_table(&labels(&keys, &time), &aggs, bound.groups) { Ok(table) => Ok(table), Err(error) => Err(TimeWindowError::Report(error)) }
+    }
+}
+
+/// The names of the keys and then the time.
+fn labels(names: &[String], time: &str) -> Vec<String>
+    ensures { result ≡ names.now ++ [ time.now ] }
+{
+    let mut all = names.to_vec();
+    all.push(time.to_string());
+    all
+}
+
+/// The state after another table.
+fn take_table(names: &[String], time: &str, grid: Grid, aggs: &[Agg], rows: usize, bound: Option<Bound>, batch: &RecordBatch) -> Result<Bound, TimeWindowError>
+    requires fits { rows + specs.height batch.now.columns ≤ specs.missing }
+    requires open { (past : _) × specs.BucketsSince past names.now time.now grid.width grid.offset aggs.now rows bound }
+    ensures {
+        (past : _) → specs.BucketsSince past names.now time.now grid.width grid.offset aggs.now rows bound
+          → elim result [
+              Err error ↦ specs.bucket_table_fault names.now time.now grid.width grid.offset aggs.now past batch.now.columns ≡ Some error
+            | Ok bound ↦ (specs.bucket_table_fault names.now time.now grid.width grid.offset aggs.now past batch.now.columns ≡ None)
+                × specs.BucketsKept names.now time.now grid.width grid.offset aggs.now (past ++ [ batch.now.columns ]) (Some bound) ]
+    }
+{
+    let clock = match clock_named(batch, time) { Ok(clock) => clock, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let keys = match columns_named(batch, names) { Ok(keys) => keys, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let inputs = match sources_named(batch, time, aggs, false) { Ok(inputs) => inputs, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let (clocks, groups) = parted(bound);
+    let mut clocks = match settled(names, time, clocks, clock, &keys) { Ok(clocks) => clocks, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let starts = match clocks.starts(&grid, &keys, ticks(clock), batch.len()) {
+        Ok(starts) => start_column(clock, starts),
+        Err((row, fault)) => return Err(start_fault(rows + row, fault)),
+    };
+    let mut keys = keys;
+    keys.push(&starts);
+    match take_batch(&labels(names, time), time, aggs, rows, groups, &keys, &inputs, batch.len()) {
+        Ok(groups) => Ok(Bound { clocks, groups }),
+        Err(error) => Err(TimeWindowError::Report(error)),
+    }
+}
+
+fn parted(bound: Option<Bound>) -> (Option<Clocks>, Option<Groups>)
+    ensures { result ≡ elim bound [ None ↦ (None, None) | Some bound ↦ (Some bound.clocks, Some bound.groups) ] }
+{
+    match bound { Some(Bound { clocks, groups }) => (Some(clocks), Some(groups)), None => (None, None) }
+}
+
+fn settled(names: &[String], time: &str, old: Option<Clocks>, clock: &Column, keys: &[&Column]) -> Result<Clocks, ReportError>
+    requires { length keys.now ≡ length names.now }
+    ensures {
+        (past : _) → specs.ClocksKept names.now time.now past old
+          → elim result [
+              Err error ↦ specs.clock_type_fault names.now time.now past clock.now (map (λ it. it.now) keys.now) ≡ Some error
+            | Ok clocks ↦ (specs.clock_type_fault names.now time.now past clock.now (map (λ it. it.now) keys.now) ≡ None)
+                × (clocks.kind ≡ specs.type_of clock.now) × (clocks.index.types ≡ map specs.type_of (map (λ it. it.now) keys.now))
+                × specs.ClocksFrom names.now time.now past clocks × specs.ClocksFollow names.now time.now past clocks ]
+    }
+{
+    match old {
+        None => Clocks::new(names, clock, keys),
+        Some(clocks) => match clocks.changed(names, time, clock, keys) { Some(error) => Err(error), None => Ok(clocks) },
+    }
+}
+
+fn start_column(clock: &Column, starts: Vec<Option<i64>>) -> Column
+    ensures { result ≡ specs.start_column clock.now starts }
+{
+    match clock { Column::Timestamp(unit, zone, _) => Column::Timestamp(*unit, zone.clone(), starts), _ => clock.clone() }
+}
+
+fn start_fault(row: usize, fault: StartFault) -> TimeWindowError
+    ensures { result ≡ specs.start_fault row fault }
+{
+    match fault {
+        StartFault::NullTime => TimeWindowError::NullTimestamp(row),
+        StartFault::Unsorted => TimeWindowError::Unsorted(row),
+        StartFault::TooFar => TimeWindowError::BucketOverflow(row),
     }
 }

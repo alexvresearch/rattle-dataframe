@@ -9,12 +9,10 @@ mod extremes;
 pub use resample::Resample;
 pub(crate) use history::{Cells, can_calculate, cells_for, is_integer};
 
-use crate::{Agg, BatchError, Column, DataType, RecordBatch, ReportError};
-use crate::batch::cell;
-use crate::report::{KeyIndex, names_fault, owned};
+use crate::{Agg, BatchError, RecordBatch, ReportError};
+use crate::report::{names_fault, owned};
 use frame::Span;
 use table::Bound;
-use std::collections::BTreeSet;
 
 ghost { from Rattle.dataframe.types use report-ReportError as report_ReportError, time_window-Closed as time_window_Closed, time_window-TimeWindowError as time_window_TimeWindowError };
 ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
@@ -40,125 +38,6 @@ impl From<ReportError> for TimeWindowError {
 
 impl From<BatchError> for TimeWindowError {
     fn from(error: BatchError) -> Self { Self::Report(ReportError::Batch(error)) }
-}
-
-#[derive(Drop)]
-struct Inputs<'a> {
-    keys: Vec<&'a Column>,
-    ticks: &'a [Option<i64>],
-    values: Vec<Option<&'a Column>>,
-}
-
-#[derive(Debug, Drop)]
-struct PlanBound {
-    index: KeyIndex,
-    clock: DataType,
-    types: Vec<Option<DataType>>,
-    last: Vec<i64>,
-}
-
-#[derive(Debug, Drop)]
-struct Plan {
-    keys: Vec<String>,
-    time: String,
-    width: i64,
-    aggs: Vec<Agg>,
-    bound: Option<PlanBound>,
-    rows: usize,
-    failed: bool,
-    changed: bool,
-}
-
-fn require<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Column, ReportError> {
-    batch.column(name).ok_or_else(|| ReportError::UnknownColumn(name.to_string()))
-}
-
-impl Plan {
-    fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError> {
-        if width <= 0 { return Err(TimeWindowError::InvalidWidth); }
-        if aggs.is_empty() { return Err(ReportError::NoAggregates.into()); }
-        if time.is_empty() { return Err(ReportError::EmptyName.into()); }
-        let mut names = BTreeSet::new();
-        names.insert(time);
-        for key in keys {
-            if key.is_empty() { return Err(ReportError::EmptyName.into()); }
-            if !names.insert(*key) { return Err(ReportError::DuplicateName(key.to_string()).into()); }
-        }
-        for agg in aggs {
-            if agg.output.is_empty() || agg.input.as_ref().is_some_and(|s| s.is_empty()) {
-                return Err(ReportError::EmptyName.into());
-            }
-            if !names.insert(agg.output.as_str()) {
-                return Err(ReportError::DuplicateName(agg.output.clone()).into());
-            }
-        }
-        Ok(Self {
-            keys: keys.iter().map(|k| k.to_string()).collect(),
-            time: time.to_string(), width, aggs: aggs.to_vec(),
-            bound: None, rows: 0, failed: false, changed: false,
-        })
-    }
-
-    fn check(&self) -> Result<(), TimeWindowError> {
-        if self.failed { return Err(ReportError::Failed.into()); }
-        if self.changed { return Err(TimeWindowError::Started); }
-        Ok(())
-    }
-
-    fn bind<'a>(&mut self, batch: &'a RecordBatch, append: bool) -> Result<Inputs<'a>, TimeWindowError> {
-        self.check()?;
-        self.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
-        let timestamp = require(batch, &self.time)?;
-        let Column::Timestamp(_, _, ticks) = timestamp else {
-            return Err(ReportError::TypeMismatch(self.time.clone()).into());
-        };
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
-        for key in &self.keys { keys.push(require(batch, key)?); }
-        for agg in &self.aggs {
-            if append && batch.column(&agg.output).is_some() {
-                return Err(ReportError::DuplicateName(agg.output.clone()).into());
-            }
-            values.push(match &agg.input {
-                Some(name) => Some(require(batch, name)?),
-                None => None,
-            });
-        }
-        if self.bound.is_none() {
-            self.bound = Some(PlanBound {
-                index: KeyIndex::new(&self.keys, &keys)?,
-                clock: timestamp.data_type(),
-                types: values.iter().map(|v| v.map(|c| c.data_type())).collect(),
-                last: Vec::new(),
-            });
-        }
-        let state = self.bound.as_mut().ok_or(ReportError::Failed)?;
-        if state.clock != timestamp.data_type() {
-            return Err(ReportError::SchemaMismatch(self.time.clone()).into());
-        }
-        state.index.check(&self.keys, &keys)?;
-        for ((value, kind), agg) in values.iter().zip(&state.types).zip(&self.aggs) {
-            if value.map(|c| c.data_type()) != *kind {
-                return Err(ReportError::SchemaMismatch(agg.input.clone().unwrap_or_default()).into());
-            }
-        }
-        Ok(Inputs { keys, ticks, values })
-    }
-}
-
-impl PlanBound {
-    fn position(&mut self, input: &Inputs, row: usize, global: usize, labels: bool)
-        -> Result<(usize, i64, Option<i64>), TimeWindowError>
-    {
-        let now = cell(input.ticks, row).ok_or(TimeWindowError::NullTimestamp(global))?;
-        let id = if input.keys.is_empty() { 0 }
-            else if labels { self.index.find(&input.keys, row)? }
-            else { self.index.group_id(&input.keys, row)? };
-        let previous = self.last.get(id).copied();
-        if previous.is_some_and(|t| t > now) { return Err(TimeWindowError::Unsorted(global)); }
-        if let Some(last) = self.last.get_mut(id) { *last = now; } else { self.last.push(now); }
-        Ok((id, now, previous))
-    }
 }
 
 /// Which endpoints belong to the trailing time interval.
@@ -196,11 +75,7 @@ impl TimeWindow {
                   × (made.closed ≡ time_window_Closed.Right) × specs.TimeAfter [] made ]
         }
     {
-        if width <= 0 { return Err(TimeWindowError::InvalidWidth); }
-        if aggs.is_empty() { return Err(TimeWindowError::Report(ReportError::NoAggregates)); }
-        let mut names = vec![time];
-        for key in keys { names.push(*key); }
-        if let Some(error) = names_fault(&names, aggs) { return Err(TimeWindowError::Report(error)); }
+        if let Some(error) = asked_fault(keys, time, width, aggs) { return Err(error); }
         Ok(Self {
             keys: owned(keys), time: time.to_string(), width, aggs: aggs.to_vec(), closed: Closed::Right,
             rows: 0, bound: None, failed: false, changed: false,
@@ -270,4 +145,15 @@ fn same_ends(one: Closed, other: Closed) -> bool
         (Closed::Right, Closed::Right) | (Closed::Left, Closed::Left) | (Closed::Both, Closed::Both) | (Closed::Neither, Closed::Neither) => true,
         _ => false,
     }
+}
+
+/// What is wrong with the request, if anything.
+fn asked_fault(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Option<TimeWindowError>
+    ensures { result ≡ specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now }
+{
+    if width <= 0 { return Some(TimeWindowError::InvalidWidth); }
+    if aggs.is_empty() { return Some(TimeWindowError::Report(ReportError::NoAggregates)); }
+    let mut names = vec![time];
+    for key in keys { names.push(*key); }
+    match names_fault(&names, aggs) { Some(error) => Some(TimeWindowError::Report(error)), None => None }
 }
