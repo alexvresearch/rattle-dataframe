@@ -1,0 +1,108 @@
+use crate::Column;
+use crate::csv::batches as cells;
+use super::text::{Text, comes, digit_at, literal, number, string};
+
+/// One JSON value that a cell can hold.
+#[derive(Drop)]
+pub(super) enum Value<'a> {
+    Null,
+    Boolean(bool),
+    Number(&'a str),
+    Text(Text<'a>),
+}
+
+fn word<'a>(bytes: &[u8], pos: usize, word: &[u8], value: Value<'a>) -> Result<(Value<'a>, usize), usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.WordRead bytes.now pos word.now (specs.value_of value) (specs.seen_value bytes.now result) }
+    ensures inside { specs.InText bytes.now result }
+{
+    let next = literal(bytes, pos, word)?;
+    Ok((value, next))
+}
+
+fn numeral<'a>(text: &'a str, pos: usize) -> Result<(Value<'a>, usize), usize>
+    requires starts { specs.starts_number (drop pos text.now) ≡ true }
+    requires inside { pos ≤ length text.now }
+    ensures { specs.NumberRead (drop pos text.now) (specs.seen_value text.now result) }
+    ensures inside { specs.InText text.now result }
+{
+    let next = number(text.as_bytes(), pos)?;
+    // Both ends lie next to ASCII bytes, so this never cuts a character.
+    Ok((Value::Number(&text[pos..next]), next))
+}
+
+pub(super) fn value<'a>(text: &'a str, pos: usize) -> Result<(Value<'a>, usize), usize>
+    requires { pos ≤ length text.now }
+    ensures { specs.ValueText (drop pos text.now) (specs.seen_value text.now result) }
+    ensures inside { specs.InText text.now result }
+{
+    let bytes = text.as_bytes();
+    if comes(bytes, pos, b'"') {
+        let (read, next) = string(text, pos)?;
+        return Ok((Value::Text(read), next));
+    }
+    if comes(bytes, pos, b'-') || digit_at(bytes, pos) { return numeral(text, pos); }
+    if comes(bytes, pos, b'n') { return word(bytes, pos, b"null", Value::Null); }
+    if comes(bytes, pos, b't') { return word(bytes, pos, b"true", Value::Boolean(true)); }
+    if comes(bytes, pos, b'f') { return word(bytes, pos, b"false", Value::Boolean(false)); }
+    Err(pos)
+}
+
+fn append_null(column: &mut Column) -> bool
+    ensures { specs.JsonCell column.old specs.JsonValue.json_null result column.new }
+{
+    match column {
+        Column::Int32(v) | Column::Date32(v) => v.push(None),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => v.push(None),
+        Column::Float32(v) => v.push(None),
+        Column::Float64(v) => v.push(None),
+        Column::Boolean(v) => v.push(None),
+        Column::Utf8(v) => v.push(None),
+        _ => return false,
+    }
+    true
+}
+
+fn append_number(column: &mut Column, text: &str) -> bool
+    ensures { specs.JsonCell column.old (specs.JsonValue.json_number text.now) result column.new }
+{
+    match column {
+        Column::Int32(_) | Column::Int64(_) | Column::Float32(_) | Column::Float64(_) => {}
+        _ => return false,
+    }
+    !text.is_empty() && cells::append(column, text)
+}
+
+fn append_text(column: &mut Column, text: Text<'_>) -> bool
+    ensures { specs.JsonCell column.old (specs.JsonValue.json_text (specs.string_of text)) result column.new }
+{
+    match column {
+        Column::Utf8(v) => {
+            v.push(Some(text.into_string()));
+            return true;
+        }
+        Column::Date32(_) | Column::Timestamp(_, _, _) => {}
+        _ => return false,
+    }
+    // An empty string is no date, though an empty CSV cell is null.
+    let text = text.as_str();
+    !text.is_empty() && cells::append(column, text)
+}
+
+/// Add a cell. False if the column can't hold the value.
+pub(super) fn append(column: &mut Column, value: Value<'_>) -> bool
+    ensures { specs.JsonCell column.old (specs.value_of value) result column.new }
+{
+    match value {
+        Value::Null => append_null(column),
+        Value::Number(text) => append_number(column, text),
+        Value::Text(text) => append_text(column, text),
+        Value::Boolean(it) => match column {
+            Column::Boolean(v) => {
+                v.push(Some(it));
+                true
+            }
+            _ => false,
+        },
+    }
+}

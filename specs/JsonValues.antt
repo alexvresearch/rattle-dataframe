@@ -1,0 +1,125 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌≢◌, length, ℕ
+from Prim.Native.Nat use ◌≤◌
+from Rattle.dataframe.specs.JsonStrings use WholeString, string_of
+from Rattle.dataframe.specs.JsonText use comes, is_json_digit, literal_in, number_in_json
+from Rattle.dataframe.specs.TypedCells use CellAdded, CellRefused, bool_text
+from Rattle.dataframe.types use batch-Column, jsonl-value-Value
+from native.List use drop
+from std.Bool use Bool, ◌||◌
+from std.List use ◌++◌
+
+-- The JSON values that a cell can hold. A number keeps its text.
+pub data JsonValue : Type 0 where
+  json_null : JsonValue
+  json_bool : Bool → JsonValue
+  json_number : List ℕ → JsonValue
+  json_text : List ℕ → JsonValue
+
+abbrev pub value_of : jsonl-value-Value → JsonValue
+value_of jsonl-value-Value.Null = json_null
+value_of (jsonl-value-Value.Boolean it) = json_bool it
+value_of (jsonl-value-Value.Number text) = json_number text.now
+value_of (jsonl-value-Value.Text text) = json_text (string_of text)
+
+abbrev pub ReadValue : Type 0
+ReadValue = Result (JsonValue × List ℕ) (List ℕ)
+
+-- A result by positions, as the value and the text that is left.
+abbrev pub seen_value : List ℕ → Result (jsonl-value-Value × ℕ) ℕ → ReadValue
+seen_value bytes (Ok found) = Ok (value_of found.0, drop found.1 bytes)
+seen_value bytes (Err pos) = Err (drop pos bytes)
+
+abbrev pub InText : {A : Type 0} → List ℕ → Result (A × ℕ) ℕ → Type 0
+InText bytes (Ok found) = found.1 ≤ length bytes
+InText bytes (Err pos) = pos ≤ length bytes
+
+abbrev pub OkOnward : ℕ → Result ℕ ℕ → Type 0
+OkOnward from (Ok pos) = from ≤ pos
+OkOnward _ (Err _) = Unit {0}
+
+abbrev pub digit_comes : List ℕ → Bool
+digit_comes [] = false
+digit_comes (byte ∷ _) = is_json_digit byte
+
+abbrev pub starts_number : List ℕ → Bool
+starts_number text = comes 45 text || digit_comes text
+
+abbrev pub null_text : List ℕ
+null_text = [ 110, 117, 108, 108 ]  -- null
+
+-- The word, or the first byte that differs from it.
+abbrev pub WordIn : List ℕ → List ℕ → JsonValue → ReadValue → Type 0
+WordIn text word value (Ok read) = (literal_in word text ≡ Ok read.1) × (read.0 ≡ value)
+WordIn text word _ (Err wrong) = literal_in word text ≡ Err wrong
+
+abbrev pub WordRead : List ℕ → ℕ → List ℕ → JsonValue → ReadValue → Type 0
+WordRead bytes pos = WordIn (drop pos bytes)
+
+-- The number's text and what follows it.
+abbrev pub NumberRead : List ℕ → ReadValue → Type 0
+NumberRead text (Ok read) = (part : List ℕ) × (read.0 ≡ json_number part) × (part ++ read.1 ≡ text) × (number_in_json text ≡ Ok read.1)
+NumberRead text (Err wrong) = number_in_json text ≡ Err wrong
+
+abbrev pub StringRead : List ℕ → ReadValue → Type 0
+StringRead text (Ok read) = (made : List ℕ) × (read.0 ≡ json_text made) × WholeString text (Ok (made, read.1))
+StringRead text (Err wrong) = WholeString text (Err wrong)
+
+-- The first byte says which value it is.
+pub data ValueText : List ℕ → ReadValue → Type 0 where
+  value_string : {text : List ℕ} {read : ReadValue} → comes 34 text ≡ true → StringRead text read → ValueText text read
+  value_number : {text : List ℕ} {read : ReadValue} → starts_number text ≡ true → NumberRead text read → ValueText text read
+  value_null : {text : List ℕ} {read : ReadValue} → comes 110 text ≡ true → WordIn text null_text json_null read → ValueText text read
+  value_true : {text : List ℕ} {read : ReadValue} → comes 116 text ≡ true → WordIn text (bool_text true) (json_bool true) read → ValueText text read
+  value_false : {text : List ℕ} {read : ReadValue} → comes 102 text ≡ true → WordIn text (bool_text false) (json_bool false) read → ValueText text read
+  value_none : {text : List ℕ} → comes 34 text ≡ false → starts_number text ≡ false → comes 110 text ≡ false → comes 116 text ≡ false → comes 102 text ≡ false
+    → ValueText text (Err text)
+
+-- ---- A value in a column
+
+abbrev pub is_number_column : batch-Column → Bool
+is_number_column (batch-Column.Int32 _) = true
+is_number_column (batch-Column.Int64 _) = true
+is_number_column (batch-Column.Float32 _) = true
+is_number_column (batch-Column.Float64 _) = true
+is_number_column _ = false
+
+abbrev pub is_time_column : batch-Column → Bool
+is_time_column (batch-Column.Date32 _) = true
+is_time_column (batch-Column.Timestamp _ _ _) = true
+is_time_column _ = false
+
+abbrev pub NullAdded : batch-Column → batch-Column → Type 0
+NullAdded (batch-Column.Int32 v) after = after ≡ batch-Column.Int32 (v ++ [ None ])
+NullAdded (batch-Column.Int64 v) after = after ≡ batch-Column.Int64 (v ++ [ None ])
+NullAdded (batch-Column.Date32 v) after = after ≡ batch-Column.Date32 (v ++ [ None ])
+NullAdded (batch-Column.Timestamp unit zone v) after = after ≡ batch-Column.Timestamp unit zone (v ++ [ None ])
+NullAdded (batch-Column.Float32 v) after = after ≡ batch-Column.Float32 (v ++ [ None ])
+NullAdded (batch-Column.Float64 v) after = after ≡ batch-Column.Float64 (v ++ [ None ])
+NullAdded (batch-Column.Boolean v) after = after ≡ batch-Column.Boolean (v ++ [ None ])
+NullAdded (batch-Column.Utf8 v) after = after ≡ batch-Column.Utf8 (v ++ [ None ])
+NullAdded (batch-Column.Binary _) _ = ⊥
+NullAdded (batch-Column.Categorical _) _ = ⊥
+
+-- The column gets one more cell. Numbers and dates are read as in CSV.
+abbrev pub JsonAdded : batch-Column → JsonValue → batch-Column → Type 0
+JsonAdded before json_null after = NullAdded before after
+JsonAdded before (json_number text) after = (is_number_column before ≡ true) × (text ≢ []) × CellAdded before text after
+JsonAdded (batch-Column.Boolean v) (json_bool it) after = after ≡ batch-Column.Boolean (v ++ [ Some it ])
+JsonAdded _ (json_bool _) _ = ⊥
+JsonAdded (batch-Column.Utf8 v) (json_text text) after = after ≡ batch-Column.Utf8 (v ++ [ Some text ])
+JsonAdded before (json_text text) after = (is_time_column before ≡ true) × (text ≢ []) × CellAdded before text after
+
+-- The column can't hold the value.
+abbrev pub JsonRefused : batch-Column → JsonValue → Type 0
+JsonRefused (batch-Column.Binary _) _ = Unit {0}
+JsonRefused (batch-Column.Categorical _) _ = Unit {0}
+JsonRefused _ json_null = ⊥
+JsonRefused (batch-Column.Boolean _) (json_bool _) = ⊥
+JsonRefused _ (json_bool _) = Unit {0}
+JsonRefused before (json_number text) = is_number_column before ≡ true → text ≢ [] → CellRefused before text
+JsonRefused (batch-Column.Utf8 _) (json_text _) = ⊥
+JsonRefused before (json_text text) = is_time_column before ≡ true → text ≢ [] → CellRefused before text
+
+abbrev pub JsonCell : batch-Column → JsonValue → Bool → batch-Column → Type 0
+JsonCell before value true after = JsonAdded before value after
+JsonCell before value false _ = JsonRefused before value
