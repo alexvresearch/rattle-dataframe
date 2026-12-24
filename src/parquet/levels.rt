@@ -1,0 +1,87 @@
+use super::{Error, MAX_CELLS};
+use super::Error::InvalidPage;
+use crate::compact::{bit, ones};
+use ::codecs::hybrid::{decode, flags, Flags};
+
+ghost { from native.Bool use eqb };
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use false };
+
+/// These many numbers of up to `width` bits, and nothing after them.
+pub(super) fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error>
+    ensures { result ≡ specs.hybrid_values count width input.now }
+{
+    if count > MAX_CELLS { return Err(InvalidPage); }
+    match decode(input, count, width) { Some(values) => Ok(values), None => Err(InvalidPage) }
+}
+
+/// Which rows of a page have a value. A single run stays as it is.
+#[derive(Drop)]
+pub(super) enum Levels<'a> {
+    Present(usize),
+    Missing(usize),
+    Packed(usize, &'a [u8]),
+    Flags(Vec<u32>),
+}
+
+impl<'a> Levels<'a> {
+    pub(super) fn decode(input: &'a [u8], count: usize) -> Result<Self, Error>
+        ensures { elim result [ Ok it ↦ Ok (specs.level_rows it) | Err error ↦ Err error ] ≡ specs.levels_in count input.now }
+    {
+        if count > MAX_CELLS { return Err(InvalidPage); }
+        if count != 0 {
+            match flags(input, count) {
+                Flags::Same(value) => return Ok(if value == 1 { Self::Present(count) } else { Self::Missing(count) }),
+                Flags::Packed(bytes) => return Ok(if ones(bytes, count) == count { Self::Present(count) } else { Self::Packed(count, bytes) }),
+                Flags::Mixed => {}
+            }
+        }
+        Ok(Self::Flags(hybrid(input, count, 1)?))
+    }
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize
+        ensures { result ≡ length (specs.level_rows self.now) }
+    {
+        match self {
+            Self::Present(n) | Self::Missing(n) | Self::Packed(n, _) => *n,
+            Self::Flags(flags) => flags.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn present(&self, i: usize) -> bool
+        requires { i < length (specs.level_rows self.now) }
+        ensures { result ≡ get_or (specs.level_rows self.now) i false }
+    {
+        match self {
+            Self::Present(_) => true,
+            Self::Missing(_) => false,
+            Self::Packed(_, bytes) => bit(bytes, i),
+            Self::Flags(flags) => flags[i] == 1,
+        }
+    }
+
+    pub(super) fn null_count(&self) -> usize
+        ensures { result ≡ specs.nulls_in (specs.level_rows self.now) }
+    {
+        match self {
+            Self::Present(_) => 0,
+            Self::Missing(n) => *n,
+            Self::Packed(n, bytes) => *n - ones(bytes, *n),
+            Self::Flags(flags) => zeros(flags),
+        }
+    }
+}
+
+fn zeros(flags: &[u32]) -> usize
+    ensures { result ≡ specs.nulls_in (specs.as_flags flags.now) }
+{
+    let mut count = 0;
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] != 1 { count += 1; }
+        i += 1;
+    }
+    count
+}

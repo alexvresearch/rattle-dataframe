@@ -1,0 +1,65 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.codecs.specs use hybrid_out
+from Rattle.dataframe.specs.Compact use flag
+from Rattle.dataframe.types use batch-DataType, parquet-Compression, parquet-Error, parquet-levels-Levels
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Which rows have a value
+
+-- At most as many rows as a file may have cells.
+abbrev pub hybrid_values : (count width : ℕ) → List ℕ → Result (List ℕ) parquet-Error
+hybrid_values count width bytes = cond (ltb 8388608 count) (Err parquet-Error.InvalidPage)
+  (elim (hybrid_out count width bytes) [ some values ↦ Ok values | none ↦ Err parquet-Error.InvalidPage ])
+
+abbrev pub as_flags : List ℕ → List Bool
+as_flags [] = []
+as_flags (value ∷ rest) = eqb value 1 ∷ as_flags rest
+
+-- One bit for each row, the first row's the lowest.
+abbrev pub flags_from : List ℕ → (at rows : ℕ) → List Bool
+flags_from _ _ zero = []
+flags_from bytes at (suc rows) = flag bytes at ∷ flags_from bytes (suc at) rows
+
+abbrev pub level_rows : parquet-levels-Levels → List Bool
+level_rows (parquet-levels-Levels.Present rows) = replicate rows true
+level_rows (parquet-levels-Levels.Missing rows) = replicate rows false
+level_rows (parquet-levels-Levels.Packed rows bytes) = flags_from bytes.now 0 rows
+level_rows (parquet-levels-Levels.Flags values) = as_flags values
+
+abbrev pub levels_in : (count : ℕ) → List ℕ → Result (List Bool) parquet-Error
+levels_in count bytes = elim (hybrid_values count 1 bytes) [ Ok values ↦ Ok (as_flags values) | Err error ↦ Err error ]
+
+abbrev pub nulls_in : List Bool → ℕ
+nulls_in [] = 0
+nulls_in (true ∷ rest) = nulls_in rest
+nulls_in (false ∷ rest) = suc (nulls_in rest)
+
+-- ---- Numbers that stand for types and codecs
+
+abbrev pub codec_of : ℕ → Result parquet-Compression parquet-Error
+codec_of id = cond (eqb id 0) (Ok parquet-Compression.Uncompressed) (cond (eqb id 1) (Ok parquet-Compression.Snappy) (cond (eqb id 2) (Ok parquet-Compression.Gzip)
+  (cond (eqb id 6) (Ok parquet-Compression.Zstd) (cond (eqb id 7) (Ok parquet-Compression.Lz4Raw) (Err parquet-Error.UnsupportedCompression)))))
+
+abbrev pub codec_id : parquet-Compression → ℕ
+codec_id parquet-Compression.Uncompressed = 0
+codec_id parquet-Compression.Snappy = 1
+codec_id parquet-Compression.Gzip = 2
+codec_id parquet-Compression.Zstd = 6
+codec_id parquet-Compression.Lz4Raw = 7
+
+abbrev pub physical_type : batch-DataType → ℕ
+physical_type batch-DataType.Boolean = 0
+physical_type batch-DataType.Int32 = 1
+physical_type batch-DataType.Date32 = 1
+physical_type batch-DataType.Int64 = 2
+physical_type (batch-DataType.Timestamp _ _) = 2
+physical_type batch-DataType.Float32 = 4
+physical_type batch-DataType.Float64 = 5
+physical_type batch-DataType.Binary = 6
+physical_type batch-DataType.Utf8 = 6
+physical_type batch-DataType.Categorical = 6

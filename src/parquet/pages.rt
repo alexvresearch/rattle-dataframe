@@ -5,52 +5,12 @@ use crate::batch::DataType;
 use super::{PLAIN, RLE, MAX_CELLS, Error};
 use super::Error::{InvalidPage, Limit, UnsupportedEncoding, UnsupportedFeature};
 use super::compact::{Cursor, Value};
-use crate::compact::ones;
+use super::levels::{hybrid, Levels};
 use std::borrow::Cow;
 use std::marker::Unconditional;
 
 mod packed;
 pub(super) use packed::decode_compact;
-
-// Decode a complete hybrid stream, excluding any length prefix. Only the
-// final group of eight packed values may contain padding.
-fn hybrid(input: &[u8], count: usize, width: usize) -> Result<Vec<u32>, Error> {
-    if width > 32 || count > MAX_CELLS { return Err(InvalidPage); }
-    let mut source = Cursor { rest: input };
-    let mut values = Vec::new();
-    let mask = !(u64::MAX << width);
-    while values.len() < count {
-        let header = source.varint()?;
-        if header < 2 || header > u32::MAX as u64 { return Err(InvalidPage); }
-        let n = (header >> 1) as usize;
-        let left = count - values.len();
-        if header & 1 == 0 {
-            if n > left { return Err(InvalidPage); }
-            let mut v = 0u64;
-            for i in 0..(width + 7) / 8 {
-                v |= (source.byte()? as u64) << (i * 8);
-            }
-            if v > mask { return Err(InvalidPage); }
-            let value = u32::try_from(v).map_err(|_| InvalidPage)?;
-            values.resize(values.len().saturating_add(n), value);
-        } else {
-            if n > (left + 7) / 8 { return Err(InvalidPage); }
-            let mut bits = 0u64;
-            let mut available = 0;
-            for _ in 0..n * 8 {
-                while available < width {
-                    bits |= (source.byte()? as u64) << available;
-                    available += 8;
-                }
-                if values.len() < count { values.push((bits & mask & 0xffff_ffff) as u32); }
-                bits >>= width;
-                available -= width;
-            }
-        }
-    }
-    if !source.rest.is_empty() { return Err(InvalidPage); }
-    Ok(values)
-}
 
 fn byte_array<'a>(source: &mut Cursor<'a>, budget: &mut usize) -> Result<&'a [u8], Error> {
     let len = source.length()?;
@@ -66,69 +26,6 @@ fn reserve_numeric(column: &mut Column, count: usize) {
         Column::Float32(v) => v.reserve_exact(count),
         Column::Float64(v) => v.reserve_exact(count),
         _ => {}
-    }
-}
-
-// Keep complete RLE and packed runs compact. Mixed runs use the shared
-// hybrid decoder, including its checks for trailing bytes and padding.
-#[derive(Drop)]
-enum Levels<'a> {
-    Present(usize),
-    Missing(usize),
-    Packed(usize, &'a [u8]),
-    Flags(Vec<u32>),
-}
-
-impl<'a> Levels<'a> {
-    fn decode(input: &'a [u8], count: usize) -> Result<Self, Error> {
-        if count > MAX_CELLS { return Err(InvalidPage); }
-        if count != 0 {
-            let mut source = Cursor { rest: input };
-            let header = source.varint()?;
-            if header == 2 * count as u64 && source.rest.len() == 1 {
-                return match source.rest[0] {
-                    0 => Ok(Self::Missing(count)),
-                    1 => Ok(Self::Present(count)),
-                    _ => Err(InvalidPage),
-                };
-            }
-            // Ignore unused high bits only in the final group of eight.
-            let groups = (count + 7) / 8;
-            if header == 2 * groups as u64 + 1 && source.rest.len() == groups {
-                let mask = 255u8 >> (groups * 8 - count);
-                if source.rest[groups - 1] & mask == mask &&
-                    source.rest[..groups - 1].iter().all(|byte| *byte == 255) {
-                    return Ok(Self::Present(count));
-                }
-                return Ok(Self::Packed(count, source.rest));
-            }
-        }
-        Ok(Self::Flags(hybrid(input, count, 1)?))
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Present(n) | Self::Missing(n) | Self::Packed(n, _) => *n,
-            Self::Flags(flags) => flags.len(),
-        }
-    }
-
-    fn present(&self, i: usize) -> bool {
-        match self {
-            Self::Present(_) => true,
-            Self::Missing(_) => false,
-            Self::Packed(_, bytes) => bytes.get(i / 8).is_some_and(|byte| *byte & (1u8 << (i % 8)) != 0),
-            Self::Flags(flags) => flags.get(i) == Some(&1),
-        }
-    }
-
-    fn null_count(&self) -> usize {
-        match self {
-            Self::Present(_) => 0,
-            Self::Missing(n) => *n,
-            Self::Packed(n, bytes) => n.saturating_sub(ones(bytes, *n)),
-            _ => (0..self.len()).filter(|i| !self.present(*i)).count(),
-        }
     }
 }
 
