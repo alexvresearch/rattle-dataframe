@@ -1,8 +1,16 @@
 use crate::{word, MAGIC, STORED};
 use crate::checksum::checksum;
 
+ghost { from RattleGenerated.Prelude use Some };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
 /// What a length adds beyond the 15 that fit in its token.
-fn extra(out: &mut Vec<u8>, len: usize) {
+fn extra(out: &mut Vec<u8>, len: usize)
+    ensures { out.new ≡ out.old ++ specs.length_bytes len }
+{
     if len < 15 { return; }
     let mut n = len - 15;
     while n >= 255 {
@@ -12,17 +20,60 @@ fn extra(out: &mut Vec<u8>, len: usize) {
     out.push(n as u8);
 }
 
-fn sequence(out: &mut Vec<u8>, literals: &[u8], offset: u16, match_extra: usize) {
-    out.push((literals.len().min(15) * 16 + match_extra.min(15)) as u8);
-    extra(out, literals.len());
-    out.extend_from_slice(literals);
-    if offset != 0 {
-        out.extend_from_slice(&offset.to_le_bytes());
-        extra(out, match_extra);
-    }
+/// A token and its literals. The low half of the token is for the copy after them.
+fn literals(out: &mut Vec<u8>, bytes: &[u8], low: usize)
+    requires low { low ≤ 15 }
+    ensures { out.new ≡ out.old ++ specs.literal_bytes low bytes.now }
+{
+    out.push((bytes.len().min(15) * 16 + low) as u8);
+    extra(out, bytes.len());
+    out.extend_from_slice(bytes);
 }
 
-pub fn encode_block(input: &[u8]) -> Vec<u8> {
+fn piece(out: &mut Vec<u8>, bytes: &[u8], offset: u16, more: usize)
+    ensures { out.new ≡ out.old ++ specs.piece_bytes (bytes.now, offset, more) }
+{
+    literals(out, bytes, more.min(15));
+    out.extend_from_slice(&offset.to_le_bytes());
+    extra(out, more);
+}
+
+/// An earlier place with the same four bytes, if the table has one. This place joins the table.
+#[inline(always)]
+fn earlier(input: &[u8], recent: &mut Vec<usize>, pos: usize) -> Option<usize>
+    requires room { pos + 4 ≤ length input.now }
+    requires slots { length recent.old ≡ 4096 }
+    requires older { specs.Older pos recent.old }
+    ensures slots { length recent.new ≡ 4096 }
+    ensures older { specs.Older (pos + 1) recent.new }
+    ensures found { (at : _) → result ≡ Some at → (at < pos) × (pos ≤ at + 65535) × specs.SameRun input.now at pos 4 }
+{
+    let key = word(input, pos);
+    let slot = (key.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+    let seen = recent[slot];
+    recent[slot] = pos + 1;
+    if seen == 0 || pos + 1 - seen > 65535 || word(input, seen - 1) != key { None } else { Some(seen - 1) }
+}
+
+/// How far the bytes stay the same, up to five bytes before the end.
+#[inline(always)]
+fn run(input: &[u8], at: usize, pos: usize) -> usize
+    requires before { at < pos }
+    requires room { pos + 12 ≤ length input.now }
+    requires four { specs.SameRun input.now at pos 4 }
+    ensures long { 4 ≤ result }
+    ensures room { pos + result + 5 ≤ length input.now }
+    ensures same { specs.SameRun input.now at pos result }
+{
+    let mut len = 4;
+    while pos + len < input.len() - 5 && input[at + len] == input[pos + len] { len += 1; }
+    len
+}
+
+/// Encode a block. Reading it gives the input back.
+pub fn encode_block(input: &[u8]) -> Vec<u8>
+    ensures { specs.IsBlock 0 [] result input.now }
+{
     let mut out = Vec::new();
     let mut anchor = 0;
     if input.len() >= 13 {
@@ -32,25 +83,14 @@ pub fn encode_block(input: &[u8]) -> Vec<u8> {
         // Leave at least five trailing literals and twelve bytes from
         // the beginning of the final match to the end of the block.
         while pos <= input.len() - 12 {
-            let key = word(input, pos);
-            let slot = (key.wrapping_mul(0x9e37_79b1) >> 20) as usize;
-            let seen = recent[slot];
-            recent[slot] = pos + 1;
-            if seen == 0 || pos + 1 - seen > 65535 || word(input, seen - 1) != key {
-                pos += 1;
-                continue;
-            }
-            let prev = seen - 1;
-            let mut len = 4;
-            while pos + len < input.len() - 5 && input[prev + len] == input[pos + len] {
-                len += 1;
-            }
-            sequence(&mut out, &input[anchor..pos], (pos - prev) as u16, len - 4);
+            let Some(at) = earlier(input, &mut recent, pos) else { pos += 1; continue; };
+            let len = run(input, at, pos);
+            piece(&mut out, &input[anchor..pos], (pos - at) as u16, len - 4);
             pos += len;
             anchor = pos;
         }
     }
-    sequence(&mut out, &input[anchor..], 0, 0);
+    literals(&mut out, &input[anchor..], 0);
     out
 }
 

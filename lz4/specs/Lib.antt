@@ -1,9 +1,88 @@
-from Prim.Native.Nat use ℕ, ◌≤◌
-from RattleGenerated.Prelude use Some
-from native.List use get_elem?
-from std.List use List
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from RattleGenerated.Prelude use Some, ⊤
+from native.Bool use ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 -- No remembered position lies past `limit`.
 unfoldable pub Older : ℕ → List ℕ → Type 0
 Older limit list = (i item : ℕ) → get_elem? list i ≡ Some item → item ≤ limit
+
+abbrev pub bits_of : (count n : ℕ) → List ℕ
+bits_of = little_endian
+
+abbrev pub word_at : List ℕ → (start : ℕ) → ℕ
+word_at bytes start = of_little_endian (take 4 (drop start bytes))
+
+-- These many bytes are the same from both places on.
+abbrev pub SameRun : List ℕ → (a b count : ℕ) → Type 0
+SameRun bytes a b count = (i : ℕ) → i < count → get_or bytes (a + i) 0 ≡ get_or bytes (b + i) 0
+
+-- ---- Blocks
+
+-- Literal bytes, then a copy of what came `offset` bytes before, four bytes longer than the last number.
+abbrev pub Piece : Type 0
+Piece = List ℕ × ℕ × ℕ
+
+abbrev pub in_token : ℕ → ℕ
+in_token n = cond (ltb n 15) n 15
+
+-- A number as bytes that add up to it. All but the last are 255.
+abbrev pub summands : ℕ → List ℕ
+summands n = replicate (n / 255) 255 ++ [ n % 255 ]
+
+-- What a length adds to the 15 in its token.
+abbrev pub length_bytes : ℕ → List ℕ
+length_bytes n = cond (ltb n 15) [] (summands (n - 15))
+
+abbrev pub literal_bytes : (low : ℕ) → (literals : List ℕ) → List ℕ
+literal_bytes low literals = (in_token (length literals) * 16 + low) ∷ (length_bytes (length literals) ++ literals)
+
+abbrev pub piece_bytes : Piece → List ℕ
+piece_bytes (literals, offset, more) = literal_bytes (in_token more) literals ++ (little_endian 2 offset ++ length_bytes more)
+
+abbrev pub pieces_bytes : List Piece → List ℕ
+pieces_bytes [] = []
+pieces_bytes (piece ∷ rest) = piece_bytes piece ++ pieces_bytes rest
+
+-- Add `count` bytes, each the one that is `offset` before it.
+abbrev pub copied : (offset count : ℕ) → List ℕ → List ℕ
+copied _ zero out = out
+copied offset (suc count) out = copied offset count (out ++ [ get_or out (length out - offset) 0 ])
+
+abbrev pub after_piece : List ℕ → Piece → List ℕ
+after_piece out (literals, offset, more) = copied offset (more + 4) (out ++ literals)
+
+abbrev pub replayed : List ℕ → List Piece → List ℕ
+replayed out [] = out
+replayed out (piece ∷ rest) = replayed (after_piece out piece) rest
+
+-- No copy starts before `history`.
+abbrev pub Reaches : (history : ℕ) → List ℕ → List Piece → Type 0
+Reaches _ _ [] = ⊤
+Reaches history out (piece ∷ rest) = ((1 ≤ piece.1) × (piece.1 < 65536) × (history + piece.1 ≤ length out + length piece.0)) × Reaches history (after_piece out piece) rest
+
+-- Where the last copy starts.
+abbrev pub last_copy : List ℕ → List Piece → Option ℕ
+last_copy _ [] = none
+last_copy out (piece ∷ rest) = elim (last_copy (after_piece out piece) rest) [ none ↦ some (length out + length piece.0) | some start ↦ some start ]
+
+-- A block ends with five literals or more, and its last copy starts twelve bytes or more before the end.
+abbrev pub EndsWell : (start : Option ℕ) → (literals total : ℕ) → Type 0
+EndsWell none _ _ = ⊤
+EndsWell (some start) literals total = (5 ≤ literals) × (start + 12 ≤ total)
+
+-- Reading this block after `before` gives `after`. The low half of the last token has no meaning.
+abbrev pub IsBlock : (history : ℕ) → (before block after : List ℕ) → Type 0
+IsBlock history before block after = (pieces : List Piece) × (literals : List ℕ) × (low : ℕ) × (low < 16)
+  × (block ≡ pieces_bytes pieces ++ literal_bytes low literals) × Reaches history before pieces
+  × (after ≡ replayed before pieces ++ literals) × EndsWell (last_copy before pieces) (length literals) (length after)
+
+-- A part of a block: it stands for the first `anchor` bytes of the input.
+abbrev pub Begun : (input : List ℕ) → (anchor : ℕ) → (block : List ℕ) → Type 0
+Begun input anchor block = (pieces : List Piece) × (block ≡ pieces_bytes pieces) × Reaches 0 [] pieces × (replayed [] pieces ≡ take anchor input)
+  × EndsWell (last_copy [] pieces) (length input - anchor) (length input)
