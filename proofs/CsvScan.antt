@@ -6,8 +6,8 @@ from Rattle.core.specs.Lemmas.Text.Str use after_ascii, test_cut
 from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.dataframe.crate.proofs.CsvFields {𝓁} use break-whole, split-at
 from Rattle.dataframe.crate.proofs.CsvFraming {𝓁} use framed-byte, framed-end, onward
-from Rattle.dataframe.crate.proofs.CsvRules use at-byte, decided
-from Rattle.dataframe.specs use AfterBreak, Clean, Row, Run, after_break, any_of, csv_record, first_record, framed, in_quotes, is_break, is_closed, is_quote, record_fault, record_limit, run_end, run_more, skip_feed, unfed
+from Rattle.dataframe.crate.proofs.CsvRules use at-byte, at-end, decided
+from Rattle.dataframe.specs use AfterBreak, Clean, Row, Run, Shut, Single, after_break, any_of, csv_record, first_record, framed, in_quotes, is_break, is_closed, is_quote, record_fault, record_limit, run_end, run_more, skip_feed, unfed
 from Rattle.dataframe.types use csv-CsvError, csv-State, csv-visit-Framed, csv-visit-VisitError
 from RattleGenerated.Prelude use Err, Ok, Result
 from native.Bool use eqb, ltb
@@ -240,10 +240,10 @@ ended text more at is fits =
     front (_ ∷ _) zero _ = refl
     front (_ ∷ rest) (suc n) fits = front rest n (omega fits)
 
-abbrev undecoded : {E : Type 0} (number : ℕ) → Bool → Option (csv-visit-VisitError E)
+abbrev pub undecoded : {E : Type 0} (number : ℕ) → Bool → Option (csv-visit-VisitError E)
 undecoded number good = cond good none (some (csv-visit-VisitError.InvalidUtf8 number))
 
-abbrev judged : {E : Type 0} (number : ℕ) → List ℕ → csv-visit-Framed → Option (csv-visit-VisitError E)
+abbrev pub judged : {E : Type 0} (number : ℕ) → List ℕ → csv-visit-Framed → Option (csv-visit-VisitError E)
 judged number text it = elim it [
     csv-visit-Framed.End size ↦ undecoded number (is_utf8 (take (suc size) text))
   | csv-visit-Framed.Open _ _ ↦ undecoded number (is_utf8 text)
@@ -270,9 +270,52 @@ pub whole : (n : ℕ) (text : List ℕ) → n < length text → 0 < length (take
 whole _ [] fits = absurd (omega fits)
 whole _ (_ ∷ _) _ = omega
 
-pub one-run : (text more : List ℕ) (at byte : ℕ) → framed csv-State.Start 1 0 (text ++ more) ≡ csv-visit-Framed.End at → at < length text → get_elem? text at ≡ some byte
-  → is_utf8 (take (suc at) text) ≡ true → Run (take (suc at) text) (text ++ more) (unfed (eqb byte 13) (drop (suc at) text ++ more))
-one-run text more at byte is fits there good =
+-- A text that no line break ends has nothing after its record.
+pub shut-open : (text : List ℕ) (state now : csv-State) (field size at : ℕ) → framed state field size text ≡ csv-visit-Framed.Open now at
+  → (cell : List ℕ) (row found : Row) (left : List ℕ) → csv_record state cell row text ≡ Ok (found, left) → left ≡ []
+shut-open [] state now field size at is cell row found left reads = grind only (at-end state cell row, reads)
+shut-open (byte ∷ rest) state now field size at is cell row found left reads =
+  turned state (sym (turns state field size byte rest) ∙ is) (sym (at-byte state cell row byte rest) ∙ reads)
+    (shut-open rest csv-State.Quoted now field (suc size) at) (shut-open rest csv-State.Closed now field (suc size) at)
+    (shut-open rest csv-State.Start now (suc field) (suc size) at) (shut-open rest csv-State.Plain now field (suc size) at)
+  where
+    abbreviated : (s : csv-State) (f : ℕ) → Type 0
+    abbreviated s f = framed s f (suc size) rest ≡ csv-visit-Framed.Open now at → (cell : List ℕ) (row found : Row) (left : List ℕ) → csv_record s cell row rest ≡ Ok (found, left) → left ≡ []
+    turned : (s : csv-State) → turn s field size byte (λ s f. onward s f size rest) ≡ csv-visit-Framed.Open now at
+      → cond (eqb byte 34)
+          (elim s [
+            csv-State.Start ↦ csv_record csv-State.Quoted cell row rest
+          | csv-State.Plain ↦ Err (suc (length row))
+          | csv-State.Quoted ↦ csv_record csv-State.Closed cell row rest
+          | csv-State.Closed ↦ csv_record csv-State.Quoted (cell ++ (34 ∷ [])) row rest
+          ])
+          (cond (in_quotes s) (csv_record csv-State.Quoted (cell ++ (byte ∷ [])) row rest)
+            (cond (eqb byte 44) (csv_record csv-State.Start [] (row ++ (cell ∷ [])) rest)
+              (cond (is_break byte) (Ok (row ++ (cell ∷ []), after_break byte rest))
+                (cond (is_closed s) (Err (suc (length row)))
+                  (csv_record csv-State.Plain (cell ++ (byte ∷ [])) row rest))))) ≡ Ok (found, left)
+      → abbreviated csv-State.Quoted field → abbreviated csv-State.Closed field → abbreviated csv-State.Start (suc field) → abbreviated csv-State.Plain field → left ≡ []
+    turned csv-State.Start p q quoted _ start plain =
+      let h0 : framed csv-State.Quoted field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Quoted cell row rest ≡ Ok (found, left) → left ≡ [] = (λ e. quoted e cell row found left) in
+      let h1 : framed csv-State.Start (suc field) (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Start [] (row ++ (cell ∷ [])) rest ≡ Ok (found, left) → left ≡ [] = (λ e. start e [] (row ++ (cell ∷ [])) found left) in
+      let h2 : framed csv-State.Plain field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Plain (cell ++ (byte ∷ [])) row rest ≡ Ok (found, left) → left ≡ [] = (λ e. plain e (cell ++ (byte ∷ [])) row found left) in
+      grind only (p, q, h0, h1, h2)
+    turned csv-State.Plain p q _ _ start plain =
+      let h0 : framed csv-State.Start (suc field) (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Start [] (row ++ (cell ∷ [])) rest ≡ Ok (found, left) → left ≡ [] = (λ e. start e [] (row ++ (cell ∷ [])) found left) in
+      let h1 : framed csv-State.Plain field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Plain (cell ++ (byte ∷ [])) row rest ≡ Ok (found, left) → left ≡ [] = (λ e. plain e (cell ++ (byte ∷ [])) row found left) in
+      grind only (p, q, h0, h1)
+    turned csv-State.Quoted p q quoted closed _ _ =
+      let h0 : framed csv-State.Closed field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Closed cell row rest ≡ Ok (found, left) → left ≡ [] = (λ e. closed e cell row found left) in
+      let h1 : framed csv-State.Quoted field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Quoted (cell ++ (byte ∷ [])) row rest ≡ Ok (found, left) → left ≡ [] = (λ e. quoted e (cell ++ (byte ∷ [])) row found left) in
+      grind only (p, q, h0, h1)
+    turned csv-State.Closed p q quoted _ start _ =
+      let h0 : framed csv-State.Quoted field (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Quoted (cell ++ (34 ∷ [])) row rest ≡ Ok (found, left) → left ≡ [] = (λ e. quoted e (cell ++ (34 ∷ [])) row found left) in
+      let h1 : framed csv-State.Start (suc field) (suc size) rest ≡ csv-visit-Framed.Open now at → csv_record csv-State.Start [] (row ++ (cell ∷ [])) rest ≡ Ok (found, left) → left ≡ [] = (λ e. start e [] (row ++ (cell ∷ [])) found left) in
+      grind only (p, q, h0, h1)
+
+pub one-single : (text more : List ℕ) (at byte : ℕ) → framed csv-State.Start 1 0 (text ++ more) ≡ csv-visit-Framed.End at → at < length text → get_elem? text at ≡ some byte
+  → is_utf8 (take (suc at) text) ≡ true → Single (take (suc at) text) (text ++ more) (unfed (eqb byte 13) (drop (suc at) text ++ more))
+one-single text more at byte is fits there good =
   let (b, here, _, (found, gives)) = ended text more at is fits in
   let same : b ≡ byte = grind only (here, there) in
   let clean : Clean (text ++ more) = fault-at 0 text more at is fits ∙ ap (undecoded 0) good in
@@ -280,7 +323,7 @@ one-run text more at byte is fits there good =
   let part : first_record (take (suc at) text) ≡ Ok (found, []) = ap first_record (sym (append-nil (take (suc at) text))) ∙ gives [] ∙ ap (λ b. Ok (found, after_break b [])) same ∙ ap (λ it. Ok (found, it)) nothing in
   let all : first_record (text ++ more) ≡ Ok (found, after_break byte (drop (suc at) text ++ more)) =
         ap (λ it. first_record (it ++ more)) (split-at text (suc at)) ∙ ap first_record (append_assoc (take (suc at) text) (drop (suc at) text) more) ∙ gives (drop (suc at) text ++ more) ∙ ap (λ b. Ok (found, after_break b (drop (suc at) text ++ more))) same in
-  run_more (whole at text fits) (longer text more (omega fits)) clean part all run_end
+  (whole at text fits, longer text more (omega fits), clean, inl (found, part, all))
   where
     empty : (it : Bool) → cond it (skip_feed []) [] ≡ []
     empty true = refl

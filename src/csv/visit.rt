@@ -131,13 +131,24 @@ fn plain_records(bytes: &[u8]) -> usize
     limit
 }
 
+// Whether the text starts with a byte order mark. None if it's too short to tell.
+fn marked(bytes: &[u8]) -> Option<bool>
+    ensures { specs.TellsMark bytes.now result }
+{
+    let len = bytes.len();
+    if len > 0 && bytes[0] != 0xef { return Some(false); }
+    if len > 1 && bytes[1] != 0xbb { return Some(false); }
+    if len > 2 { return Some(bytes[2] == 0xbf); }
+    None
+}
+
 // One read that gave something, or zero bytes at the end. Interruptions don't count.
 // A reader that claims more than it was lent has failed too.
 fn pull<R: Drop + Read>(reader: &mut R, space: &mut [u8; 8192]) -> Option<usize>
     ensures {
         elim result as (λ _. Type 0) [
           Some n ↦ (n ≤ length space.new) × specs.Streamed R-Read.read_gives reader.old (take n space.new) reader.new (eqb n 0)
-        | None ↦ specs.Broken R-Read.read_gives reader.old reader.new
+        | None ↦ specs.Broken R-Read.read_gives specs.IsNothing reader.old reader.new
         ]
     }
 {
@@ -166,7 +177,9 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn new() -> Self {
+    pub(super) fn new() -> Self
+        ensures { specs.Unread result }
+    {
         Input { bytes: Vec::new(), pos: 0, skip_lf: false, done: false, space: [0; 8192] }
     }
 
@@ -178,7 +191,7 @@ impl Input {
             elim result as (λ _. Type 0) [
               Ok _ ↦ (got : List ℕ) × specs.Streamed R-Read.read_gives reader.old got reader.new self.new.done
                 × (self.new.bytes ≡ drop self.old.pos self.old.bytes ++ got) × (self.new.pos ≡ 0) × (self.new.skip_lf ≡ self.old.skip_lf)
-            | Err error ↦ specs.IsIo error × specs.Broken R-Read.read_gives reader.old reader.new
+            | Err error ↦ specs.IsIo error × specs.Broken R-Read.read_gives specs.IsNothing reader.old reader.new
             ]
         }
     {
@@ -211,10 +224,40 @@ impl Input {
         }
     }
 
-    // The checked names. They may stand behind one byte order mark, even if reads split it.
-    pub(super) fn header<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<Vec<String>, VisitError<E>> {
-        while !self.done && self.bytes.len() < 3 && b"\xef\xbb\xbf".starts_with(&self.bytes) { self.fill(reader)?; }
-        if self.bytes.starts_with(b"\xef\xbb\xbf") { self.pos = 3; }
+    // Pass one byte order mark at the start, even if reads split it.
+    fn pass_mark<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>>
+        requires fresh { specs.Unread self.old }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            specs.Fetches R-Read.read_gives specs.InHeader (specs.is_broken result) false reader.old reader.new self.new.done
+              (specs.PastMark self.new)
+        }
+        ensures only { elim result as (λ _. Type 0) [ Ok _ ↦ ⊤ | Err error ↦ specs.IsIo error ] }
+    {
+        loop {
+            match marked(&self.bytes) {
+                Some(found) => {
+                    if found { self.pos = 3; }
+                    return Ok(());
+                }
+                None => {
+                    if self.done { return Ok(()); }
+                    self.fill(reader)?;
+                }
+            }
+        }
+    }
+
+    // The checked names.
+    pub(super) fn header<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<Vec<String>, VisitError<E>>
+        requires fresh { specs.Unread self.old }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            specs.Fetches R-Read.read_gives specs.InHeader (specs.is_broken result) false reader.old reader.new self.new.done
+              (specs.HeaderOf self.new result)
+        }
+    {
+        self.pass_mark(reader)?;
         let text = match self.record(reader, 1)? {
             Some(text) => text,
             None => return Err(VisitError::Csv(CsvError::MissingHeader)),
@@ -235,8 +278,8 @@ impl Input {
         requires inside { self.old.pos ≤ length self.old.bytes }
         ensures inside { self.new.pos ≤ length self.new.bytes }
         ensures gives {
-            specs.Fetches R-Read.read_gives (specs.is_broken result) self.old.done reader.old reader.new self.new.done
-              (specs.NextOf number self.old self.new result)
+            specs.Fetches R-Read.read_gives (specs.InRecord self.old) (specs.is_broken result) self.old.done reader.old reader.new self.new.done
+              (specs.NextOf specs.SomeRecords number self.old self.new result)
         }
     {
         self.settle();
@@ -263,7 +306,7 @@ impl Input {
         requires ends { specs.EndsAt (drop self.old.pos self.old.bytes) at }
         ensures inside { self.new.pos ≤ length self.new.bytes }
         ensures same { (self.new.done ≡ self.old.done) × (specs.is_broken result ≡ false) }
-        ensures next { specs.NextOf number self.old self.new result [] }
+        ensures next { specs.NextOf specs.Single number self.old self.new result [] }
     {
         let start = self.pos;
         self.pos = start + at + 1;
@@ -281,7 +324,7 @@ impl Input {
         requires runs_on { specs.RunsOn (drop self.old.pos self.old.bytes) }
         ensures inside { self.new.pos ≤ length self.new.bytes }
         ensures same { (self.new.done ≡ true) × (specs.is_broken result ≡ false) }
-        ensures next { specs.NextOf number self.old self.new result [] }
+        ensures next { specs.NextOf specs.Single number self.old self.new result [] }
     {
         let start = self.pos;
         self.pos = self.bytes.len();
@@ -297,8 +340,8 @@ impl Input {
         requires inside { self.old.pos ≤ length self.old.bytes }
         ensures inside { self.new.pos ≤ length self.new.bytes }
         ensures gives {
-            specs.Fetches R-Read.read_gives (specs.is_broken result) self.old.done reader.old reader.new self.new.done
-              (specs.NextOf number self.old self.new result)
+            specs.Fetches R-Read.read_gives (specs.InRecord self.old) (specs.is_broken result) self.old.done reader.old reader.new self.new.done
+              (specs.NextOf specs.Single number self.old self.new result)
         }
     {
         let mut state = State::Start;
