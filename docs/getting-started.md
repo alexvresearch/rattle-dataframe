@@ -27,6 +27,42 @@ Lima   19   22  20.5
 Oslo    8   12    10
 ```
 
+## Use a compiler that you built
+
+By default `./run` uses a [container image](https://github.com/rattle-tools/rattle-toolchain)
+that the Rattle community built from
+[anthropics/rattle at 3237c14](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
+You don't have to trust that build. Bootstrap the compiler from the same
+revision and point `RATTLE_SOURCE` at the checkout. Then neither the image
+nor Docker is used.
+
+This needs x86-64 Linux with AVX2. The [bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)
+takes four to six hours on 12 cores and needs 32 GiB of memory, rustup, gcc
+and Bazelisk installed as `bazel`.
+
+```sh
+git clone https://github.com/anthropics/rattle.git
+git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+(cd rattle/antt && rustup target add x86_64-unknown-linux-musl)
+(cd rattle/rattle && ./bootstrap.sh)
+export RATTLE_SOURCE=$PWD/rattle
+```
+
+This path was tested with the official source at that revision and the compiler
+binary from the image. The full bootstrap has not been run for this library.
+
+From this repository, run a program and check the proofs.
+
+```sh
+./run
+./run prove
+```
+
+`RATTLE_SOURCE` is newer than v0.2.0. Use the `main` branch until the next
+release. The first run also compiles the standard library, and the
+first proof check covers the logic and the standard library too. `--data` still needs
+the container, because programs read it at `/data`.
+
 ## Runtime memory
 
 `./run` sets aside 16 MiB for the executable's generic type tables.

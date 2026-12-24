@@ -2,6 +2,11 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## Unreleased
+
+- `./run` can use a [compiler that you built](docs/getting-started.md#use-a-compiler-that-you-built)
+  from Anthropic's source. Set `RATTLE_SOURCE` to the checkout.
+
 ## 0.2.0
 
 - Rewrite the library, tests, examples and benchmarks in plain Rattle. No

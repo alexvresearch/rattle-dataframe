@@ -1,9 +1,8 @@
 #!/bin/sh
 set -eu
 
-# rattle-tools 0.2.0-full, built from anthropics/rattle@3237c1496.
-image=ghcr.io/rattle-tools/rattle@sha256:63a26ab8cb51849f2247d9e47f4b2af3a6fcb786e558e908f761bcdba9cdddc8
 caller=$PWD
+. "$(dirname "$0")/toolchain.sh"
 cd "$(dirname "$0")"
 . ./crates.sh
 
@@ -32,12 +31,26 @@ if [ "${1-}" = --data ]; then
     case "$3" in *.rt) ;; *) usage ;; esac
     case "$2" in /*) data=$2 ;; *) data=$caller/$2 ;; esac
     [ -d "$data" ] || { echo "Missing data directory: $data" >&2; exit 1; }
+    if [ -n "${RATTLE_SOURCE-}" ]; then
+        echo 'programs read --data at /data, which only the container has. Unset RATTLE_SOURCE' >&2
+        exit 1
+    fi
     shift 2
 fi
 [ "$#" -le 1 ] || usage
 case "${1-example}" in
     prove|consumer)
         mode=$1
+        if [ -n "${RATTLE_SOURCE-}" ]; then
+            if [ "$mode" = consumer ]; then
+                library=$PWD
+                cd tests/consumer
+                prove_from_source --override_module=rattle_dataframe="$library" //:consumer
+            else
+                prove_from_source $(for name in $names; do echo "//$name:$name"; done) //:dataframe
+            fi
+            exit
+        fi
         set --
         if [ "$mode" = consumer ]; then
             set -- -v "$PWD/tests/consumer:/consumer:ro"
@@ -66,7 +79,11 @@ case "${1-example}" in
     check)
         "$PWD/run" test
         sh tests/cli.sh
-        sh tests/fieldwork.sh
+        if [ -n "${RATTLE_SOURCE-}" ]; then
+            echo "Skipping tests/fieldwork.sh, which needs --data" >&2
+        else
+            sh tests/fieldwork.sh
+        fi
         sh tests/docs.sh
         exec "$PWD/run" prove
         ;;
@@ -87,10 +104,34 @@ esac
 
 [ -f "$app" ] || { echo "Missing program: $app" >&2; exit 1; }
 
+# Runs in the folder that has the compiler, and leaves the program there.
+build='
+    source=$2
+    folder=$4
+    out=$PWD
+    mode=$1
+    set -- build --unproved --table-space "$3" --crate-name app --output "$out/app" \
+        --library-crates core,os,access,heap,global,alloc,std
+    if [ "$mode" = benchmark ]; then set -- "$@" -O3; fi
+    for dep in core os access heap global alloc std; do
+        set -- "$@" "$dep=$RATTLE_HOME/lib/std/$dep/$dep.rti"
+    done
+    cd "$folder"
+    . ./crates.sh
+    rattle "$@" $(links) "app=$source,core,os,std,dataframe${all:+,$all}" >&2
+    cd /
+    if [ "$mode" = benchmark ]; then exec cat "$out/app"; fi
+    exec "$out/app"
+'
+
 # Compile the application and library as separate crates. These are runtime
 # checks only. The prove command above checks the library through Bazel.
 compile() {
     mode=$1
+    if [ -n "${RATTLE_SOURCE-}" ]; then
+        with_rattle sh -ec "$build" sh "$mode" "$app" "${RATTLE_TABLE_SPACE:-16777216}" "$PWD"
+        return
+    fi
     source=/src/main.rt
     set -- -v "$app:/src/main.rt:ro"
     if [ "$app" = "$PWD/benches/series.rt" ]; then
@@ -104,22 +145,7 @@ compile() {
     if [ -n "$data" ]; then
         set -- "$@" -v "$data:/data:ro"
     fi
-    container -i "$@" "$image" sh -ec '
-    source=$2
-    mode=$1
-    set -- build --unproved --table-space "$3" --crate-name app --output /tmp/app \
-        --library-crates core,os,access,heap,global,alloc,std
-    if [ "$mode" = benchmark ]; then set -- "$@" -O3; fi
-    for dep in core os access heap global alloc std; do
-        set -- "$@" "$dep=$RATTLE_HOME/lib/std/$dep/$dep.rti"
-    done
-    cd /src
-    . ./crates.sh
-    rattle "$@" $(links) "app=$source,core,os,std,dataframe${all:+,$all}" >&2
-    cd /
-    if [ "$mode" = benchmark ]; then exec cat /tmp/app; fi
-    exec /tmp/app
-    ' sh "$mode" "$source" "${RATTLE_TABLE_SPACE:-16777216}"
+    container -i "$@" "$image" sh -ec "$build" sh "$mode" "$source" "${RATTLE_TABLE_SPACE:-16777216}" /src
 }
 
 if [ "${1-}" = build-benchmark ] || [ "${1-}" = build-workflows ] ||
