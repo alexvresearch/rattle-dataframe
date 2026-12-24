@@ -2,7 +2,8 @@
 
 use crate::word;
 
-ghost { from native.List use length };
+ghost { from native.List use drop, length };
+ghost { from std.Path use ◌≡◌ };
 
 const P1: u32 = 0x9e37_79b1;
 const P2: u32 = 0x85eb_ca77;
@@ -11,35 +12,80 @@ const P4: u32 = 0x27d4_eb2f;
 const P5: u32 = 0x1656_67b1;
 
 #[inline(always)]
-fn mix(state: u32, word: u32) -> u32 {
+fn mix(state: u32, word: u32) -> u32
+    ensures { result ≡ specs.xxh_mix state word }
+{
     state.wrapping_add(word.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1)
 }
 
-pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+#[inline(always)]
+fn add_word(hash: u32, word: u32) -> u32
+    ensures { result ≡ specs.xxh_word hash word }
+{
+    hash.wrapping_add(word.wrapping_mul(P3)).rotate_left(17).wrapping_mul(P4)
+}
+
+#[inline(always)]
+fn add_byte(hash: u32, byte: u8) -> u32
+    ensures { result ≡ specs.xxh_byte hash byte }
+{
+    hash.wrapping_add((byte as u32).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1)
+}
+
+#[inline(always)]
+fn merge(a: u32, b: u32, c: u32, d: u32) -> u32
+    ensures { result ≡ specs.xxh_merge (a, b, c, d) }
+{
+    a.rotate_left(1).wrapping_add(b.rotate_left(7)).wrapping_add(c.rotate_left(12)).wrapping_add(d.rotate_left(18))
+}
+
+/// Mix the state so that every bit depends on every other.
+fn finish(hash: u32) -> u32
+    ensures { result ≡ specs.xxh_finish hash }
+{
+    let one = (hash ^ (hash >> 15)).wrapping_mul(P2);
+    let two = (one ^ (one >> 13)).wrapping_mul(P3);
+    two ^ (two >> 16)
+}
+
+/// The state after all whole stripes of 16 bytes, and where they end.
+fn stripes(bytes: &[u8]) -> (u32, usize)
+    ensures inside { result.1 ≤ length bytes.now }
+    ensures value { (result.0, drop result.1 bytes.now) ≡ specs.xxh_start bytes.now }
+{
+    if bytes.len() < 16 { return (P5, 0); }
     let mut pos = 0;
-    let mut h = P5;
-    if bytes.len() >= 16 {
-        let (mut a, mut b, mut c, mut d) = (P1.wrapping_add(P2), P2, 0u32, 0u32.wrapping_sub(P1));
-        while bytes.len() - pos >= 16 {
-            a = mix(a, word(bytes, pos));
-            b = mix(b, word(bytes, pos + 4));
-            c = mix(c, word(bytes, pos + 8));
-            d = mix(d, word(bytes, pos + 12));
-            pos += 16;
-        }
-        h = a.rotate_left(1).wrapping_add(b.rotate_left(7))
-            .wrapping_add(c.rotate_left(12)).wrapping_add(d.rotate_left(18));
+    let (mut a, mut b, mut c, mut d) = (P1.wrapping_add(P2), P2, 0u32, 0u32.wrapping_sub(P1));
+    while bytes.len() - pos >= 16 {
+        a = mix(a, word(bytes, pos));
+        b = mix(b, word(bytes, pos + 4));
+        c = mix(c, word(bytes, pos + 8));
+        d = mix(d, word(bytes, pos + 12));
+        pos += 16;
     }
-    h = h.wrapping_add((bytes.len() % (1 << 32)) as u32);
+    (merge(a, b, c, d), pos)
+}
+
+fn rest(bytes: &[u8], from: usize, hash: u32) -> u32
+    requires inside { from ≤ length bytes.now }
+    ensures { result ≡ specs.xxh_rest (drop from bytes.now) hash }
+{
+    let mut pos = from;
+    let mut h = hash;
     while bytes.len() - pos >= 4 {
-        h = h.wrapping_add(word(bytes, pos).wrapping_mul(P3)).rotate_left(17).wrapping_mul(P4);
+        h = add_word(h, word(bytes, pos));
         pos += 4;
     }
     while pos < bytes.len() {
-        h = h.wrapping_add((bytes[pos] as u32).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+        h = add_byte(h, bytes[pos]);
         pos += 1;
     }
-    h = (h ^ (h >> 15)).wrapping_mul(P2);
-    h = (h ^ (h >> 13)).wrapping_mul(P3);
-    h ^ (h >> 16)
+    h
+}
+
+pub(crate) fn checksum(bytes: &[u8]) -> u32
+    ensures { result ≡ specs.xxh32 bytes.now }
+{
+    let (h, pos) = stripes(bytes);
+    finish(rest(bytes, pos, h.wrapping_add((bytes.len() % (1 << 32)) as u32)))
 }

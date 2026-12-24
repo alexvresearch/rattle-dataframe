@@ -1,7 +1,7 @@
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
-from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
 from RattleGenerated.Prelude use Some, ⊤
-from native.Bool use ltb
+from native.Bool use leb, ltb
 from native.List use drop, get_elem?, get_or, length, replicate, take
 from std.Bool use Bool, cond
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -86,3 +86,57 @@ IsBlock history before block after = (pieces : List Piece) × (literals : List �
 abbrev pub Begun : (input : List ℕ) → (anchor : ℕ) → (block : List ℕ) → Type 0
 Begun input anchor block = (pieces : List Piece) × (block ≡ pieces_bytes pieces) × Reaches 0 [] pieces × (replayed [] pieces ≡ take anchor input)
   × EndsWell (last_copy [] pieces) (length input - anchor) (length input)
+
+-- ---- XXH32 with seed zero
+
+abbrev pub low32 : ℕ → ℕ
+low32 n = n % 2 ^ 32
+
+unfoldable pub xxh_mix : (state word : ℕ) → ℕ
+xxh_mix state word = low32 (rotate_left 32 (low32 (state + low32 (word * 2246822519))) 13 * 2654435761)
+
+unfoldable pub xxh_word : (hash word : ℕ) → ℕ
+xxh_word hash word = low32 (rotate_left 32 (low32 (hash + low32 (word * 3266489917))) 17 * 668265263)
+
+unfoldable pub xxh_byte : (hash byte : ℕ) → ℕ
+xxh_byte hash byte = low32 (rotate_left 32 (low32 (hash + low32 (byte * 374761393))) 11 * 2654435761)
+
+abbrev pub Lanes : Type 0
+Lanes = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub xxh_stripe : List ℕ → Lanes → Lanes
+xxh_stripe bytes (a, b, c, d) = (xxh_mix a (word_at bytes 0), xxh_mix b (word_at bytes 4), xxh_mix c (word_at bytes 8), xxh_mix d (word_at bytes 12))
+
+-- The lanes after these many stripes of 16 bytes, and the bytes that are left.
+abbrev pub xxh_stripes : (count : ℕ) → List ℕ → Lanes → Lanes × List ℕ
+xxh_stripes zero bytes lanes = (lanes, bytes)
+xxh_stripes (suc count) bytes lanes = xxh_stripes count (drop 16 bytes) (xxh_stripe bytes lanes)
+
+unfoldable pub xxh_merge : Lanes → ℕ
+xxh_merge (a, b, c, d) = low32 (low32 (low32 (rotate_left 32 a 1 + rotate_left 32 b 7) + rotate_left 32 c 12) + rotate_left 32 d 18)
+
+abbrev pub xxh_first : Lanes
+xxh_first = (low32 (2654435761 + 2246822519), 2246822519, 0, 2 ^ 32 - 2654435761)
+
+abbrev pub merged : Lanes × List ℕ → ℕ × List ℕ
+merged (lanes, rest) = (xxh_merge lanes, rest)
+
+abbrev pub xxh_start : List ℕ → ℕ × List ℕ
+xxh_start bytes = cond (leb 16 (length bytes)) (merged (xxh_stripes (length bytes / 16) bytes xxh_first)) (374761393, bytes)
+
+-- Four bytes at a time, then one at a time.
+abbrev pub xxh_rest : List ℕ → (hash : ℕ) → ℕ
+xxh_rest [] hash = hash
+xxh_rest (a ∷ []) hash = xxh_byte hash a
+xxh_rest (a ∷ (b ∷ [])) hash = xxh_byte (xxh_byte hash a) b
+xxh_rest (a ∷ (b ∷ (c ∷ []))) hash = xxh_byte (xxh_byte (xxh_byte hash a) b) c
+xxh_rest (a ∷ (b ∷ (c ∷ (d ∷ rest)))) hash = xxh_rest rest (xxh_word hash (of_little_endian (a ∷ (b ∷ (c ∷ (d ∷ []))))))
+
+unfoldable pub xxh_finish : ℕ → ℕ
+xxh_finish hash =
+  let one = low32 (bit_xor hash (hash / 2 ^ 15) * 2246822519) in
+  let two = low32 (bit_xor one (one / 2 ^ 13) * 3266489917) in
+  bit_xor two (two / 2 ^ 16)
+
+abbrev pub xxh32 : List ℕ → ℕ
+xxh32 bytes = xxh_finish (xxh_rest (xxh_start bytes).1 (low32 ((xxh_start bytes).0 + low32 (length bytes))))
