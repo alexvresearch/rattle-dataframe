@@ -1,0 +1,134 @@
+//! A report over tables that come in batches.
+
+use super::{Agg, ReportError, columns_named, names_fault, owned, sources_named};
+use super::groups::{Groups, finish_table, take_batch};
+use crate::RecordBatch;
+
+ghost { from Rattle.dataframe.types use report-ReportError as report_ReportError };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// One pass over successive batches. Groups retain first appearance order.
+/// Referenced columns bind by name and type on the first update, even if empty.
+#[derive(Debug, Drop)]
+pub struct GroupReport {
+    keys: Vec<String>,
+    aggs: Vec<Agg>,
+    rows: usize,
+    bound: Option<Groups>,
+    failed: bool,
+
+    /// It holds what some batches left, unless it failed.
+    ghost open: { specs.IsReportOpen keys aggs rows bound failed },
+}
+
+impl GroupReport {
+    pub fn new(keys: &[&str], aggs: &[Agg]) -> Result<Self, ReportError>
+        ensures {
+            elim result [
+                Err error ↦ specs.request_fault (map (λ it. it.now) keys.now) aggs.now ≡ Some error
+              | Ok made ↦ (specs.request_fault (map (λ it. it.now) keys.now) aggs.now ≡ None)
+                  × (made.keys ≡ map (λ it. it.now) keys.now) × (made.aggs ≡ aggs.now) × specs.ReportAfter [] made ]
+        }
+    {
+        if keys.is_empty() { return Err(ReportError::NoKeys); }
+        if aggs.is_empty() { return Err(ReportError::NoAggregates); }
+        if let Some(error) = names_fault(keys, aggs) { return Err(error); }
+        Ok(Self { keys: owned(keys), aggs: aggs.to_vec(), rows: 0, bound: None, failed: false })
+    }
+
+    pub(crate) fn inputs(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::with_capacity(self.keys.len());
+        for key in &self.keys { names.push(key.as_str()); }
+        for agg in &self.aggs {
+            if let Some(name) = &agg.input {
+                if !names.contains(&name.as_str()) { names.push(name.as_str()); }
+            }
+        }
+        names
+    }
+
+    pub(crate) fn validate_schema(&self, empty: &RecordBatch) -> Result<(), ReportError> {
+        let mut probe = Self { keys: self.keys.clone(), aggs: self.aggs.clone(), rows: 0, bound: None, failed: false };
+        probe.update(empty)
+    }
+
+    /// Any error invalidates the report. Arithmetic errors locate the output
+    /// alias and zero-based row in the entire input stream.
+    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), ReportError>
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.aggs ≡ self.old.aggs) }
+        ensures broken { self.old.failed ≡ Bool.true → (result ≡ Err report_ReportError.Failed) × (self.new.failed ≡ Bool.true) }
+        ensures told {
+            (past : _) → specs.ReportAfter past self.old
+              → elim result [
+                  Err error ↦ (specs.report_fault self.old.keys self.old.aggs past batch.now.columns ≡ Some error) × (self.new.failed ≡ Bool.true)
+                | Ok _ ↦ (specs.report_fault self.old.keys self.old.aggs past batch.now.columns ≡ None) × specs.ReportAfter (past ++ [ batch.now.columns ]) self.new ]
+        }
+    {
+        if self.failed { return Err(ReportError::Failed); }
+        self.failed = true;
+        let result = self.append(batch);
+        if result.is_ok() { self.failed = false; }
+        result
+    }
+
+    fn append(&mut self, batch: &RecordBatch) -> Result<(), ReportError>
+        requires marked { self.old.failed ≡ Bool.true }
+        requires open { (past : _) × specs.ReportSince past self.old.keys self.old.aggs self.old.rows self.old.bound }
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.aggs ≡ self.old.aggs) × (self.new.failed ≡ self.old.failed) }
+        ensures told {
+            (past : _) → specs.ReportSince past self.old.keys self.old.aggs self.old.rows self.old.bound
+              → elim result [
+                  Err error ↦ specs.report_fault self.old.keys self.old.aggs past batch.now.columns ≡ Some error
+                | Ok _ ↦ (specs.report_fault self.old.keys self.old.aggs past batch.now.columns ≡ None)
+                    × specs.ReportSince (past ++ [ batch.now.columns ]) self.new.keys self.new.aggs self.new.rows self.new.bound ]
+        }
+    {
+        let Some(end) = self.rows.checked_add(batch.len()) else { return Err(ReportError::RowCountOverflow); };
+        let bound = self.bound.take();
+        let groups = take_table(&self.keys, &self.aggs, self.rows, bound, batch)?;
+        self.bound = Some(groups);
+        self.rows = end;
+        Ok(())
+    }
+
+    /// Emit keys in declaration order, followed by the named aggregates.
+    pub fn finish(self) -> Result<RecordBatch, ReportError>
+        ensures broken { self.failed ≡ Bool.true → result ≡ Err report_ReportError.Failed }
+        ensures told {
+            (past : _) → specs.ReportAfter past self → elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ] ≡ specs.reported self.keys self.aggs past
+        }
+    {
+        if self.failed { return Err(ReportError::Failed); }
+        let Self { keys, aggs, rows: _, bound, failed: _ } = self;
+        let Some(groups) = bound else { return Err(ReportError::NoBatches); };
+        finish_table(&keys, &aggs, groups)
+    }
+}
+
+/// The groups after another table.
+fn take_table(names: &[String], aggs: &[Agg], rows: usize, bound: Option<Groups>, batch: &RecordBatch) -> Result<Groups, ReportError>
+    requires fits { rows + specs.height batch.now.columns ≤ specs.missing }
+    requires open { (past : _) × specs.ReportSince past names.now aggs.now rows bound }
+    ensures {
+        (past : _) → specs.ReportSince past names.now aggs.now rows bound
+          → elim result [
+              Err error ↦ specs.table_fault names.now aggs.now past batch.now.columns ≡ Some error
+            | Ok groups ↦ (specs.table_fault names.now aggs.now past batch.now.columns ≡ None)
+                × specs.GroupsKept names.now aggs.now (specs.report_batches names.now aggs.now (past ++ [ batch.now.columns ])) (Some groups) ]
+    }
+{
+    let keys = columns_named(batch, names)?;
+    let other = first_name(names);
+    let inputs = sources_named(batch, other, aggs, false)?;
+    take_batch(names, other, aggs, rows, bound, &keys, &inputs, batch.len())
+}
+
+/// The key that a calculation reads if it only counts rows.
+fn first_name(names: &[String]) -> &str
+    ensures { result.now ≡ specs.first_name names.now }
+{
+    match names.first() { Some(name) => name, None => "" }
+}

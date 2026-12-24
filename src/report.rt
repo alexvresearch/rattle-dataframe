@@ -2,14 +2,14 @@ mod groups;
 mod keys;
 mod measure;
 mod request;
+mod table;
 mod tally;
 
-use crate::{BatchError, Column, RecordBatch};
+use crate::{BatchError, Column};
 pub(crate) use keys::KeyIndex;
-pub(crate) use groups::{GroupFault, Groups};
+pub use table::GroupReport;
 pub(crate) use measure::{Measure, present};
 pub(crate) use request::{columns_named, names_fault, owned, source_of, sources_named};
-use std::collections::{BTreeMap, BTreeSet};
 
 ghost { from Rattle.dataframe.types use report-Op as report_Op };
 ghost { from RattleGenerated.Prelude use None, Some };
@@ -85,159 +85,5 @@ impl Agg {
         ensures { result ≡ record { op = report_Op.Size; input = None; output = output.now } }
     {
         Self { op: Op::Size, input: None, output: output.to_string() }
-    }
-}
-
-#[derive(Debug, Drop)]
-struct Bound {
-    groups: KeyIndex,
-    measures: Vec<Measure>,
-    sources: Vec<usize>,
-}
-
-// A preceding sum or mean already tracks both the total and valid count.
-// Only reuse earlier states so checked sums and floating errors stay ordered.
-fn sources(aggs: &[Agg]) -> Vec<usize> {
-    let mut totals = BTreeMap::new();
-    let mut result = Vec::new();
-    for (i, agg) in aggs.iter().enumerate() {
-        if matches!(agg.op, Op::Mean | Op::Count) {
-            if let Some(source) = totals.get(&agg.input) {
-                result.push(*source);
-                continue;
-            }
-        }
-        if matches!(agg.op, Op::Sum | Op::Mean) {
-            totals.insert(&agg.input, i);
-        }
-        result.push(i);
-    }
-    result
-}
-
-/// One pass over successive batches. Groups retain first appearance order.
-/// Referenced columns bind by name and type on the first update, even if empty.
-#[derive(Debug, Drop)]
-pub struct GroupReport {
-    keys: Vec<String>,
-    aggs: Vec<Agg>,
-    rows: usize,
-    bound: Option<Bound>,
-    failed: bool,
-}
-
-fn require<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Column, ReportError> {
-    batch.column(name).ok_or_else(|| ReportError::UnknownColumn(name.to_string()))
-}
-
-impl GroupReport {
-    pub fn new(keys: &[&str], aggs: &[Agg]) -> Result<Self, ReportError> {
-        if keys.is_empty() { return Err(ReportError::NoKeys); }
-        if aggs.is_empty() { return Err(ReportError::NoAggregates); }
-        let mut names = BTreeSet::new();
-        for key in keys {
-            if key.is_empty() { return Err(ReportError::EmptyName); }
-            if !names.insert(*key) { return Err(ReportError::DuplicateName(key.to_string())); }
-        }
-        for agg in aggs {
-            if agg.output.is_empty() || agg.input.as_ref().is_some_and(|s| s.is_empty()) {
-                return Err(ReportError::EmptyName);
-            }
-            if !names.insert(agg.output.as_str()) {
-                return Err(ReportError::DuplicateName(agg.output.clone()));
-            }
-        }
-        Ok(Self {
-            keys: keys.iter().map(|k| k.to_string()).collect(),
-            aggs: aggs.to_vec(), rows: 0, bound: None, failed: false,
-        })
-    }
-
-    pub(crate) fn inputs(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.keys.iter().map(|key| key.as_str()).collect();
-        for agg in &self.aggs {
-            if let Some(name) = agg.input.as_deref() {
-                if !names.contains(&name) { names.push(name); }
-            }
-        }
-        names
-    }
-
-    pub(crate) fn validate_schema(&self, empty: &RecordBatch) -> Result<(), ReportError> {
-        let mut probe = Self {
-            keys: self.keys.clone(), aggs: self.aggs.clone(),
-            rows: 0, bound: None, failed: false,
-        };
-        probe.update(empty)
-    }
-
-    /// Any error invalidates the report. Arithmetic errors locate the output
-    /// alias and zero-based row in the entire input stream.
-    pub fn update(&mut self, batch: &RecordBatch) -> Result<(), ReportError> {
-        if self.failed { return Err(ReportError::Failed); }
-        if let Err(error) = self.append(batch) {
-            self.bound = None;
-            self.failed = true;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    fn append(&mut self, batch: &RecordBatch) -> Result<(), ReportError> {
-        let end = self.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
-        for key in &self.keys { keys.push(require(batch, key)?); }
-        for agg in &self.aggs {
-            values.push(match &agg.input {
-                Some(name) => Some(require(batch, name)?),
-                None => None,
-            });
-        }
-        if self.bound.is_none() {
-            let groups = KeyIndex::new(&self.keys, &keys)?;
-            let mut measures = Vec::new();
-            for (agg, value) in self.aggs.iter().zip(&values) {
-                measures.push(Measure::new(agg, *value)?);
-            }
-            self.bound = Some(Bound { groups, measures, sources: sources(&self.aggs) });
-        }
-        let state = self.bound.as_mut().ok_or(ReportError::Failed)?;
-        state.groups.check(&self.keys, &keys)?;
-        for ((agg, value), measure) in self.aggs.iter().zip(&values).zip(&state.measures) {
-            measure.check(agg, *value)?;
-        }
-
-        // Check every prefix in input order. A batch subtotal could both
-        // hide a transient overflow and falsely overflow after an offset.
-        for row in 0..batch.len() {
-            let group = state.groups.find(&keys, row)?;
-            for (i, ((agg, value), &source)) in self.aggs.iter().zip(&values).zip(&state.sources).enumerate() {
-                if source == i {
-                    let measure = state.measures.get_mut(i).ok_or(ReportError::Failed)?;
-                    measure.push(agg, *value, group, row, self.rows + row)?;
-                } else if end > i64::MAX as usize && agg.op == Op::Count &&
-                    state.measures.get(source).is_some_and(|m| m.valid(group) > i64::MAX as usize) {
-                    return Err(ReportError::Overflow { name: agg.output.clone(), row: self.rows + row });
-                }
-            }
-        }
-        self.rows = end;
-        Ok(())
-    }
-
-    /// Emit keys in declaration order, followed by the named aggregates.
-    pub fn finish(self) -> Result<RecordBatch, ReportError> {
-        if self.failed { return Err(ReportError::Failed); }
-        let state = self.bound.ok_or(ReportError::NoBatches)?;
-        let mut columns = Vec::new();
-        for (key, labels) in self.keys.into_iter().zip(state.groups.finish()?) {
-            columns.push((key, labels));
-        }
-        for (agg, source) in self.aggs.into_iter().zip(state.sources) {
-            let measure = state.measures.get(source).ok_or(ReportError::Failed)?;
-            columns.push((agg.output, measure.finish(agg.op)));
-        }
-        RecordBatch::new(columns).map_err(ReportError::Batch)
     }
 }
