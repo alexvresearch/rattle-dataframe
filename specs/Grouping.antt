@@ -1,0 +1,102 @@
+from Rattle.dataframe.specs.Buckets use BucketsAfter, bucket_fault, resampled
+from Rattle.dataframe.specs.Columns use Table, same_name
+from Rattle.dataframe.specs.Pruning use Explained
+from Rattle.dataframe.specs.ParquetScans use ExplainsParquet
+from Rattle.dataframe.specs.Reports use ReportAfter, report_fault, reported
+from Rattle.dataframe.specs.Requests use Aggs
+from Rattle.dataframe.specs.Scans use with_step
+from Rattle.dataframe.specs.Talks use Answer, Question
+from Rattle.dataframe.types use batch-RecordBatch, report-ReportError, scan-Scan, scan-ScanError, scan-grouped-Fold, scan-grouped-GroupedScan, scan-grouped-Reduction, scan-steps-Operation, time_window-TimeWindowError
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ, ℤ, ⊤
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+-- Reports over what a scan delivers.
+
+-- A row for each key, or one for each key and span of time.
+pub data Query : Type 0 where
+  by_keys : (names : List (List ℕ)) → Aggs → Query
+  by_time : (names : List (List ℕ)) → (time : List ℕ) → (width offset : ℤ) → Aggs → Query
+
+abbrev pub is_among : List ℕ → List (List ℕ) → Bool
+is_among _ [] = false
+is_among name (it ∷ rest) = same_name it name || is_among name rest
+
+abbrev pub also : Option (List ℕ) → List (List ℕ) → List (List ℕ)
+also None names = names
+also (Some name) names = cond (is_among name names) names (names ++ [ name ])
+
+-- The columns that a report reads, each of them once after the keys.
+abbrev pub reads_too : List (List ℕ) → Aggs → List (List ℕ)
+reads_too names [] = names
+reads_too names (agg ∷ rest) = reads_too (also agg.input names) rest
+
+abbrev pub query_inputs : Query → List (List ℕ)
+query_inputs (by_keys names aggs) = reads_too names aggs
+query_inputs (by_time names time _ _ aggs) = reads_too (names ++ [ time ]) aggs
+
+abbrev pub told_report : Option report-ReportError → Option scan-ScanError
+told_report None = None
+told_report (Some error) = Some (scan-ScanError.Report error)
+
+abbrev pub told_time : Option time_window-TimeWindowError → Option scan-ScanError
+told_time None = None
+told_time (Some error) = Some (scan-ScanError.TimeWindow error)
+
+-- What is wrong with a table that comes after those of `past`.
+abbrev pub query_fault : Query → (past : List Table) → Table → Option scan-ScanError
+query_fault (by_keys names aggs) past table = told_report (report_fault names aggs past table)
+query_fault (by_time names time width offset aggs) past table = told_time (bucket_fault names time width offset aggs past table)
+
+abbrev pub query_answer : Query → (past : List Table) → Result Table scan-ScanError
+query_answer (by_keys names aggs) past = elim (reported names aggs past) [ Ok table ↦ Ok table | Err error ↦ Err (scan-ScanError.Report error) ]
+query_answer (by_time names time width offset aggs) past = elim (resampled names time width offset aggs past) [ Ok table ↦ Ok table | Err error ↦ Err (scan-ScanError.TimeWindow error) ]
+
+-- ---- Feeding a report
+
+-- The tables that a report took, and the error that ended it.
+abbrev pub Folded : Type 0
+Folded = List Table × Option scan-ScanError
+
+-- A report that failed takes no more tables.
+abbrev pub Folds : Query → Folded → batch-RecordBatch → (goes : Bool) → Folded → Type 0
+Folds query (past, Some error) batch goes after = (goes ≡ false) × (after ≡ (past, Some error))
+Folds query (past, None) batch goes after = elim (query_fault query past batch.columns) [
+    None ↦ (goes ≡ true) × (after ≡ (past ++ [ batch.columns ], None))
+  | Some error ↦ (goes ≡ false) × (after ≡ (past, Some error))
+  ]
+
+abbrev pub fold_end : Query → Folded → Result Table scan-ScanError
+fold_end _ (_, Some error) = Err error
+fold_end query (past, None) = query_answer query past
+
+-- The error of the scan comes before that of the report.
+abbrev pub grouped_as : Query → Result ℕ scan-ScanError → Folded → Result Table scan-ScanError
+grouped_as _ (Err error) _ = Err error
+grouped_as query (Ok _) held = fold_end query held
+
+abbrev pub table_given : Result batch-RecordBatch scan-ScanError → Result Table scan-ScanError
+table_given (Ok table) = Ok table.columns
+table_given (Err error) = Err error
+
+-- ---- What the program holds
+
+-- The state of a report that took the tables of `past`.
+abbrev pub Answers : Query → (past : List Table) → scan-grouped-Reduction → Type 0
+Answers (by_keys names aggs) past (scan-grouped-Reduction.Groups report) = (report.keys ≡ names) × (report.aggs ≡ aggs) × ReportAfter past report
+Answers (by_time names time width offset aggs) past (scan-grouped-Reduction.Time report) =
+  (report.keys ≡ names) × (report.time ≡ time) × (report.width ≡ width) × (report.offset ≡ offset) × (report.aggs ≡ aggs) × BucketsAfter past report
+Answers _ _ _ = ⊥
+
+abbrev pub FoldsAs : Query → scan-grouped-Fold → Folded → Type 0
+FoldsAs query fold (past, None) = Answers query past fold.report × (fold.failure ≡ None)
+FoldsAs query fold (past, Some error) = fold.failure ≡ Some error
+
+-- A scan whose tables go to a report. The report also sees the columns before any row.
+abbrev pub Groups_by : Query → scan-Scan → scan-grouped-GroupedScan → Type 0
+Groups_by query scan made = (made.scan ≡ record { operations = scan.operations ++ [ scan-steps-Operation.Select (query_inputs query) ]; emit_schema = true }) × Answers query [] made.report
+
+-- The report is tried on the columns that the scan would deliver.
+abbrev pub explained_for : Query → Result Explained scan-ScanError → Result Explained scan-ScanError
+explained_for _ (Err error) = Err error
+explained_for query (Ok plan) = elim (query_fault query [] plan.5) [ None ↦ Ok plan | Some error ↦ Err error ]

@@ -1,6 +1,13 @@
 use super::{Scan, ScanError, ScanPlan};
+use super::steps::{owned, views};
 use crate::{Agg, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
 use std::io::{Read, Seek};
+
+ghost { from Prim.Native.Nat use ◌^◌, ◌-◌ };
+ghost { from Rattle.dataframe.types use scan-steps-Operation as scan_steps_Operation };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, usize_bits };
+ghost { from RattleIntegers.Integer use pos };
+ghost { from std.List use [], map, ◌++◌ };
 
 /// A terminal aggregation over a scan. Collection consumes the report state.
 #[derive(Debug, Drop)]
@@ -16,42 +23,119 @@ enum Reduction {
 }
 
 impl Reduction {
-    fn update(&mut self, batch: &RecordBatch) -> Result<(), ScanError> {
+    fn update(&mut self, batch: &RecordBatch) -> Result<(), ScanError>
+        ensures {
+            (query : _) (past : _) → specs.Answers query past self.old
+              → elim result [
+                  Err error ↦ specs.query_fault query past batch.now.columns ≡ Some error
+                | Ok _ ↦ (specs.query_fault query past batch.now.columns ≡ None) × specs.Answers query (past ++ [ batch.now.columns ]) self.new ]
+        }
+    {
         match self {
-            Self::Groups(report) => report.update(batch).map_err(ScanError::Report),
-            Self::Time(report) => report.update(batch).map_err(ScanError::TimeWindow),
+            Self::Groups(report) => match report.update(batch) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(ScanError::Report(error)),
+            },
+            Self::Time(report) => match report.update(batch) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(ScanError::TimeWindow(error)),
+            },
         }
     }
 
-    fn finish(self) -> Result<RecordBatch, ScanError> {
+    fn finish(self) -> Result<RecordBatch, ScanError>
+        ensures { (query : _) (past : _) → specs.Answers query past self → specs.table_given result ≡ specs.query_answer query past }
+    {
         match self {
-            Self::Groups(report) => report.finish().map_err(ScanError::Report),
-            Self::Time(report) => report.finish().map_err(ScanError::TimeWindow),
+            Self::Groups(report) => match report.finish() {
+                Ok(table) => Ok(table),
+                Err(error) => Err(ScanError::Report(error)),
+            },
+            Self::Time(report) => match report.finish() {
+                Ok(table) => Ok(table),
+                Err(error) => Err(ScanError::TimeWindow(error)),
+            },
+        }
+    }
+
+    /// Try the report on a table without rows.
+    fn validate(&self, empty: &RecordBatch) -> Result<(), ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.now
+              → elim result [ Ok _ ↦ None | Err error ↦ Some error ] ≡ specs.query_fault query [] empty.now.columns
+        }
+    {
+        match self {
+            Self::Groups(report) => match report.validate_schema(empty) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(ScanError::Report(error)),
+            },
+            Self::Time(report) => match report.validate_schema(empty) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(ScanError::TimeWindow(error)),
+            },
         }
     }
 }
 
 impl Scan {
-    pub fn group_by(self, keys: &[&str], aggs: &[Agg]) -> Result<GroupedScan, ReportError> {
-        let report = GroupReport::new(keys, aggs)?;
-        let mut scan = self.select(&report.inputs());
-        scan.emit_schema = true;
-        Ok(GroupedScan { scan, report: Reduction::Groups(report) })
+    /// The columns go to a report, which also sees them before any row.
+    fn reduced(self, names: &[&str], report: Reduction) -> GroupedScan
+        ensures {
+            (result.report ≡ report)
+              × (result.scan ≡ record { operations = self.operations ++ [ scan_steps_Operation.Select (specs.contents_of names.now) ]; emit_schema = Bool.true })
+        }
+    {
+        let Scan { operations, emit_schema: _ } = self.select(names);
+        GroupedScan { scan: Scan { operations, emit_schema: true }, report }
+    }
+
+    pub fn group_by(self, keys: &[&str], aggs: &[Agg]) -> Result<GroupedScan, ReportError>
+        ensures {
+            elim result [
+                Err error ↦ specs.request_fault (map (λ it. it.now) keys.now) aggs.now ≡ Some error
+              | Ok made ↦ (specs.request_fault (map (λ it. it.now) keys.now) aggs.now ≡ None)
+                  × specs.Groups_by (specs.Query.by_keys (map (λ it. it.now) keys.now) aggs.now) self made ]
+        }
+    {
+        match GroupReport::new(keys, aggs) {
+            Ok(report) => {
+                let names = owned(&report.inputs());
+                Ok(self.reduced(&views(&names), Reduction::Groups(report)))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn resample(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg])
         -> Result<GroupedScan, TimeWindowError>
+        ensures {
+            elim result [
+                Err error ↦ specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ Some error
+              | Ok made ↦ (specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ None)
+                  × specs.Groups_by (specs.Query.by_time (map (λ it. it.now) keys.now) time.now width (pos 0) aggs.now) self made ]
+        }
     {
         self.resample_offset(keys, time, width, 0, aggs)
     }
 
     pub fn resample_offset(self, keys: &[&str], time: &str, width: i64, offset: i64, aggs: &[Agg])
         -> Result<GroupedScan, TimeWindowError>
+        ensures {
+            elim result [
+                Err error ↦ specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ Some error
+              | Ok made ↦ (specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ None)
+                  × specs.Groups_by (specs.Query.by_time (map (λ it. it.now) keys.now) time.now width offset aggs.now) self made ]
+        }
     {
-        let report = Resample::new(keys, time, width, aggs)?.offset(offset);
-        let mut scan = self.select(&report.inputs());
-        scan.emit_schema = true;
-        Ok(GroupedScan { scan, report: Reduction::Time(report) })
+        match Resample::new(keys, time, width, aggs) {
+            Ok(report) => {
+                let report = report.offset(offset);
+                let names = owned(&report.inputs());
+                Ok(self.reduced(&views(&names), Reduction::Time(report)))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -63,14 +147,22 @@ struct Fold {
 }
 
 impl Fold {
-    fn add(&mut self, batch: &RecordBatch) -> bool {
+    fn add(&mut self, batch: &RecordBatch) -> bool
+        ensures {
+            (query : _) (held : _) → specs.FoldsAs query self.old held
+              → (then_ : specs.Folded) × specs.Folds query held batch.now result then_ × specs.FoldsAs query self.new then_
+        }
+    {
+        if self.failure.is_some() { return false; }
         match self.report.update(batch) {
             Ok(()) => true,
             Err(error) => { self.failure = Some(error); false }
         }
     }
 
-    fn finish(self) -> Result<RecordBatch, ScanError> {
+    fn finish(self) -> Result<RecordBatch, ScanError>
+        ensures { (query : _) (held : _) → specs.FoldsAs query self held → specs.table_given result ≡ specs.fold_end query held }
+    {
         match self.failure {
             Some(error) => Err(error),
             None => self.report.finish(),
@@ -80,13 +172,20 @@ impl Fold {
 
 impl GroupedScan {
     /// Explain the physical input to the aggregation.
-    pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
-        let plan = self.scan.explain_parquet(reader)?;
-        match &self.report {
-            Reduction::Groups(r) => r.validate_schema(&plan.output_schema).map_err(ScanError::Report)?,
-            Reduction::Time(r) => r.validate_schema(&plan.output_schema).map_err(ScanError::TimeWindow)?,
+    pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.now.report
+              → (plan : _) × specs.ExplainsParquet (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.now.scan reader.old plan reader.new
+                  × (elim result [ Ok it ↦ Ok (specs.explained it) | Err error ↦ Err error ] ≡ specs.explained_for query plan)
         }
-        Ok(plan)
+    {
+        match self.scan.explain_parquet(reader) {
+            Ok(plan) => match self.report.validate(&plan.output_schema) {
+                Ok(()) => Ok(plan),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     #[unconfined]
@@ -97,37 +196,112 @@ impl GroupedScan {
         fold.finish()
     }
 
-    pub fn collect_parquet<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_parquet(reader, |batch| fold.add(&batch))?;
-        fold.finish()
+    pub fn collect_parquet<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansOneTo self.scan (λ run read last. specs.ReadsParquet (specs.Folds query) (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.scan run reader.old read reader.new last) ([], None)
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_parquet(reader, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn collect_jsonl<R: Drop + Read>(
         self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize,
-    ) -> Result<RecordBatch, ScanError> {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_jsonl(reader, schema, batch_rows, |batch| fold.add(&batch))?;
-        fold.finish()
+    ) -> Result<RecordBatch, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansJsonlTo (specs.Folds query) R-Read.read_gives self.scan schema.now batch_rows (2 ^ usize_bits - 1) ([], None) reader.old reader.new
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_jsonl(reader, schema, batch_rows, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn collect_csv<R: Drop + Read>(
         self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize,
-    ) -> Result<RecordBatch, ScanError> {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_csv(reader, schema, batch_rows, |batch| fold.add(&batch))?;
-        fold.finish()
+    ) -> Result<RecordBatch, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansCsvTo (specs.Folds query) R-Read.read_gives self.scan schema.now batch_rows (2 ^ usize_bits - 1) ([], None) reader.old reader.new
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_csv(reader, schema, batch_rows, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn collect_arrow_file<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_arrow_file(reader, |batch| fold.add(&batch))?;
-        fold.finish()
+    pub fn collect_arrow_file<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansOneTo self.scan (λ run read last. specs.ReadsArrowFile (specs.Folds query) (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.scan None run reader.old read reader.new last) ([], None)
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_file(reader, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn collect_arrow_stream<R: Drop + Read>(self, reader: &mut R) -> Result<RecordBatch, ScanError> {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_arrow_stream(reader, |batch| fold.add(&batch))?;
-        fold.finish()
+    pub fn collect_arrow_stream<R: Drop + Read>(self, reader: &mut R) -> Result<RecordBatch, ScanError>
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansOneTo self.scan (λ run read last. specs.ReadsStream (specs.Folds query) R-Read.read_gives self.scan (2 ^ usize_bits - 1) None run reader.old read reader.new last) ([], None)
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_stream(reader, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 }
