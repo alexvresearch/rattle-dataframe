@@ -1,0 +1,211 @@
+//! What each calculation keeps of the rows before, and its results for the rows of a batch.
+
+use super::extremes::{Bests, TimeExtreme};
+use super::frame::{Frame, Span, TimeFault};
+use super::reals::{RealSums, TimeFloatMean, TimeFloatSum};
+use super::rules::{Row, Sums, TimeCount, TimeMean, TimeSum};
+use crate::{Column, DataType};
+use crate::batch::same_type;
+use crate::grouped_window::{Rule, longs, plains, reals, run};
+use crate::report::Op;
+use floats::Float;
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// What a calculation reads of a column.
+#[derive(Drop)]
+enum Cells {
+    Marks(Vec<Option<()>>),
+    Longs(Vec<Option<i64>>),
+    Reals(Vec<Option<Float>>),
+}
+
+/// One state for each group.
+#[derive(Drop)]
+enum TimeState {
+    Count(TimeCount, Vec<Frame<()>>),
+    Sum(TimeSum, Vec<Sums>),
+    Mean(TimeMean, Vec<Sums>),
+    Extreme(TimeExtreme, Vec<Bests<i64>>),
+    FloatSum(TimeFloatSum, Vec<RealSums>),
+    FloatMean(TimeFloatMean, Vec<RealSums>),
+    FloatExtreme(TimeExtreme, Vec<Bests<Float>>),
+}
+
+#[derive(Drop)]
+pub(super) struct TimeHistory {
+    kind: DataType,
+    op: Op,
+    state: TimeState,
+}
+
+/// Whether a calculation can use a column of this type.
+fn is_integer(kind: DataType) -> bool
+    ensures { result ≡ specs.is_integer kind }
+{
+    matches!(kind, DataType::Int32 | DataType::Int64)
+}
+
+fn is_real(kind: DataType) -> bool
+    ensures { result ≡ specs.is_real kind }
+{
+    matches!(kind, DataType::Float32 | DataType::Float64)
+}
+
+impl TimeHistory {
+    /// A history without rows, unless the calculation needs numbers and the column has none.
+    pub(super) fn new(op: Op, span: Span, kind: DataType) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ specs.can_calculate op kind ≡ Bool.false
+              | Some it ↦ (specs.can_calculate op kind ≡ Bool.true) × (it.kind ≡ kind) × (it.op ≡ op)
+                  × specs.TimeRemembers span.closed span.width op [] [] it.state (specs.no_cells op kind) ]
+        }
+    {
+        let state = match op {
+            Op::Count | Op::Size => TimeState::Count(TimeCount { span }, Vec::new()),
+            Op::Sum if is_integer(kind) => TimeState::Sum(TimeSum { span }, Vec::new()),
+            Op::Sum if is_real(kind) => TimeState::FloatSum(TimeFloatSum { span }, Vec::new()),
+            Op::Mean if is_integer(kind) => TimeState::Mean(TimeMean { span }, Vec::new()),
+            Op::Mean if is_real(kind) => TimeState::FloatMean(TimeFloatMean { span }, Vec::new()),
+            Op::Min if is_integer(kind) => TimeState::Extreme(TimeExtreme { span, least: true }, Vec::new()),
+            Op::Min if is_real(kind) => TimeState::FloatExtreme(TimeExtreme { span, least: true }, Vec::new()),
+            Op::Max if is_integer(kind) => TimeState::Extreme(TimeExtreme { span, least: false }, Vec::new()),
+            Op::Max if is_real(kind) => TimeState::FloatExtreme(TimeExtreme { span, least: false }, Vec::new()),
+            _ => return None,
+        };
+        Some(Self { kind, op, state })
+    }
+
+    /// Whether the column has the type of the ones before.
+    pub(super) fn takes(&self, input: &Column) -> bool
+        ensures { result ≡ specs.same_type (specs.type_of input.now) self.now.kind }
+    {
+        same_type(input.data_type(), self.kind)
+    }
+
+    /// The results for another batch, or the first row that has none.
+    pub(super) fn push(&mut self, times: &[Option<i64>], input: &Column, count: usize, ids: &[usize]) -> Result<Column, (usize, TimeFault)>
+        requires below { specs.AllBelow count ids.now }
+        requires times { length times.now ≡ length ids.now }
+        requires long { specs.cells input.now ≡ length ids.now }
+        ensures same { (self.new.kind ≡ self.old.kind) × (self.new.op ≡ self.old.op) }
+        ensures told {
+            (closed : _) (width : _) (past : _) (clock : _) (before : _) → specs.TimeRemembers closed width self.old.op past clock self.old.state before
+              → specs.AlikeCells before (specs.cells_for self.old.op input.now)
+              → (result ≡ specs.time_column eqb closed width self.old.op past ids.now clock times.now before (specs.cells_for self.old.op input.now))
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.TimeRemembers closed width self.old.op (past ++ ids.now) (clock ++ times.now) self.new.state (specs.joined_cells before (specs.cells_for self.old.op input.now)) ])
+        }
+        ensures row { elim result [ Err fault ↦ fault.0 ≤ length ids.now | Ok _ ↦ ⊤ ] }
+    {
+        self.state.push(times, cells_for(self.op, input), count, ids)
+    }
+}
+
+impl TimeState {
+    fn push(&mut self, times: &[Option<i64>], cells: Cells, count: usize, ids: &[usize]) -> Result<Column, (usize, TimeFault)>
+        requires below { specs.AllBelow count ids.now }
+        requires times { length times.now ≡ length ids.now }
+        requires long { specs.cells_long cells ≡ length ids.now }
+        ensures told {
+            (closed : _) (width : _) (op : _) (past : _) (clock : _) (before : _) → specs.TimeRemembers closed width op past clock self.old before
+              → specs.AlikeCells before cells
+              → (result ≡ specs.time_column eqb closed width op past ids.now clock times.now before cells)
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.TimeRemembers closed width op (past ++ ids.now) (clock ++ times.now) self.new (specs.joined_cells before cells) ])
+        }
+        ensures row { elim result [ Err fault ↦ fault.0 ≤ length ids.now | Ok _ ↦ ⊤ ] }
+    {
+        match (self, cells) {
+            (Self::Count(rule, groups), Cells::Marks(cells)) => whole(over_times(rule, groups, count, ids, times, cells)),
+            (Self::Sum(rule, groups), Cells::Longs(cells)) => whole(over_times(rule, groups, count, ids, times, cells)),
+            (Self::Mean(rule, groups), Cells::Longs(cells)) => real(over_times(rule, groups, count, ids, times, cells)),
+            (Self::Extreme(rule, groups), Cells::Longs(cells)) => whole(over_times(rule, groups, count, ids, times, cells)),
+            (Self::FloatSum(rule, groups), Cells::Reals(cells)) => real(over_times(rule, groups, count, ids, times, cells)),
+            (Self::FloatMean(rule, groups), Cells::Reals(cells)) => real(over_times(rule, groups, count, ids, times, cells)),
+            (Self::FloatExtreme(rule, groups), Cells::Reals(cells)) => real(over_times(rule, groups, count, ids, times, cells)),
+            _ => Err((0, TimeFault::NullTime)),
+        }
+    }
+}
+
+type Outcome<T> = Result<Vec<Option<T>>, (usize, TimeFault)>;
+
+fn whole(found: Outcome<i64>) -> Result<Column, (usize, TimeFault)>
+    ensures { result ≡ specs.time_whole found }
+{
+    match found { Ok(cells) => Ok(Column::Int64(cells)), Err(fault) => Err(fault) }
+}
+
+fn real(found: Outcome<Float>) -> Result<Column, (usize, TimeFault)>
+    ensures { result ≡ specs.time_real found }
+{
+    match found { Ok(cells) => Ok(Column::Float64(plains(&cells))), Err(fault) => Err(fault) }
+}
+
+/// A result for every row, or the first row that has none.
+fn over_times<T: Drop, R: Rule<Row<T>>>(rule: &R, groups: &mut Vec<R::State>, count: usize, ids: &[usize], times: &[Option<i64>], cells: Vec<Option<T>>)
+    -> Result<Vec<R::Out>, (usize, R::Fault)>
+    requires below { specs.AllBelow count ids.now }
+    requires times { length times.now ≡ length ids.now }
+    requires long { length cells ≡ length ids.now }
+    ensures told {
+        (past : _) (clock : _) (before : _) → specs.KeepsTimes (R-Rule.Keeps rule.now) past clock before groups.old
+          → (result ≡ specs.over eqb (R-Rule.after rule.now) (specs.paired past (specs.paired clock before)) 0 (specs.paired ids.now (specs.paired times.now cells)))
+              × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.KeepsTimes (R-Rule.Keeps rule.now) (past ++ ids.now) (clock ++ times.now) (before ++ cells) groups.new ])
+    }
+    ensures row { elim result [ Err fault ↦ fault.0 ≤ length ids.now | Ok out ↦ length out ≡ length ids.now ] }
+{
+    let mut rows = Vec::with_capacity(times.len());
+    let mut at = 0;
+    for cell in cells {
+        rows.push((times[at], cell));
+        at += 1;
+    }
+    run(rule, groups, count, ids, rows)
+}
+
+/// A column without any numbers has only nulls as far as a sum can tell.
+fn cells_for(op: Op, input: &Column) -> Cells
+    ensures { result ≡ specs.cells_for op input.now }
+{
+    if matches!(op, Op::Count | Op::Size) { return Cells::Marks(marks_of(input)); }
+    if let Some(cells) = longs(input) { return Cells::Longs(cells); }
+    if let Some(cells) = reals(input) { return Cells::Reals(cells); }
+    Cells::Marks(marks_of(input))
+}
+
+/// Which rows have a value.
+fn marks_of(input: &Column) -> Vec<Option<()>>
+    ensures { result ≡ specs.marks_of input.now }
+{
+    match input {
+        Column::Int32(cells) | Column::Date32(cells) => marks(cells),
+        Column::Int64(cells) | Column::Timestamp(_, _, cells) => marks(cells),
+        Column::Float32(cells) => marks(cells),
+        Column::Float64(cells) => marks(cells),
+        Column::Boolean(cells) => marks(cells),
+        Column::Binary(cells) => marks(cells),
+        Column::Utf8(cells) => marks(cells),
+        Column::Categorical(column) => marks(column.codes()),
+    }
+}
+
+fn marks<T: Drop>(cells: &[Option<T>]) -> Vec<Option<()>>
+    ensures { result ≡ specs.mark_each cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells { all.push(mark(cell)); }
+    all
+}
+
+fn mark<T: Drop>(cell: &Option<T>) -> Option<()>
+    ensures { result ≡ specs.mark_cell cell.now }
+{
+    match cell { Some(_) => Some(()), None => None }
+}

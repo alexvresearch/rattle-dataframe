@@ -1,0 +1,156 @@
+from Rattle.dataframe.specs.Columns use of_cells, type_of
+from Rattle.dataframe.specs.Reductions use paired
+from Rattle.dataframe.specs.Windows use EachKeeps, over, reals, wholes
+from Rattle.dataframe.specs.TimeWindows use InLine, IsShort, OnSpan, SlidReals, SumsUp, TimeRow, extreme, how_many, less_long, less_real, mean_long, on_window, real_mean, real_sum, sum_long
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.dataframe.types use batch-Column, batch-DataType, report-Op, time_window-Closed, time_window-frame-Frame, time_window-frame-Span, time_window-frame-TimeFault, time_window-history-Cells, time_window-history-TimeState
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ, ⊤
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ
+from native.List use length
+from std.Bool use Bool, ◌||◌
+from std.List use map, ◌++◌
+
+-- Windows over time for whole columns.
+
+abbrev pub is_integer : batch-DataType → Bool
+is_integer batch-DataType.Int32 = true
+is_integer batch-DataType.Int64 = true
+is_integer _ = false
+
+abbrev pub is_real : batch-DataType → Bool
+is_real batch-DataType.Float32 = true
+is_real batch-DataType.Float64 = true
+is_real _ = false
+
+abbrev pub is_count : report-Op → Bool
+is_count report-Op.Count = true
+is_count report-Op.Size = true
+is_count _ = false
+
+-- Any column can be counted. The rest takes numbers.
+abbrev pub can_calculate : report-Op → batch-DataType → Bool
+can_calculate op kind = is_count op || is_integer kind || is_real kind
+
+-- ---- What a calculation reads of a column
+
+abbrev pub mark_cell : {A : Type 0} → Option A → Option ⊤
+mark_cell None = None
+mark_cell (Some _) = Some tt
+
+abbrev pub mark_each : {A : Type 0} → List (Option A) → List (Option ⊤)
+mark_each cells = map mark_cell cells
+
+abbrev pub marks_of : batch-Column → List (Option ⊤)
+marks_of column = of_cells (λ _. mark_each) column
+
+abbrev pub number_cells : batch-Column → time_window-history-Cells
+number_cells column = elim (wholes column) [
+    Some cells ↦ time_window-history-Cells.Longs cells
+  | None ↦ elim (reals column) [ Some cells ↦ time_window-history-Cells.Reals cells | None ↦ time_window-history-Cells.Marks (marks_of column) ]
+  ]
+
+abbrev pub cells_for : report-Op → batch-Column → time_window-history-Cells
+cells_for report-Op.Count column = time_window-history-Cells.Marks (marks_of column)
+cells_for report-Op.Size column = time_window-history-Cells.Marks (marks_of column)
+cells_for _ column = number_cells column
+
+abbrev pub cells_long : time_window-history-Cells → ℕ
+cells_long (time_window-history-Cells.Marks cells) = length cells
+cells_long (time_window-history-Cells.Longs cells) = length cells
+cells_long (time_window-history-Cells.Reals cells) = length cells
+
+abbrev pub number_kind : batch-DataType → time_window-history-Cells
+number_kind batch-DataType.Int32 = time_window-history-Cells.Longs []
+number_kind batch-DataType.Int64 = time_window-history-Cells.Longs []
+number_kind batch-DataType.Float32 = time_window-history-Cells.Reals []
+number_kind batch-DataType.Float64 = time_window-history-Cells.Reals []
+number_kind _ = time_window-history-Cells.Marks []
+
+-- What is read of a column of this type without rows.
+abbrev pub no_cells : report-Op → batch-DataType → time_window-history-Cells
+no_cells report-Op.Count _ = time_window-history-Cells.Marks []
+no_cells report-Op.Size _ = time_window-history-Cells.Marks []
+no_cells _ kind = number_kind kind
+
+abbrev pub joined_cells : (before now : time_window-history-Cells) → time_window-history-Cells
+joined_cells (time_window-history-Cells.Marks before) (time_window-history-Cells.Marks now) = time_window-history-Cells.Marks (before ++ now)
+joined_cells (time_window-history-Cells.Longs before) (time_window-history-Cells.Longs now) = time_window-history-Cells.Longs (before ++ now)
+joined_cells (time_window-history-Cells.Reals before) (time_window-history-Cells.Reals now) = time_window-history-Cells.Reals (before ++ now)
+joined_cells before _ = before
+
+abbrev pub AlikeCells : (before now : time_window-history-Cells) → Type 0
+AlikeCells (time_window-history-Cells.Marks _) (time_window-history-Cells.Marks _) = ⊤
+AlikeCells (time_window-history-Cells.Longs _) (time_window-history-Cells.Longs _) = ⊤
+AlikeCells (time_window-history-Cells.Reals _) (time_window-history-Cells.Reals _) = ⊤
+AlikeCells _ _ = ⊥
+
+-- ---- A result for each row
+
+abbrev pub TimeResults : Type 0
+TimeResults = Result batch-Column (ℕ × time_window-frame-TimeFault)
+
+abbrev pub time_whole : Result (List (Option ℤ)) (ℕ × time_window-frame-TimeFault) → TimeResults
+time_whole (Err fault) = Err fault
+time_whole (Ok cells) = Ok (batch-Column.Int64 cells)
+
+abbrev pub time_real : Result (List (Option Float)) (ℕ × time_window-frame-TimeFault) → TimeResults
+time_real (Err fault) = Err fault
+time_real (Ok cells) = Ok (batch-Column.Float64 cells)
+
+-- Rows are told apart by their keys. Each one sees those of its group before it.
+abbrev pub over_times : {K A B : Type 0} → (K → K → Bool) → (List (TimeRow A) → TimeRow A → Result B time_window-frame-TimeFault)
+  → (past keys : List K) → (clock times : List (Option ℤ)) → (before now : List (Option A)) → Result (List B) (ℕ × time_window-frame-TimeFault)
+over_times same after past keys clock times before now = over same after (paired past (paired clock before)) 0 (paired keys (paired times now))
+
+abbrev pub long_column : {K : Type 0} → (K → K → Bool) → time_window-Closed → (width : ℤ) → report-Op → (past keys : List K) → (clock times : List (Option ℤ)) → (before now : List (Option ℤ)) → TimeResults
+long_column same closed width report-Op.Mean past keys clock times before now = time_real (over_times same (on_window closed width mean_long) past keys clock times before now)
+long_column same closed width report-Op.Min past keys clock times before now = time_whole (over_times same (extreme less_long (λ _. true) true closed width) past keys clock times before now)
+long_column same closed width report-Op.Max past keys clock times before now = time_whole (over_times same (extreme less_long (λ _. true) false closed width) past keys clock times before now)
+long_column same closed width _ past keys clock times before now = time_whole (over_times same (on_window closed width sum_long) past keys clock times before now)
+
+abbrev pub real_column : {K : Type 0} → (K → K → Bool) → time_window-Closed → (width : ℤ) → report-Op → (past keys : List K) → (clock times : List (Option ℤ)) → (before now : List (Option Float)) → TimeResults
+real_column same closed width report-Op.Mean past keys clock times before now = time_real (over_times same (real_mean closed width) past keys clock times before now)
+real_column same closed width report-Op.Min past keys clock times before now = time_real (over_times same (extreme less_real is_finite true closed width) past keys clock times before now)
+real_column same closed width report-Op.Max past keys clock times before now = time_real (over_times same (extreme less_real is_finite false closed width) past keys clock times before now)
+real_column same closed width _ past keys clock times before now = time_real (over_times same (real_sum closed width) past keys clock times before now)
+
+abbrev pub time_column : {K : Type 0} → (K → K → Bool) → time_window-Closed → (width : ℤ) → report-Op → (past keys : List K) → (clock times : List (Option ℤ)) → (before now : time_window-history-Cells) → TimeResults
+time_column same closed width op past keys clock times (time_window-history-Cells.Marks before) (time_window-history-Cells.Marks now) =
+  time_whole (over_times same (on_window closed width how_many) past keys clock times before now)
+time_column same closed width op past keys clock times (time_window-history-Cells.Longs before) (time_window-history-Cells.Longs now) =
+  long_column same closed width op past keys clock times before now
+time_column same closed width op past keys clock times (time_window-history-Cells.Reals before) (time_window-history-Cells.Reals now) =
+  real_column same closed width op past keys clock times before now
+time_column _ _ _ _ _ _ _ _ _ _ = Err (0, time_window-frame-TimeFault.NullTime)
+
+-- ---- What is kept between batches
+
+abbrev pub KeepsTimes : {A S : Type 0} → (Keeps : List (TimeRow A) → S → Type 0) → (past : List ℕ) → (clock : List (Option ℤ)) → (before : List (Option A)) → List S → Type 0
+KeepsTimes Keeps past clock before states = (length clock ≡ length past) × (length before ≡ length past) × EachKeeps Keeps (paired past (paired clock before)) states
+
+abbrev pub Covers : time_window-frame-Span → time_window-Closed → (width : ℤ) → Type 0
+Covers span closed width = (span.closed ≡ closed) × (span.width ≡ width)
+
+abbrev pub is_extreme : (least : Bool) → report-Op
+is_extreme true = report-Op.Min
+is_extreme false = report-Op.Max
+
+abbrev pub TimeRemembers : time_window-Closed → (width : ℤ) → report-Op → (past : List ℕ) → (clock : List (Option ℤ)) → time_window-history-TimeState → (before : time_window-history-Cells) → Type 0
+TimeRemembers closed width op past clock (time_window-history-TimeState.Count rule frames) (time_window-history-Cells.Marks cells) =
+  Covers rule.span closed width × (is_count op ≡ true) × KeepsTimes (λ rows frame. OnSpan rule.span (λ _. ⊤) (λ _ _. ⊤) rows frame tt) past clock cells frames
+TimeRemembers closed width op past clock (time_window-history-TimeState.Sum rule sums) (time_window-history-Cells.Longs cells) =
+  Covers rule.span closed width × (op ≡ report-Op.Sum) × KeepsTimes (λ rows sum. OnSpan rule.span IsShort SumsUp rows sum.frame sum.total) past clock cells sums
+TimeRemembers closed width op past clock (time_window-history-TimeState.Mean rule sums) (time_window-history-Cells.Longs cells) =
+  Covers rule.span closed width × (op ≡ report-Op.Mean) × KeepsTimes (λ rows sum. OnSpan rule.span IsShort SumsUp rows sum.frame sum.total) past clock cells sums
+TimeRemembers closed width op past clock (time_window-history-TimeState.Extreme rule bests) (time_window-history-Cells.Longs cells) =
+  Covers rule.span closed width × (op ≡ is_extreme rule.least)
+    × KeepsTimes (λ rows it. OnSpan rule.span (λ _. ⊤) (InLine less_long rule.least) rows it.frame it.best) past clock cells bests
+TimeRemembers closed width op past clock (time_window-history-TimeState.FloatSum rule sums) (time_window-history-Cells.Reals cells) =
+  Covers rule.span closed width × (op ≡ report-Op.Sum) × KeepsTimes (λ rows it. SlidReals rule.span rows it.frame it.sum) past clock cells sums
+TimeRemembers closed width op past clock (time_window-history-TimeState.FloatMean rule sums) (time_window-history-Cells.Reals cells) =
+  Covers rule.span closed width × (op ≡ report-Op.Mean) × KeepsTimes (λ rows it. SlidReals rule.span rows it.frame it.sum) past clock cells sums
+TimeRemembers closed width op past clock (time_window-history-TimeState.FloatExtreme rule bests) (time_window-history-Cells.Reals cells) =
+  Covers rule.span closed width × (op ≡ is_extreme rule.least)
+    × KeepsTimes (λ rows it. OnSpan rule.span (λ _. ⊤) (InLine less_real rule.least) rows it.frame it.best) past clock cells bests
+TimeRemembers _ _ _ _ _ _ _ = ⊥
