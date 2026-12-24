@@ -1,0 +1,179 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.types use parquet-Error, parquet-compact-Value, parquet-compact-Value-list-back, parquet-compact-Value-list-view, parquet-compact-Value-Struct-pair-list-back, parquet-compact-Value-Struct-pair-list-view
+from Rattle.core.specs.Numbers.Int use signed
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌, eqb_ℤ, leb_ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Apache Thrift's compact encoding, as far as Parquet's metadata uses it.
+-- https://github.com/apache/thrift/blob/master/doc/specs/thrift-compact-protocol.md
+
+abbrev pub Thrift : Type 0
+Thrift = parquet-compact-Value
+
+-- What was read, and the bytes after it.
+abbrev pub First : Type 0 → Type 0
+First A = Result (A × List ℕ) parquet-Error
+
+abbrev pub on_first : {A B S : Type 0} → Result (A × S) parquet-Error → (A → S → Result B parquet-Error) → Result B parquet-Error
+on_first (Ok (it, rest)) next = next it rest
+on_first (Err error) _ = Err error
+
+abbrev pub byte_first : List ℕ → First ℕ
+byte_first [] = Err parquet-Error.Truncated
+byte_first (byte ∷ rest) = Ok (byte, rest)
+
+abbrev pub bytes_first : (size : ℕ) → List ℕ → First (List ℕ)
+bytes_first size bytes = cond (ltb (length bytes) size) (Err parquet-Error.Truncated) (Ok (take size bytes, drop size bytes))
+
+-- The first byte is worth the least.
+abbrev pub little : List ℕ → ℕ
+little [] = 0
+little (byte ∷ rest) = byte + 256 * little rest
+
+abbrev pub length_first : List ℕ → First ℕ
+length_first bytes = on_first (bytes_first 4 bytes) (λ word rest. Ok (little word, rest))
+
+-- Seven bits in each byte, the lowest first. Bytes from 128 up have another one after them.
+-- At most 64 bits: the tenth byte can only be 0 or 1.
+abbrev pub varint_from : (left at sum : ℕ) → List ℕ → First ℕ
+varint_from zero _ _ _ = Err parquet-Error.InvalidMetadata
+varint_from (suc _) _ _ [] = Err parquet-Error.Truncated
+varint_from (suc left) at sum (byte ∷ rest) = cond (eqb at 9 && ltb 1 byte) (Err parquet-Error.InvalidMetadata)
+  (cond (ltb byte 128) (Ok (sum + byte % 128 * 2 ^ (at * 7), rest)) (varint_from left (suc at) (sum + byte % 128 * 2 ^ (at * 7)) rest))
+
+abbrev pub varint_first : List ℕ → First ℕ
+varint_first = varint_from 10 0 0
+
+-- 0, −1, 1, −2, 2 and so on.
+abbrev pub zigzag : ℕ → ℤ
+zigzag n = cond (eqb (n % 2) 0) (pos (n / 2)) (negsuc (n / 2))
+
+abbrev pub integer_first : List ℕ → First ℤ
+integer_first bytes = on_first (varint_first bytes) (λ n rest. Ok (zigzag n, rest))
+
+abbrev pub fits_kind : (kind : ℕ) → ℤ → Bool
+fits_kind kind n = cond (eqb kind 4) (in_range 16 n) (cond (eqb kind 5) (in_range 32 n) true)
+
+abbrev pub number_first : (kind : ℕ) → List ℕ → First Thrift
+number_first kind bytes = on_first (integer_first bytes) (λ n rest. cond (fits_kind kind n) (Ok (parquet-compact-Value.Num kind n, rest)) (Err parquet-Error.InvalidMetadata))
+
+abbrev pub string_first : List ℕ → First Thrift
+string_first bytes = on_first (varint_first bytes) (λ size rest. cond (ltb 2147483647 size) (Err parquet-Error.InvalidMetadata)
+  (on_first (bytes_first size rest) (λ it rest. Ok (parquet-compact-Value.Bytes (record { now = it }), rest))))
+
+abbrev pub list_first : (budget : ℕ) → List ℕ → First (ℕ × ℕ)
+list_first budget bytes = on_first (byte_first bytes) (λ tag rest. on_first (cond (eqb (tag / 16) 15) (varint_first rest) (Ok (tag / 16, rest))) (λ size rest.
+  cond (ltb budget size) (Err parquet-Error.Limit) (cond (ltb (length rest) size) (Err parquet-Error.Truncated) (Ok ((tag % 16, size), rest)))))
+
+abbrev pub item_kind : (element : ℕ) → List ℕ → First ℕ
+item_kind element bytes = cond (eqb element 1 || eqb element 2) (byte_first bytes) (Ok (element, bytes))
+
+abbrev pub ThriftFields : Type 0
+ThriftFields = List (ℤ × Thrift)
+
+abbrev pub field_of : ℤ → ThriftFields → Option Thrift
+field_of _ [] = None
+field_of id (first ∷ rest) = cond (eqb_ℤ first.0 id) (Some first.1) (field_of id rest)
+
+abbrev pub is_found : Option Thrift → Bool
+is_found None = false
+is_found (Some _) = true
+
+-- Ids go from 1 to 32767, and none comes twice. A tag gives the distance from the id before, or
+-- 0 if the id itself follows.
+abbrev pub field_first : (last : ℤ) → ThriftFields → List ℕ → First (Option (ℤ × ℕ))
+field_first last fields bytes = on_first (byte_first bytes) (λ tag rest. cond (eqb tag 0) (Ok (None, rest))
+  (on_first (cond (eqb (tag / 16) 0) (integer_first rest) (Ok (last +ℤ pos (tag / 16), rest))) (λ id rest.
+    cond (leb_ℤ id (pos 0) || (leb_ℤ (pos 32768) id || ltb 127 (length fields))) (Err parquet-Error.InvalidMetadata)
+      (cond (is_found (field_of id fields)) (Err parquet-Error.InvalidMetadata) (Ok (Some (id, tag % 16), rest))))))
+
+-- The bytes that are left, and how many more values there may be.
+abbrev pub Room : Type 0
+Room = List ℕ × ℕ
+
+abbrev pub ThriftReads : Type 0
+ThriftReads = (kind : ℕ) → Room → Result (Thrift × Room) parquet-Error
+
+abbrev pub thrift_items : ThriftReads → (element left : ℕ) → List Thrift → Room → Result (List Thrift × Room) parquet-Error
+thrift_items _ _ zero items room = Ok (items, room)
+thrift_items read element (suc left) items (bytes, budget) = on_first (item_kind element bytes) (λ kind rest.
+  on_first (read kind (rest, budget)) (λ it room. thrift_items read element left (items ++ (it ∷ [])) room))
+
+-- A struct has at most 128 fields, so this many steps are always enough.
+abbrev pub thrift_fields : ThriftReads → (left : ℕ) → (last : ℤ) → ThriftFields → Room → Result (ThriftFields × Room) parquet-Error
+thrift_fields _ zero _ _ _ = Err parquet-Error.InvalidMetadata
+thrift_fields read (suc left) last fields (bytes, budget) = on_first (field_first last fields bytes) (λ start rest.
+  elim start as (λ _. Result (ThriftFields × Room) parquet-Error) [
+    None ↦ Ok (fields, (rest, budget))
+  | Some it ↦ on_first (read it.1 (rest, budget)) (λ value room. thrift_fields read left it.0 (fields ++ ((it.0, value) ∷ [])) room)
+  ])
+
+abbrev pub with_budget : (budget : ℕ) → First Thrift → Result (Thrift × Room) parquet-Error
+with_budget budget read = on_first read (λ it rest. Ok (it, (rest, budget)))
+
+abbrev pub thrift_list : ThriftReads → Room → Result (Thrift × Room) parquet-Error
+thrift_list read (bytes, budget) = on_first (list_first budget bytes) (λ start rest.
+  on_first (thrift_items read start.0 start.1 [] (rest, budget)) (λ items room. Ok (parquet-compact-Value.List start.0 (parquet-compact-Value-list-back items), room)))
+
+abbrev pub thrift_struct : ThriftReads → Room → Result (Thrift × Room) parquet-Error
+thrift_struct read room = on_first (thrift_fields read 129 (pos 0) [] room) (λ fields room. Ok (parquet-compact-Value.Struct (parquet-compact-Value-Struct-pair-list-back fields), room))
+
+abbrev pub thrift_as : ThriftReads → (kind : ℕ) → Room → Result (Thrift × Room) parquet-Error
+thrift_as read kind (bytes, budget) =
+  cond (eqb kind 1) (Ok (parquet-compact-Value.Num 1 (pos 1), (bytes, budget)))
+    (cond (eqb kind 2) (Ok (parquet-compact-Value.Num 2 (pos 0), (bytes, budget)))
+    (cond (eqb kind 3) (with_budget budget (on_first (byte_first bytes) (λ byte rest. Ok (parquet-compact-Value.Num 3 (signed 8 byte), rest))))
+    (cond (eqb kind 4 || (eqb kind 5 || eqb kind 6)) (with_budget budget (number_first kind bytes))
+    (cond (eqb kind 7) (with_budget budget (on_first (bytes_first 8 bytes) (λ _ rest. Ok (parquet-compact-Value.Double, rest))))
+    (cond (eqb kind 8) (with_budget budget (string_first bytes))
+    (cond (eqb kind 9) (thrift_list read (bytes, budget))
+    (cond (eqb kind 12) (thrift_struct read (bytes, budget)) (Err parquet-Error.UnsupportedFeature))))))))
+
+-- A value of this kind, with at most `left` levels of values in it. Every value takes one from
+-- the budget.
+abbrev pub thrift : (left : ℕ) → ThriftReads
+thrift zero _ _ = Err parquet-Error.Limit
+thrift (suc left) kind (bytes, budget) = cond (eqb budget 0) (Err parquet-Error.Limit) (thrift_as (thrift left) kind (bytes, budget - 1))
+
+abbrev pub object_first : (limit : ℕ) → List ℕ → First Thrift
+object_first limit bytes = on_first (thrift 17 12 (bytes, limit)) (λ it room. Ok (it, room.0))
+
+-- ---- Parts of a value
+
+abbrev pub member : ℤ → Thrift → Option Thrift
+member id (parquet-compact-Value.Struct fields) = field_of id (parquet-compact-Value-Struct-pair-list-view fields)
+member _ _ = None
+
+abbrev pub member_needed : ℤ → Thrift → Result Thrift parquet-Error
+member_needed id value = elim (member id value) as (λ _. Result Thrift parquet-Error) [ Some it ↦ Ok it | None ↦ Err parquet-Error.InvalidMetadata ]
+
+abbrev pub items_of : (element : ℕ) → Thrift → Result (List Thrift) parquet-Error
+items_of element (parquet-compact-Value.List kind items) = cond (eqb kind element) (Ok (parquet-compact-Value-list-view items)) (Err parquet-Error.InvalidMetadata)
+items_of _ _ = Err parquet-Error.InvalidMetadata
+
+abbrev pub natural : ℤ → Result ℕ parquet-Error
+natural (pos n) = Ok n
+natural (negsuc _) = Err parquet-Error.InvalidMetadata
+
+abbrev pub thrift_number : (kind : ℕ) → Thrift → Result ℕ parquet-Error
+thrift_number kind (parquet-compact-Value.Num it n) = cond (eqb it kind) (natural n) (Err parquet-Error.InvalidMetadata)
+thrift_number _ _ = Err parquet-Error.InvalidMetadata
+
+abbrev pub on_thrift : {A B : Type 0} → Result A parquet-Error → (A → Result B parquet-Error) → Result B parquet-Error
+on_thrift (Ok it) next = next it
+on_thrift (Err error) _ = Err error
+
+abbrev pub small_at : ℤ → Thrift → Result ℕ parquet-Error
+small_at id value = on_thrift (member_needed id value) (thrift_number 5)
+
+abbrev pub large_at : ℤ → Thrift → Result ℕ parquet-Error
+large_at id value = on_thrift (member_needed id value) (thrift_number 6)
+
+abbrev pub thrift_bytes : Thrift → Result (List ℕ) parquet-Error
+thrift_bytes (parquet-compact-Value.Bytes it) = Ok it.now
+thrift_bytes _ = Err parquet-Error.InvalidMetadata

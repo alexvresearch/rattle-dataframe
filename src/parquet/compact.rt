@@ -2,6 +2,8 @@
 use super::Error;
 use super::Error::{InvalidMetadata, Limit, Truncated, UnsupportedFeature};
 
+ghost { from RattleIntegers.Integer use pos, ◌≤ℤ◌ };
+
 #[derive(Drop)]
 pub(super) struct Cursor<'a> {
     pub rest: &'a [u8],
@@ -41,98 +43,178 @@ impl<'a> Cursor<'a> {
         Ok(self.take(1)?[0])
     }
 
-    pub fn length(&mut self) -> Result<usize, Error> {
+    pub fn length(&mut self) -> Result<usize, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.length_first self.old.rest.now }
+    {
         Ok(u32::from_le_bytes(self.word32()?) as usize)
     }
 
-    pub fn word32(&mut self) -> Result<[u8; 4], Error> {
+    pub fn word32(&mut self) -> Result<[u8; 4], Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.bytes_first 4 self.old.rest.now }
+    {
         let mut bytes = [0u8; 4];
         bytes.copy_from_slice(self.take(4)?);
         Ok(bytes)
     }
 
-    pub fn word(&mut self) -> Result<[u8; 8], Error> {
+    pub fn word(&mut self) -> Result<[u8; 8], Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.bytes_first 8 self.old.rest.now }
+    {
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(self.take(8)?);
         Ok(bytes)
     }
 
-    pub fn varint(&mut self) -> Result<u64, Error> {
+    pub fn varint(&mut self) -> Result<u64, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.varint_first self.old.rest.now }
+    {
         let mut result = 0u64;
-        for i in 0..10 {
+        let mut i = 0u32;
+        while i < 10 {
             let b = self.byte()?;
             if i == 9 && b > 1 { return Err(InvalidMetadata); }
-            result |= ((b & 127) as u64) << (i * 7);
+            result += ((b % 128) as u64) << (i * 7);
             if b < 128 { return Ok(result); }
+            i += 1;
         }
         Err(InvalidMetadata)
     }
 
-    fn integer(&mut self) -> Result<i64, Error> {
+    /// Even numbers stand for the ones from 0 up, and odd ones for those below.
+    fn integer(&mut self) -> Result<i64, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.integer_first self.old.rest.now }
+    {
         let n = self.varint()?;
-        Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
+        let half = (n / 2) as i64;
+        Ok(if n % 2 == 0 { half } else { -half - 1 })
     }
 
-    pub fn object(&mut self, limit: usize) -> Result<Value<'a>, Error> {
+    pub fn object(&mut self, limit: usize) -> Result<Value<'a>, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.object_first limit self.old.rest.now }
+    {
         let mut budget = limit;
-        self.value(12, 0, &mut budget)
+        self.value(12, 17, &mut budget)
     }
 
-    fn value(&mut self, kind: u8, depth: usize, budget: &mut usize) -> Result<Value<'a>, Error> {
-        if depth > 16 || *budget == 0 { return Err(Limit); }
+    /// A number of kind 4, 5 or 6, for 16, 32 or 64 bits.
+    fn number(&mut self, kind: u8) -> Result<Value<'a>, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.number_first kind self.old.rest.now }
+    {
+        let n = self.integer()?;
+        if kind == 4 && (n < -32768 || n > 32767) { return Err(InvalidMetadata); }
+        if kind == 5 && (n < -2147483648 || n > 2147483647) { return Err(InvalidMetadata); }
+        Ok(Value::Num(kind, n))
+    }
+
+    fn string(&mut self) -> Result<Value<'a>, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.string_first self.old.rest.now }
+    {
+        let n = self.varint()?;
+        if n > 2147483647 { return Err(InvalidMetadata); }
+        Ok(Value::Bytes(self.take(n as usize)?))
+    }
+
+    /// One value, with at most `left` levels of values in it.
+    fn value(&mut self, kind: u8, left: usize, budget: &mut usize) -> Result<Value<'a>, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, (self.new.rest.now, budget.new)) | Err error ↦ Err error ] ≡ specs.thrift left kind (self.old.rest.now, budget.old) }
+    {
+        if left == 0 || *budget == 0 { return Err(Limit); }
         *budget -= 1;
         match kind {
-            1 | 2 => Ok(Value::Num(kind, (kind == 1) as i64)),
-            3 => Ok(Value::Num(kind, self.byte()?.cast_signed() as i64)),
-            4 | 5 | 6 => {
-                let n = self.integer()?;
-                let fits = match kind {
-                    4 => i16::try_from(n).is_ok(),
-                    5 => i32::try_from(n).is_ok(),
-                    _ => true,
-                };
-                if !fits { return Err(InvalidMetadata); }
-                Ok(Value::Num(kind, n))
-            }
+            1 => Ok(Value::Num(1, 1)),
+            2 => Ok(Value::Num(2, 0)),
+            3 => Ok(Value::Num(3, self.byte()?.cast_signed() as i64)),
+            4 | 5 | 6 => self.number(kind),
             7 => { self.take(8)?; Ok(Value::Double) }
-            8 => {
-                let n = self.varint()?;
-                if n > i32::MAX as u64 { return Err(InvalidMetadata); }
-                Ok(Value::Bytes(self.take(n as usize)?))
-            }
+            8 => self.string(),
             9 => {
-                let tag = self.byte()?;
-                let element = tag & 15;
-                let mut n = (tag >> 4) as u64;
-                if n == 15 { n = self.varint()?; }
-                if n > *budget as u64 { return Err(Limit); }
-                if n > self.rest.len() as u64 { return Err(Truncated); }
-                let mut list = Vec::new();
-                for _ in 0..n {
-                    let item = if element == 1 || element == 2 { self.byte()? } else { element };
-                    list.push(self.value(item, depth + 1, budget)?);
-                }
-                Ok(Value::List(element, list))
+                let (element, n) = self.list_start(*budget)?;
+                Ok(Value::List(element, self.items(element, n, left - 1, budget)?))
             }
-            12 => {
-                let mut fields = Vec::new();
-                let mut id = 0i64;
-                loop {
-                    let tag = self.byte()?;
-                    if tag == 0 { break; }
-                    let delta = (tag >> 4) as i64;
-                    id = if delta == 0 { self.integer()? } else { id.saturating_add(delta) };
-                    if id <= 0 || id > i16::MAX as i64 || fields.len() >= 128 {
-                        return Err(InvalidMetadata);
-                    }
-                    if fields.iter().any(|(key, _)| *key == id) { return Err(InvalidMetadata); }
-                    fields.push((id, self.value(tag & 15, depth + 1, budget)?));
-                }
-                Ok(Value::Struct(fields))
-            }
+            12 => Ok(Value::Struct(self.fields(left - 1, budget)?)),
             _ => Err(UnsupportedFeature),
         }
     }
+
+    /// The kind of a list's items, and how many there are.
+    fn list_start(&mut self, budget: usize) -> Result<(u8, usize), Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.list_first budget self.old.rest.now }
+    {
+        let tag = self.byte()?;
+        let mut n = (tag / 16) as u64;
+        if n == 15 { n = self.varint()?; }
+        if n > budget as u64 { return Err(Limit); }
+        if n > self.rest.len() as u64 { return Err(Truncated); }
+        Ok((tag % 16, n as usize))
+    }
+
+    /// The kind of one item. Each flag of a list has a byte of its own.
+    fn item_kind(&mut self, element: u8) -> Result<u8, Error>
+        ensures { elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.item_kind element self.old.rest.now }
+    {
+        if element == 1 || element == 2 { self.byte() } else { Ok(element) }
+    }
+
+    fn items(&mut self, element: u8, n: usize, left: usize, budget: &mut usize) -> Result<Vec<Value<'a>>, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, (self.new.rest.now, budget.new)) | Err error ↦ Err error ]
+              ≡ specs.thrift_items (specs.thrift left) element n [] (self.old.rest.now, budget.old)
+        }
+    {
+        let mut list = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let kind = self.item_kind(element)?;
+            list.push(self.value(kind, left, budget)?);
+            i += 1;
+        }
+        Ok(list)
+    }
+
+    /// The id and kind of the next field after the one with this id. None at the end.
+    fn field_start(&mut self, last: i64, fields: &[(i64, Value<'a>)]) -> Result<Option<(i64, u8)>, Error>
+        requires low { ◌≤ℤ◌ (pos 0) last }
+        requires high { ◌≤ℤ◌ last (pos 32767) }
+        ensures read {
+            elim result [ Ok it ↦ Ok (it, self.new.rest.now) | Err error ↦ Err error ] ≡ specs.field_first last fields.now self.old.rest.now
+        }
+        ensures bounds { elim result [ Ok (Some it) ↦ (length fields.now < 128) × ((◌≤ℤ◌ (pos 0) it.0) × (◌≤ℤ◌ it.0 (pos 32767))) | _ ↦ ⊤ ] }
+    {
+        let tag = self.byte()?;
+        if tag == 0 { return Ok(None); }
+        let delta = tag / 16;
+        let id = if delta == 0 { self.integer()? } else { last + delta as i64 };
+        if id <= 0 || id > 32767 || fields.len() >= 128 { return Err(InvalidMetadata); }
+        if found(fields, id).is_some() { return Err(InvalidMetadata); }
+        Ok(Some((id, tag % 16)))
+    }
+
+    fn fields(&mut self, left: usize, budget: &mut usize) -> Result<Vec<(i64, Value<'a>)>, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, (self.new.rest.now, budget.new)) | Err error ↦ Err error ]
+              ≡ specs.thrift_fields (specs.thrift left) 129 (pos 0) [] (self.old.rest.now, budget.old)
+        }
+    {
+        let mut fields = Vec::new();
+        let mut last = 0i64;
+        while let Some((id, kind)) = self.field_start(last, &fields)? {
+            fields.push((id, self.value(kind, left, budget)?));
+            last = id;
+        }
+        Ok(fields)
+    }
+}
+
+/// The value of the first field with this id.
+fn found<'v, 'a>(fields: &'v [(i64, Value<'a>)], id: i64) -> Option<&'v Value<'a>>
+    ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.field_of id fields.now }
+{
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].0 == id { return Some(&fields[i].1); }
+        i += 1;
+    }
+    None
 }
 
 #[derive(Drop)]
@@ -145,37 +227,47 @@ pub(super) enum Value<'a> {
 }
 
 impl<'a> Value<'a> {
-    pub fn get(&self, id: i64) -> Option<&Self> {
-        if let Self::Struct(fields) = self {
-            for (key, value) in fields {
-                if *key == id { return Some(value); }
-            }
-        }
-        None
+    pub fn get(&self, id: i64) -> Option<&Self>
+        ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.member id self.now }
+    {
+        match self { Self::Struct(fields) => found(fields, id), _ => None }
     }
 
-    pub fn field(&self, id: i64) -> Result<&Self, Error> {
-        self.get(id).ok_or(InvalidMetadata)
+    pub fn field(&self, id: i64) -> Result<&Self, Error>
+        ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.member_needed id self.now }
+    {
+        match self.get(id) { Some(it) => Ok(it), None => Err(InvalidMetadata) }
     }
 
-    pub fn items(&self, element: u8) -> Result<&[Self], Error> {
+    pub fn items(&self, element: u8) -> Result<&[Self], Error>
+        ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.items_of element self.now }
+    {
         match self {
             Self::List(kind, list) if *kind == element => Ok(list.as_slice()),
             _ => Err(InvalidMetadata),
         }
     }
 
-    pub fn number(&self, ty: u8) -> Result<usize, Error> {
+    pub fn number(&self, ty: u8) -> Result<usize, Error>
+        ensures { result ≡ specs.thrift_number ty self.now }
+    {
         match self {
             Self::Num(kind, value) if *kind == ty && *value >= 0 => Ok(*value as usize),
             _ => Err(InvalidMetadata),
         }
     }
 
-    pub fn small(&self, id: i64) -> Result<usize, Error> { self.field(id)?.number(5) }
-    pub fn large(&self, id: i64) -> Result<usize, Error> { self.field(id)?.number(6) }
+    pub fn small(&self, id: i64) -> Result<usize, Error>
+        ensures { result ≡ specs.small_at id self.now }
+    { self.field(id)?.number(5) }
 
-    pub fn bytes(&self) -> Result<&'a [u8], Error> {
+    pub fn large(&self, id: i64) -> Result<usize, Error>
+        ensures { result ≡ specs.large_at id self.now }
+    { self.field(id)?.number(6) }
+
+    pub fn bytes(&self) -> Result<&'a [u8], Error>
+        ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.thrift_bytes self.now }
+    {
         match self {
             Self::Bytes(raw) => Ok(*raw),
             _ => Err(InvalidMetadata),
