@@ -1,0 +1,135 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌≢◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌-◌, ◌≤◌
+from Rattle.dataframe.specs.Columns use Table, cells
+from Rattle.dataframe.specs.JsonStrings use WholeString
+from Rattle.dataframe.specs.JsonText use after_space, and_then, comes, expected, tail_of
+from Rattle.dataframe.specs.JsonValues use JsonAdded, JsonRefused, JsonValue, NullAdded, ValueText
+from Rattle.dataframe.types use batch-Column, jsonl-Error, jsonl-object-Fault
+from native.List use drop, get_elem?
+from std.Bool use Bool
+from std.Logic use ◌⊎◌
+
+-- One byte with any space around it.
+abbrev pub marked : ℕ → List ℕ → Result (List ℕ) (List ℕ)
+marked byte text = and_then (expected byte (after_space text)) (λ rest. Ok (after_space rest))
+
+-- Why an object can't be added. A wrong byte is given by the text from it on.
+pub data JsonFault : Type 0 where
+  wrong_byte : List ℕ → JsonFault
+  unknown_name : List ℕ → JsonFault
+  second_value : List ℕ → JsonFault
+  no_cell : List ℕ → JsonFault
+
+abbrev pub seen_fault : List ℕ → jsonl-object-Fault → JsonFault
+seen_fault bytes (jsonl-object-Fault.Wrong pos) = wrong_byte (drop pos bytes)
+seen_fault _ (jsonl-object-Fault.Unknown name) = unknown_name name
+seen_fault _ (jsonl-object-Fault.Duplicate name) = second_value name
+seen_fault _ (jsonl-object-Fault.Conversion name) = no_cell name
+
+abbrev pub FaultInside : List ℕ → jsonl-object-Fault → Type 0
+FaultInside bytes (jsonl-object-Fault.Wrong pos) = pos ≤ length bytes
+FaultInside _ (jsonl-object-Fault.Unknown _) = Unit {0}
+FaultInside _ (jsonl-object-Fault.Duplicate _) = Unit {0}
+FaultInside _ (jsonl-object-Fault.Conversion _) = Unit {0}
+
+abbrev pub Reading : Type 0
+Reading = Result (List ℕ) JsonFault
+
+abbrev pub seen_field : List ℕ → Result (ℕ × ℕ) jsonl-object-Fault → Reading
+seen_field bytes (Ok found) = Ok (drop found.1 bytes)
+seen_field bytes (Err fault) = Err (seen_fault bytes fault)
+
+abbrev pub seen_end : List ℕ → Result ℕ jsonl-object-Fault → Reading
+seen_end bytes (Ok pos) = Ok (drop pos bytes)
+seen_end bytes (Err fault) = Err (seen_fault bytes fault)
+
+abbrev pub seen_done : List ℕ → Result ⊤ jsonl-object-Fault → Result ⊤ JsonFault
+seen_done _ (Ok done) = Ok done
+seen_done bytes (Err fault) = Err (seen_fault bytes fault)
+
+abbrev pub NamedAt : List ℕ → Table → ℕ → Type 0
+NamedAt key [] _ = ⊥
+NamedAt key (column ∷ _) zero = column.0 ≡ key
+NamedAt key (_ ∷ rest) (suc at) = NamedAt key rest at
+
+-- The column at a place gets the value, and all else stays.
+abbrev pub PlacedAt : ℕ → Table → JsonValue → Table → Type 0
+PlacedAt zero (before ∷ rest) value (after ∷ more) = (after.0 ≡ before.0) × JsonAdded before.1 value after.1 × (more ≡ rest)
+PlacedAt (suc at) (before ∷ rest) value (after ∷ more) = (after ≡ before) × PlacedAt at rest value more
+PlacedAt _ _ _ _ = ⊥
+
+abbrev pub OfColumn : (batch-Column → Type 0) → Table → ℕ → Type 0
+OfColumn Holds [] _ = ⊥
+OfColumn Holds (column ∷ _) zero = Holds column.1
+OfColumn Holds (_ ∷ rest) (suc at) = OfColumn Holds rest at
+
+-- One field, from its name on. `row` cells are in a column that has no value from this line yet.
+pub data FieldRead (row : ℕ) (before : Table) (text : List ℕ) : Reading → Table → Type 0 where
+  name_wrong : {wrong : List ℕ} {after : Table} → WholeString text (Err wrong) → FieldRead row before text (Err (wrong_byte wrong)) after
+  name_unknown : {key rest : List ℕ} {after : Table} → WholeString text (Ok (key, rest)) → ((at : ℕ) → NamedAt key before at → ⊥)
+    → FieldRead row before text (Err (unknown_name key)) after
+  name_again : {key rest : List ℕ} {after : Table} (at : ℕ) → WholeString text (Ok (key, rest)) → NamedAt key before at → OfColumn (λ it. cells it ≢ row) before at
+    → FieldRead row before text (Err (second_value key)) after
+  colon_wrong : {key rest wrong : List ℕ} {after : Table} (at : ℕ) → WholeString text (Ok (key, rest)) → NamedAt key before at → OfColumn (λ it. cells it ≡ row) before at
+    → marked 58 rest ≡ Err wrong → FieldRead row before text (Err (wrong_byte wrong)) after
+  value_wrong : {key rest next wrong : List ℕ} {after : Table} (at : ℕ) → WholeString text (Ok (key, rest)) → NamedAt key before at → OfColumn (λ it. cells it ≡ row) before at
+    → marked 58 rest ≡ Ok next → ValueText next (Err wrong) → FieldRead row before text (Err (wrong_byte wrong)) after
+  value_refused : {key rest next end : List ℕ} {value : JsonValue} {after : Table} (at : ℕ) → WholeString text (Ok (key, rest)) → NamedAt key before at → OfColumn (λ it. cells it ≡ row) before at
+    → marked 58 rest ≡ Ok next → ValueText next (Ok (value, end)) → OfColumn (λ it. JsonRefused it value) before at → FieldRead row before text (Err (no_cell key)) after
+  value_placed : {key rest next end : List ℕ} {value : JsonValue} {after : Table} (at : ℕ) → WholeString text (Ok (key, rest)) → NamedAt key before at → OfColumn (λ it. cells it ≡ row) before at
+    → marked 58 rest ≡ Ok next → ValueText next (Ok (value, end)) → PlacedAt at before value after → FieldRead row before text (Ok end) after
+
+-- The fields up to the closing brace.
+pub data FieldsRead (row : ℕ) : Table → List ℕ → Reading → Table → Type 0 where
+  fields_wrong : {before after : Table} {text : List ℕ} {fault : JsonFault} → FieldRead row before text (Err fault) after → FieldsRead row before text (Err fault) after
+  fields_last : {before after : Table} {text rest : List ℕ} → FieldRead row before text (Ok rest) after → comes 125 (after_space rest) ≡ true
+    → FieldsRead row before text (Ok (tail_of (after_space rest))) after
+  fields_apart : {before after : Table} {text rest wrong : List ℕ} → FieldRead row before text (Ok rest) after → comes 125 (after_space rest) ≡ false
+    → marked 44 (after_space rest) ≡ Err wrong → FieldsRead row before text (Err (wrong_byte wrong)) after
+  fields_more : {before middle after : Table} {text rest next : List ℕ} {result : Reading} → FieldRead row before text (Ok rest) middle → comes 125 (after_space rest) ≡ false
+    → marked 44 (after_space rest) ≡ Ok next → FieldsRead row middle next result after → FieldsRead row before text result after
+
+-- What follows the opening brace.
+pub data BodyRead (row : ℕ) (before : Table) (text : List ℕ) : Reading → Table → Type 0 where
+  body_empty : comes 125 text ≡ true → BodyRead row before text (Ok (tail_of text)) before
+  body_fields : {result : Reading} {after : Table} → comes 125 text ≡ false → FieldsRead row before text result after → BodyRead row before text result after
+
+-- A whole line, which holds one object and nothing else.
+pub data MembersRead (row : ℕ) (before : Table) (text : List ℕ) : Result ⊤ JsonFault → Table → Type 0 where
+  no_object : {wrong : List ℕ} {after : Table} → marked 123 text ≡ Err wrong → MembersRead row before text (Err (wrong_byte wrong)) after
+  body_wrong : {start : List ℕ} {fault : JsonFault} {after : Table} → marked 123 text ≡ Ok start → BodyRead row before start (Err fault) after → MembersRead row before text (Err fault) after
+  more_after : {start rest : List ℕ} {after : Table} → marked 123 text ≡ Ok start → BodyRead row before start (Ok rest) after → after_space rest ≢ []
+    → MembersRead row before text (Err (wrong_byte (after_space rest))) after
+  one_object : {start rest : List ℕ} {after : Table} → marked 123 text ≡ Ok start → BodyRead row before start (Ok rest) after → after_space rest ≡ []
+    → MembersRead row before text (Ok tt) after
+
+-- A column that the line left out gets a null.
+abbrev pub FilledCell : ℕ → batch-Column → batch-Column → Type 0
+FilledCell row before after = ((cells before ≡ row) × NullAdded before after) ⊎ ((cells before ≢ row) × (after ≡ before))
+
+abbrev pub AllFilled : ℕ → Table → Table → Type 0
+AllFilled _ [] [] = Unit {0}
+AllFilled row (before ∷ rest) (after ∷ more) = (after.0 ≡ before.0) × FilledCell row before.1 after.1 × AllFilled row rest more
+AllFilled _ _ _ = ⊥
+
+-- A column of a type that JSON can't give.
+abbrev pub Foreign : batch-Column → Type 0
+Foreign it = JsonRefused it JsonValue.json_null
+
+abbrev pub Filled : ℕ → Table → Result ⊤ (List ℕ) → Table → Type 0
+Filled row before (Ok _) after = AllFilled row before after
+Filled row before (Err name) _ = (at : ℕ) × NamedAt name before at × OfColumn (λ it. (cells it ≡ row) × Foreign it) before at
+
+-- Columns count from 1.
+abbrev pub fault_error : ℕ → List ℕ → JsonFault → jsonl-Error
+fault_error line text (wrong_byte wrong) = jsonl-Error.Syntax line (suc (length text - length wrong))
+fault_error line _ (unknown_name name) = jsonl-Error.UnknownField line name
+fault_error line _ (second_value name) = jsonl-Error.DuplicateField line name
+fault_error line _ (no_cell name) = jsonl-Error.Conversion line name
+
+-- A line's object as one more row.
+pub data ObjectRead (line row : ℕ) (before : Table) (text : List ℕ) : Result ⊤ jsonl-Error → Table → Type 0 where
+  object_wrong : {fault : JsonFault} {after : Table} → MembersRead row before text (Err fault) after → ObjectRead line row before text (Err (fault_error line text fault)) after
+  object_foreign : {name : List ℕ} {middle after : Table} → MembersRead row before text (Ok tt) middle → Filled row middle (Err name) after
+    → ObjectRead line row before text (Err (jsonl-Error.UnsupportedType name)) after
+  object_added : {middle after : Table} → MembersRead row before text (Ok tt) middle → AllFilled row middle after → ObjectRead line row before text (Ok tt) after

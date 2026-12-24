@@ -1,0 +1,130 @@
+use crate::Column;
+use super::Error;
+use super::text::{comes, expect, space, string};
+use super::value::{append, append_null, value};
+
+/// Why an object can't be added. A wrong byte is given by its position.
+#[derive(Drop)]
+pub(super) enum Fault {
+    Wrong(usize),
+    Unknown(String),
+    Duplicate(String),
+    Conversion(String),
+}
+
+// One byte with any space around it.
+fn mark(bytes: &[u8], pos: usize, byte: u8) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.marked byte (drop pos bytes.now)) }
+{
+    let next = expect(bytes, space(bytes, pos), byte)?;
+    Ok(space(bytes, next))
+}
+
+// The column with this name. Lines often have their fields in the same order,
+// so the column after the last one is tried first.
+fn find(columns: &[(String, Column)], hint: usize, key: &str) -> Option<usize>
+    ensures { elim result [ Some at ↦ specs.NamedAt key.now columns.now at | None ↦ (at : ℕ) → specs.NamedAt key.now columns.now at → ⊥ ] }
+{
+    if hint < columns.len() && columns[hint].0.as_str() == key { return Some(hint); }
+    let mut at = 0usize;
+    while at < columns.len() {
+        if columns[at].0.as_str() == key { return Some(at); }
+        at += 1;
+    }
+    None
+}
+
+// A name, a colon and a value. Gives the column's place and the next position.
+fn field(text: &str, pos: usize, hint: usize, row: usize, columns: &mut Vec<(String, Column)>) -> Result<(usize, usize), Fault>
+    requires { pos ≤ length text.now }
+    ensures { specs.FieldRead row columns.old (drop pos text.now) (specs.seen_field text.now result) columns.new }
+    ensures inside { elim result [ Ok found ↦ found.1 ≤ length text.now | Err fault ↦ specs.FaultInside text.now fault ] }
+{
+    let bytes = text.as_bytes();
+    let (key, pos) = match string(text, pos) {
+        Ok(read) => read,
+        Err(at) => return Err(Fault::Wrong(at)),
+    };
+    let at = match find(columns, hint, key.as_str()) {
+        Some(at) => at,
+        None => return Err(Fault::Unknown(key.into_string())),
+    };
+    // A value, or a null, that this line already has.
+    if columns[at].1.len() != row { return Err(Fault::Duplicate(key.into_string())); }
+    let pos = match mark(bytes, pos, b':') {
+        Ok(next) => next,
+        Err(at) => return Err(Fault::Wrong(at)),
+    };
+    let (cell, pos) = match value(text, pos) {
+        Ok(read) => read,
+        Err(at) => return Err(Fault::Wrong(at)),
+    };
+    if !append(&mut columns[at].1, cell) { return Err(Fault::Conversion(key.into_string())); }
+    Ok((at, pos))
+}
+
+// The fields up to the closing brace.
+fn fields(text: &str, from: usize, row: usize, columns: &mut Vec<(String, Column)>) -> Result<usize, Fault>
+    requires { from ≤ length text.now }
+    ensures { specs.FieldsRead row columns.old (drop from text.now) (specs.seen_end text.now result) columns.new }
+    ensures inside { elim result [ Ok end ↦ end ≤ length text.now | Err fault ↦ specs.FaultInside text.now fault ] }
+{
+    let bytes = text.as_bytes();
+    let mut pos = from;
+    let mut hint = 0usize;
+    loop {
+        let (at, next) = field(text, pos, hint, row, columns)?;
+        let end = space(bytes, next);
+        if comes(bytes, end, b'}') { return Ok(end + 1); }
+        pos = match mark(bytes, end, b',') {
+            Ok(next) => next,
+            Err(at) => return Err(Fault::Wrong(at)),
+        };
+        hint = at.saturating_add(1);
+    }
+}
+
+fn members(text: &str, row: usize, columns: &mut Vec<(String, Column)>) -> Result<(), Fault>
+    ensures { specs.MembersRead row columns.old text.now (specs.seen_done text.now result) columns.new }
+    ensures inside { elim result [ Ok _ ↦ ⊤ | Err fault ↦ specs.FaultInside text.now fault ] }
+{
+    let bytes = text.as_bytes();
+    let start = match mark(bytes, 0, b'{') {
+        Ok(next) => next,
+        Err(at) => return Err(Fault::Wrong(at)),
+    };
+    let end = if comes(bytes, start, b'}') { start + 1 } else { fields(text, start, row, columns)? };
+    let end = space(bytes, end);
+    if end != bytes.len() { return Err(Fault::Wrong(end)); }
+    Ok(())
+}
+
+// Null for every field that the line leaves out.
+fn fill(columns: &mut Vec<(String, Column)>, row: usize) -> Result<(), String>
+    ensures { specs.Filled row columns.old result columns.new }
+{
+    let mut i = 0usize;
+    while i < columns.len() {
+        if columns[i].1.len() == row && !append_null(&mut columns[i].1) { return Err(columns[i].0.clone()); }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Add one line's object as a row.
+pub(super) fn object(text: &str, line: usize, row: usize, columns: &mut Vec<(String, Column)>) -> Result<(), Error>
+    ensures { specs.ObjectRead line row columns.old text.now result columns.new }
+{
+    match members(text, row, columns) {
+        Ok(_) => {}
+        Err(Fault::Wrong(at)) => return Err(Error::Syntax { line, column: at.saturating_add(1) }),
+        Err(Fault::Unknown(field)) => return Err(Error::UnknownField { line, field }),
+        Err(Fault::Duplicate(field)) => return Err(Error::DuplicateField { line, field }),
+        Err(Fault::Conversion(field)) => return Err(Error::Conversion { line, field }),
+    }
+    match fill(columns, row) {
+        Ok(_) => Ok(()),
+        Err(field) => Err(Error::UnsupportedType { field }),
+    }
+}
