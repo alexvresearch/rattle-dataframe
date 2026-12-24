@@ -1,0 +1,77 @@
+//! Reading a source while its tables go through the steps of a scan.
+
+use super::Executor;
+use crate::{RecordBatch, Schema, csv, jsonl, parquet};
+use std::io::{Read, Seek};
+
+ghost { from RattleGenerated.Prelude use Ok };
+
+impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
+    /// Accept a table, which must fit the schema if there is one.
+    pub(super) fn take(&mut self, fit: Option<&Schema>, batch: RecordBatch) -> bool
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
+              → (after : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit run batch.columns result after × specs.RunsAs scan self.new after
+        }
+    {
+        match fit {
+            Some(schema) => self.aligned(schema, batch),
+            None => self.accept(batch),
+        }
+    }
+
+    /// Read CSV. With `only_header`, no record is read.
+    pub(super) fn read_csv<R: Drop + Read>(
+        &mut self, fit: Option<&Schema>, reader: &mut R, fields: &[(&str, csv::CsvType)], rows: usize, only_header: bool,
+    ) -> Result<usize, csv::BatchReadError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        requires sound { (columns : _) × (specs.schema_checked (specs.csv_columns fields.now) ≡ Ok columns) }
+        ensures no_rows { rows ≡ 0 → (result ≡ specs.no_size) × (reader.new ≡ reader.old) × (self.new ≡ self.old) }
+        ensures reads {
+            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run → 0 < rows
+              → specs.Visited R-Read.read_gives
+                  (λ broke text read last. (after : specs.ScanRun F)
+                    × specs.VisitsBatches (specs.TakesBatch F-FnMut.post scan fit) fields.now rows (2 ^ usize_bits - 1) only_header broke run text read after
+                    × specs.RunsAs scan last after)
+                  (specs.is_unread result) reader.old reader.new result self.new
+        }
+    {
+        if rows == 0 { return Err(csv::BatchReadError::ZeroBatchSize); }
+        csv::visit_typed(reader, fields, rows, only_header, |batch| self.take(fit, batch))
+    }
+
+    /// Read JSON Lines.
+    pub(super) fn read_jsonl<R: Drop + Read>(
+        &mut self, fit: Option<&Schema>, reader: &mut R, fields: &[(&str, jsonl::JsonType)], rows: usize,
+    ) -> Result<usize, jsonl::Error>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        requires sound { (columns : _) × (specs.json_checked (specs.json_columns fields.now) ≡ Ok columns) }
+        ensures no_rows { rows ≡ 0 → (result ≡ specs.no_lines) × (reader.new ≡ reader.old) × (self.new ≡ self.old) }
+        ensures reads {
+            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run → 0 < rows
+              → specs.Visited R-Read.read_gives
+                  (λ broke text read last. (after : specs.ScanRun F)
+                    × specs.VisitsLines (specs.TakesBatch F-FnMut.post scan fit) fields.now rows (2 ^ usize_bits - 1) broke run text read after
+                    × specs.RunsAs scan last after)
+                  (specs.is_cut_off result) reader.old reader.new result self.new
+        }
+    {
+        if rows == 0 { return Err(jsonl::Error::ZeroBatchSize); }
+        jsonl::visit_batches(reader, fields, rows, |batch| self.take(fit, batch))
+    }
+
+    /// Read the row groups of a Parquet plan.
+    pub(super) fn read_groups<R: Drop + Read + Seek>(&mut self, fit: Option<&Schema>, reader: &mut R, plan: parquet::Plan) -> Result<usize, parquet::Error>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
+              → (after : specs.ScanRun F)
+                × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.Takes F-FnMut.post scan fit))
+                    (specs.groups_talk (specs.plan_now plan) plan.groups 0) (reader.old, run) result (reader.new, after)
+                × specs.RunsAs scan self.new after
+        }
+    {
+        plan.visit(reader, &mut |batch| self.take(fit, batch))
+    }
+}
