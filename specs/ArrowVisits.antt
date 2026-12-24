@@ -12,7 +12,7 @@ from Rattle.dataframe.specs.Columns use Table, is_blank
 from Rattle.dataframe.specs.Schemas use blank
 from Rattle.dataframe.specs.Talks use Question, Talk, ask, done, ending, followed, going, piece, placing, showing, trying, with_ok
 from Rattle.dataframe.specs.Visits use counted
-from Rattle.dataframe.types use arrow-Block, arrow-Error, arrow-flat-Table, arrow-decode-kept-Kept, arrow-decode-kept-Step, batch-RecordBatch
+from Rattle.dataframe.types use arrow-Block, arrow-Error, arrow-flat-Table, arrow-decode-kept-Kept, arrow-decode-kept-Step, batch-Column, batch-RecordBatch
 from Rattle.std.specs.Collections.BTree use altered, entries, lookup
 from RattleIntegers.Integer use ℤ
 from RattleOwnership.References use RefValue
@@ -70,8 +70,11 @@ schema_opened (Some bytes) = on_ok (header_in bytes) (λ head. cond (eqb head.0 
 abbrev pub schema_talk : {X : Type 0} → Asking X (List ArrowField)
 schema_talk = trying metadata_talk (λ got. done (schema_opened got))
 
+abbrev pub blank_column : ArrowField → List ℕ × batch-Column
+blank_column field = (field.0, blank field.1.0 0)
+
 abbrev pub schema_table : List ArrowField → Result Table arrow-Error
-schema_table fields = whole_table (map (λ (field : ArrowField). (field.0, blank field.1.0 0)) fields)
+schema_table fields = whole_table (map blank_column fields)
 
 -- A message's kind, header and body.
 abbrev pub Seen : Type 0
@@ -210,8 +213,11 @@ footer_place total tail = cond (ends_with eqb tail magic) (on_ok (on_ok (word_at
 abbrev pub no_more_messages : List ℕ → Result ⊤ arrow-Error
 no_more_messages prefix = on_ok (metadata_size prefix) (λ len. cond (eqb len 0) (Ok tt) invalid)
 
+abbrev pub footer_body : {X : Type 0} → (at len : ℕ) → ⊤ → Asking X (ℕ × FlatTable)
+footer_body at len _ = trying (whole_talk len) (λ bytes. done (on_ok (footer_table bytes) (λ root. Ok (at, root))))
+
 abbrev pub footer_after : {X : Type 0} → ℕ × ℕ → Asking X (ℕ × FlatTable)
-footer_after (at, len) = trying (whole_at at 8) (λ prefix. with_ok (λ _. trying (whole_talk len) (λ bytes. done (on_ok (footer_table bytes) (λ root. Ok (at, root))))) (no_more_messages prefix))
+footer_after (at, len) = trying (whole_at at 8) (λ prefix. with_ok (footer_body at len) (no_more_messages prefix))
 
 abbrev pub footer_read : {X : Type 0} → Option ℕ → Asking X (ℕ × FlatTable)
 footer_read None = gone_wrong
@@ -253,9 +259,12 @@ entries_from _ _ _ None = Err arrow-Error.Io
 entries_from fields end root (Some start) = on_ok (entries_in root start end) (λ it. Ok (fields, it))
 
 -- The file's fields, and the entries of its dictionaries and batches.
+abbrev pub messages_start : {X : Type 0} → List ArrowField → (end : ℕ) → FlatTable → ⊤ → Asking X FileOpened
+messages_start fields end root _ = ask placing (λ start. done (entries_from fields end root start))
+
 abbrev pub file_schema_after : {X : Type 0} → ℕ × FlatTable → Asking X FileOpened
 file_schema_after (end, root) = trying (whole_at 0 8) (λ front. cond (starts_with eqb front magic)
-  (trying schema_talk (λ fields. with_ok (λ _. ask placing (λ start. done (entries_from fields end root start))) (matching root fields))) (done (Err arrow-Error.InvalidMagic)))
+  (trying schema_talk (λ fields. with_ok (messages_start fields end root) (matching root fields))) (done (Err arrow-Error.InvalidMagic)))
 
 abbrev pub file_schema_talk : {X : Type 0} → Asking X FileOpened
 file_schema_talk = trying footer_talk file_schema_after
@@ -282,9 +291,11 @@ records_talk zero _ _ _ count = done (Ok count)
 records_talk (suc left) fields records kept count = trying (rows_talk fields records kept) (λ it. ask (showing it.0) (λ goes.
   cond goes (records_talk left fields (drop 24 records) it.1 (count + 1)) (done (Ok (count + 1)))))
 
+abbrev pub visit_kept : FileOpened → KeptNow → Asking Table ℕ
+visit_kept (fields, (definitions, records)) kept = trying (load_talk (length definitions / 24) definitions kept) (λ kept. records_talk (length records / 24) fields records kept 0)
+
 abbrev pub visit_after : FileOpened → Asking Table ℕ
-visit_after (fields, (definitions, records)) = with_ok (λ kept. trying (load_talk (length definitions / 24) definitions kept) (λ kept.
-  records_talk (length records / 24) fields records kept 0)) (kept_from fields)
+visit_after opened = with_ok (visit_kept opened) (kept_from opened.0)
 
 abbrev pub file_visit : Asking Table ℕ
 file_visit = trying file_schema_talk visit_after
