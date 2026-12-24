@@ -58,13 +58,20 @@ pub fn parse_date(input: &str) -> Result<i32, TemporalError>
 
 /// Seconds ahead of UTC.
 fn offset(bytes: &[u8], zone: TimeZone) -> Result<i64, TemporalError>
+    ensures value { result ≡ specs.offset_in zone bytes.now }
     ensures small { (it : _) → result ≡ Ok it → specs.Below 86400 it }
 {
-    if bytes.is_empty() {
-        return if zone == TimeZone::Naive { Ok(0) } else { Err(TemporalError::ZoneMismatch) };
+    match zone {
+        TimeZone::Naive => if bytes.is_empty() { Ok(0) } else { Err(TemporalError::ZoneMismatch) },
+        TimeZone::Utc => if bytes.is_empty() { Err(TemporalError::ZoneMismatch) } else { utc_offset(bytes) },
     }
-    if zone == TimeZone::Naive { return Err(TemporalError::ZoneMismatch); }
-    if bytes == b"Z" { return Ok(0); }
+}
+
+fn utc_offset(bytes: &[u8]) -> Result<i64, TemporalError>
+    ensures value { result ≡ specs.utc_offset bytes.now }
+    ensures small { (it : _) → result ≡ Ok it → specs.Below 86400 it }
+{
+    if bytes.len() == 1 && bytes[0] == b'Z' { return Ok(0); }
     if bytes.len() != 6 || (bytes[0] != b'+' && bytes[0] != b'-') || bytes[3] != b':' {
         return Err(TemporalError::InvalidOffset);
     }
@@ -79,6 +86,7 @@ fn offset(bytes: &[u8], zone: TimeZone) -> Result<i64, TemporalError>
 fn fraction(bytes: &[u8], start: usize, scale: u64) -> Result<(u64, usize), TemporalError>
     requires inside { start ≤ length bytes.now }
     requires small { scale ≤ 1000000000 }
+    ensures value { result ≡ specs.fraction_in scale start bytes.now }
     ensures below { (it : _) → result ≡ Ok it → it.0 ≤ scale }
     ensures end { (it : _) → result ≡ Ok it → it.1 ≤ length bytes.now }
 {
@@ -96,27 +104,59 @@ fn fraction(bytes: &[u8], start: usize, scale: u64) -> Result<(u64, usize), Temp
     Ok((ticks, pos))
 }
 
+/// The decimals after the seconds, if there are any, and where the offset starts.
+fn part(bytes: &[u8], scale: u64) -> Result<(u64, usize), TemporalError>
+    requires inside { 19 ≤ length bytes.now }
+    requires small { scale ≤ 1000000000 }
+    ensures value { result ≡ specs.part_in scale bytes.now }
+    ensures below { (it : _) → result ≡ Ok it → it.0 ≤ scale }
+    ensures end { (it : _) → result ≡ Ok it → it.1 ≤ length bytes.now }
+{
+    if bytes.len() > 19 && bytes[19] == b'.' { fraction(bytes, 20, scale) } else { Ok((0, 19)) }
+}
+
+/// The seconds since midnight.
+fn time(bytes: &[u8]) -> Option<u64>
+    requires inside { 19 ≤ length bytes.now }
+    ensures value { result ≡ specs.time_in bytes.now }
+    ensures small { (it : _) → result ≡ Some it → it < 86400 }
+{
+    let h = digits(&bytes[11..13])?;
+    let m = digits(&bytes[14..16])?;
+    let s = digits(&bytes[17..19])?;
+    if h > 23 || m > 59 || s > 59 { None } else { Some(h * 3600 + m * 60 + s) }
+}
+
+fn tick(days: i32, time: u64, offset: i64, scale: u64, part: u64) -> Result<i64, TemporalError>
+    requires time { time < 86400 }
+    requires offset { specs.Below 86400 offset }
+    requires scale { scale ≤ 1000000000 }
+    requires part { part ≤ scale }
+    ensures { result ≡ specs.tick_at days time offset scale part }
+{
+    let seconds = days as i64 * 86400 + time as i64 - offset;
+    // At the lower nanosecond bound the whole seconds alone can fall below i64::MIN.
+    let ticks = seconds as i128 * scale as i128 + part as i128;
+    if ticks < i64::MIN as i128 || ticks > i64::MAX as i128 { return Err(TemporalError::Overflow); }
+    Ok(ticks as i64)
+}
+
+fn is_timestamp(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_timestamp bytes.now }
+{
+    bytes.len() >= 19 && bytes[10] == b'T' && bytes[13] == b':' && bytes[16] == b':'
+}
+
 /// Parse YYYY-MM-DDThh:mm:ss with optional decimal seconds. Utc requires
 /// Z or ±HH:MM. Naive requires no suffix. Reject leap seconds and precision loss.
-pub fn parse_timestamp(input: &str, unit: TimeUnit, zone: TimeZone) -> Result<i64, TemporalError> {
+pub fn parse_timestamp(input: &str, unit: TimeUnit, zone: TimeZone) -> Result<i64, TemporalError>
+    ensures { result ≡ specs.timestamp_in unit zone input.now }
+{
     let b = input.as_bytes();
-    if b.len() < 19 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return Err(TemporalError::InvalidTime);
-    }
-    let days = date(&b[..10]).ok_or(TemporalError::InvalidDate)?;
-    let h = digits(&b[11..13]).ok_or(TemporalError::InvalidTime)?;
-    let m = digits(&b[14..16]).ok_or(TemporalError::InvalidTime)?;
-    let s = digits(&b[17..19]).ok_or(TemporalError::InvalidTime)?;
-    if h > 23 || m > 59 || s > 59 { return Err(TemporalError::InvalidTime); }
-
+    if !is_timestamp(b) { return Err(TemporalError::InvalidTime); }
+    let Some(days) = date(&b[..10]) else { return Err(TemporalError::InvalidDate); };
+    let Some(time) = time(b) else { return Err(TemporalError::InvalidTime); };
     let scale = per_second(unit);
-    let (part, end) = if b.len() > 19 && b[19] == b'.' { fraction(b, 20, scale)? } else { (0, 19) };
-    let seconds = days as i64 * 86400 + (h * 3600 + m * 60 + s) as i64 - offset(&b[end..], zone)?;
-    // At the lower nanosecond bound the whole seconds alone can fall below i64::MIN.
-    let ticks = (seconds as i128).checked_mul(scale as i128).ok_or(TemporalError::Overflow)?;
-    let ticks = ticks.checked_add(part as i128).ok_or(TemporalError::Overflow)?;
-    if ticks < i64::MIN as i128 || ticks > i64::MAX as i128 {
-        return Err(TemporalError::Overflow);
-    }
-    Ok(ticks as i64)
+    let (part, end) = part(b, scale)?;
+    tick(days, time, offset(&b[end..], zone)?, scale, part)
 }

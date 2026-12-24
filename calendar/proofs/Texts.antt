@@ -3,13 +3,17 @@ mod Texts {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.calendar.crate.needs use parse-date-returns-goal, parse-parse_date-returns-clause-date-goal
-from Rattle.calendar.specs use Dated, IsDate, date_in, day_number, first_of, is_day, is_leap, month_start, number_in, year_start
+from Rattle.calendar.crate.needs use parse-date-returns-goal, parse-fraction-loop-pos-preserved-goal, parse-fraction-returns-goal, parse-fraction-returns-then-n-ne0-goal, parse-fraction-returns-then-pos-start-goal, parse-is_timestamp-returns-goal, parse-parse_date-returns-clause-date-goal
+from Rattle.calendar.specs use Dated, IsDate, is_timestamp, date_in, day_number, decimals, first_of, is_digit, is_day, is_leap, month_start, number_in, year_start
+from Rattle.calendar.types use TemporalError
+from RattleGenerated.Prelude use Err, Ok, Result
 from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌
 from native.Bool use eqb, leb
-from native.List use drop, get_or, length, take
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List
+from native.List use drop, get_elem?, get_or, length, take
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -93,3 +97,138 @@ pub parse-parse_date-returns-clause-date : parse-parse_date-returns-clause-date-
 parse-parse_date-returns-clause-date known days is =
   let read : date_in known.args.input.now ≡ some days = grind (auto, known.as_bytes.ensures.same, known.date.ensures.value, known.ok_or.ensures.value, is) in
   date-means known.args.input.now days read
+
+-- ---- Decimals
+
+one-digit : (n place : ℕ) → n ≤ 9 → n * place ≤ 9 * place
+one-digit n place small = mul-le-mul_right place small
+
+opens : {A : Type 0} (list : List A) (i : ℕ) {it : A} → get_elem? list i ≡ some it → drop i list ≡ it ∷ drop (suc i) list
+opens [] _ is = absurd (grind only (is))
+opens (_ ∷ rest) zero is = ap (λ x. elim x [ none ↦ [] | some y ↦ y ∷ rest ]) is
+opens (_ ∷ rest) (suc i) is = opens rest i is
+
+past-end : {A : Type 0} (list : List A) (i : ℕ) → length list ≤ i → drop i list ≡ []
+past-end [] zero _ = refl
+past-end [] (suc _) _ = refl
+past-end (_ ∷ _) zero is = absurd (omega is)
+past-end (_ ∷ rest) (suc i) is = past-end rest i (omega is)
+
+abbrev Decimals : Type 0
+Decimals = Result (ℕ × ℕ) TemporalError
+
+abbrev ended : (start : ℕ) → Decimals → Decimals
+ended start it = elim it [ Err error ↦ Err error | Ok it ↦ cond (eqb it.1 start) (Err TemporalError.InvalidTime) (Ok it) ]
+
+lost : (place ticks at byte : ℕ) (rest : List ℕ) → is_digit byte ≡ true → place / 10 ≡ 0 → (byte - 48 ≡ 0 → ⊥) → decimals place ticks at (byte ∷ rest) ≡ Err TemporalError.PrecisionLoss
+lost place ticks at byte rest a b c = grind only (a, b, c)
+
+pub parse-fraction-returns-then-n-ne0 : parse-fraction-returns-then-n-ne0-goal {𝓁}
+parse-fraction-returns-then-n-ne0 known =
+  let (_, _, _, same) = known.loop-pos.invariant in
+  let bytes = known.args.bytes.now in
+  let now = known.loop-pos in
+  let end = lost now.place now.ticks now.pos known.element-bytes.value (drop (suc now.pos) bytes) (sym known.is_digit.ensures.value ∙ known.if-is_digit.is) (sym known.place.is ∙ known.if-place-eq0.is)
+        (λ it. known.if-n-ne0.is (known.n.is ∙ it)) in
+  sym (ap (ended known.args.start) (sym same ∙ ap (decimals now.place now.ticks now.pos) (opens bytes now.pos known.element-bytes.is) ∙ end))
+
+more : (place ticks at byte : ℕ) (rest : List ℕ) → is_digit byte ≡ true → (eqb (place / 10) 0 && not (eqb (byte - 48) 0)) ≡ false → decimals place ticks at (byte ∷ rest) ≡ decimals (place / 10) (ticks + (byte - 48) * (place / 10)) (at + 1) rest
+more place ticks at byte rest a b = grind only (a, b)
+
+pub parse-fraction-loop-pos-preserved : parse-fraction-loop-pos-preserved-goal {𝓁}
+parse-fraction-loop-pos-preserved known =
+  let (_, small, begun, same) = known.loop-pos.invariant in
+  let bytes = known.args.bytes.now in
+  let now = known.loop-pos in
+  let byte = known.element-bytes.value in
+  let digit : is_digit byte ≡ true = sym known.is_digit.ensures.value ∙ known.if-is_digit.is in
+  let fits : byte - 48 ≤ 9 = grind only digit in
+  let kept : (eqb (now.place / 10) 0 && not (eqb (byte - 48) 0)) ≡ false = elim known.not-then-place-eq0.branch [
+      inl way ↦ grind only (way.if-place-eq0.is, known.place.is)
+    | inr way ↦ grind only (way.if-n-ne0.is, known.n.is)
+    ] in
+  let place-is = known.place.is in
+  let ticks-are : known.ticks.result ≡ now.ticks + (byte - 48) * (now.place / 10) = known.ticks.is ∙ (λ i. now.ticks + known.n.is i * place-is i) in
+  let pos-is : known.pos.result ≡ suc now.pos = omega (known.pos.is) in
+  let step = sym (more now.place now.ticks now.pos byte (drop (suc now.pos) bytes) digit kept) ∙ sym (ap (decimals now.place now.ticks now.pos) (opens bytes now.pos known.element-bytes.is)) ∙ same in
+  let below : now.pos < length bytes = subst (λ n. now.pos < n) known.len.ensures.value known.if-pos-len.is in
+  let worth : (byte - 48) * (now.place / 10) ≤ 9 * (now.place / 10) = one-digit (byte - 48) (now.place / 10) fits in
+  ( omega (pos-is, below)
+  , omega (ticks-are, place-is, worth, small)
+  , omega (pos-is, begun)
+  , (λ i. decimals (place-is i) (ticks-are i) (known.pos.is i) (drop (pos-is i) bytes)) ∙ step )
+
+-- Where the digits end.
+stops : (place ticks at : ℕ) (bytes : List ℕ) (i : ℕ) (byte : ℕ) → get_elem? bytes i ≡ some byte → is_digit byte ≡ false → decimals place ticks at (drop i bytes) ≡ Ok (ticks, at)
+stops place ticks at bytes i byte is no-digit = ap (decimals place ticks at) (opens bytes i is) ∙ ap (λ it. cond it (cond (eqb (place / 10) 0 && not (eqb (byte - 48) 0)) (Err TemporalError.PrecisionLoss)
+  (decimals (place / 10) (ticks + (byte - 48) * (place / 10)) (at + 1) (drop (suc i) bytes))) (Ok (ticks, at))) no-digit
+
+pub parse-fraction-returns-then-pos-start : parse-fraction-returns-then-pos-start-goal {𝓁}
+parse-fraction-returns-then-pos-start known =
+  let (_, _, _, same) = known.loop-pos.invariant in
+  let bytes = known.args.bytes.now in
+  let now = known.loop-pos in
+  let done : decimals now.place now.ticks now.pos (drop now.pos bytes) ≡ Ok (now.ticks, now.pos) = elim known.not-then-pos-len.branch [
+      inl way ↦ ap (decimals now.place now.ticks now.pos) (past-end bytes now.pos (subst (λ n. n ≤ now.pos) known.len.ensures.value way.if-pos-len.is))
+    | inr way ↦ stops now.place now.ticks now.pos bytes now.pos way.element-bytes.value way.element-bytes.is (sym way.is_digit.ensures.value ∙ way.if-is_digit.is)
+    ] in
+  let still : eqb now.pos known.args.start ≡ true = grind only known.if-pos-start.is in
+  sym (ap (ended known.args.start) (sym same ∙ done) ∙ ap (λ it. cond it (Err TemporalError.InvalidTime) (Ok (now.ticks, now.pos))) still)
+
+pub parse-fraction-returns : parse-fraction-returns-goal {𝓁}
+parse-fraction-returns known =
+  let (_, _, _, same) = known.loop-pos.invariant in
+  let bytes = known.args.bytes.now in
+  let now = known.loop-pos in
+  let done : decimals now.place now.ticks now.pos (drop now.pos bytes) ≡ Ok (now.ticks, now.pos) = elim known.not-then-pos-len.branch [
+      inl way ↦ ap (decimals now.place now.ticks now.pos) (past-end bytes now.pos (subst (λ n. n ≤ now.pos) known.len.ensures.value way.if-pos-len.is))
+    | inr way ↦ stops now.place now.ticks now.pos bytes now.pos way.element-bytes.value way.element-bytes.is (sym way.is_digit.ensures.value ∙ way.if-is_digit.is)
+    ] in
+  let moved : eqb now.pos known.args.start ≡ false = grind only known.if-pos-start.is in
+  sym (ap (ended known.args.start) (sym same ∙ done) ∙ ap (λ it. cond it (Err TemporalError.InvalidTime) (Ok (now.ticks, now.pos))) moved)
+
+-- ---- The shape of a timestamp
+
+got : (list : List ℕ) (i : ℕ) {it : ℕ} → get_elem? list i ≡ some it → get_or list i 0 ≡ it
+got [] _ is = absurd (grind only is)
+got (x ∷ _) zero is = grind only is
+got (_ ∷ rest) (suc i) is = got rest i is
+
+shape : (long : Bool) (a b c : ℕ) → Bool
+shape long a b c = long && eqb a 84 && eqb b 58 && eqb c 58
+
+short : (a b c : ℕ) → shape false a b c ≡ false
+unfolding shape
+short _ _ _ = refl
+
+wrong-a : (long : Bool) (a b c : ℕ) → (a ≡ 84 → ⊥) → shape long a b c ≡ false
+unfolding shape
+wrong-a long a b c is = let no-a : eqb a 84 ≡ false = grind only is in grind only no-a
+
+wrong-b : (long : Bool) (a b c : ℕ) → (b ≡ 58 → ⊥) → shape long a b c ≡ false
+unfolding shape
+wrong-b long a b c is = let no-b : eqb b 58 ≡ false = grind only is in grind only no-b
+
+wrong-c : (long : Bool) (a b c : ℕ) → (c ≡ 58 → ⊥) → shape long a b c ≡ false
+unfolding shape
+wrong-c long a b c is = let no-c : eqb c 58 ≡ false = grind only is in grind only no-c
+
+pub parse-is_timestamp-returns : parse-is_timestamp-returns-goal {𝓁}
+unfolding shape
+parse-is_timestamp-returns known =
+  let bytes = known.args.bytes.now in
+  let a = get_or bytes 10 0 in
+  let b = get_or bytes 13 0 in
+  let c = get_or bytes 16 0 in
+  let long = leb 19 (length bytes) in
+  elim known.after-if-len-ge19.branch [
+    inl way ↦
+      let one : long ≡ true = grind only (way.if-len-ge19.is, known.len.ensures.value) in
+      way.value-is ∙ (λ i. shape (sym one i) (sym (got bytes 10 way.element-bytes.is ∙ way.if-bytes-eq84.is) i) (sym (got bytes 13 way.element-bytes-2.is ∙ way.if-bytes-eq58.is) i) (sym (got bytes 16 way.element-bytes-3.is ∙ way.if-bytes-eq58-then-bytes-eq58.is) i))
+  | inr way ↦ way.value-is ∙ sym (elim way.not-then-len-ge19.branch [
+        inl it ↦ (let one : long ≡ false = grind only (it.if-len-ge19.is, known.len.ensures.value) in ap (λ long. shape long a b c) one ∙ short a b c)
+      | inr (inl it) ↦ wrong-a long a b c (λ is. it.if-bytes-eq84.is (sym (got bytes 10 it.element-bytes.is) ∙ is))
+      | inr (inr (inl it)) ↦ wrong-b long a b c (λ is. it.if-bytes-eq58.is (sym (got bytes 13 it.element-bytes-2.is) ∙ is))
+      | inr (inr (inr it)) ↦ wrong-c long a b c (λ is. it.if-bytes-eq58-then-bytes-eq58.is (sym (got bytes 16 it.element-bytes-3.is) ∙ is))
+      ])
+  ]
