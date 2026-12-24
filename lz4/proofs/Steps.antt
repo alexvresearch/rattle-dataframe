@@ -1,0 +1,121 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.lz4.specs use Again, after_sum, block_after, block_out, chunk_after, chunk_in, chunks_after, copied, copy_after, finished, frame_out, header_bytes, header_in, length_in, literals_after, literals_then, on, on_some, plus, sum_in, taken, word_in, xxh32
+from RattleGenerated.Prelude use Some, usize_bits, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One step of a block
+
+pub head-step : (steps history limit : ℕ) (last : Option ℕ) (out text : List ℕ) (token : ℕ) (rest : List ℕ) → text ≡ token ∷ rest → length text ≤ steps
+  → (less : ℕ) × (length rest ≤ less) × (block_after steps history limit last out text ≡ literals_after (block_after less history limit) history limit token last out rest)
+head-step zero _ _ _ _ _ _ _ is short = absurd (let it = ap length is in omega (it, short))
+head-step (suc steps) history limit last out _ token rest is short = (steps, (let it = ap length is in omega (it, short)), ap (block_after (suc steps) history limit last out) is)
+
+none-after : {A B : Type 0} (it : Option A) (next : A → Option B) → ((found : A) → it ≡ some found → next found ≡ none) → on_some it next ≡ none
+none-after none _ _ = refl
+none-after (some it) _ all = all it refl
+
+never : {A : Type 0} {it : A} → none ≡ some it → ⊥
+never is = grind only is
+
+pub larger : (a b : ℕ) → a < b → ltb a b ≡ true
+larger a b is = grind only is
+
+pub within : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+within a b is = grind only is
+
+-- The length is missing, or it is more than there is room for.
+pub no-length : (again : Again) (history limit token : ℕ) (last : Option ℕ) (out text : List ℕ)
+  → ((it : ℕ × List ℕ) → length_in (token / 16) text ≡ some it → limit - length out < it.0) → literals_after again history limit token last out text ≡ none
+no-length again history limit token last out text all = none-after (length_in (token / 16) text) _ (λ size is.
+  ap (λ b. cond b none (on_some (taken size.0 size.1) (λ it. literals_then again history limit token last out it.0 it.1))) (larger (limit - length out) size.0 (all size is)))
+
+pub with-length : (again : Again) (history limit token : ℕ) (last : Option ℕ) (out text rest : List ℕ) (size : ℕ) → length_in (token / 16) text ≡ some (size, rest) → size ≤ limit - length out
+  → literals_after again history limit token last out text ≡ on_some (taken size rest) (λ it. literals_then again history limit token last out it.0 it.1)
+with-length again history limit token last out text rest size is fits =
+  ap (λ it. on_some it (λ size. cond (ltb (limit - length out) size.0) none (on_some (taken size.0 size.1) (λ it. literals_then again history limit token last out it.0 it.1)))) is
+    ∙ ap (λ b. cond b none (on_some (taken size rest) (λ it. literals_then again history limit token last out it.0 it.1))) (within (limit - length out) size fits)
+
+pub goes-on : (again : Again) (history limit token : ℕ) (last : Option ℕ) (out literals text : List ℕ) → eqb (length text) 0 ≡ false
+  → literals_then again history limit token last out literals text ≡ copy_after again history limit token (out ++ literals) text
+goes-on _ _ _ _ _ _ _ [] is = absurd (grind only is)
+goes-on _ _ _ _ _ _ _ (_ ∷ _) _ = refl
+
+pub bad-copy : (again : Again) (history limit token : ℕ) (out text back rest : List ℕ) → taken 2 text ≡ some (back, rest)
+  → ((it : ℕ × List ℕ) → length_in (token % 16) rest ≡ some it → (eqb (of_little_endian back) 0 || (ltb (length out - history) (of_little_endian back) || ltb (limit - length out) (it.0 + 4))) ≡ true)
+  → copy_after again history limit token out text ≡ none
+bad-copy again history limit token out text back rest is all =
+  ap (λ it. on_some it (λ back. on_some (length_in (token % 16) back.1) (λ more.
+    cond (eqb (of_little_endian back.0) 0 || (ltb (length out - history) (of_little_endian back.0) || ltb (limit - length out) (more.0 + 4))) none
+      (again (some (length out)) (copied (of_little_endian back.0) (more.0 + 4) out) more.1)))) is
+  ∙ none-after (length_in (token % 16) rest) _ (λ more found. ap (λ b. cond b none (again (some (length out)) (copied (of_little_endian back) (more.0 + 4) out) more.1)) (all more found))
+
+pub good-copy : (again : Again) (history limit token more : ℕ) (out text back rest after : List ℕ) → taken 2 text ≡ some (back, rest) → length_in (token % 16) rest ≡ some (more, after)
+  → (eqb (of_little_endian back) 0 || (ltb (length out - history) (of_little_endian back) || ltb (limit - length out) (more + 4))) ≡ false
+  → copy_after again history limit token out text ≡ again (some (length out)) (copied (of_little_endian back) (more + 4) out) after
+good-copy again history limit token more out text back rest after is found fine =
+  ap (λ it. on_some it (λ back. on_some (length_in (token % 16) back.1) (λ more.
+    cond (eqb (of_little_endian back.0) 0 || (ltb (length out - history) (of_little_endian back.0) || ltb (limit - length out) (more.0 + 4))) none
+      (again (some (length out)) (copied (of_little_endian back.0) (more.0 + 4) out) more.1)))) is
+  ∙ ap (λ it. on_some it (λ more. cond (eqb (of_little_endian back) 0 || (ltb (length out - history) (of_little_endian back) || ltb (limit - length out) (more.0 + 4))) none
+      (again (some (length out)) (copied (of_little_endian back) (more.0 + 4) out) more.1))) found
+  ∙ ap (λ b. cond b none (again (some (length out)) (copied (of_little_endian back) (more + 4) out) after)) fine
+
+pub any-bad : (a b c : Bool) → (a ≡ true) ⊎ ((b ≡ true) ⊎ (c ≡ true)) → (a || (b || c)) ≡ true
+any-bad true _ _ _ = refl
+any-bad false true _ _ = refl
+any-bad false false true _ = refl
+any-bad false false false (inl is) = is
+any-bad false false false (inr (inl is)) = is
+any-bad false false false (inr (inr is)) = is
+
+pub two-low : (list : List ℕ) (a b : ℕ) → length list ≡ 2 → get_elem? list 0 ≡ some a → get_elem? list 1 ≡ some b → list ≡ a ∷ (b ∷ [])
+two-low [] _ _ long _ _ = absurd (omega long)
+two-low (_ ∷ []) _ _ long _ _ = absurd (omega long)
+two-low (_ ∷ (_ ∷ [])) _ _ _ one two = grind only (one, two)
+two-low (_ ∷ (_ ∷ (_ ∷ _))) _ _ long _ _ = absurd (omega long)
+
+-- ---- Frames
+
+pub frame-is : (frame : List ℕ) (expected flags max : ℕ) (head : List ℕ) → expected ≤ 255 * length frame → header_in expected frame ≡ some ((flags, max), head)
+  → frame_out frame expected ≡ on_some (chunks_after (length frame) flags max expected [] head) (finished flags expected)
+frame-is frame expected flags max head enough is =
+  ap (λ b. cond b none (on_some (header_in expected frame) (λ head. on_some (chunks_after (length frame) head.0.0 head.0.1 expected [] head.1) (finished head.0.0 expected)))) (within (255 * length frame) expected enough)
+    ∙ ap (λ it. on_some it (λ head. on_some (chunks_after (length frame) head.0.0 head.0.1 expected [] head.1) (finished head.0.0 expected))) is
+
+pub no-chunk : (steps flags max expected : ℕ) (out text : List ℕ) → chunk_in flags max expected out text ≡ none → chunks_after steps flags max expected out text ≡ none
+no-chunk zero _ _ _ _ _ _ = refl
+no-chunk (suc steps) flags max expected out _ is = ap (λ it. on_some it (λ it. elim it.0 as (λ _. Option (List ℕ × List ℕ)) [ none ↦ some (out, it.1) | some after ↦ chunks_after steps flags max expected after it.1 ])) is
+
+word-long : (text : List ℕ) (word : ℕ) (rest : List ℕ) → word_in text ≡ some (word, rest) → 4 ≤ length text
+word-long text word rest = by (leb 4 (length text)) refl
+  where
+    by : (it : Bool) → leb 4 (length text) ≡ it → on_some {A = List ℕ × List ℕ} {B = ℕ × List ℕ} (cond it (some (take 4 text, drop 4 text)) none) (λ it. some (of_little_endian it.0, it.1)) ≡ some (word, rest) → 4 ≤ length text
+    by true is _ = grind only is
+    by false _ is = absurd (never is)
+
+pub chunk-long : (flags max expected : ℕ) (out text : List ℕ) (it : Option (List ℕ) × List ℕ) → chunk_in flags max expected out text ≡ some it → 4 ≤ length text
+chunk-long flags max expected out text it = by (word_in text) refl
+  where
+    after : ℕ × List ℕ → Option (Option (List ℕ) × List ℕ)
+    after tag = cond (eqb tag.0 0) (some (none, tag.1)) (cond (ltb max (tag.0 % 2147483648)) none (on_some (taken (tag.0 % 2147483648) tag.1) (λ block.
+      on_some (after_sum (on flags 16) block.0 block.1) (λ rest. chunk_after flags max expected tag.0 out block.0 rest))))
+    by : (word : Option (ℕ × List ℕ)) → word_in text ≡ word → on_some word after ≡ some it → 4 ≤ length text
+    by none _ is = absurd (never is)
+    by (some (word, rest)) is _ = word-long text word rest is
+
+pub chunk-step : (steps flags max expected : ℕ) (out text : List ℕ) (it : Option (List ℕ) × List ℕ) → chunk_in flags max expected out text ≡ some it → length text ≤ steps
+  → (less : ℕ) × (steps ≡ suc less) × (chunks_after steps flags max expected out text ≡ (elim it.0 as (λ _. Option (List ℕ × List ℕ)) [ none ↦ some (out, it.1) | some after ↦ chunks_after less flags max expected after it.1 ]))
+chunk-step zero flags max expected out text it is short = absurd (let long = chunk-long flags max expected out text it is in omega (long, short))
+chunk-step (suc steps) flags max expected out _ _ is _ = (steps, refl, ap (λ it. on_some it (λ it. elim it.0 as (λ _. Option (List ℕ × List ℕ)) [ none ↦ some (out, it.1) | some after ↦ chunks_after steps flags max expected after it.1 ])) is)
+

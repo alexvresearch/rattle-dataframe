@@ -1,9 +1,9 @@
-from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use bit_xor, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
 from RattleGenerated.Prelude use Some, ⊤
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, get_or, length, replicate, take
-from std.Bool use Bool, cond, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -198,3 +198,109 @@ abbrev pub IsFrame : (frame out : List ℕ) → Type 0
 IsFrame frame out = (flags : ℕ) × (code : ℕ) × (max : ℕ) × (chunks : List Chunk) × IsFlags flags × (max_of code ≡ some max)
   × (frame ≡ header_bytes flags code (length out) ++ (chunks_bytes (on flags 16) chunks ++ frame_end flags out))
   × GoodChunks (on flags 32) max [] chunks × (out ≡ end_of [] chunks)
+
+-- ---- What the decoder gives for any input. None stands for every refusal.
+
+abbrev pub on_some : {A B : Type 0} → Option A → (A → Option B) → Option B
+on_some none _ = none
+on_some (some it) next = next it
+
+-- A part from the front, and what comes after it.
+abbrev pub taken : ℕ → List ℕ → Option (List ℕ × List ℕ)
+taken n text = cond (leb n (length text)) (some (take n text, drop n text)) none
+
+abbrev pub word_in : List ℕ → Option (ℕ × List ℕ)
+word_in text = on_some (taken 4 text) (λ it. some (of_little_endian it.0, it.1))
+
+abbrev pub plus : ℕ → Option (ℕ × List ℕ) → Option (ℕ × List ℕ)
+plus n it = on_some it (λ it. some (n + it.0, it.1))
+
+-- Bytes to add up. The first that isn't 255 is the last.
+abbrev pub sum_in : List ℕ → Option (ℕ × List ℕ)
+sum_in [] = none
+sum_in (byte ∷ rest) = cond (eqb byte 255) (plus 255 (sum_in rest)) (some (byte, rest))
+
+abbrev pub length_in : (field : ℕ) → List ℕ → Option (ℕ × List ℕ)
+length_in field text = cond (ltb field 15) (some (field, text)) (plus 15 (sum_in text))
+
+-- The last literals are five or more, and the last copy starts twelve bytes or more before the end.
+abbrev pub ends_well : (last : Option ℕ) → (literals total : ℕ) → Bool
+ends_well none _ _ = true
+ends_well (some start) literals total = not (ltb literals 5) && not (ltb (total - start) 12)
+
+abbrev pub Again : Type 0
+Again = Option ℕ → List ℕ → List ℕ → Option (List ℕ)
+
+abbrev pub copy_after : (again : Again) → (history limit token : ℕ) → (out text : List ℕ) → Option (List ℕ)
+copy_after again history limit token out text =
+  on_some (taken 2 text) (λ back. on_some (length_in (token % 16) back.1) (λ more.
+    cond (eqb (of_little_endian back.0) 0 || (ltb (length out - history) (of_little_endian back.0) || ltb (limit - length out) (more.0 + 4))) none
+      (again (some (length out)) (copied (of_little_endian back.0) (more.0 + 4) out) more.1)))
+
+-- Literals end the block, or a copy follows them.
+abbrev pub literals_then : (again : Again) → (history limit token : ℕ) → Option ℕ → (out literals text : List ℕ) → Option (List ℕ)
+literals_then _ _ _ _ last out literals [] = cond (ends_well last (length literals) (length (out ++ literals))) (some (out ++ literals)) none
+literals_then again history limit token _ out literals (byte ∷ rest) = copy_after again history limit token (out ++ literals) (byte ∷ rest)
+
+abbrev pub literals_after : (again : Again) → (history limit token : ℕ) → Option ℕ → (out text : List ℕ) → Option (List ℕ)
+literals_after again history limit token last out text =
+  on_some (length_in (token / 16) text) (λ size. cond (ltb (limit - length out) size.0) none
+    (on_some (taken size.0 size.1) (λ it. literals_then again history limit token last out it.0 it.1)))
+
+-- A block takes at most as many steps as it has bytes.
+abbrev pub block_after : (steps history limit : ℕ) → Again
+block_after zero _ _ _ _ _ = none
+block_after (suc _) _ _ _ _ [] = none
+block_after (suc steps) history limit last out (token ∷ text) = literals_after (block_after steps history limit) history limit token last out text
+
+abbrev pub block_out : (history limit : ℕ) → (before block : List ℕ) → Option (List ℕ)
+block_out history limit before block = block_after (length block) history limit none before block
+
+-- `text` after a checksum of `body`, if there has to be one.
+abbrev pub after_sum : (summed : Bool) → (body text : List ℕ) → Option (List ℕ)
+after_sum summed body text = cond summed (on_some (word_in text) (λ sum. cond (eqb sum.0 (xxh32 body)) (some sum.1) none)) (some text)
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes (a ∷ one) (b ∷ two) = eqb a b && same_bytes one two
+same_bytes _ _ = false
+
+abbrev pub checked_header : (flags expected : ℕ) → (fields text : List ℕ) → Option ((ℕ × ℕ) × List ℕ)
+checked_header flags expected fields text = elim text as (λ _. Option ((ℕ × ℕ) × List ℕ)) [
+    [] ↦ none
+  | sum ∷ rest ↦ cond (on flags 8 && not (same_bytes (drop 2 fields) (little_endian 8 expected)) || not (eqb sum (xxh32 fields / 256 % 256))) none
+      (on_some (max_of (get_or fields 1 0)) (λ max. some ((flags, max), rest)))
+  ]
+
+-- The flags, and the most bytes in a block.
+abbrev pub header_in : (expected : ℕ) → List ℕ → Option ((ℕ × ℕ) × List ℕ)
+header_in expected text = on_some (word_in text) (λ magic. elim magic.1 as (λ _. Option ((ℕ × ℕ) × List ℕ)) [
+    [] ↦ none
+  | flags ∷ rest ↦ cond (eqb magic.0 407708164 && (eqb (flags / 64) 1 && eqb (flags % 4) 0))
+      (on_some (taken (cond (on flags 8) 10 2) (flags ∷ rest)) (λ fields. checked_header flags expected fields.0 fields.1)) none
+  ])
+
+-- The output after a block of a frame, or none at the end mark.
+abbrev pub chunk_after : (flags max expected tag : ℕ) → (out block text : List ℕ) → Option (Option (List ℕ) × List ℕ)
+chunk_after flags max expected tag out block text =
+  cond (leb 2147483648 tag) (cond (ltb (expected - length out) (length block)) none (some (some (out ++ block), text)))
+    (on_some (block_out (cond (on flags 32) (length out) 0) (min expected (length out + max)) out block) (λ after. some (some after, text)))
+
+abbrev pub chunk_in : (flags max expected : ℕ) → (out text : List ℕ) → Option (Option (List ℕ) × List ℕ)
+chunk_in flags max expected out text = on_some (word_in text) (λ tag. cond (eqb tag.0 0) (some (none, tag.1))
+  (cond (ltb max (tag.0 % 2147483648)) none (on_some (taken (tag.0 % 2147483648) tag.1) (λ block.
+    on_some (after_sum (on flags 16) block.0 block.1) (λ rest. chunk_after flags max expected tag.0 out block.0 rest)))))
+
+abbrev pub chunks_after : (steps flags max expected : ℕ) → (out text : List ℕ) → Option (List ℕ × List ℕ)
+chunks_after zero _ _ _ _ _ = none
+chunks_after (suc steps) flags max expected out text = on_some (chunk_in flags max expected out text) (λ it.
+  elim it.0 as (λ _. Option (List ℕ × List ℕ)) [ none ↦ some (out, it.1) | some after ↦ chunks_after steps flags max expected after it.1 ])
+
+-- After the end mark: a checksum, if there has to be one, and nothing more.
+abbrev pub finished : (flags expected : ℕ) → List ℕ × List ℕ → Option (List ℕ)
+finished flags expected last = on_some (after_sum (on flags 4) last.0 last.1) (λ rest.
+  cond (eqb (length rest) 0 && eqb (length last.0) expected) (some last.0) none)
+
+abbrev pub frame_out : (frame : List ℕ) → (expected : ℕ) → Option (List ℕ)
+frame_out frame expected = cond (ltb (255 * length frame) expected) none (on_some (header_in expected frame) (λ head.
+  on_some (chunks_after (length frame) head.0.0 head.0.1 expected [] head.1) (finished head.0.0 expected)))
