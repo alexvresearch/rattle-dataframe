@@ -1,5 +1,6 @@
 # The library's crates in build order, each with the ones that it uses.
 crates='lz4
+codecs
 zstd
 calendar
 floats

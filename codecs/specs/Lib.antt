@@ -1,0 +1,117 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from RattleGenerated.Prelude use Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Bytes
+
+abbrev pub bits_of : (count n : ℕ) → List ℕ
+bits_of = little_endian
+
+abbrev pub on_some : {A B : Type 0} → Option A → (A → Option B) → Option B
+on_some none _ = none
+on_some (some it) next = next it
+
+-- A part from the front, and what comes after it.
+abbrev pub taken : (count : ℕ) → List ℕ → Option (List ℕ × List ℕ)
+taken count text = cond (leb count (length text)) (some (take count text, drop count text)) none
+
+abbrev pub byte_in : List ℕ → Option (ℕ × List ℕ)
+byte_in [] = none
+byte_in (byte ∷ rest) = some (byte, rest)
+
+-- The first byte is worth the least.
+abbrev pub little : List ℕ → ℕ
+little [] = 0
+little (byte ∷ rest) = byte + 256 * little rest
+
+abbrev pub number_in : (count : ℕ) → List ℕ → Option (ℕ × List ℕ)
+number_in count text = on_some (taken count text) (λ it. some (little it.0, it.1))
+
+-- ---- Copies of earlier output
+
+-- No remembered position lies past `limit`.
+unfoldable pub Older : ℕ → List ℕ → Type 0
+Older limit list = (i item : ℕ) → get_elem? list i ≡ Some item → item ≤ limit
+
+-- These many bytes are the same from both places on.
+abbrev pub SameRun : List ℕ → (a b count : ℕ) → Type 0
+SameRun bytes a b count = (i : ℕ) → i < count → get_or bytes (a + i) 0 ≡ get_or bytes (b + i) 0
+
+-- Add `count` bytes, each the one that is `offset` before it.
+abbrev pub copied : (offset count : ℕ) → List ℕ → List ℕ
+copied _ zero out = out
+copied offset (suc count) out = copied offset count (out ++ (get_or out (length out - offset) 0 ∷ []))
+
+-- ---- Snappy
+
+-- Seven bits in each byte, the lowest first. Bytes from 128 up have another one after them.
+-- At most 32 bits: the fifth byte goes up to 15.
+abbrev pub size_from : (left at sum : ℕ) → List ℕ → Option (ℕ × List ℕ)
+size_from zero _ _ _ = none
+size_from (suc _) _ _ [] = none
+size_from (suc left) at sum (byte ∷ rest) = cond (eqb at 4 && ltb 15 byte) none
+  (cond (ltb byte 128) (some (sum + byte % 128 * 2 ^ (at * 7), rest)) (size_from left (suc at) (sum + byte % 128 * 2 ^ (at * 7)) rest))
+
+abbrev pub size_in : List ℕ → Option (ℕ × List ℕ)
+size_in = size_from 5 0 0
+
+-- The output so far, and the bytes that are left.
+abbrev pub Read : Type 0
+Read = Option (List ℕ × List ℕ)
+
+-- One byte less than the literal has. Codes 60 to 63 stand for a number in the next one to four bytes.
+abbrev pub literal_size : (code : ℕ) → List ℕ → Option (ℕ × List ℕ)
+literal_size code text = cond (ltb code 60) (some (code, text)) (number_in (code - 59) text)
+
+abbrev pub literal_step : (limit : ℕ) → (out : List ℕ) → (code : ℕ) → List ℕ → Read
+literal_step limit out code text = on_some (literal_size code text) (λ last. cond (leb (limit - length out) last.0) none
+  (on_some (taken (last.0 + 1) last.1) (λ it. some (out ++ it.0, it.1))))
+
+-- The length and the distance of a copy.
+abbrev pub copy_head : (tag : ℕ) → List ℕ → Option ((ℕ × ℕ) × List ℕ)
+copy_head tag text = cond (eqb (tag % 4) 1) (on_some (byte_in text) (λ low. some ((tag / 4 % 8 + 4, tag / 32 * 256 + low.0), low.1)))
+  (on_some (number_in (cond (eqb (tag % 4) 2) 2 4) text) (λ offset. some ((tag / 4 + 1, offset.0), offset.1)))
+
+abbrev pub copy_step : (limit : ℕ) → (out : List ℕ) → (tag : ℕ) → List ℕ → Read
+copy_step limit out tag text = on_some (copy_head tag text) (λ it.
+  cond (eqb it.0.1 0 || (ltb (length out) it.0.1 || ltb (limit - length out) it.0.0)) none (some (copied it.0.1 it.0.0 out, it.1)))
+
+abbrev pub snappy_step : (limit : ℕ) → (out : List ℕ) → (tag : ℕ) → List ℕ → Read
+snappy_step limit out tag text = cond (eqb (tag % 4) 0) (literal_step limit out (tag / 4) text) (copy_step limit out tag text)
+
+-- A block takes at most as many steps as it has bytes.
+abbrev pub snappy_from : (steps limit : ℕ) → (out text : List ℕ) → Option (List ℕ)
+snappy_from zero _ out [] = some out
+snappy_from zero _ _ (_ ∷ _) = none
+snappy_from (suc _) _ out [] = some out
+snappy_from (suc steps) limit out (tag ∷ text) = on_some (snappy_step limit out tag text) (λ it. snappy_from steps limit it.0 it.1)
+
+-- A block of this size, or none if it is malformed or has another size.
+abbrev pub snappy_out : (expected : ℕ) → List ℕ → Option (List ℕ)
+snappy_out expected block = on_some (size_in block) (λ size. cond (eqb size.0 expected)
+  (on_some (snappy_from (length size.1) expected [] size.1) (λ out. cond (eqb (length out) expected) (some out) none)) none)
+
+-- What was written after `before` is like this.
+abbrev pub Adds : (before after : List ℕ) → (List ℕ → Type 0) → Type 0
+Adds before after good = (added : List ℕ) × (after ≡ before ++ added) × good added
+
+-- A literal's tag and size, for `last` bytes and one more.
+abbrev pub HeadOf : (last : ℕ) → List ℕ → Type 0
+HeadOf last added = (tag : ℕ) × (size : List ℕ) × (added ≡ tag ∷ size) × (tag % 4 ≡ 0) × ((rest : List ℕ) → literal_size (tag / 4) (size ++ rest) ≡ some (last, rest))
+
+-- Reading these bytes turns any output that is `reach` bytes long or more into `next` of it, which is `more` bytes longer.
+abbrev pub Writes : (next : List ℕ → List ℕ) → (more reach : ℕ) → List ℕ → Type 0
+Writes next more reach added = (limit : ℕ) (out rest : List ℕ) → reach ≤ length out → length out + more ≤ limit
+  → snappy_from (length (added ++ rest)) limit out (added ++ rest) ≡ snappy_from (length rest) limit (next out) rest
+
+-- These bytes are the block's size, and then read as the first `at` bytes of the input.
+abbrev pub Begun : (input : List ℕ) → (at : ℕ) → List ℕ → Type 0
+Begun input at written = (size : List ℕ) × (body : List ℕ) × (written ≡ size ++ body)
+  × ((rest : List ℕ) → size_in (size ++ rest) ≡ some (length input, rest)) 
+  × ((limit : ℕ) (rest : List ℕ) → at ≤ limit → snappy_from (length (body ++ rest)) limit [] (body ++ rest) ≡ snappy_from (length rest) limit (take at input) rest)

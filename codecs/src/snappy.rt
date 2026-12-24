@@ -1,0 +1,178 @@
+//! Raw Snappy blocks.
+use crate::copies::{copy, earlier, run};
+use crate::cursor::Cursor;
+
+ghost { from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌^◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.Bool use ltb };
+ghost { from native.List use length };
+ghost { from std.Bool use cond };
+ghost { from std.List use List, [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+// ---- Reading
+
+/// Seven bits in each byte, the lowest first, and at most 32 bits.
+fn size(src: &mut Cursor<'_>) -> Option<u32>
+    ensures { elim result [ Some it ↦ Some (it, src.new.rest.now) | None ↦ None ] ≡ specs.size_in src.old.rest.now }
+{
+    let mut sum = 0u32;
+    let mut i = 0u32;
+    while i < 5 {
+        let byte = src.byte()?;
+        if i == 4 && byte > 15 { return None; }
+        sum += ((byte % 128) as u32) << (i * 7);
+        if byte < 128 { return Some(sum); }
+        i += 1;
+    }
+    None
+}
+
+fn literal_in(src: &mut Cursor<'_>, out: &mut Vec<u8>, code: usize, limit: usize) -> Option<()>
+    requires code { code < 64 }
+    requires room { length out.old ≤ limit }
+    ensures room { result ≡ Some tt → length out.new ≤ limit }
+    ensures exact { elim result [ Some _ ↦ Some (out.new, src.new.rest.now) | None ↦ None ] ≡ specs.literal_step limit out.old code src.old.rest.now }
+{
+    let last = if code < 60 { code } else { src.number(code - 59)? as usize };
+    if last >= limit - out.len() { return None; }
+    let bytes = src.take(last + 1)?;
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+/// The length and the distance of a copy.
+#[inline(always)]
+fn copy_head(src: &mut Cursor<'_>, tag: usize) -> Option<(usize, usize)>
+    requires { tag < 256 }
+    ensures { elim result [ Some it ↦ Some (it, src.new.rest.now) | None ↦ None ] ≡ specs.copy_head tag src.old.rest.now }
+{
+    if tag % 4 == 1 { return Some((tag / 4 % 8 + 4, tag / 32 * 256 + src.byte()? as usize)); }
+    let offset = if tag % 4 == 2 { src.number(2)? } else { src.number(4)? };
+    Some((tag / 4 + 1, offset as usize))
+}
+
+fn copy_in(src: &mut Cursor<'_>, out: &mut Vec<u8>, tag: usize, limit: usize) -> Option<()>
+    requires tag { tag < 256 }
+    requires room { length out.old ≤ limit }
+    ensures room { result ≡ Some tt → length out.new ≤ limit }
+    ensures exact { elim result [ Some _ ↦ Some (out.new, src.new.rest.now) | None ↦ None ] ≡ specs.copy_step limit out.old tag src.old.rest.now }
+{
+    let (len, offset) = copy_head(src, tag)?;
+    if offset == 0 || offset > out.len() || len > limit - out.len() { return None; }
+    copy(out, offset, len);
+    Some(())
+}
+
+/// Decode a block of known size. Malformed input or another size returns None.
+pub fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.snappy_out expected input.now }
+{
+    let mut src = Cursor { rest: input };
+    if size(&mut src)? as usize != expected { return None; }
+    // Grow only as actual input produces output. Neither length is trusted.
+    let mut out = Vec::new();
+    while !src.rest.is_empty() {
+        let tag = src.byte()? as usize;
+        if tag % 4 == 0 { literal_in(&mut src, &mut out, tag / 4, expected)?; } else { copy_in(&mut src, &mut out, tag, expected)?; }
+    }
+    if out.len() == expected { Some(out) } else { None }
+}
+
+// ---- Writing
+
+fn write_size(out: &mut Vec<u8>, size: u32)
+    ensures { specs.Adds out.old out.new (λ added. (rest : List ℕ) → specs.size_in (added ++ rest) ≡ Some (size, rest)) }
+{
+    let mut n = size;
+    while n >= 128 {
+        out.push((n % 128) as u8 + 128);
+        n /= 128;
+    }
+    out.push(n as u8);
+}
+
+/// What comes before this many literal bytes and one more.
+fn literal_head(out: &mut Vec<u8>, last: usize)
+    requires { last < 2 ^ 32 }
+    ensures { specs.Adds out.old out.new (specs.HeadOf last) }
+{
+    if last < 60 {
+        out.push((last * 4) as u8);
+        return;
+    }
+    // Tags 60 to 63 say how many bytes of length follow.
+    let long = if last < 0x100 { 1 } else if last < 0x1_0000 { 2 } else if last < 0x100_0000 { 3 } else { 4 };
+    out.push((59 + long) as u8 * 4);
+    out.push((last % 256) as u8);
+    if long > 1 { out.push((last / 256 % 256) as u8); }
+    if long > 2 { out.push((last / 65536 % 256) as u8); }
+    if long > 3 { out.push((last / 0x100_0000) as u8); }
+}
+
+/// These bytes as they are.
+fn literal(out: &mut Vec<u8>, bytes: &[u8])
+    requires { length bytes.now < 2 ^ 32 }
+    ensures { specs.Adds out.old out.new (specs.Writes (λ before. before ++ bytes.now) (length bytes.now) 0) }
+{
+    if bytes.is_empty() { return; }
+    literal_head(out, bytes.len() - 1);
+    out.extend_from_slice(bytes);
+}
+
+/// One copy of 1 to 64 bytes.
+#[inline(always)]
+fn write_copy(out: &mut Vec<u8>, offset: usize, len: usize)
+    requires offset { (1 ≤ offset) × (offset < 65536) }
+    requires len { (1 ≤ len) × (len ≤ 64) }
+    ensures { specs.Adds out.old out.new (specs.Writes (specs.copied offset len) len offset) }
+{
+    if offset < 2048 && len >= 4 && len <= 11 {
+        out.push((offset / 256 * 32 + (len - 4) * 4 + 1) as u8);
+        out.push((offset % 256) as u8);
+    } else {
+        out.push(((len - 1) * 4 + 2) as u8);
+        out.push((offset % 256) as u8);
+        out.push((offset / 256) as u8);
+    }
+}
+
+fn write_copies(out: &mut Vec<u8>, offset: usize, len: usize)
+    requires offset { (1 ≤ offset) × (offset < 65536) }
+    ensures { specs.Adds out.old out.new (specs.Writes (specs.copied offset len) len offset) }
+{
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(64);
+        write_copy(out, offset, n);
+        left -= n;
+    }
+}
+
+/// Encode a block. Decoding it gives the input back. A block holds less than
+/// 4 GiB, so more input than that gives no bytes at all.
+pub fn encode(input: &[u8]) -> Vec<u8>
+    ensures { cond (ltb (length input.now) (2 ^ 32)) (specs.snappy_out (length input.now) result ≡ Some input.now) (result ≡ []) }
+{
+    let mut out = Vec::new();
+    if input.len() > u32::MAX as usize { return out; }
+    write_size(&mut out, input.len() as u32);
+    if input.len() < 5 {
+        literal(&mut out, input);
+        return out;
+    }
+    // One past the last position with each hash, or zero.
+    let mut recent = vec![0usize; 4096];
+    let mut start = 0;
+    let mut pos = 0;
+    while input.len() - pos >= 4 {
+        let Some(at) = earlier(input, &mut recent, pos, 65535) else { pos += 1; continue; };
+        let len = run(input, at, pos, input.len());
+        literal(&mut out, &input[start..pos]);
+        write_copies(&mut out, pos - at, len);
+        pos += len;
+        start = pos;
+    }
+    literal(&mut out, &input[start..]);
+    out
+}
