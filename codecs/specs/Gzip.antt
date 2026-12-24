@@ -1,6 +1,6 @@
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.codecs.specs.Snappy use Read, byte_in, copied, number_in, on_some, taken
-from Rattle.codecs.types use bits-Bits, huffman-Codes
+from Rattle.codecs.types use bits-Bits, deflate-Writer, huffman-Codes
 from Rattle.core.specs.Numbers.Bits use little_endian
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, get_or, length, replicate, take
@@ -278,5 +278,28 @@ fixed_width symbol = cond (ltb symbol 144) 8 (cond (ltb symbol 256) 9 (cond (ltb
 abbrev pub fixed_value : (symbol : ℕ) → ℕ
 fixed_value symbol = cond (ltb symbol 144) (symbol + 48) (cond (ltb symbol 256) (symbol + 256) (cond (ltb symbol 280) (symbol - 256) (symbol - 88)))
 
-abbrev pub written : (done : List ℕ) → (pending used : ℕ) → List ℕ
-written done pending used = all_bits done ++ bits_in used pending
+-- Each step begins where the one before can still reach, and the last reaches past `most`.
+abbrev pub joins : (most : ℕ) → Steps → Bool
+joins _ [] = false
+joins most (step ∷ []) = ltb most (step.0 + 2 ^ step.1)
+joins most (step ∷ (next ∷ steps)) = leb next.0 (step.0 + 2 ^ step.1) && joins most (next ∷ steps)
+
+abbrev pub fixed_rows : Rows
+fixed_rows = rows_from 15 1 fixed_literals
+
+abbrev pub far_rows : Rows
+far_rows = rows_from 15 1 (replicate 32 5)
+
+-- The writer added these bits.
+abbrev pub Wrote : (old new : deflate-Writer) → (added : List ℕ) → Type 0
+Wrote old new added = (more : List ℕ) × (new.«data» ≡ old.«data» ++ more) × (all_bits more ++ bits_in new.used new.word ≡ bits_in old.used old.word ++ added)
+
+-- Reading these bits with the fixed codes turns any output that has at least `reach` bytes into `next` of it, with `more` bytes added.
+abbrev pub Codes : (next : List ℕ → List ℕ) → (more reach : ℕ) → (added : List ℕ) → Type 0
+Codes next more reach added = (limit : ℕ) (out rest : List ℕ) → reach ≤ length out → length out + more ≤ limit
+  → symbols_from (length (added ++ rest)) limit 0 fixed_rows (some far_rows) out (added ++ rest) ≡ symbols_from (length rest) limit 0 fixed_rows (some far_rows) (next out) rest
+
+-- After the three bits before a block, codes for the bytes up to `at`.
+abbrev pub Coded : (input : List ℕ) → (at : ℕ) → (start now : deflate-Writer) → Type 0
+Coded input at start now = (body : List ℕ) × Wrote start now (1 ∷ (1 ∷ (0 ∷ body))) × ((limit : ℕ) (rest : List ℕ) → at ≤ limit
+  → symbols_from (length (body ++ rest)) limit 0 fixed_rows (some far_rows) [] (body ++ rest) ≡ symbols_from (length rest) limit 0 fixed_rows (some far_rows) (take at input) rest)

@@ -1,0 +1,133 @@
+use crate::copies::{earlier, run};
+use crate::inflate::{DISTANCES, LENGTHS};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌^◌ };
+ghost { from RattleGenerated.Prelude use Some };
+ghost { from native.List use get_elem?, length };
+ghost { from std.Bool use true };
+ghost { from std.List use List, [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Whole bytes, and bits that don't fill one yet. Each byte is filled from
+/// its lowest bit.
+#[derive(Drop)]
+pub(crate) struct Writer {
+    pub(crate) data: Vec<u8>,
+    pub(crate) word: u32,
+    pub(crate) used: u32,
+    ghost partial: { used < 8 },
+    ghost small: { word < 2 ^ used },
+}
+
+/// The lowest `width` bits in the other order.
+#[inline(always)]
+fn turned(value: u32, width: u32) -> u32
+    requires { (1 ≤ width) × (width ≤ 16) × (value < 2 ^ 16) }
+    ensures bits { specs.bits_in width result ≡ specs.high_bits width value }
+    ensures small { result < 2 ^ width }
+{
+    (value as u16).reverse_bits() as u32 >> (16 - width)
+}
+
+/// The last step that is not above this value, what is left over, and how
+/// many bits hold that.
+fn bucket(steps: &[(usize, usize)], value: usize, most: usize) -> (usize, u32, u32)
+    requires joins { specs.joins most steps.now ≡ true }
+    requires small { specs.small_steps steps.now ≡ true }
+    requires first { (step : _) → get_elem? steps.now 0 ≡ Some step → step.0 ≤ value }
+    requires most { (value ≤ most) × (most ≤ 32768) }
+    ensures inside { result.0 < length steps.now }
+    ensures few { (result.2 ≤ 13) × (result.1 < 2 ^ result.2) }
+    ensures step { (rest : List _) → specs.step_in steps.now result.0 (specs.bits_in result.2 result.1 ++ rest) ≡ Some (value, rest) }
+{
+    let mut i = 0;
+    while i + 1 < steps.len() && steps[i + 1].0 <= value { i += 1; }
+    let (base, extra) = steps[i];
+    (i, (value - base) as u32, extra as u32)
+}
+
+impl Writer {
+    /// Add a number of `width` bits, the lowest first.
+    #[inline]
+    fn low(&mut self, value: u32, width: u32)
+        requires { (width ≤ 16) × (value < 2 ^ width) }
+        ensures { specs.Wrote self.old self.new (specs.bits_in width value) }
+    {
+        let mut all = self.word + (value << self.used);
+        let mut left = self.used + width;
+        while left >= 8 {
+            self.data.push((all % 256) as u8);
+            all /= 256;
+            left -= 8;
+        }
+        self.word = all;
+        self.used = left;
+    }
+
+    /// Add a symbol of the fixed code for literals and lengths.
+    #[inline]
+    fn symbol(&mut self, symbol: usize)
+        requires { symbol < 288 }
+        ensures { specs.Wrote self.old self.new (specs.high_bits (specs.fixed_width symbol) (specs.fixed_value symbol)) }
+    {
+        let symbol = symbol as u32;
+        let (value, width) = if symbol < 144 { (symbol + 48, 8) }
+            else if symbol < 256 { (symbol + 256, 9) }
+            else if symbol < 280 { (symbol - 256, 7) }
+            else { (symbol - 88, 8) };
+        self.low(turned(value, width), width);
+    }
+
+    fn copy(&mut self, len: usize, back: usize)
+        requires { (3 ≤ len) × (len ≤ 258) × (1 ≤ back) × (back ≤ 32768) }
+        ensures { (added : List _) × specs.Wrote self.old self.new added × specs.Codes (specs.copied back len) len back added }
+    {
+        let (symbol, rest, bits) = bucket(&LENGTHS, len, 258);
+        self.symbol(symbol + 257);
+        self.low(rest, bits);
+        let (symbol, rest, bits) = bucket(&DISTANCES, back, 32768);
+        self.low(turned(symbol as u32, 5), 5);
+        self.low(rest, bits);
+    }
+
+    /// Fill the last byte with zeros.
+    fn finish(self) -> Vec<u8>
+        ensures { (more pad : List _) × (result ≡ self.data ++ more) × (length pad < 8) × (specs.all_bits more ≡ specs.bits_in self.used self.word ++ pad) }
+    {
+        let mut out = self.data;
+        if self.used > 0 { out.push(self.word as u8); }
+        out
+    }
+}
+
+/// One block with the fixed codes, after `out`.
+pub(crate) fn deflate(input: &[u8], out: Vec<u8>) -> Vec<u8>
+    ensures {
+        (more pad : List _) × (result ≡ out ++ more) × (length pad < 8) × ((rest : List _) → specs.blocks_from (length (specs.all_bits more ++ rest)) (length input.now) 0 [] (specs.all_bits more ++ rest) ≡ Some (input.now, pad ++ rest))
+    }
+{
+    let mut writer = Writer { data: out, word: 0, used: 0 };
+    writer.low(3, 3);
+    let mut recent = vec![0usize; input.len().min(16383) + 1];
+    let mut pos = 0;
+    while input.len() - pos >= 4 {
+        match earlier(input, &mut recent, pos, 32768) {
+            None => {
+                writer.symbol(input[pos] as usize);
+                pos += 1;
+            }
+            Some(at) => {
+                let end = pos + (input.len() - pos).min(258);
+                let len = run(input, at, pos, end);
+                writer.copy(len, pos - at);
+                pos += len;
+            }
+        }
+    }
+    while pos < input.len() {
+        writer.symbol(input[pos] as usize);
+        pos += 1;
+    }
+    writer.symbol(256);
+    writer.finish()
+}
