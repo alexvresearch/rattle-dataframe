@@ -1,0 +1,102 @@
+use super::Closed;
+use std::collections::VecDeque;
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// Why a time window has no result for a row.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(crate) enum TimeFault { NullTime, Unsorted, Overflow, NonFinite }
+
+/// How far a window reaches back from a row, in ticks.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct Span { pub(super) width: i64, pub(super) closed: Closed }
+
+impl Span {
+    fn recent(self, now: i64, time: i64) -> bool
+        ensures { result ≡ specs.recent self.closed self.width now time }
+    {
+        let start = now as i128 - self.width as i128;
+        match self.closed {
+            Closed::Both | Closed::Left => start <= time as i128,
+            Closed::Right | Closed::Neither => start < time as i128,
+        }
+    }
+
+    fn reached(self, now: i64, time: i64) -> bool
+        ensures { result ≡ specs.reached self.closed now time }
+    {
+        match self.closed {
+            Closed::Both | Closed::Right => true,
+            Closed::Left | Closed::Neither => time < now,
+        }
+    }
+}
+
+/// A running value. The first value that came in is the first one to go.
+pub(super) trait Tally<T: Drop>: Drop {
+    ghost added: { Self → T → Self };
+    ghost removed: { Self → T → Self };
+
+    fn add(&mut self, value: T)
+        ensures { self.new ≡ added self.old value };
+
+    fn remove(&mut self, value: T)
+        ensures { self.new ≡ removed self.old value };
+}
+
+/// The values of a group that aren't too old, and how many of them, from the front,
+/// the window reaches.
+#[derive(Debug, Drop)]
+pub(super) struct Frame<T> {
+    rows: VecDeque<(i64, T)>,
+    pub(super) inside: usize,
+    last: Option<i64>,
+
+    ghost sound: { inside ≤ length rows },
+}
+
+impl<T: Drop + Copy> Frame<T> {
+    pub(super) fn new() -> Self
+        ensures { result ≡ specs.no_rows }
+    {
+        Self { rows: VecDeque::new(), inside: 0, last: None }
+    }
+
+    /// Move on to a row. Its time may not be before the last one.
+    pub(super) fn advance<S: Tally<T>>(&mut self, state: &mut S, span: Span, time: Option<i64>, value: Option<T>) -> Result<(), TimeFault>
+        ensures {
+            elim result [
+                Err fault ↦ specs.time_fault self.old.last time ≡ Some fault
+              | Ok _ ↦ (specs.time_fault self.old.last time ≡ None) × (self.new.last ≡ time)
+                  × elim time [
+                      None ↦ ⊥
+                    | Some now ↦ (self.new.rows, self.new.inside, state.new)
+                        ≡ specs.slide_frame (S-Tally.added) (S-Tally.removed) span.closed span.width now value (self.old.rows, self.old.inside, state.old) ] ]
+        }
+    {
+        let Some(now) = time else { return Err(TimeFault::NullTime); };
+        if let Some(last) = self.last {
+            if now < last { return Err(TimeFault::Unsorted); }
+        }
+        self.last = time;
+        while let Some(&(old, value)) = self.rows.front() {
+            if span.recent(now, old) { break; }
+            self.rows.pop_front();
+            if self.inside > 0 {
+                self.inside -= 1;
+                state.remove(value);
+            }
+        }
+        if let Some(value) = value { self.rows.push_back((now, value)); }
+        while self.inside < self.rows.len() {
+            let (old, value) = self.rows[self.inside];
+            if !span.reached(now, old) { break; }
+            state.add(value);
+            self.inside += 1;
+        }
+        Ok(())
+    }
+}
