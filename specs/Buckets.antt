@@ -1,0 +1,66 @@
+from Rattle.core.specs.Numbers.Int use rem_euclid
+from Rattle.dataframe.specs.Columns use Table, height, type_of
+from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Joins use same_parts
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, float_at, mismatch_at, place_among, row_keys, with_all
+from Rattle.dataframe.specs.Reductions use paired
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.specs.TimeCalls use keys_named, ticks_named
+from Rattle.dataframe.specs.WindowTables use rows_in
+from Rattle.dataframe.specs.Windows use EachKeeps, over
+from Rattle.dataframe.types use batch-Column, batch-DataType, report-ReportError, time_window-starts-Clocks, time_window-starts-StartFault
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌+◌, ℕ, ⊤
+from RattleIntegers.Integer use ℤ, ltb_ℤ, ◌-ℤ◌
+from native.List use get_or, length
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+
+-- Buckets of time.
+
+-- The last tick at or before `tick` that is a whole number of widths from the offset.
+abbrev pub bucket_start : (width offset tick : ℤ) → ℤ
+bucket_start width offset tick = tick -ℤ rem_euclid (tick -ℤ offset) width
+
+abbrev pub newest_time : List (Option ℤ) → Option ℤ
+newest_time [] = None
+newest_time (time ∷ rest) = elim (newest_time rest) [ None ↦ time | Some last ↦ Some last ]
+
+abbrev pub is_before : (tick : ℤ) → (last : Option ℤ) → Bool
+is_before _ None = false
+is_before tick (Some last) = ltb_ℤ tick last
+
+-- The bucket of a row, from the times that its key had before.
+abbrev pub start_after : (width offset : ℤ) → List (Option ℤ) → Option ℤ → Result (Option ℤ) time_window-starts-StartFault
+start_after _ _ _ None = Err time_window-starts-StartFault.NullTime
+start_after width offset past (Some tick) = cond (is_before tick (newest_time past)) (Err time_window-starts-StartFault.Unsorted)
+  (cond (in_range 64 (bucket_start width offset tick)) (Ok (Some (bucket_start width offset tick))) (Err time_window-starts-StartFault.TooFar))
+
+abbrev pub first_clock_fault : List (List ℕ) → (keys : List batch-Column) → Option report-ReportError
+first_clock_fault names keys = elim (float_at 0 keys) [ Some at ↦ Some (report-ReportError.TypeMismatch (get_or names at [])) | None ↦ None ]
+
+abbrev pub later_clock_fault : List (List ℕ) → (time : List ℕ) → (kind : batch-DataType) → (key_kinds : List batch-DataType) → (clock : batch-Column) → (keys : List batch-Column) → Option report-ReportError
+later_clock_fault names time kind key_kinds clock keys = cond (same_type (type_of clock) kind)
+  (elim (mismatch_at false 0 key_kinds keys) [ Some at ↦ Some (report-ReportError.SchemaMismatch (get_or names at [])) | None ↦ None ])
+  (Some (report-ReportError.SchemaMismatch time))
+
+-- What is left after rows with these keys and times.
+abbrev pub ClocksHold : (keys : List (List Part)) → (times : List (Option ℤ)) → (limit : ℕ) → time_window-starts-Clocks → Type 0
+ClocksHold keys times limit clocks =
+  Ready clocks.index × Knows (with_all [] keys) limit clocks.index × (clocks.index.mixed ≡ false)
+    × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key (with_all [] keys)) keys) × (length times ≡ length ids)
+    × EachKeeps (λ past state. state ≡ newest_time past) (paired ids times) clocks.last
+
+abbrev pub ClocksFollow : List (List ℕ) → (time : List ℕ) → (past : List Table) → time_window-starts-Clocks → Type 0
+ClocksFollow names time past clocks = ClocksHold (keys_named names past) (ticks_named time past) (rows_in past) clocks
+
+abbrev pub Starts : Type 0
+Starts = Result (List (Option ℤ)) (ℕ × time_window-starts-StartFault)
+
+abbrev pub bucket_starts : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → (past : List Table) → (keys : List batch-Column) → (times : List (Option ℤ)) → (count : ℕ) → Starts
+bucket_starts names time width offset past keys times count =
+  over same_parts (start_after width offset) (paired (keys_named names past) (ticks_named time past)) 0 (paired (row_keys keys 0 count) times)
+
+abbrev pub ClocksGiven : List (List ℕ) → (time : List ℕ) → (width offset : ℤ) → (past : List Table) → (keys : List batch-Column) → (times : List (Option ℤ)) → (count : ℕ) → Starts → time_window-starts-Clocks → Type 0
+ClocksGiven names time width offset past keys times count result new =
+  (result ≡ bucket_starts names time width offset past keys times count)
+    × elim result [ Err _ ↦ ⊤ | Ok _ ↦ ClocksHold (keys_named names past ++ row_keys keys 0 count) (ticks_named time past ++ times) (rows_in past + count) new ]

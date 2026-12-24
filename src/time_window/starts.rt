@@ -1,0 +1,112 @@
+//! The start of the bucket that each row falls in.
+
+use crate::{Column, DataType, ReportError};
+use crate::batch::same_type;
+use crate::grouped_window::{Rule, run};
+use crate::keys::KeyIndex;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from RattleIntegers.Integer use pos, ◌≤ℤ◌ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map };
+ghost { from std.Path use ◌≡◌ };
+
+/// Why a row falls in no bucket.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) enum StartFault { NullTime, Unsorted, TooFar }
+
+/// Buckets of the same width, one of which starts at `offset`.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct Grid {
+    pub(super) width: i64,
+    pub(super) offset: i64,
+
+    ghost wide: { pos 1 ≤ℤ width },
+}
+
+impl Rule<Option<i64>> for Grid {
+    type State = Option<i64>;
+    type Out = Option<i64>;
+    type Fault = StartFault;
+
+    ghost after = { λ grid. specs.start_after grid.width grid.offset };
+    ghost Keeps = { λ _ past state. state ≡ specs.newest_time past };
+
+    fn start(&self) -> Option<i64> { None }
+
+    fn step(&self, state: &mut Option<i64>, value: Option<i64>) -> Result<Option<i64>, StartFault> {
+        let Some(now) = value else { return Err(StartFault::NullTime); };
+        if let Some(last) = *state { if now < last { return Err(StartFault::Unsorted); } }
+        let Ok(start) = i64::try_from(self.floor(now)) else { return Err(StartFault::TooFar); };
+        *state = Some(now);
+        Ok(Some(start))
+    }
+}
+
+impl Grid {
+    fn floor(&self, tick: i64) -> i128
+        ensures { result ≡ specs.bucket_start self.now.width self.now.offset tick }
+    {
+        tick as i128 - (tick as i128 - self.offset as i128).rem_euclid(self.width as i128)
+    }
+}
+
+/// The last time of every key.
+#[derive(Debug, Drop)]
+pub(super) struct Clocks {
+    kind: DataType,
+    index: KeyIndex,
+    last: Vec<Option<i64>>,
+}
+
+impl Clocks {
+    pub(super) fn new(names: &[String], clock: &Column, keys: &[&Column]) -> Result<Self, ReportError>
+        requires { length keys.now ≡ length names.now }
+        ensures {
+            elim result [
+                Err error ↦ specs.first_clock_fault names.now (map (λ it. it.now) keys.now) ≡ Some error
+              | Ok clocks ↦ (specs.first_clock_fault names.now (map (λ it. it.now) keys.now) ≡ None)
+                  × (clocks.kind ≡ specs.type_of clock.now) × (clocks.index.types ≡ map specs.type_of (map (λ it. it.now) keys.now))
+                  × ((time : _) → specs.ClocksFollow names.now time [] clocks) ]
+        }
+    {
+        match KeyIndex::new(keys, false) {
+            Ok(index) => Ok(Self { kind: clock.data_type(), index, last: Vec::new() }),
+            Err(at) => Err(ReportError::TypeMismatch(names[at].clone())),
+        }
+    }
+
+    /// What is wrong with a batch that has other types than the first one.
+    pub(super) fn changed(&self, names: &[String], time: &str, clock: &Column, keys: &[&Column]) -> Option<ReportError>
+        ensures {
+            self.now.index.mixed ≡ Bool.false
+              → result ≡ specs.later_clock_fault names.now time.now self.now.kind self.now.index.types clock.now (map (λ it. it.now) keys.now)
+        }
+    {
+        if !same_type(clock.data_type(), self.kind) { return Some(ReportError::SchemaMismatch(time.to_string())); }
+        match self.index.mismatch(keys) {
+            Some(at) => Some(ReportError::SchemaMismatch(match names.get(at) { Some(name) => name.clone(), None => String::new() })),
+            None => None,
+        }
+    }
+
+    /// The start for each row, or the first row that has none.
+    pub(super) fn starts(&mut self, grid: &Grid, keys: &[&Column], times: &[Option<i64>], count: usize) -> Result<Vec<Option<i64>>, (usize, StartFault)>
+        requires ready { specs.Ready self.old.index }
+        requires types { self.old.index.types ≡ map (λ it. specs.key_type self.old.index.mixed it.now) keys.now }
+        requires times { length times.now ≡ count }
+        requires counted { (seen : _) × (limit : _) × specs.Knows seen limit self.old.index × (limit + count ≤ specs.missing) }
+        ensures same { (self.new.kind ≡ self.old.kind) × (self.new.index.types ≡ self.old.index.types) }
+        ensures row { elim result [ Err fault ↦ fault.0 ≤ count | Ok _ ↦ ⊤ ] }
+        ensures told {
+            (names : _) (time : _) (past : _) → specs.ClocksFollow names time past self.old → specs.rows_in past + count ≤ specs.missing
+              → specs.ClocksGiven names time grid.now.width grid.now.offset past (map (λ it. it.now) keys.now) times.now count result self.new
+        }
+    {
+        self.index.attach(keys);
+        let Some(ids) = self.index.group_ids(keys, count) else { return Err((0, StartFault::NullTime)); };
+        run(grid, &mut self.last, self.index.len(), &ids, times.to_vec())
+    }
+}
