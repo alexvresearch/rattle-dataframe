@@ -1,18 +1,19 @@
 //! Reading a source while its tables go through the steps of a scan.
 
-use super::Executor;
-use crate::{RecordBatch, Schema, csv, jsonl, parquet};
+use super::{Executor, ScanError};
+use crate::{RecordBatch, Schema, arrow, csv, jsonl, parquet};
 use std::io::{Read, Seek};
 
-ghost { from RattleGenerated.Prelude use Ok };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from std.List use map };
 
 impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     /// Accept a table, which must fit the schema if there is one.
     pub(super) fn take(&mut self, fit: Option<&Schema>, batch: RecordBatch) -> bool
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
-              → (after : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit run batch.columns result after × specs.RunsAs scan self.new after
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit run batch.columns result after × specs.RunsAs scan last self.new after
         }
     {
         match fit {
@@ -29,16 +30,24 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires sound { (columns : _) × (specs.schema_checked (specs.csv_columns fields.now) ≡ Ok columns) }
         ensures no_rows { rows ≡ 0 → (result ≡ specs.no_size) × (reader.new ≡ reader.old) × (self.new ≡ self.old) }
         ensures reads {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run → 0 < rows
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → 0 < rows
               → specs.Visited R-Read.read_gives
-                  (λ broke text read last. (after : specs.ScanRun F)
+                  (λ broke text read left. (after : specs.ScanRun F)
                     × specs.VisitsBatches (specs.TakesBatch F-FnMut.post scan fit) fields.now rows (2 ^ usize_bits - 1) only_header broke run text read after
-                    × specs.RunsAs scan last after)
+                    × specs.RunsAs scan last left after)
                   (specs.is_unread result) reader.old reader.new result self.new
         }
     {
         if rows == 0 { return Err(csv::BatchReadError::ZeroBatchSize); }
-        csv::visit_typed(reader, fields, rows, only_header, |batch| self.take(fit, batch))
+        let exec = self;
+        csv::visit_typed(reader, fields, rows, only_header, &mut |batch: RecordBatch| -> bool
+            requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+            ensures told {
+                (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last exec.old run
+                  → (then_ : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit.now run batch.columns result then_ × specs.RunsAs scan last after.exec.old then_
+            }
+            ensures keeps { (after.exec.new ≡ exec.new) × (after.fit ≡ fit) }
+        { exec.take(fit, batch) })
     }
 
     /// Read JSON Lines.
@@ -49,29 +58,156 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires sound { (columns : _) × (specs.json_checked (specs.json_columns fields.now) ≡ Ok columns) }
         ensures no_rows { rows ≡ 0 → (result ≡ specs.no_lines) × (reader.new ≡ reader.old) × (self.new ≡ self.old) }
         ensures reads {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run → 0 < rows
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → 0 < rows
               → specs.Visited R-Read.read_gives
-                  (λ broke text read last. (after : specs.ScanRun F)
+                  (λ broke text read left. (after : specs.ScanRun F)
                     × specs.VisitsLines (specs.TakesBatch F-FnMut.post scan fit) fields.now rows (2 ^ usize_bits - 1) broke run text read after
-                    × specs.RunsAs scan last after)
+                    × specs.RunsAs scan last left after)
                   (specs.is_cut_off result) reader.old reader.new result self.new
         }
     {
         if rows == 0 { return Err(jsonl::Error::ZeroBatchSize); }
-        jsonl::visit_batches(reader, fields, rows, |batch| self.take(fit, batch))
+        let exec = self;
+        jsonl::visit_lines(reader, fields, rows, &mut |batch: RecordBatch| -> bool
+            requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+            ensures told {
+                (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last exec.old run
+                  → (then_ : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit.now run batch.columns result then_ × specs.RunsAs scan last after.exec.old then_
+            }
+            ensures keeps { (after.exec.new ≡ exec.new) × (after.fit ≡ fit) }
+        { exec.take(fit, batch) })
     }
 
     /// Read the row groups of a Parquet plan.
     pub(super) fn read_groups<R: Drop + Read + Seek>(&mut self, fit: Option<&Schema>, reader: &mut R, plan: parquet::Plan) -> Result<usize, parquet::Error>
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
               → (after : specs.ScanRun F)
                 × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.Takes F-FnMut.post scan fit))
                     (specs.groups_talk (specs.plan_now plan) plan.groups 0) (reader.old, run) result (reader.new, after)
-                × specs.RunsAs scan self.new after
+                × specs.RunsAs scan last self.new after
         }
     {
-        plan.visit(reader, &mut |batch| self.take(fit, batch))
+        let exec = self;
+        plan.visit(reader, &mut |batch: RecordBatch| -> bool
+            requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+            ensures told {
+                (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last exec.old run
+                  → (then_ : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit.now run batch.columns result then_ × specs.RunsAs scan last after.exec.old then_
+            }
+            ensures keeps { (after.exec.new ≡ exec.new) × (after.fit ≡ fit) }
+        { exec.take(fit, batch) })
+    }
+
+    /// Read the batches of an Arrow stream.
+    fn read_messages<R: Drop + Read>(&mut self, fit: Option<&Schema>, reader: &mut R, fields: &[arrow::Field<'_>], kept: arrow::Kept) -> Result<usize, arrow::Error>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F)
+                × specs.Turns (specs.Meets (specs.Streams R-Read.read_gives) (specs.Takes F-FnMut.post scan fit)) (specs.stream_turn (2 ^ usize_bits - 1))
+                    (Some (map specs.field_now fields.now, (specs.kept_now kept, 0))) (reader.old, run) result (reader.new, after)
+                × specs.RunsAs scan last self.new after
+        }
+    {
+        let exec = self;
+        arrow::messages(reader, fields, kept, &mut |batch: RecordBatch| -> bool
+            requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+            ensures told {
+                (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last exec.old run
+                  → (then_ : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit.now run batch.columns result then_ × specs.RunsAs scan last after.exec.old then_
+            }
+            ensures keeps { (after.exec.new ≡ exec.new) × (after.fit ≡ fit) }
+        { exec.take(fit, batch) })
+    }
+
+    /// Read the batches of an Arrow file.
+    fn read_entries<R: Drop + Read + Seek>(
+        &mut self, fit: Option<&Schema>, reader: &mut R, fields: &[arrow::Field<'_>], kept: arrow::Kept, definitions: &[u8], records: &[u8],
+    ) -> Result<usize, arrow::Error>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F)
+                × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.Takes F-FnMut.post scan fit))
+                    (specs.visit_kept (map specs.field_now fields.now, (definitions.now, records.now)) (specs.kept_now kept)) (reader.old, run) result (reader.new, after)
+                × specs.RunsAs scan last self.new after
+        }
+    {
+        let exec = self;
+        arrow::entries(reader, fields, kept, definitions, records, &mut |batch: RecordBatch| -> bool
+            requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+            ensures told {
+                (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last exec.old run
+                  → (then_ : specs.ScanRun F) × specs.Takes F-FnMut.post scan fit.now run batch.columns result then_ × specs.RunsAs scan last after.exec.old then_
+            }
+            ensures keeps { (after.exec.new ≡ exec.new) × (after.fit ≡ fit) }
+        { exec.take(fit, batch) })
+    }
+
+    /// Check the columns of a source before its first table.
+    pub(super) fn check(&mut self, fit: Option<&Schema>, empty: &RecordBatch) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.Checks F-FnMut.post scan fit run empty.now.columns result after
+                  × elim result [ Err _ ↦ (self.new.visit.old ≡ run.visitor) × (self.new.visit.new ≡ last) | Ok _ ↦ specs.RunsAs scan last self.new after ]
+        }
+    {
+        match fit {
+            None => self.validate(empty),
+            Some(schema) => match schema.validate(empty) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(ScanError::Schema(error)),
+            },
+        }
+    }
+
+    /// Read an Arrow stream from its start.
+    pub(super) fn read_stream<R: Drop + Read>(&mut self, fit: Option<&Schema>, reader: &mut R) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsStream F-FnMut.post R-Read.read_gives scan (2 ^ usize_bits - 1) fit run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let mut metadata = Vec::new();
+        let (fields, kept, empty) = match arrow::begin(reader, &mut metadata) {
+            Ok(begun) => begun,
+            Err(error) => return Err(ScanError::Arrow(error)),
+        };
+        self.check(fit, &empty)?;
+        if self.done() { return Ok(()); }
+        match self.read_messages(fit, reader, &fields, kept) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(ScanError::Arrow(error)),
+        }
+    }
+
+    /// Read an Arrow file from its footer on.
+    pub(super) fn read_file<R: Drop + Read + Seek>(&mut self, fit: Option<&Schema>, reader: &mut R) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsArrowFile F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) scan fit run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let mut metadata = Vec::new();
+        let mut index = Vec::new();
+        let (fields, definitions, records, kept, empty) = match arrow::begin_file(reader, &mut metadata, &mut index) {
+            Ok(begun) => begun,
+            Err(error) => return Err(ScanError::Arrow(error)),
+        };
+        self.check(fit, &empty)?;
+        if self.done() { return Ok(()); }
+        match self.read_entries(fit, reader, &fields, kept, definitions, records) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(ScanError::Arrow(error)),
+        }
     }
 }

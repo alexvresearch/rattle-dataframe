@@ -11,15 +11,15 @@ ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
 pub(crate) struct Executor<'a, F> {
     pub(super) scan: &'a Scan,
     pub(super) state: Vec<Memory>,
-    pub(super) visit: F,
+    pub(super) visit: &'a mut F,
     delivered: usize,
     stopped: bool,
     pub(super) error: Option<ScanError>,
 }
 
 impl Scan {
-    pub(crate) fn executor<F: Drop + FnMut(RecordBatch) -> bool>(&self, visit: F) -> Executor<'_, F>
-        ensures { specs.RunsAs self.now result (specs.fresh_run self.now.operations visit) }
+    pub(crate) fn executor<'a, F: Drop + FnMut(RecordBatch) -> bool>(&'a self, visit: &'a mut F) -> Executor<'a, F>
+        ensures { specs.RunsAs self.now visit.new result (specs.fresh_run self.now.operations visit.old) }
     {
         Executor { scan: self, state: start(&self.operations), visit, delivered: 0, stopped: false, error: None }
     }
@@ -30,14 +30,14 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     pub(super) fn validate(&mut self, schema: &RecordBatch) -> Result<(), ScanError>
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run → run.error ≡ None
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
               → (after : specs.ScanRun F) × specs.Opens F-FnMut.post scan run schema.now.columns result after
-                  × elim result [ Err _ ↦ self.new.visit ≡ run.visitor | Ok _ ↦ specs.RunsAs scan self.new after ]
+                  × elim result [ Err _ ↦ (self.new.visit.old ≡ run.visitor) × (self.new.visit.new ≡ last) | Ok _ ↦ specs.RunsAs scan last self.new after ]
         }
     {
         match apply(&self.scan.operations, &mut self.state, schema.slice(0, 0)) {
             Ok(empty) => {
-                if self.scan.emit_schema { self.stopped = !(self.visit)(empty); }
+                if self.scan.emit_schema { self.stopped = !(*self.visit)(empty); }
                 Ok(())
             }
             Err(error) => Err(error),
@@ -45,7 +45,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     }
 
     pub(crate) fn done(&self) -> bool
-        ensures { (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.now run → result ≡ specs.is_over scan run }
+        ensures { (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.now run → result ≡ specs.is_over scan run }
     {
         self.stopped || spent(&self.scan.operations, &self.state)
     }
@@ -65,8 +65,8 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     pub(crate) fn accept(&mut self, batch: RecordBatch) -> bool
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
-              → (after : specs.ScanRun F) × specs.Accepts F-FnMut.post scan run batch.columns result after × specs.RunsAs scan self.new after
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F) × specs.Accepts F-FnMut.post scan run batch.columns result after × specs.RunsAs scan last self.new after
         }
     {
         if self.done() { return false; }
@@ -74,7 +74,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
             Ok(output) => {
                 if !output.is_empty() {
                     self.delivered = self.delivered.saturating_add(1);
-                    self.stopped = !(self.visit)(output);
+                    self.stopped = !(*self.visit)(output);
                 }
             }
             Err(error) => {
@@ -89,8 +89,8 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     pub(super) fn aligned(&mut self, schema: &Schema, batch: RecordBatch) -> bool
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self.old run
-              → (after : specs.ScanRun F) × specs.AcceptsAligned F-FnMut.post scan schema.now run batch.columns result after × specs.RunsAs scan self.new after
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F) × specs.AcceptsAligned F-FnMut.post scan schema.now run batch.columns result after × specs.RunsAs scan last self.new after
         }
     {
         match schema.align(batch) {
@@ -100,12 +100,20 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     }
 
     pub(crate) fn finish(self) -> Result<usize, ScanError>
-        ensures drops { F-Drop.dropped self.visit }
-        ensures ends { (scan : _) (run : specs.ScanRun F) → specs.RunsAs scan self run → result ≡ specs.outcome run }
+        ensures leaves { self.visit.new ≡ self.visit.old }
+        ensures ends { (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self run → result ≡ specs.outcome run }
     {
         match self.error {
             None => Ok(self.delivered),
             Some(error) => Err(error),
         }
+    }
+
+    /// Give up on a scan that could not begin, or whose source could not be read.
+    pub(super) fn refuse(self, error: ScanError) -> Result<usize, ScanError>
+        ensures leaves { self.visit.new ≡ self.visit.old }
+        ensures ends { result ≡ Err error }
+    {
+        Err(error)
     }
 }

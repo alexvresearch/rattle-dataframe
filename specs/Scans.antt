@@ -1,21 +1,25 @@
 from RattleGenerated.Prelude use Lift, List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ⊤, ℕ, ℤ
 from Prim.Native.Nat use min, ◌+◌, ◌-◌, ◌<◌
-from Rattle.dataframe.specs.ArrowVisits use SeesTable
+from Rattle.dataframe.specs.ArrowVisits use FileOpened, KeptNow, SeesTable, file_beginning, stream_beginning, stream_turn, visit_kept
+from Rattle.dataframe.specs.Talks use Answer, Happens, Meets, Question, Streams, Turns
 from Rattle.dataframe.specs.Assembly use Keys, index_fault, probed
 from Rattle.dataframe.specs.Changes use filtered_by, placed_by
 from Rattle.dataframe.specs.Columns use Table, height, on_rows
 from Rattle.dataframe.specs.CsvBatches use CsvSchema, VisitsBatches, csv_columns, is_unread, schema_checked
 from Rattle.dataframe.specs.CsvStreams use Visited
+from Rattle.dataframe.specs.JsonStreams use JsonSchema, VisitsLines, is_cut_off, json_checked, json_columns
 from Rattle.dataframe.specs.Joins use missing
 from Rattle.dataframe.specs.Nearest use AsOfAfter, Side, plan_next, right_side
 from Rattle.dataframe.specs.Picks use aligned, project_table
+from Rattle.dataframe.specs.Schemas use accepted
+from Rattle.dataframe.specs.Schemas use header
 from Rattle.dataframe.specs.Requests use Aggs
 from Rattle.dataframe.specs.Running use Outcome, Runs
 from Rattle.dataframe.specs.Selectors use resolved
 from Rattle.dataframe.specs.TimeCalls use TimeAfter, time_windowed, window_fault
 from Rattle.dataframe.specs.Visits use counted
 from Rattle.dataframe.specs.WindowTables use After, Asked, asked_fault, rows_in, windowed
-from Rattle.dataframe.types use batch-BatchError, batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, csv-batches-BatchReadError, grouped_window-GroupWindow, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-asof-GroupAsOf, named_join-asof-GroupAsOfError, named_join-index-lookup-JoinIndex, scan-Scan, scan-ScanError, scan-running-Executor, scan-steps-Memory, scan-steps-Operation, selector-Rule, time_window-Closed, time_window-TimeWindow
+from Rattle.dataframe.types use batch-BatchError, batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, arrow-Error, csv-batches-BatchReadError, jsonl-Error, grouped_window-GroupWindow, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-asof-GroupAsOf, named_join-asof-GroupAsOfError, named_join-index-lookup-JoinIndex, scan-Scan, scan-ScanError, scan-running-Executor, scan-steps-Memory, scan-steps-Operation, selector-Rule, time_window-Closed, time_window-TimeWindow
 from Rattle.std.specs.System.Io.Streams use Reading
 from RattleOwnership.References use RefValue
 from native.Bool use eqb, ltb
@@ -260,10 +264,10 @@ Opens shows scan run table result after = (made : Scanned) × (histories : List 
   | Ok out ↦ (result ≡ Ok tt) × cond scan.emit_schema (Shown shows run histories run.delivered out after) (Lift {0, 𝓁} (Unshown run histories after))
   ]
 
--- This run of the program stands for that one.
-abbrev pub RunsAs : {V : Type 0} → scan-Scan → scan-running-Executor V → ScanRun V → Type 0
-RunsAs scan executor run = (executor.scan.now ≡ scan) × (executor.visit ≡ run.visitor) × (executor.delivered ≡ run.delivered) × (executor.stopped ≡ run.stopped) × (executor.error ≡ run.error)
-  × elim run.error [ None ↦ AllRecall scan.operations executor.state run.histories | Some _ ↦ run.stopped ≡ true ]
+-- This run of the program stands for that one. The caller gets its visitor back as `last`.
+abbrev pub RunsAs : {V : Type 0} → scan-Scan → (last : V) → scan-running-Executor V → ScanRun V → Type 0
+RunsAs scan last executor run = (executor.scan.now ≡ scan) × (executor.visit.old ≡ run.visitor) × (executor.delivered ≡ run.delivered) × (executor.stopped ≡ run.stopped) × (executor.error ≡ run.error)
+  × elim run.error [ None ↦ AllRecall scan.operations executor.state run.histories | Some _ ↦ run.stopped ≡ true ] × (executor.visit.new ≡ last)
 
 -- ---- Scanning a text
 
@@ -272,21 +276,79 @@ abbrev pub scan_end : {V E : Type 0} → (E → scan-ScanError) → Result ℕ E
 scan_end wrap (Err error) _ = Err (wrap error)
 scan_end _ (Ok _) run = outcome run
 
--- The steps are tried on `empty`. If they fit, and it does not stop the scan, `then` tells the rest.
-abbrev pub Begins {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → (visit : V) → (empty : Table)
+-- The steps are tried on `empty`. If they fit, and no more is wanted by `stops`, `then` tells the rest.
+abbrev pub Begins {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → (visit : V) → (empty : Table) → (stops : ScanRun V → Bool)
   → (then_ : ScanRun V → Type 𝓁) → (before after : S) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
-Begins {V = V} shows scan visit empty then_ before after result end = (opened : Result ⊤ scan-ScanError) × (first : ScanRun V) × Opens shows scan (fresh_run scan.operations visit) empty opened first × elim opened [
+Begins {V = V} shows scan visit empty stops then_ before after result end = (opened : Result ⊤ scan-ScanError) × (first : ScanRun V) × Opens shows scan (fresh_run scan.operations visit) empty opened first × elim opened [
     Err error ↦ Lift {0, 𝓁} ((result ≡ Err error) × (after ≡ before) × (end ≡ visit))
-  | Ok _ ↦ cond first.stopped (Lift {0, 𝓁} ((result ≡ outcome first) × (after ≡ before) × (end ≡ first.visitor))) (then_ first)
+  | Ok _ ↦ cond (stops first) (Lift {0, 𝓁} ((result ≡ outcome first) × (after ≡ before) × (end ≡ first.visitor))) (then_ first)
   ]
 
 abbrev pub ScansCsv {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → CsvSchema → (size limit : ℕ) → (visit : V) → (before after : S) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
 ScansCsv {V = V} shows reads scan schema size limit visit before after result end = elim (schema_checked (csv_columns schema)) [
     Err error ↦ Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.Csv error)) × (after ≡ before) × (end ≡ visit))
-  | Ok empty ↦ Begins shows scan visit empty (λ first. cond (eqb size 0)
+  | Ok empty ↦ Begins shows scan visit empty (λ first. first.stopped) (λ first. cond (eqb size 0)
       (Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.Csv csv-batches-BatchReadError.ZeroBatchSize)) × (after ≡ before) × (end ≡ first.visitor)))
       ((read : Result ℕ csv-batches-BatchReadError) × Visited reads
         (λ broke text read (last : V × Result ℕ scan-ScanError). (run : ScanRun V) × VisitsBatches (TakesBatch shows scan None) schema size limit (is_over scan first) broke first text read run
           × (last ≡ (run.visitor, scan_end scan-ScanError.Csv read run)))
         (is_unread read) before after read (end, result))) before after result end
   ]
+
+abbrev pub ScansJsonl {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → JsonSchema → (size limit : ℕ) → (visit : V) → (before after : S) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
+ScansJsonl {V = V} shows reads scan schema size limit visit before after result end = cond (eqb size 0)
+  (Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.JsonLines jsonl-Error.ZeroBatchSize)) × (after ≡ before) × (end ≡ visit)))
+  (elim (json_checked (json_columns schema)) [
+    Err error ↦ Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.JsonLines error)) × (after ≡ before) × (end ≡ visit))
+  | Ok empty ↦ Begins shows scan visit empty (is_over scan) (λ first.
+      (read : Result ℕ jsonl-Error) × Visited reads
+        (λ broke text read (last : V × Result ℕ scan-ScanError). (run : ScanRun V) × VisitsLines (TakesBatch shows scan None) schema size limit broke first text read run
+          × (last ≡ (run.visitor, scan_end scan-ScanError.JsonLines read run)))
+        (is_cut_off read) before after read (end, result)) before after result end
+  ])
+
+-- ---- One source of a scan
+
+-- A lone source has the steps tried on its columns. In a list of files, its columns should fit the schema.
+abbrev pub Checks {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → (fit : Option (RefValue batch-schema-Schema)) → ScanRun V → Table → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+Checks shows scan None run empty result after = Opens shows scan run empty result after
+Checks shows scan (Some schema) run empty result after = Lift {0, 𝓁} ((after ≡ run) × (result ≡ elim (accepted (header empty) schema.now.fields schema.now.casts) [ Ok _ ↦ Ok tt | Err error ↦ Err (scan-ScanError.Schema error) ]))
+
+abbrev pub all_read : {E : Type 0} → (E → scan-ScanError) → Result ℕ E → Result ⊤ scan-ScanError
+all_read wrap read = elim read [ Ok _ ↦ Ok tt | Err error ↦ Err (wrap error) ]
+
+-- `opens` tells what comes before the tables, and `rest` how they are read.
+abbrev pub ReadsFrom {𝓁} : {V S A E : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → (fit : Option (RefValue batch-schema-Schema)) → (wrap : E → scan-ScanError)
+  → (opens : S → Result (A × Table) E → S → Type 0) → (rest : A → S × ScanRun V → Result ℕ E → S × ScanRun V → Type 𝓁)
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsFrom {V = V} {S = S} {A = A} {E = E} shows scan fit wrap opens rest run before result after end = (opened : Result (A × Table) E) × (middle : S) × opens before opened middle × elim opened [
+    Err error ↦ Lift {0, 𝓁} ((result ≡ Err (wrap error)) × (after ≡ middle) × (end ≡ run))
+  | Ok begun ↦ (checked : Result ⊤ scan-ScanError) × (first : ScanRun V) × Checks shows scan fit run begun.1 checked first × elim checked [
+      Err error ↦ Lift {0, 𝓁} ((result ≡ Err error) × (after ≡ middle) × (end ≡ run))
+    | Ok _ ↦ cond (is_over scan first) (Lift {0, 𝓁} ((result ≡ Ok tt) × (after ≡ middle) × (end ≡ first)))
+        ((read : Result ℕ E) × rest begun.0 (middle, first) read (after, end) × (result ≡ all_read wrap read))
+    ]
+  ]
+
+abbrev pub ReadsStream {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → (limit : ℕ) → (fit : Option (RefValue batch-schema-Schema))
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsStream shows reads scan limit fit = ReadsFrom shows scan fit scan-ScanError.Arrow (Happens (Streams {X = Table} reads) stream_beginning)
+  (λ (fields, kept). Turns (Meets (Streams reads) (Takes shows scan fit)) (stream_turn limit) (Some (fields, (kept, 0))))
+
+abbrev pub ReadsArrowFile {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (answers : (question : Question Table) → S → Answer question → S → Type 0) → scan-Scan
+  → (fit : Option (RefValue batch-schema-Schema)) → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsArrowFile shows answers scan fit = ReadsFrom shows scan fit scan-ScanError.Arrow (Happens answers file_beginning)
+  (λ (opened, kept). Happens (Meets answers (Takes shows scan fit)) (visit_kept opened kept))
+
+-- How a scan of one source ends.
+abbrev pub ended : {V : Type 0} → Result ⊤ scan-ScanError → ScanRun V → Result ℕ scan-ScanError
+ended (Err error) _ = Err error
+ended (Ok _) run = outcome run
+
+abbrev pub ScansOne {𝓁} : {V : Type 0} → scan-Scan → (reads : ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁) → (visit : V) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
+ScansOne {V = V} scan reads visit result end = (read : Result ⊤ scan-ScanError) × (last : ScanRun V) × reads (fresh_run scan.operations visit) read last × (result ≡ ended read last) × (end ≡ last.visitor)
+
+-- What is left of a program's run once a source was read.
+abbrev pub Leaves : {V : Type 0} → scan-Scan → (last : V) → scan-running-Executor V → Result ⊤ scan-ScanError → ScanRun V → Type 0
+Leaves scan last executor (Ok _) run = RunsAs scan last executor run
+Leaves scan last executor (Err _) run = (executor.visit.old ≡ run.visitor) × (executor.visit.new ≡ last)

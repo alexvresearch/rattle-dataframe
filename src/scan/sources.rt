@@ -1,77 +1,98 @@
-use super::{Scan, ScanError, Executor};
-use crate::{RecordBatch, Schema, arrow, csv, jsonl};
+use super::{Scan, ScanError};
+use crate::{RecordBatch, csv, jsonl};
+ghost { from RattleGenerated.Prelude use None };
 use std::io::{Read, Seek};
-
-impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
-    // The schema validates the plan even for a zero limit or a stream with no batches. A list of
-    // files has its own schema, which every file must fit.
-    fn begin(&mut self, schema: Option<&Schema>, empty: &RecordBatch) -> bool {
-        self.error = match schema {
-            Some(schema) => schema.validate(empty).err().map(ScanError::Schema),
-            None => self.validate(empty).err(),
-        };
-        self.error.is_none() && !self.done()
-    }
-
-    pub(super) fn arrow_stream<R: Drop + Read>(&mut self, schema: Option<&Schema>, reader: &mut R) -> Result<(), arrow::Error> {
-        let mut metadata = Vec::new();
-        let fields = arrow::fields(reader, &mut metadata)?;
-        let mut kept = arrow::Kept::new(&fields)?;
-        if !self.begin(schema, &arrow::schema_batch(&fields)?) { return Ok(()); }
-        let mut scratch = arrow::Scratch::new();
-        loop {
-            match kept.advance(reader, &fields, &mut scratch)? {
-                arrow::Step::End => return Ok(()),
-                arrow::Step::Defined => {}
-                arrow::Step::Rows(batch) => if !self.take(schema, batch) { return Ok(()); },
-            }
-        }
-    }
-
-    pub(super) fn arrow_file<R: Drop + Read + Seek>(&mut self, schema: Option<&Schema>, reader: &mut R) -> Result<(), arrow::Error> {
-        let mut metadata = Vec::new();
-        let mut index = Vec::new();
-        let (fields, definitions, records) = arrow::file_schema(reader, &mut metadata, &mut index)?;
-        let mut kept = arrow::Kept::new(&fields)?;
-        if !self.begin(schema, &arrow::schema_batch(&fields)?) { return Ok(()); }
-        let mut scratch = arrow::Scratch::new();
-        kept.load(reader, &mut scratch, definitions)?;
-        let mut rest = records;
-        while rest.len() >= 24 {
-            let batch = kept.rows_at(reader, &fields, &mut scratch, rest)?;
-            if !self.take(schema, batch) { return Ok(()); }
-            rest = &rest[24..];
-        }
-        Ok(())
-    }
-}
 
 impl Scan {
     pub fn visit_arrow_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
-        &self, reader: &mut R, visit: F,
-    ) -> Result<usize, ScanError> {
+        &self, reader: &mut R, mut visit: F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansOne self.now
+                (λ run read last. specs.ReadsStream F-FnMut.post R-Read.read_gives self.now (2 ^ usize_bits - 1) None run reader.old read reader.new last) visit result end
+              × F-Drop.dropped end
+        }
+    {
+        self.scan_stream(reader, &mut visit)
+    }
+
+    pub(super) fn scan_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: &mut F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.ScansOne self.now
+              (λ run read last. specs.ReadsStream F-FnMut.post R-Read.read_gives self.now (2 ^ usize_bits - 1) None run reader.old read reader.new last) visit.old result visit.new
+        }
+    {
         let mut exec = self.executor(visit);
-        exec.arrow_stream(None, reader).map_err(ScanError::Arrow)?;
-        exec.finish()
+        match exec.read_stream(None, reader) {
+            Ok(()) => exec.finish(),
+            Err(error) => exec.refuse(error),
+        }
     }
 
     pub fn visit_arrow_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
-        &self, reader: &mut R, visit: F,
-    ) -> Result<usize, ScanError> {
+        &self, reader: &mut R, mut visit: F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansOne self.now
+                (λ run read last. specs.ReadsArrowFile F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.now None run reader.old read reader.new last) visit result end
+              × F-Drop.dropped end
+        }
+    {
+        self.scan_file(reader, &mut visit)
+    }
+
+    pub(super) fn scan_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, visit: &mut F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.ScansOne self.now
+              (λ run read last. specs.ReadsArrowFile F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) self.now None run reader.old read reader.new last) visit.old result visit.new
+        }
+    {
         let mut exec = self.executor(visit);
-        exec.arrow_file(None, reader).map_err(ScanError::Arrow)?;
-        exec.finish()
+        match exec.read_file(None, reader) {
+            Ok(()) => exec.finish(),
+            Err(error) => exec.refuse(error),
+        }
     }
 
     pub fn visit_jsonl<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
-        &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize, visit: F,
-    ) -> Result<usize, ScanError> {
+        &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize, mut visit: F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansJsonl F-FnMut.post R-Read.read_gives self.now schema.now batch_rows (2 ^ usize_bits - 1) visit reader.old reader.new result end
+              × F-Drop.dropped end
+        }
+    {
+        self.scan_jsonl(reader, schema, batch_rows, &mut visit)
+    }
+
+    pub(super) fn scan_jsonl<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize, visit: &mut F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.ScansJsonl F-FnMut.post R-Read.read_gives self.now schema.now batch_rows (2 ^ usize_bits - 1) visit.old reader.old reader.new result visit.new
+        }
+    {
         if batch_rows == 0 { return Err(ScanError::JsonLines(jsonl::Error::ZeroBatchSize)); }
+        let empty = match jsonl::empty_batch(schema) {
+            Ok(empty) => empty,
+            Err(error) => return Err(ScanError::JsonLines(error)),
+        };
         let mut exec = self.executor(visit);
-        exec.validate(&jsonl::empty_batch(schema).map_err(ScanError::JsonLines)?)?;
+        if let Err(error) = exec.validate(&empty) { return exec.refuse(error); }
         if !exec.done() {
-            jsonl::visit_batches(reader, schema, batch_rows, |batch| exec.accept(batch))
-                .map_err(ScanError::JsonLines)?;
+            if let Err(error) = exec.read_jsonl(None, reader, schema, batch_rows) {
+                return exec.refuse(ScanError::JsonLines(error));
+            }
         }
         exec.finish()
     }
@@ -85,7 +106,7 @@ impl Scan {
     }
 
     pub fn visit_csv<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
-        &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize, visit: F,
+        &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize, mut visit: F,
     ) -> Result<usize, ScanError>
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
@@ -93,18 +114,29 @@ impl Scan {
               × F-Drop.dropped end
         }
     {
+        self.scan_csv(reader, schema, batch_rows, &mut visit)
+    }
+
+    pub(super) fn scan_csv<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
+        &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize, visit: &mut F,
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.ScansCsv F-FnMut.post R-Read.read_gives self.now schema.now batch_rows (2 ^ usize_bits - 1) visit.old reader.old reader.new result visit.new
+        }
+    {
         let empty = match csv::empty_batch(schema) {
             Ok(empty) => empty,
             Err(error) => return Err(ScanError::Csv(error)),
         };
         let mut exec = self.executor(visit);
-        exec.validate(&empty)?;
+        if let Err(error) = exec.validate(&empty) { return exec.refuse(error); }
         // A report that refuses the columns must not touch the reader. A limit of no rows
         // still has the header checked.
         if !exec.halted() {
             let done = exec.done();
             if let Err(error) = exec.read_csv(None, reader, schema, batch_rows, done) {
-                return Err(ScanError::Csv(error));
+                return exec.refuse(ScanError::Csv(error));
             }
         }
         exec.finish()

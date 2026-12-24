@@ -12,10 +12,14 @@ pub(crate) use decode::embedded_temporal;
 pub(crate) use decode::indexed::file_schema;
 pub(crate) use decode::kept::{Kept, Step};
 pub(crate) use decode::visit::{fields, schema_batch, Scratch};
+pub(crate) use decode::schema::Field;
 mod flat;
 
 use crate::RecordBatch;
 use std::io::{Read, Seek};
+
+ghost { from RattleGenerated.Prelude use Err, Ok, Some, ⊤ };
+ghost { from std.List use map };
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum Error {
@@ -160,16 +164,30 @@ pub fn visit_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(reader
 {
     let mut metadata = Vec::new();
     let fields = fields(reader, &mut metadata)?;
-    let mut kept = Kept::new(&fields)?;
+    let kept = Kept::new(&fields)?;
+    messages(reader, &fields, kept, &mut visit)
+}
+
+/// Visit the batches of a stream whose schema was read.
+pub(crate) fn messages<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
+    reader: &mut R, fields: &[Field<'_>], mut kept: Kept, visit: &mut F,
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        specs.Turns (specs.Meets (specs.Streams R-Read.read_gives) (specs.SeesTable F-FnMut.post)) (specs.stream_turn (2 ^ usize_bits - 1))
+          (Some (map specs.field_now fields.now, (specs.kept_now kept, 0))) (reader.old, visit.old) result (reader.new, visit.new)
+    }
+{
     let mut scratch = Scratch::new();
     let mut count = 0usize;
     loop {
-        match kept.advance(reader, &fields, &mut scratch)? {
+        match kept.advance(reader, fields, &mut scratch)? {
             Step::End => return Ok(count),
             Step::Defined => {}
             Step::Rows(batch) => {
                 count = count.saturating_add(1);
-                if !visit(batch) { return Ok(count); }
+                if !(*visit)(batch) { return Ok(count); }
             }
         }
     }
@@ -189,16 +207,60 @@ pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(r
     let mut metadata = Vec::new();
     let mut index = Vec::new();
     let (fields, definitions, records) = file_schema(reader, &mut metadata, &mut index)?;
-    let mut kept = Kept::new(&fields)?;
+    let kept = Kept::new(&fields)?;
+    entries(reader, &fields, kept, definitions, records, &mut visit)
+}
+
+/// Visit the batches of a file whose schema and footer were read.
+pub(crate) fn entries<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
+    reader: &mut R, fields: &[Field<'_>], mut kept: Kept, definitions: &[u8], records: &[u8], visit: &mut F,
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.visit_kept (map specs.field_now fields.now, (definitions.now, records.now)) (specs.kept_now kept)) (reader.old, visit.old) result (reader.new, visit.new)
+    }
+{
     let mut scratch = Scratch::new();
     kept.load(reader, &mut scratch, definitions)?;
     let mut rest = records;
     let mut count = 0usize;
     while rest.len() >= 24 {
-        let batch = kept.rows_at(reader, &fields, &mut scratch, rest)?;
+        let batch = kept.rows_at(reader, fields, &mut scratch, rest)?;
         count += 1;
-        if !visit(batch) { return Ok(count); }
+        if !(*visit)(batch) { return Ok(count); }
         rest = &rest[24..];
     }
     Ok(count)
+}
+
+/// What comes before the first batch of a stream, with a batch without rows.
+pub(crate) fn begin<'a, R: Drop + Read>(reader: &mut R, metadata: &'a mut Vec<u8>) -> Result<(Vec<Field<'a>>, Kept, RecordBatch), Error>
+    ensures read {
+        specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives) specs.stream_beginning reader.old
+          (elim result [ Ok it ↦ Ok ((map specs.field_now it.0, specs.kept_now it.1), it.2.columns) | Err error ↦ Err error ]) reader.new
+    }
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it.0) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
+    let fields = fields(reader, metadata)?;
+    let kept = Kept::new(&fields)?;
+    let empty = schema_batch(&fields)?;
+    Ok((fields, kept, empty))
+}
+
+/// The same for a file, with its entries for dictionaries and batches.
+pub(crate) fn begin_file<'a, 'b, R: Drop + Read + Seek>(
+    reader: &mut R, metadata: &'a mut Vec<u8>, index: &'b mut Vec<u8>,
+) -> Result<(Vec<Field<'a>>, &'b [u8], &'b [u8], Kept, RecordBatch), Error>
+    ensures read {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) specs.file_beginning reader.old
+          (elim result [ Ok it ↦ Ok (((map specs.field_now it.0, (it.1.now, it.2.now)), specs.kept_now it.3), it.4.columns) | Err error ↦ Err error ]) reader.new
+    }
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it.0) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
+    let (fields, definitions, records) = file_schema(reader, metadata, index)?;
+    let kept = Kept::new(&fields)?;
+    let empty = schema_batch(&fields)?;
+    Ok((fields, definitions, records, kept, empty))
 }

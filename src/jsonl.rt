@@ -95,6 +95,26 @@ pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
           × F-Drop.dropped end
     }
 {
+    visit_lines(reader, schema, batch_rows, &mut visit)
+}
+
+pub(crate) fn visit_lines<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
+    reader: &mut R, schema: &[(&str, JsonType)], batch_rows: usize, visit: &mut F,
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures no_rows { batch_rows ≡ 0 → (result ≡ specs.no_lines) × (reader.new ≡ reader.old) × (visit.new ≡ visit.old) }
+    ensures no_schema {
+        (error : _) → 0 < batch_rows → specs.json_checked (specs.json_columns schema.now) ≡ Err error
+          → (result ≡ Err error) × (reader.new ≡ reader.old) × (visit.new ≡ visit.old)
+    }
+    ensures visits {
+        (columns : _) → 0 < batch_rows → specs.json_checked (specs.json_columns schema.now) ≡ Ok columns
+          → (end : F) × specs.Visited R-Read.read_gives
+              (λ broke. specs.VisitsLines F-FnMut.post schema.now batch_rows (2 ^ usize_bits - 1) broke visit.old)
+              (specs.is_cut_off result) reader.old reader.new result end
+          × (visit.new ≡ end)
+    }
+{
     if batch_rows == 0 { return Err(Error::ZeroBatchSize); }
     let mut columns = empty_batch(schema)?.into_columns();
     let mut lines = Lines::new();
@@ -112,12 +132,12 @@ pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
         if count == batch_rows {
             count = 0;
             delivered = delivered.saturating_add(1);
-            if !visit(batch_of(std::mem::replace(&mut columns, new_columns(schema)))?) { return Ok(delivered); }
+            if !(*visit)(batch_of(std::mem::replace(&mut columns, new_columns(schema)))?) { return Ok(delivered); }
         }
     }
     if count > 0 {
         delivered = delivered.saturating_add(1);
-        visit(batch_of(columns)?);
+        (*visit)(batch_of(columns)?);
     }
     Ok(delivered)
 }
