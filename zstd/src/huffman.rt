@@ -17,7 +17,14 @@ fn packed_weights(input: &[u8]) -> Option<Vec<u8>>
     ensures { result ≡ specs.packed_weights input.now }
 {
     let (fse, used) = Fse::parse(input, 11, 6)?;
-    let mut bits = Bits::new(input.get(used..)?)?;
+    weights_with(&fse, input.get(used..)?)
+}
+
+fn weights_with(fse: &Fse, input: &[u8]) -> Option<Vec<u8>>
+    requires few { length input.now ≤ 131072 }
+    ensures { result ≡ specs.weights_with (fse.now.log, fse.now.states) input.now }
+{
+    let mut bits = Bits::new(input)?;
     let mut current = fse.start(&mut bits)?;
     let mut other = fse.start(&mut bits)?;
     let mut weights = Vec::new();
@@ -218,39 +225,34 @@ fn plain_header(input: &[u8], first: usize) -> Option<(usize, usize)>
     Some((1, first / 8))
 }
 
-/// Decode a literals section of at most `max` bytes. Also return how much of
-/// the input it takes up. A later section may use the same table.
-pub(crate) fn literals(
-    input: &[u8], table: &mut Option<Huffman>, max: usize,
-) -> Option<(Vec<u8>, usize)>
-    requires few { length input.now ≤ 131072 }
-    ensures size { (it : _) → result ≡ Some it → (length it.0 ≤ max) × (length it.0 ≤ 131072) }
+type Section = (Vec<u8>, usize);
+
+/// Literals as they are, or one that repeats.
+fn plain_literals(input: &[u8], first: usize, most: usize) -> Option<Section>
+    ensures size { (it : _) → result ≡ Some it → length it.0 ≤ most }
+    ensures exact { (tree : _) → specs.plain_literals input.now first most tree ≡ elim result [ Some it ↦ Some ((it.0, it.1), tree) | None ↦ None ] }
+{
+    let (header, count) = plain_header(input, first)?;
+    if count > most { return None; }
+    if first % 4 == 0 {
+        Some((input.get(header..header + count)?.to_vec(), header + count))
+    } else {
+        Some((vec![*input.get(header)?; count], header + 1))
+    }
+}
+
+/// Coded literals, with a new table or the last one.
+fn section(
+    section: &[u8], table: &mut Option<Huffman>, kind: usize, count: usize, four: bool, end: usize,
+) -> Option<Section>
+    requires few { count ≤ 131072 }
+    requires short { length section.now ≤ 131072 }
+    ensures size { (it : _) → result ≡ Some it → length it.0 ≡ count }
     ensures exact {
-        specs.literals_in input.now (specs.tree_now table.old) max
+        specs.section_out section.now kind count four end (specs.tree_now table.old)
             ≡ elim result [ Some it ↦ Some ((it.0, it.1), specs.tree_now table.new) | None ↦ None ]
     }
 {
-    let first = *input.first()? as usize;
-    let kind = first % 4;
-    let limit = max.min(MAX_BLOCK);
-    if kind < 2 {
-        let (header, count) = plain_header(input, first)?;
-        if count > limit { return None; }
-        if kind == 0 {
-            return Some((input.get(header..header + count)?.to_vec(), header + count));
-        }
-        return Some((vec![*input.get(header)?; count], header + 1));
-    }
-
-    let format = first / 4 % 4;
-    let width = if format == 2 { 14 } else if format == 3 { 18 } else { 10 };
-    let header = (4 + 2 * width) / 8;
-    let count = field(input, 4, width)?;
-    let size = field(input, 4 + width, width)?;
-    if count > limit { return None; }
-    let end = header + size;
-    let section = input.get(header..end)?;
-    let four = format != 0;
     if kind == 2 {
         let (tree, used) = Huffman::parse(section)?;
         let out = tree.decode(section.get(used..)?, count, four)?;
@@ -260,4 +262,44 @@ pub(crate) fn literals(
         let out = table.as_ref()?.decode(section, count, four)?;
         Some((out, end))
     }
+}
+
+fn size_width(format: usize) -> usize
+    ensures { result ≡ specs.size_width format }
+    ensures few { result ≤ 18 }
+{
+    if format == 2 { 14 } else if format == 3 { 18 } else { 10 }
+}
+
+fn coded_literals(input: &[u8], first: usize, most: usize, table: &mut Option<Huffman>) -> Option<Section>
+    requires few { most ≤ 131072 }
+    requires short { length input.now ≤ 131072 }
+    ensures size { (it : _) → result ≡ Some it → length it.0 ≤ most }
+    ensures exact {
+        specs.coded_literals input.now first most (specs.tree_now table.old)
+            ≡ elim result [ Some it ↦ Some ((it.0, it.1), specs.tree_now table.new) | None ↦ None ]
+    }
+{
+    let format = first / 4 % 4;
+    let width = size_width(format);
+    let start = (4 + 2 * width) / 8;
+    let count = field(input, 4, width)?;
+    let size = field(input, 4 + width, width)?;
+    if count > most { return None; }
+    section(input.get(start..start + size)?, table, first % 4, count, format != 0, start + size)
+}
+
+/// Decode a literals section of at most `max` bytes. Also return how much of
+/// the input it takes up. A later section may use the same table.
+pub(crate) fn literals(input: &[u8], table: &mut Option<Huffman>, max: usize) -> Option<Section>
+    requires few { length input.now ≤ 131072 }
+    ensures size { (it : _) → result ≡ Some it → (length it.0 ≤ max) × (length it.0 ≤ 131072) }
+    ensures exact {
+        specs.literals_in input.now (specs.tree_now table.old) max
+            ≡ elim result [ Some it ↦ Some ((it.0, it.1), specs.tree_now table.new) | None ↦ None ]
+    }
+{
+    let first = *input.first()? as usize;
+    let most = max.min(MAX_BLOCK);
+    if first % 4 < 2 { plain_literals(input, first, most) } else { coded_literals(input, first, most, table) }
 }
