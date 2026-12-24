@@ -1,0 +1,193 @@
+//! Groups of rows over many batches: their keys, and what each calculation keeps of them.
+
+use super::{Agg, ReportError, source_of};
+use super::tally::Tally;
+use crate::{BatchError, Column};
+use crate::batch::same_type;
+use crate::grouped_window::{Fault, sooner};
+use crate::keys::KeyIndex;
+use crate::named_join::gather;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// A calculation's place, and the row that it can't take.
+pub(crate) type Place = (usize, (usize, Fault));
+
+/// Why a batch can't be taken.
+#[derive(Drop)]
+pub(crate) enum GroupFault { Row(Place), Labels(BatchError) }
+
+/// The groups of the batches so far. Each batch gives key columns and one input column
+/// for every calculation.
+#[derive(Debug, Drop)]
+pub(crate) struct Groups {
+    index: KeyIndex,
+    /// The keys, in the order in which they first came.
+    labels: Vec<Column>,
+    tallies: Vec<Tally>,
+}
+
+impl Groups {
+    /// No groups yet, for columns of these types. `other` names what is read to count rows.
+    pub(crate) fn new(names: &[String], other: &str, aggs: &[Agg], keys: &[&Column], inputs: &[&Column]) -> Result<Self, ReportError>
+        requires keys { length keys.now ≡ length names.now }
+        requires inputs { length inputs.now ≡ length aggs.now }
+        ensures {
+            elim result [
+                Err error ↦ specs.first_time_fault names.now other.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ Some error
+              | Ok groups ↦ (specs.first_time_fault names.now other.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ None)
+                  × ((count : _) → specs.GroupsFollow aggs.now (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) [] groups) ]
+        }
+    {
+        let index = match KeyIndex::new(keys, false) {
+            Ok(index) => index,
+            Err(at) => return Err(ReportError::TypeMismatch(names[at].clone())),
+        };
+        let tallies = tallies_for(other, aggs, inputs)?;
+        Ok(Self { index, labels: blank_labels(keys), tallies })
+    }
+
+    /// What is wrong with a batch that has other types than the first one.
+    pub(crate) fn changed(&self, names: &[String], other: &str, aggs: &[Agg], keys: &[&Column], inputs: &[&Column]) -> Option<ReportError>
+        ensures {
+            self.now.index.mixed ≡ Bool.false
+              → result ≡ specs.later_report_fault names.now other.now aggs.now self.now.index.types (map (λ it. it.kind) self.now.tallies) (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now)
+        }
+    {
+        if let Some(at) = self.index.mismatch(keys) {
+            return Some(ReportError::SchemaMismatch(match names.get(at) { Some(name) => name.clone(), None => String::new() }));
+        }
+        other_input(&self.tallies, other, aggs, inputs)
+    }
+
+    /// Take the first `count` rows of these columns.
+    pub(crate) fn push(&mut self, keys: &[&Column], inputs: &[&Column], count: usize) -> Option<GroupFault>
+        requires ready { specs.Ready self.old.index }
+        requires types { self.old.index.types ≡ map (λ it. specs.key_type self.old.index.mixed it.now) keys.now }
+        requires counted { (seen : _) × (limit : _) × specs.Knows seen limit self.old.index × (limit + count ≤ specs.missing) }
+        requires takes { specs.AllTallied self.old.tallies (map (λ it. it.now) inputs.now) count }
+        ensures row { elim result [ Some fault ↦ specs.RowIn count fault | None ↦ ⊤ ] }
+        ensures told {
+            (aggs : _) (first : _) (past : _) → specs.GroupsFollow aggs first past self.old → specs.batch_rows past + count ≤ specs.missing
+              → specs.GroupsPushed aggs first past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) result self.new
+        }
+    {
+        self.index.attach(keys);
+        let next = self.index.len();
+        let Some(ids) = self.index.group_ids(keys, count) else { return Some(GroupFault::Row((0, (0, Fault::Overflow)))); };
+        if let Some(place) = push_all(&mut self.tallies, inputs, 0, self.index.len(), &ids) { return Some(GroupFault::Row(place)); }
+        let rows = fresh_rows(&ids, next);
+        match add_labels(&mut self.labels, keys, &rows) { Ok(()) => None, Err(error) => Some(GroupFault::Labels(error)) }
+    }
+
+    /// The columns of the keys, then one for each calculation.
+    pub(crate) fn finish(self) -> Vec<Column>
+        ensures {
+            (aggs : _) (first : _) (past : _) → specs.GroupsFollow aggs first past self → Ok result ≡ specs.grouped_columns aggs first past
+        }
+    {
+        let count = self.index.len();
+        let mut columns = self.labels;
+        finish_all(&self.tallies, count, &mut columns);
+        columns
+    }
+}
+
+fn tallies_for(other: &str, aggs: &[Agg], inputs: &[&Column]) -> Result<Vec<Tally>, ReportError>
+    requires { length inputs.now ≡ length aggs.now }
+    ensures {
+        elim result [
+            Err error ↦ specs.no_numbers other.now aggs.now (map (λ it. it.now) inputs.now) ≡ Some error
+          | Ok tallies ↦ (specs.no_numbers other.now aggs.now (map (λ it. it.now) inputs.now) ≡ None)
+              × (map (λ it. it.kind) tallies ≡ map (λ it. specs.type_of it.now) inputs.now)
+              × specs.TallyRecall [] aggs.now (specs.blank_cells aggs.now (map (λ it. specs.type_of it.now) inputs.now)) tallies ]
+    }
+{
+    let Some((agg, aggs)) = aggs.split_first() else { return Ok(Vec::new()); };
+    let Some((input, inputs)) = inputs.split_first() else { return Ok(Vec::new()); };
+    let Some(tally) = Tally::new(agg.op, input.data_type()) else {
+        return Err(ReportError::TypeMismatch(source_of(other, agg).to_string()));
+    };
+    let mut tallies = vec![tally];
+    tallies.append(&mut tallies_for(other, aggs, inputs)?);
+    Ok(tallies)
+}
+
+fn blank_labels(keys: &[&Column]) -> Vec<Column>
+    ensures { result ≡ specs.blank_labels (map (λ it. it.now) keys.now) }
+{
+    let Some((key, keys)) = keys.split_first() else { return Vec::new(); };
+    let mut labels = vec![gather(key, &[])];
+    labels.append(&mut blank_labels(keys));
+    labels
+}
+
+fn other_input(tallies: &[Tally], other: &str, aggs: &[Agg], inputs: &[&Column]) -> Option<ReportError>
+    ensures { result ≡ specs.other_input other.now aggs.now (map (λ it. it.kind) tallies.now) (map (λ it. it.now) inputs.now) }
+{
+    let Some((agg, aggs)) = aggs.split_first() else { return None; };
+    let Some((tally, tallies)) = tallies.split_first() else { return None; };
+    let Some((input, inputs)) = inputs.split_first() else { return None; };
+    if !same_type(input.data_type(), tally.kind) { return Some(ReportError::SchemaMismatch(source_of(other, agg).to_string())); }
+    other_input(tallies, other, aggs, inputs)
+}
+
+/// Give every tally its rows. Of two that fail in one row the first counts.
+fn push_all(tallies: &mut [Tally], inputs: &[&Column], at: usize, count: usize, ids: &[usize]) -> Option<Place>
+    requires takes { specs.AllTallied tallies.old (map (λ it. it.now) inputs.now) (length ids.now) }
+    requires below { specs.AllBelow count ids.now }
+    requires few { at + length inputs.now ≤ specs.missing }
+    ensures same { map (λ it. it.kind) tallies.new ≡ map (λ it. it.kind) tallies.old }
+    ensures row { elim result [ None ↦ ⊤ | Some fault ↦ fault.1.0 ≤ length ids.now ] }
+    ensures told {
+        (aggs : _) (past : _) (befores : _) → specs.TallyRecall past aggs befores tallies.old
+          → (result ≡ specs.soonest at (specs.numbered_faults past ids.now aggs befores (map (λ it. it.now) inputs.now)))
+              × (elim result [ Some _ ↦ ⊤ | None ↦ specs.TallyRecall (past ++ ids.now) aggs (specs.report_joined aggs befores (map (λ it. it.now) inputs.now)) tallies.new ])
+    }
+{
+    let Some((tally, tallies)) = tallies.split_first_mut() else { return None; };
+    let Some((input, inputs)) = inputs.split_first() else { return None; };
+    let mine = match tally.push(input, count, ids) { Some(fault) => Some((at, fault)), None => None };
+    let other = push_all(tallies, inputs, at + 1, count, ids);
+    sooner(mine, other)
+}
+
+/// The rows that bring a new number. The numbers count up from `next`.
+fn fresh_rows(ids: &[usize], next: usize) -> Vec<usize>
+    requires { next + length ids.now ≤ specs.missing }
+    ensures { result ≡ specs.fresh_rows next 0 ids.now }
+{
+    let mut rows = Vec::new();
+    let mut next = next;
+    let mut row = 0;
+    while row < ids.len() {
+        if ids[row] == next { rows.push(row); next += 1; }
+        row += 1;
+    }
+    rows
+}
+
+fn add_labels(labels: &mut [Column], keys: &[&Column], rows: &[usize]) -> Result<(), BatchError>
+    ensures { elim result [ Ok _ ↦ Ok labels.new | Err error ↦ Err error ] ≡ specs.labels_joined labels.old (map (λ it. specs.rows_at rows.now it.now) keys.now) }
+{
+    let Some((label, labels)) = labels.split_first_mut() else { return Ok(()); };
+    let Some((key, keys)) = keys.split_first() else { return Ok(()); };
+    label.append(gather(key, rows))?;
+    add_labels(labels, keys, rows)
+}
+
+fn finish_all(tallies: &[Tally], count: usize, columns: &mut Vec<Column>)
+    ensures {
+        (aggs : _) (past : _) (befores : _) → specs.TallyRecall past aggs befores tallies.now
+          → columns.new ≡ columns.old ++ specs.numbered_columns past aggs befores (specs.counted_from 0 count)
+    }
+{
+    let Some((tally, tallies)) = tallies.split_first() else { return; };
+    columns.push(tally.finish(count));
+    finish_all(tallies, count, columns);
+}

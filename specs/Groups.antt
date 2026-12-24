@@ -1,0 +1,173 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.dataframe.specs.Assembly use rows_at
+from Rattle.dataframe.specs.Changes use joined_columns
+from Rattle.dataframe.specs.Columns use cells, type_of
+from Rattle.dataframe.specs.Joins use same_parts
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, mismatch_at, place_among, row_keys, with_all
+from Rattle.dataframe.specs.Requests use Aggs
+from Rattle.dataframe.specs.Tallies use Tallied, report_cells, tally_column, tally_fault
+from Rattle.dataframe.specs.TimeCalls use other_input
+from Rattle.dataframe.specs.TimeTables use SameCells, joined_cells, no_cells
+from Rattle.dataframe.specs.WindowTables use sooner
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, grouped_window-step-Fault, report-ReportError, report-groups-GroupFault, report-groups-Groups, report-tally-Tally, time_window-history-Cells
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, ◌≡◌, ◌+◌, ◌≤◌, ℕ, ⊤
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+
+-- Groups of rows over many batches.
+
+-- The columns of the keys, one column for each calculation, and the number of rows.
+abbrev pub Batch : Type 0
+Batch = List batch-Column × List batch-Column × ℕ
+
+abbrev pub batch_rows : List Batch → ℕ
+batch_rows [] = 0
+batch_rows (batch ∷ rest) = batch.2 + batch_rows rest
+
+abbrev pub keys_of : Batch → List (List Part)
+keys_of batch = row_keys batch.0 0 batch.2
+
+abbrev pub batch_keys : List Batch → List (List Part)
+batch_keys [] = []
+batch_keys (batch ∷ rest) = keys_of batch ++ batch_keys rest
+
+-- ---- What the calculations read
+
+abbrev pub blank_cells : Aggs → List batch-DataType → List time_window-history-Cells
+blank_cells (agg ∷ aggs) (kind ∷ kinds) = no_cells agg.op kind ∷ blank_cells aggs kinds
+blank_cells _ _ = []
+
+abbrev pub report_joined : Aggs → List time_window-history-Cells → List batch-Column → List time_window-history-Cells
+report_joined (agg ∷ aggs) (before ∷ befores) (input ∷ inputs) = joined_cells before (report_cells agg.op input) ∷ report_joined aggs befores inputs
+report_joined _ befores _ = befores
+
+abbrev pub read_all : Aggs → List time_window-history-Cells → List Batch → List time_window-history-Cells
+read_all _ befores [] = befores
+read_all aggs befores (batch ∷ rest) = read_all aggs (report_joined aggs befores batch.1) rest
+
+-- What came before, when the first batch settled the types.
+abbrev pub read_since : Aggs → (first : Batch) → List Batch → List time_window-history-Cells
+read_since aggs first past = read_all aggs (blank_cells aggs (map type_of first.1)) past
+
+-- ---- The first row that can't be taken
+
+abbrev pub TallyFault : Type 0
+TallyFault = ℕ × grouped_window-step-Fault
+
+abbrev pub tally_faults : {K : Type 0} → (K → K → Bool) → (past keys : List K) → Aggs → (befores : List time_window-history-Cells) → List batch-Column → List (Option TallyFault)
+tally_faults same past keys (agg ∷ aggs) (before ∷ befores) (input ∷ inputs) = tally_fault same agg.op past keys before (report_cells agg.op input) ∷ tally_faults same past keys aggs befores inputs
+tally_faults _ _ _ _ _ _ = []
+
+abbrev pub numbered_faults : (past ids : List ℕ) → Aggs → (befores : List time_window-history-Cells) → List batch-Column → List (Option TallyFault)
+numbered_faults past ids aggs befores inputs = tally_faults eqb past ids aggs befores inputs
+
+-- The first row counts, and in one row the first calculation.
+abbrev pub soonest : (at : ℕ) → List (Option TallyFault) → Option (ℕ × TallyFault)
+soonest _ [] = None
+soonest at (fault ∷ rest) = sooner (elim fault [ None ↦ None | Some fault ↦ Some (at, fault) ]) (soonest (suc at) rest)
+
+-- ---- The keys, in the order in which they first come
+
+-- The rows that bring a number for the first time.
+abbrev pub fresh_rows : (next at : ℕ) → List ℕ → List ℕ
+fresh_rows _ _ [] = []
+fresh_rows next at (id ∷ ids) = cond (eqb id next) (at ∷ fresh_rows (suc next) (suc at) ids) (fresh_rows next (suc at) ids)
+
+-- The rows whose key didn't come before.
+abbrev pub first_rows : (seen : List (List Part)) → (at : ℕ) → List (List Part) → List ℕ
+first_rows _ _ [] = []
+first_rows seen at (key ∷ keys) = elim (place_among 0 key seen) [
+    None ↦ at ∷ first_rows (seen ++ [ key ]) (suc at) keys
+  | Some _ ↦ first_rows seen (suc at) keys
+  ]
+
+abbrev pub blank_labels : List batch-Column → List batch-Column
+blank_labels [] = []
+blank_labels (key ∷ keys) = rows_at [] key ∷ blank_labels keys
+
+abbrev pub GroupLabels : Type 0
+GroupLabels = Result (List batch-Column) batch-BatchError
+
+abbrev pub labels_joined : List batch-Column → List batch-Column → GroupLabels
+labels_joined [] _ = Ok []
+labels_joined labels [] = Ok labels
+labels_joined (label ∷ labels) (more ∷ others) = elim (joined_columns label more) [
+    Err error ↦ Err error
+  | Ok label ↦ elim (labels_joined labels others) [ Err error ↦ Err error | Ok rest ↦ Ok (label ∷ rest) ]
+  ]
+
+abbrev pub labels_next : (seen : List (List Part)) → List batch-Column → Batch → GroupLabels
+labels_next seen labels batch = labels_joined labels (map (λ key. rows_at (first_rows seen 0 (keys_of batch)) key) batch.0)
+
+abbrev pub labels_after : (seen : List (List Part)) → List batch-Column → List Batch → GroupLabels
+labels_after _ labels [] = Ok labels
+labels_after seen labels (batch ∷ rest) = elim (labels_next seen labels batch) [
+    Err error ↦ Err error
+  | Ok labels ↦ labels_after (with_all seen (keys_of batch)) labels rest
+  ]
+
+abbrev pub labels_since : (first : Batch) → List Batch → GroupLabels
+labels_since first past = labels_after [] (blank_labels first.0) past
+
+-- ---- The columns in the end
+
+abbrev pub tally_columns : {K : Type 0} → (K → K → Bool) → (past : List K) → Aggs → (cells : List time_window-history-Cells) → (seen : List K) → List batch-Column
+tally_columns same past (agg ∷ aggs) (cells ∷ rest) seen = tally_column same agg.op past cells seen ∷ tally_columns same past aggs rest seen
+tally_columns _ _ _ _ _ = []
+
+abbrev pub numbered_columns : (past : List ℕ) → Aggs → (cells : List time_window-history-Cells) → (seen : List ℕ) → List batch-Column
+numbered_columns past aggs cells seen = tally_columns eqb past aggs cells seen
+
+-- The keys that came, then what each calculation gives for them.
+abbrev pub grouped_columns : Aggs → (first : Batch) → List Batch → GroupLabels
+grouped_columns aggs first past = elim (labels_since first past) [
+    Err error ↦ Err error
+  | Ok labels ↦ Ok (labels ++ tally_columns same_parts (batch_keys past) aggs (read_since aggs first past) (with_all [] (batch_keys past)))
+  ]
+
+-- ---- What is kept between batches
+
+abbrev pub TallyRecall : (past : List ℕ) → Aggs → (befores : List time_window-history-Cells) → List report-tally-Tally → Type 0
+TallyRecall _ [] [] [] = ⊤
+TallyRecall past (agg ∷ aggs) (before ∷ befores) (tally ∷ tallies) =
+  Tallied agg.op past tally.state before × (tally.op ≡ agg.op) × SameCells before (no_cells agg.op tally.kind) × TallyRecall past aggs befores tallies
+TallyRecall _ _ _ _ = ⊥
+
+abbrev pub AllTallied : List report-tally-Tally → List batch-Column → (rows : ℕ) → Type 0
+AllTallied [] [] _ = ⊤
+AllTallied (tally ∷ tallies) (input ∷ inputs) rows = (type_of input ≡ tally.kind) × (cells input ≡ rows) × AllTallied tallies inputs rows
+AllTallied _ _ _ = ⊥
+
+abbrev pub GroupsFollow : Aggs → (first : Batch) → List Batch → report-groups-Groups → Type 0
+GroupsFollow aggs first past groups =
+  let keys = batch_keys past in
+  let seen = with_all [] keys in
+  (groups.index.types ≡ map type_of first.0) × (map (λ it. it.kind) groups.tallies ≡ map type_of first.1)
+    × (labels_since first past ≡ Ok groups.labels)
+    × Ready groups.index × Knows seen (batch_rows past) groups.index × (groups.index.mixed ≡ false)
+    × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key seen) keys)
+    × TallyRecall ids aggs (read_since aggs first past) groups.tallies
+
+-- What is wrong with one more batch.
+abbrev pub push_fault : Aggs → (first : Batch) → (past : List Batch) → Batch → Option report-groups-GroupFault
+push_fault aggs first past batch = elim (soonest 0 (tally_faults same_parts (batch_keys past) (keys_of batch) aggs (read_since aggs first past) batch.1)) [
+    Some place ↦ Some (report-groups-GroupFault.Row place)
+  | None ↦ elim (labels_since first (past ++ [ batch ])) [ Err error ↦ Some (report-groups-GroupFault.Labels error) | Ok _ ↦ None ]
+  ]
+
+abbrev pub GroupsPushed : Aggs → (first : Batch) → (past : List Batch) → Batch → Option report-groups-GroupFault → (new : report-groups-Groups) → Type 0
+GroupsPushed aggs first past batch result new = (result ≡ push_fault aggs first past batch)
+  × elim result [ Some _ ↦ ⊤ | None ↦ GroupsFollow aggs first (past ++ [ batch ]) new ]
+
+abbrev pub RowIn : (count : ℕ) → report-groups-GroupFault → Type 0
+RowIn count (report-groups-GroupFault.Row place) = place.1.0 ≤ count
+RowIn _ (report-groups-GroupFault.Labels _) = ⊤
+
+-- Every batch has the types of the first one.
+abbrev pub later_report_fault : List (List ℕ) → (other : List ℕ) → Aggs → (key_kinds input_kinds : List batch-DataType) → (keys inputs : List batch-Column) → Option report-ReportError
+later_report_fault names other aggs key_kinds input_kinds keys inputs = elim (mismatch_at false 0 key_kinds keys) [
+    Some at ↦ Some (report-ReportError.SchemaMismatch (get_or names at []))
+  | None ↦ other_input other aggs input_kinds inputs
+  ]
