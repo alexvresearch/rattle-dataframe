@@ -1,6 +1,8 @@
 // The parts of a JSON text. Each function starts at a byte position and gives the
 // position after its part, or the position of the byte that is wrong.
 
+ghost { from native.List use get_elem? };
+
 fn is_space(byte: u8) -> bool
     ensures { result ≡ specs.is_json_space byte }
 {
@@ -26,6 +28,7 @@ pub(super) fn space(bytes: &[u8], from: usize) -> usize
 pub(super) fn comes(bytes: &[u8], pos: usize, byte: u8) -> bool
     ensures { result ≡ specs.comes byte (drop pos bytes.now) }
     ensures next { result ≡ true → (pos < length bytes.now) × (drop (pos + 1) bytes.now ≡ specs.tail_of (drop pos bytes.now)) }
+    ensures there { result ≡ true → get_elem? bytes.now pos ≡ Some byte }
 {
     pos < bytes.len() && bytes[pos] == byte
 }
@@ -33,6 +36,7 @@ pub(super) fn comes(bytes: &[u8], pos: usize, byte: u8) -> bool
 pub(super) fn expect(bytes: &[u8], pos: usize, byte: u8) -> Result<usize, usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Ends bytes.now result (specs.expected byte (drop pos bytes.now)) }
+    ensures last { byte < 128 → specs.OkAfterAscii bytes.now result }
 {
     if comes(bytes, pos, byte) { Ok(pos + 1) } else { Err(pos) }
 }
@@ -53,8 +57,10 @@ pub(super) fn literal(bytes: &[u8], from: usize, word: &[u8]) -> Result<usize, u
 
 fn after_digits(bytes: &[u8], from: usize) -> usize
     requires { from ≤ length bytes.now }
+    requires before { specs.AfterAscii bytes.now from }
     ensures inside { result ≤ length bytes.now }
     ensures after { drop result bytes.now ≡ specs.after_digits (drop from bytes.now) }
+    ensures last { specs.AfterAscii bytes.now result }
 {
     let mut pos = from;
     while pos < bytes.len() && is_digit(bytes[pos]) { pos += 1; }
@@ -64,6 +70,7 @@ fn after_digits(bytes: &[u8], from: usize) -> usize
 fn digits(bytes: &[u8], from: usize) -> Result<usize, usize>
     requires { from ≤ length bytes.now }
     ensures { specs.Ends bytes.now result (specs.digits_in (drop from bytes.now)) }
+    ensures last { specs.OkAfterAscii bytes.now result }
 {
     if from >= bytes.len() || !is_digit(bytes[from]) { return Err(from); }
     Ok(after_digits(bytes, from + 1))
@@ -72,13 +79,16 @@ fn digits(bytes: &[u8], from: usize) -> Result<usize, usize>
 fn whole(bytes: &[u8], pos: usize) -> Result<usize, usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Ends bytes.now result (specs.json_whole (drop pos bytes.now)) }
+    ensures last { specs.OkAfterAscii bytes.now result }
 {
     if comes(bytes, pos, b'0') { Ok(pos + 1) } else { digits(bytes, pos) }
 }
 
 fn fraction(bytes: &[u8], pos: usize) -> Result<usize, usize>
     requires { pos ≤ length bytes.now }
+    requires before { specs.AfterAscii bytes.now pos }
     ensures { specs.Ends bytes.now result (specs.fraction_in (drop pos bytes.now)) }
+    ensures last { specs.OkAfterAscii bytes.now result }
 {
     if comes(bytes, pos, b'.') { digits(bytes, pos + 1) } else { Ok(pos) }
 }
@@ -93,7 +103,9 @@ fn optional(bytes: &[u8], pos: usize, byte: u8) -> usize
 
 fn exponent(bytes: &[u8], pos: usize) -> Result<usize, usize>
     requires { pos ≤ length bytes.now }
+    requires before { specs.AfterAscii bytes.now pos }
     ensures { specs.Ends bytes.now result (specs.exponent_in (drop pos bytes.now)) }
+    ensures last { specs.OkAfterAscii bytes.now result }
 {
     if !comes(bytes, pos, b'e') && !comes(bytes, pos, b'E') { return Ok(pos); }
     let next = pos + 1;
@@ -105,6 +117,7 @@ fn exponent(bytes: &[u8], pos: usize) -> Result<usize, usize>
 pub(super) fn number(bytes: &[u8], pos: usize) -> Result<usize, usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Ends bytes.now result (specs.number_in_json (drop pos bytes.now)) }
+    ensures last { specs.OkAfterAscii bytes.now result }
 {
     let pos = whole(bytes, optional(bytes, pos, b'-'))?;
     let pos = fraction(bytes, pos)?;
@@ -126,6 +139,7 @@ fn hex(bytes: &[u8], from: usize) -> Result<(u32, usize), usize>
     requires { from ≤ length bytes.now }
     ensures { specs.Yields bytes.now result (specs.hex_in 4 0 (drop from bytes.now)) }
     ensures small { (found : _) → result ≡ Ok found → found.0 < 65536 }
+    ensures last { specs.ReadAfterAscii bytes.now result }
 {
     let mut value = 0u32;
     let mut pos = from;
@@ -148,11 +162,13 @@ fn unicode(bytes: &[u8], pos: usize) -> Result<(u32, usize), usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Yields bytes.now result (specs.unicode_in (drop pos bytes.now)) }
     ensures scalar { (found : _) → result ≡ Ok found → specs.IsCharacter found.0 }
+    ensures last { specs.ReadAfterAscii bytes.now result }
 {
     let (high, pos) = hex(bytes, pos)?;
     if high >= 0xdc00 && high <= 0xdfff { return Err(pos); }
     if high < 0xd800 || high > 0xdfff { return Ok((high, pos)); }
-    let pos = literal(bytes, pos, b"\\u")?;
+    let pos = expect(bytes, pos, b'\\')?;
+    let pos = expect(bytes, pos, b'u')?;
     let (low, pos) = hex(bytes, pos)?;
     if low < 0xdc00 || low > 0xdfff { return Err(pos); }
     Ok((0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00), pos))
@@ -178,6 +194,7 @@ fn escaped(bytes: &[u8], pos: usize) -> Result<(u32, usize), usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Yields bytes.now result (specs.escape_in (drop pos bytes.now)) }
     ensures scalar { (found : _) → result ≡ Ok found → specs.IsCharacter found.0 }
+    ensures last { specs.ReadAfterAscii bytes.now result }
 {
     if pos >= bytes.len() { return Err(pos); }
     if bytes[pos] == b'u' { return unicode(bytes, pos + 1); }
@@ -190,10 +207,93 @@ fn escaped(bytes: &[u8], pos: usize) -> Result<(u32, usize), usize>
 pub(super) fn escape(bytes: &[u8], pos: usize) -> Result<(char, usize), usize>
     requires { pos ≤ length bytes.now }
     ensures { specs.Yields bytes.now result (specs.escape_in (drop pos bytes.now)) }
+    ensures last { specs.ReadAfterAscii bytes.now result }
 {
     let (code, next) = escaped(bytes, pos)?;
     match char::from_u32(code) {
         Some(character) => Ok((character, next)),
         None => Err(next),
     }
+}
+
+/// A string's characters. Only an escape needs owned storage.
+#[derive(Drop)]
+pub(super) enum Text<'a> {
+    Part(&'a str),
+    Made(String),
+}
+
+impl Text<'_> {
+    pub(super) fn as_str(&self) -> &str
+        ensures { result.now ≡ specs.string_of self.now }
+    {
+        match self {
+            Text::Part(part) => part,
+            Text::Made(made) => made.as_str(),
+        }
+    }
+
+    pub(super) fn into_string(self) -> String
+        ensures { result ≡ specs.string_of self }
+    {
+        match self {
+            Text::Part(part) => String::from(part),
+            Text::Made(made) => made,
+        }
+    }
+}
+
+fn ends_run(byte: u8) -> bool
+    ensures { result ≡ specs.ends_run byte }
+{
+    byte == b'"' || byte == b'\\' || byte < 32
+}
+
+// The end of a run of plain characters.
+fn run(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures inside { from ≤ result × result ≤ length bytes.now }
+    ensures stops { specs.StopsAt specs.ends_run bytes.now result }
+    ensures reads {
+        (made : _) (read : _) → specs.StringText (made ++ take (result - from) (drop from bytes.now)) (drop result bytes.now) read
+          → specs.StringText made (drop from bytes.now) read
+    }
+{
+    let mut pos = from;
+    while pos < bytes.len() && !ends_run(bytes[pos]) { pos += 1; }
+    pos
+}
+
+// The rest of a string with an escape in it.
+fn decode(text: &str, from: usize) -> Result<(String, usize), usize>
+    requires { specs.AfterAscii text.now from }
+    ensures { specs.SeenAs (λ it. it) text.now result (specs.StringText [] (drop from text.now)) }
+{
+    let bytes = text.as_bytes();
+    let mut made = String::new();
+    let mut start = from;
+    loop {
+        let end = run(bytes, start);
+        if end == bytes.len() { return Err(end); }
+        // Each cut is next to an ASCII byte, so never inside a character.
+        made.push_str(&text[start..end]);
+        if bytes[end] == b'"' { return Ok((made, end + 1)); }
+        if bytes[end] != b'\\' { return Err(end); }
+        let (character, next) = escape(bytes, end + 1)?;
+        made.push(character);
+        start = next;
+    }
+}
+
+pub(super) fn string<'a>(text: &'a str, pos: usize) -> Result<(Text<'a>, usize), usize>
+    requires { pos ≤ length text.now }
+    ensures { specs.SeenAs specs.string_of text.now result (specs.WholeString (drop pos text.now)) }
+{
+    let bytes = text.as_bytes();
+    if !comes(bytes, pos, b'"') { return Err(pos); }
+    let start = pos + 1;
+    let end = run(bytes, start);
+    if end < bytes.len() && bytes[end] == b'"' { return Ok((Text::Part(&text[start..end]), end + 1)); }
+    let (made, next) = decode(text, start)?;
+    Ok((Text::Made(made), next))
 }
