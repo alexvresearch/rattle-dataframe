@@ -1,0 +1,284 @@
+from RattleGenerated.Prelude use Lift, List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ⊤, ℕ, ℤ
+from Prim.Native.Nat use min, ◌+◌, ◌-◌, ◌<◌
+from Rattle.dataframe.specs.ArrowVisits use SeesTable
+from Rattle.dataframe.specs.Assembly use Keys, index_fault, probed
+from Rattle.dataframe.specs.Changes use filtered_by, placed_by
+from Rattle.dataframe.specs.Columns use Table, height, on_rows
+from Rattle.dataframe.specs.CsvBatches use CsvSchema, VisitsBatches, csv_columns, is_unread, schema_checked
+from Rattle.dataframe.specs.CsvStreams use Visited
+from Rattle.dataframe.specs.Joins use missing
+from Rattle.dataframe.specs.Nearest use AsOfAfter, Side, plan_next, right_side
+from Rattle.dataframe.specs.Picks use aligned, project_table
+from Rattle.dataframe.specs.Requests use Aggs
+from Rattle.dataframe.specs.Running use Outcome, Runs
+from Rattle.dataframe.specs.Selectors use resolved
+from Rattle.dataframe.specs.TimeCalls use TimeAfter, time_windowed, window_fault
+from Rattle.dataframe.specs.Visits use counted
+from Rattle.dataframe.specs.WindowTables use After, Asked, asked_fault, rows_in, windowed
+from Rattle.dataframe.types use batch-BatchError, batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, csv-batches-BatchReadError, grouped_window-GroupWindow, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-asof-GroupAsOf, named_join-asof-GroupAsOfError, named_join-index-lookup-JoinIndex, scan-Scan, scan-ScanError, scan-running-Executor, scan-steps-Memory, scan-steps-Operation, selector-Rule, time_window-Closed, time_window-TimeWindow
+from Rattle.std.specs.System.Io.Streams use Reading
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use map, ◌++◌
+
+-- What the steps of a scan do to the tables that pass through them. All that a step
+-- does follows from its settings and from the tables that came and went before.
+
+abbrev pub Scanned : Type 0
+Scanned = Result Table scan-ScanError
+
+abbrev pub in_scan : {A E : Type 0} → (E → scan-ScanError) → Result A E → Result A scan-ScanError
+in_scan _ (Ok it) = Ok it
+in_scan wrap (Err error) = Err (wrap error)
+
+abbrev pub step_table : {E : Type 0} → Result batch-RecordBatch E → Result Table E
+step_table (Ok it) = Ok it.columns
+step_table (Err error) = Err error
+
+-- The tables that came to a step, and those that left it.
+abbrev pub History : Type 0
+History = List Table × List Table
+
+abbrev pub longer : History → (came went : Table) → History
+longer history came went = (history.0 ++ [ came ], history.1 ++ [ went ])
+
+abbrev pub referred : List (List ℕ) → List (RefValue (List ℕ))
+referred names = map (λ (it : List ℕ). record { now = it }) names
+
+abbrev pub up_to_rows : ℕ → Table → Table
+up_to_rows n table = cond (ltb n (height table)) (on_rows (λ _ rows. take n rows) table) table
+
+-- ---- One step
+
+abbrev pub whole_limit : (most : ℕ) → named_join-JoinError → scan-ScanError
+whole_limit most (named_join-JoinError.OutputLimit _) = scan-ScanError.Join (named_join-JoinError.OutputLimit most)
+whole_limit _ error = scan-ScanError.Join error
+
+-- The limit on the output counts all tables together.
+abbrev pub join_step : named_join-index-lookup-JoinIndex → (next : Option ℕ) → (went : List Table) → Table → Scanned
+join_step index next went table =
+  let most = index.options.max_rows in
+  in_scan (whole_limit most)
+    (probed index.options (min most (most - rows_in went)) (elim next [ None ↦ missing | Some n ↦ n ]) index.pairs table index.right.columns)
+
+abbrev pub asof_step : named_join-asof-GroupAsOf → (came : List Table) → Table → Scanned
+asof_step index came table = in_scan scan-ScanError.AsOf (elim (right_side index.source.plan.keys index.source.plan.time index.source.right.columns) [
+    Err error ↦ Err error
+  | Ok side ↦ plan_next index side came table
+  ])
+
+abbrev pub select_step : List (List ℕ) → Table → Scanned
+select_step names table = in_scan scan-ScanError.Batch (project_table (referred names) table)
+
+-- A selector takes the same columns from every table as from the first.
+abbrev pub opening_table : (came : List Table) → Table → Table
+opening_table [] table = table
+opening_table (first ∷ _) _ = first
+
+abbrev pub select_by_step : List selector-Rule → (came : List Table) → Table → Scanned
+select_by_step rules came table = elim (resolved rules (opening_table came table)) [
+    Err error ↦ Err (scan-ScanError.Batch error)
+  | Ok names ↦ select_step names table
+  ]
+
+abbrev pub window_step : List (List ℕ) → Asked → (came : List Table) → Table → Scanned
+window_step keys windows came table = in_scan scan-ScanError.Window (elim (asked_fault keys windows) [
+    Some error ↦ Err error
+  | None ↦ windowed keys windows came table
+  ])
+
+abbrev pub time_step : List (List ℕ) → (time : List ℕ) → (width : ℤ) → Aggs → time_window-Closed → (came : List Table) → Table → Scanned
+time_step keys time width aggs closed came table = in_scan scan-ScanError.TimeWindow (elim (window_fault keys time width aggs) [
+    Some error ↦ Err error
+  | None ↦ time_windowed keys time closed width aggs came table
+  ])
+
+-- `next` is what a limit right after this step still lets through.
+abbrev pub Acts : scan-steps-Operation → (next : Option ℕ) → History → Table → Scanned → Type 0
+Acts (scan-steps-Operation.Filter expr) _ _ table result = (value : Outcome) × Runs table expr.steps [] value × (result ≡ in_scan scan-ScanError.Expr (filtered_by table value))
+Acts (scan-steps-Operation.Join index) next history table result = result ≡ join_step index next history.1 table
+Acts (scan-steps-Operation.AsOf index) _ history table result = result ≡ asof_step index.index history.0 table
+Acts (scan-steps-Operation.Select names) _ _ table result = result ≡ select_step names table
+Acts (scan-steps-Operation.SelectBy selector) _ history table result = result ≡ select_by_step selector.rules history.0 table
+Acts (scan-steps-Operation.Window keys windows) _ history table result = result ≡ window_step keys windows history.0 table
+Acts (scan-steps-Operation.TimeWindow keys time width aggs closed) _ history table result = result ≡ time_step keys time width aggs closed history.0 table
+Acts (scan-steps-Operation.WithExpr name expr) _ _ table result = (value : Outcome) × Runs table expr.steps [] value × (result ≡ in_scan scan-ScanError.Expr (placed_by name table value))
+Acts (scan-steps-Operation.Limit rows) _ history table result = result ≡ Ok (up_to_rows (rows - rows_in history.1) table)
+
+-- ---- All steps
+
+abbrev pub room : scan-steps-Operation → History → Option ℕ
+room (scan-steps-Operation.Limit rows) history = Some (rows - rows_in history.1)
+room _ _ = None
+
+abbrev pub next_room : List scan-steps-Operation → List History → Option ℕ
+next_room (operation ∷ _) (history ∷ _) = room operation history
+next_room _ _ = None
+
+-- A table goes from step to step up to the first error. The tables that each step has
+-- then seen matter only if there was none.
+abbrev pub Passes : List scan-steps-Operation → List History → Table → Scanned → (after : List History) → Type 0
+Passes [] _ table result after = (result ≡ Ok table) × (after ≡ [])
+Passes (_ ∷ _) [] _ _ _ = ⊥
+Passes (operation ∷ rest) (history ∷ histories) table result after =
+  (one : Scanned) × Acts operation (next_room rest histories) history table one × elim one [
+      Err error ↦ result ≡ Err error
+    | Ok made ↦ (later : List History) × Passes rest histories made result later × (after ≡ longer history table made ∷ later)
+    ]
+
+abbrev pub is_spent : Option ℕ → Bool
+is_spent None = false
+is_spent (Some n) = eqb n 0
+
+-- Some limit lets nothing more through.
+abbrev pub spent : List scan-steps-Operation → List History → Bool
+spent (operation ∷ rest) (history ∷ histories) = is_spent (room operation history) || spent rest histories
+spent _ _ = false
+
+abbrev pub with_room : Option ℕ → List ℕ → List ℕ
+with_room None rest = rest
+with_room (Some n) rest = n ∷ rest
+
+abbrev pub rooms : List scan-steps-Operation → List History → List ℕ
+rooms (operation ∷ rest) (history ∷ histories) = with_room (room operation history) (rooms rest histories)
+rooms _ _ = []
+
+abbrev pub no_history : List scan-steps-Operation → List History
+no_history operations = map (λ _. ([], [])) operations
+
+-- ---- What is kept
+
+abbrev pub HasLeft : (most : ℕ) → (went : List Table) → scan-steps-Memory → Type 0
+HasLeft most went (scan-steps-Memory.Left left) = left ≡ most - rows_in went
+HasLeft _ went _ = went ≡ []
+
+abbrev pub HasAsOf : named_join-asof-GroupAsOf → (came : List Table) → scan-steps-Memory → Type 0
+HasAsOf index came (scan-steps-Memory.AsOf cursor) = (side : Side) × AsOfAfter side came cursor × (cursor.source ≡ index.source)
+HasAsOf _ came _ = came ≡ []
+
+abbrev pub HasNames : List selector-Rule → (came : List Table) → scan-steps-Memory → Type 0
+HasNames rules came (scan-steps-Memory.Names names) = (first : Table) × (rest : List Table) × (came ≡ first ∷ rest) × (resolved rules first ≡ Ok names)
+HasNames _ came _ = came ≡ []
+
+abbrev pub HasWindow : List (List ℕ) → Asked → (came : List Table) → scan-steps-Memory → Type 0
+HasWindow keys windows came (scan-steps-Memory.Window state) = (asked_fault keys windows ≡ None) × (state.keys ≡ keys) × (state.windows ≡ windows) × After came state
+HasWindow _ _ came _ = came ≡ []
+
+abbrev pub IsTimeWindow : List (List ℕ) → (time : List ℕ) → (width : ℤ) → Aggs → time_window-Closed → time_window-TimeWindow → Type 0
+IsTimeWindow keys time width aggs closed state = (state.keys ≡ keys) × (state.time ≡ time) × (state.width ≡ width) × (state.aggs ≡ aggs) × (state.closed ≡ closed)
+
+abbrev pub HasTime : List (List ℕ) → (time : List ℕ) → (width : ℤ) → Aggs → time_window-Closed → (came : List Table) → scan-steps-Memory → Type 0
+HasTime keys time width aggs closed came (scan-steps-Memory.Time state) = (window_fault keys time width aggs ≡ None) × IsTimeWindow keys time width aggs closed state × TimeAfter came state
+HasTime _ _ _ _ _ came _ = came ≡ []
+
+abbrev pub Recalls : scan-steps-Operation → scan-steps-Memory → History → Type 0
+Recalls (scan-steps-Operation.Join index) memory history = HasLeft index.options.max_rows history.1 memory
+Recalls (scan-steps-Operation.AsOf index) memory history = HasAsOf index.index history.0 memory
+Recalls (scan-steps-Operation.SelectBy selector) memory history = HasNames selector.rules history.0 memory
+Recalls (scan-steps-Operation.Window keys windows) memory history = HasWindow keys windows history.0 memory
+Recalls (scan-steps-Operation.TimeWindow keys time width aggs closed) memory history = HasTime keys time width aggs closed history.0 memory
+Recalls (scan-steps-Operation.Limit rows) memory history = HasLeft rows history.1 memory
+Recalls _ _ _ = ⊤
+
+abbrev pub AllRecall : List scan-steps-Operation → List scan-steps-Memory → List History → Type 0
+AllRecall [] [] [] = ⊤
+AllRecall (operation ∷ operations) (memory ∷ memories) (history ∷ histories) = Recalls operation memory history × AllRecall operations memories histories
+AllRecall _ _ _ = ⊥
+
+-- ---- Putting a scan together
+
+abbrev pub with_step : scan-Scan → scan-steps-Operation → scan-Scan
+with_step scan operation = record { operations = scan.operations ++ [ operation ]; emit_schema = scan.emit_schema }
+
+-- A join joins the scan if its keys fit the right table.
+abbrev pub JoinsScan : scan-Scan → batch-RecordBatch → Keys → named_join-JoinOptions → Result scan-Scan named_join-JoinError → Type 0
+JoinsScan _ right keys options (Err error) = index_fault options keys right.columns ≡ Some error
+JoinsScan scan right keys options (Ok made) = (index_fault options keys right.columns ≡ None)
+  × (index : named_join-index-lookup-JoinIndex) × (index.right ≡ right) × (index.pairs ≡ keys) × (index.options ≡ options) × (made ≡ with_step scan (scan-steps-Operation.Join index))
+
+-- ---- One run of a scan
+
+pub record ScanRun (V : Type 0) : Type 0 where
+  pub histories : List History
+  pub visitor : V
+  pub delivered : ℕ
+  pub stopped : Bool
+  pub error : Option scan-ScanError
+
+abbrev pub fresh_run : {V : Type 0} → List scan-steps-Operation → V → ScanRun V
+fresh_run operations visitor = record { histories = no_history operations; visitor = visitor; delivered = 0; stopped = false; error = None }
+
+abbrev pub failed_run : {V : Type 0} → ScanRun V → scan-ScanError → ScanRun V
+failed_run run error = record { histories = run.histories; visitor = run.visitor; delivered = run.delivered; stopped = true; error = Some error }
+
+-- No more tables are wanted.
+abbrev pub is_over : {V : Type 0} → scan-Scan → ScanRun V → Bool
+is_over scan run = run.stopped || spent scan.operations run.histories
+
+abbrev pub outcome : {V : Type 0} → ScanRun V → Result ℕ scan-ScanError
+outcome run = elim run.error [ None ↦ Ok run.delivered | Some error ↦ Err error ]
+
+-- The caller's visitor saw this table.
+abbrev pub Shown {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (run : ScanRun V) → List History → (delivered : ℕ) → Table → (after : ScanRun V) → Type 𝓁
+Shown {V = V} shows run histories delivered table after = (goes : Bool) × (visitor : V) × SeesTable shows run.visitor table goes visitor
+  × (after ≡ record { histories = histories; visitor = visitor; delivered = delivered; stopped = not goes; error = run.error })
+
+abbrev pub Unshown : {V : Type 0} → (run : ScanRun V) → List History → (after : ScanRun V) → Type 0
+Unshown run histories after = after ≡ record { histories = histories; visitor = run.visitor; delivered = run.delivered; stopped = run.stopped; error = run.error }
+
+-- A table comes in. `goes` tells whether another one is wanted.
+abbrev pub Accepts {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → ScanRun V → Table → (goes : Bool) → ScanRun V → Type 𝓁
+Accepts shows scan run table goes after = cond (is_over scan run) (Lift {0, 𝓁} ((goes ≡ false) × (after ≡ run)))
+  ((made : Scanned) × (histories : List History) × Passes scan.operations run.histories table made histories × elim made [
+      Err error ↦ Lift {0, 𝓁} ((goes ≡ false) × (after ≡ failed_run run error))
+    | Ok out ↦ (goes ≡ not (is_over scan after)) × cond (eqb (height out) 0) (Lift {0, 𝓁} (Unshown run histories after)) (Shown shows run histories (counted missing run.delivered) out after)
+    ])
+
+abbrev pub AcceptsAligned {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → batch-schema-Schema → ScanRun V → Table → (goes : Bool) → ScanRun V → Type 𝓁
+AcceptsAligned shows scan schema run table goes after = elim (aligned schema.fields schema.casts table) [
+    Err error ↦ Lift {0, 𝓁} ((goes ≡ false) × (after ≡ failed_run run (scan-ScanError.Schema error)))
+  | Ok fits ↦ Accepts shows scan run fits goes after
+  ]
+
+abbrev pub without_rows : Table → Table
+without_rows table = on_rows (λ _ rows. take 0 rows) table
+
+-- The steps are tried on a table without rows before any data.
+abbrev pub Opens {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → ScanRun V → Table → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+Opens shows scan run table result after = (made : Scanned) × (histories : List History) × Passes scan.operations run.histories (without_rows table) made histories × elim made [
+    Err error ↦ Lift {0, 𝓁} (result ≡ Err error)
+  | Ok out ↦ (result ≡ Ok tt) × cond scan.emit_schema (Shown shows run histories run.delivered out after) (Lift {0, 𝓁} (Unshown run histories after))
+  ]
+
+-- This run of the program stands for that one.
+abbrev pub RunsAs : {V : Type 0} → scan-Scan → scan-running-Executor V → ScanRun V → Type 0
+RunsAs scan executor run = (executor.scan.now ≡ scan) × (executor.visit ≡ run.visitor) × (executor.delivered ≡ run.delivered) × (executor.stopped ≡ run.stopped) × (executor.error ≡ run.error)
+  × elim run.error [ None ↦ AllRecall scan.operations executor.state run.histories | Some _ ↦ run.stopped ≡ true ]
+
+-- ---- Scanning a text
+
+-- How a scan ends, where `read` came of reading the source.
+abbrev pub scan_end : {V E : Type 0} → (E → scan-ScanError) → Result ℕ E → ScanRun V → Result ℕ scan-ScanError
+scan_end wrap (Err error) _ = Err (wrap error)
+scan_end _ (Ok _) run = outcome run
+
+-- The steps are tried on `empty`. If they fit, and it does not stop the scan, `then` tells the rest.
+abbrev pub Begins {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → (visit : V) → (empty : Table)
+  → (then_ : ScanRun V → Type 𝓁) → (before after : S) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
+Begins {V = V} shows scan visit empty then_ before after result end = (opened : Result ⊤ scan-ScanError) × (first : ScanRun V) × Opens shows scan (fresh_run scan.operations visit) empty opened first × elim opened [
+    Err error ↦ Lift {0, 𝓁} ((result ≡ Err error) × (after ≡ before) × (end ≡ visit))
+  | Ok _ ↦ cond first.stopped (Lift {0, 𝓁} ((result ≡ outcome first) × (after ≡ before) × (end ≡ first.visitor))) (then_ first)
+  ]
+
+abbrev pub ScansCsv {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → CsvSchema → (size limit : ℕ) → (visit : V) → (before after : S) → Result ℕ scan-ScanError → (end : V) → Type 𝓁
+ScansCsv {V = V} shows reads scan schema size limit visit before after result end = elim (schema_checked (csv_columns schema)) [
+    Err error ↦ Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.Csv error)) × (after ≡ before) × (end ≡ visit))
+  | Ok empty ↦ Begins shows scan visit empty (λ first. cond (eqb size 0)
+      (Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.Csv csv-batches-BatchReadError.ZeroBatchSize)) × (after ≡ before) × (end ≡ first.visitor)))
+      ((read : Result ℕ csv-batches-BatchReadError) × Visited reads
+        (λ broke text read (last : V × Result ℕ scan-ScanError). (run : ScanRun V) × VisitsBatches (λ run (batch : batch-RecordBatch) goes after. Accepts shows scan run batch.columns goes after) schema size limit (is_over scan first) broke first text read run
+          × (last ≡ (run.visitor, scan_end scan-ScanError.Csv read run)))
+        (is_unread read) before after read (end, result))) before after result end
+  ]

@@ -1,0 +1,351 @@
+//! The steps of a scan, and what each remembers from one batch to the next.
+
+use super::ScanError;
+use crate::{Agg, Closed, Expr, GroupAsOf, GroupWindow, JoinError, JoinIndex, RecordBatch, Selector, TimeWindow, Window};
+use std::sync::Arc;
+
+ghost { from Rattle.dataframe.types use named_join-JoinError as named_join_JoinError, scan-ScanError as scan_ScanError, scan-steps-Memory as scan_steps_Memory };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use drop, length };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+
+/// An as-of join that has seen no left table yet.
+#[derive(Debug, Drop)]
+pub(super) struct Fresh {
+    pub(super) index: GroupAsOf,
+    ghost fresh: { (side : _) × specs.AsOfAfter side [] index },
+}
+
+impl Fresh {
+    pub(super) fn new(index: GroupAsOf) -> Self
+        requires { (side : _) × specs.AsOfAfter side [] index }
+        ensures { result.index ≡ index }
+    {
+        Self { index }
+    }
+}
+
+impl Clone for Fresh {
+    ghost is_clone = { λ fresh clone. clone ≡ fresh };
+
+    fn clone(&self) -> Self { Self { index: self.index.clone() } }
+}
+
+#[derive(Clone, Debug, Drop)]
+pub(super) enum Operation {
+    Filter(Expr),
+    Join(Arc<JoinIndex>),
+    AsOf(Fresh),
+    Select(Vec<String>),
+    SelectBy(Selector),
+    Window(Vec<String>, Vec<Window>),
+    TimeWindow(Vec<String>, String, i64, Vec<Agg>, Closed),
+    WithExpr(String, Expr),
+    Limit(usize),
+}
+
+/// What a step keeps. Nothing at first, and nothing after an error.
+#[derive(Drop)]
+pub(super) enum Memory {
+    Nothing,
+    /// The rows that may still leave this step.
+    Left(usize),
+    /// The columns that a selector took from the first table.
+    Names(Vec<String>),
+    AsOf(GroupAsOf),
+    Window(GroupWindow),
+    Time(TimeWindow),
+}
+
+fn views(names: &[String]) -> Vec<&str>
+    ensures { specs.contents_of result ≡ names.now }
+{
+    let mut out: Vec<&str> = Vec::with_capacity(names.len());
+    for name in names { out.push(name.as_str()); }
+    out
+}
+
+/// The rows that a limit still lets through.
+pub(super) fn room(operation: &Operation, memory: &Memory) -> Option<usize>
+    ensures { (history : _) → specs.Recalls operation.now memory.now history → result ≡ specs.room operation.now history }
+{
+    let Operation::Limit(rows) = operation else { return None; };
+    match memory {
+        Memory::Left(left) => Some(*left),
+        _ => Some(*rows),
+    }
+}
+
+fn join(index: &JoinIndex, memory: &mut Memory, next: Option<usize>, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (went : _) → specs.HasLeft index.now.options.max_rows went memory.old
+          → (specs.step_table result ≡ specs.join_step index.now next went batch.columns)
+              × elim result [ Err _ ↦ ⊤ | Ok made ↦ specs.HasLeft index.now.options.max_rows (went ++ [ made.columns ]) memory.new ]
+    }
+{
+    let most = index.max_output_rows();
+    let left = match memory { Memory::Left(left) => *left, _ => most };
+    match index.probe_limit(batch, left, next) {
+        Ok(made) => {
+            *memory = Memory::Left(left.saturating_sub(made.len()));
+            Ok(made)
+        }
+        // The caller set the limit for the whole scan, not for what is left of it.
+        Err(JoinError::OutputLimit(_)) => Err(ScanError::Join(JoinError::OutputLimit(most))),
+        Err(error) => Err(ScanError::Join(error)),
+    }
+}
+
+fn asof(index: &Fresh, memory: &mut Memory, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (came : _) → specs.HasAsOf index.now.index came memory.old
+          → (specs.step_table result ≡ specs.asof_step index.now.index came batch.columns)
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.HasAsOf index.now.index (came ++ [ batch.columns ]) memory.new ]
+    }
+{
+    let mut cursor = match std::mem::replace(memory, Memory::Nothing) {
+        Memory::AsOf(cursor) => cursor,
+        _ => index.index.clone(),
+    };
+    match cursor.update(batch) {
+        Ok(made) => { *memory = Memory::AsOf(cursor); Ok(made) }
+        Err(error) => Err(ScanError::AsOf(error)),
+    }
+}
+
+fn select(names: &[String], batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures { specs.step_table result ≡ specs.select_step names.now batch.columns }
+{
+    match batch.into_project(&views(names)) {
+        Ok(made) => Ok(made),
+        Err(error) => Err(ScanError::Batch(error)),
+    }
+}
+
+pub(super) fn owned(names: &[&str]) -> Vec<String>
+    ensures { result ≡ specs.contents_of names.now }
+{
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for name in names { out.push(name.to_string()); }
+    out
+}
+
+fn resolve(selector: &Selector, batch: &RecordBatch) -> Result<Vec<String>, ScanError>
+    ensures { result ≡ specs.in_scan scan_ScanError.Batch (specs.resolved selector.now.rules batch.now.columns) }
+{
+    match selector.names(batch) {
+        Ok(names) => Ok(owned(&names)),
+        Err(error) => Err(ScanError::Batch(error)),
+    }
+}
+
+fn select_by(selector: &Selector, memory: &mut Memory, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (came : _) → specs.HasNames selector.now.rules came memory.old
+          → (specs.step_table result ≡ specs.select_by_step selector.now.rules came batch.columns)
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.HasNames selector.now.rules (came ++ [ batch.columns ]) memory.new ]
+    }
+{
+    let names = match std::mem::replace(memory, Memory::Nothing) {
+        Memory::Names(names) => names,
+        _ => resolve(selector, &batch)?,
+    };
+    let made = select(&names, batch)?;
+    *memory = Memory::Names(names);
+    Ok(made)
+}
+
+fn open_window(keys: &[String], windows: &[Window]) -> Result<GroupWindow, ScanError>
+    ensures {
+        elim result [
+          Err error ↦ (fault : _) × (specs.asked_fault keys.now windows.now ≡ Some fault) × (error ≡ scan_ScanError.Window fault)
+        | Ok made ↦ (specs.asked_fault keys.now windows.now ≡ None) × (made.keys ≡ keys.now) × (made.windows ≡ windows.now) × specs.After [] made
+        ]
+    }
+{
+    match GroupWindow::new(&views(keys), windows) {
+        Ok(made) => Ok(made),
+        Err(error) => Err(ScanError::Window(error)),
+    }
+}
+
+fn window(keys: &[String], windows: &[Window], memory: &mut Memory, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (came : _) → specs.HasWindow keys.now windows.now came memory.old
+          → (specs.step_table result ≡ specs.window_step keys.now windows.now came batch.columns)
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.HasWindow keys.now windows.now (came ++ [ batch.columns ]) memory.new ]
+    }
+{
+    let mut state = match std::mem::replace(memory, Memory::Nothing) {
+        Memory::Window(state) => state,
+        _ => open_window(keys, windows)?,
+    };
+    match state.update(batch) {
+        Ok(made) => { *memory = Memory::Window(state); Ok(made) }
+        Err(error) => Err(ScanError::Window(error)),
+    }
+}
+
+fn open_time(keys: &[String], time: &str, width: i64, aggs: &[Agg], closed: Closed) -> Result<TimeWindow, ScanError>
+    ensures {
+        elim result [
+          Err error ↦ (fault : _) × (specs.window_fault keys.now time.now width aggs.now ≡ Some fault) × (error ≡ scan_ScanError.TimeWindow fault)
+        | Ok made ↦ (specs.window_fault keys.now time.now width aggs.now ≡ None) × specs.IsTimeWindow keys.now time.now width aggs.now closed made × specs.TimeAfter [] made
+        ]
+    }
+{
+    match TimeWindow::new(&views(keys), time, width, aggs) {
+        Ok(made) => Ok(made.closed(closed)),
+        Err(error) => Err(ScanError::TimeWindow(error)),
+    }
+}
+
+fn time_window(keys: &[String], time: &str, width: i64, aggs: &[Agg], closed: Closed, memory: &mut Memory, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (came : _) → specs.HasTime keys.now time.now width aggs.now closed came memory.old
+          → (specs.step_table result ≡ specs.time_step keys.now time.now width aggs.now closed came batch.columns)
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.HasTime keys.now time.now width aggs.now closed (came ++ [ batch.columns ]) memory.new ]
+    }
+{
+    let mut state = match std::mem::replace(memory, Memory::Nothing) {
+        Memory::Time(state) => state,
+        _ => open_time(keys, time, width, aggs, closed)?,
+    };
+    match state.update(batch) {
+        Ok(made) => { *memory = Memory::Time(state); Ok(made) }
+        Err(error) => Err(ScanError::TimeWindow(error)),
+    }
+}
+
+fn filter(expr: &Expr, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (value : _) × specs.Runs batch.columns expr.now.steps [] value
+          × (specs.step_table result ≡ specs.in_scan scan_ScanError.Expr (specs.filtered_by batch.columns value))
+    }
+{
+    match batch.into_filter_expr(expr) {
+        Ok(made) => Ok(made),
+        Err(error) => Err(ScanError::Expr(error)),
+    }
+}
+
+fn with_expr(name: &str, expr: &Expr, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (value : _) × specs.Runs batch.columns expr.now.steps [] value
+          × (specs.step_table result ≡ specs.in_scan scan_ScanError.Expr (specs.placed_by name.now batch.columns value))
+    }
+{
+    match batch.with_expr(name.to_string(), expr) {
+        Ok(made) => Ok(made),
+        Err(error) => Err(ScanError::Expr(error)),
+    }
+}
+
+fn limit(rows: usize, memory: &mut Memory, batch: RecordBatch) -> RecordBatch
+    ensures {
+        (went : _) → specs.HasLeft rows went memory.old
+          → (result.columns ≡ specs.up_to_rows (rows - specs.rows_in went) batch.columns) × specs.HasLeft rows (went ++ [ result.columns ]) memory.new
+    }
+{
+    let left = match memory { Memory::Left(left) => *left, _ => rows };
+    let made = if batch.len() > left { batch.slice(0, left) } else { batch };
+    *memory = Memory::Left(left.saturating_sub(made.len()));
+    made
+}
+
+/// Take a table through one step. `next` is what the limit right after it still lets through.
+pub(super) fn act(operation: &Operation, memory: &mut Memory, next: Option<usize>, batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures {
+        (history : _) → specs.Recalls operation.now memory.old history
+          → specs.Acts operation.now next history batch.columns (specs.step_table result)
+              × elim result [ Err _ ↦ ⊤ | Ok made ↦ specs.Recalls operation.now memory.new (specs.longer history batch.columns made.columns) ]
+    }
+{
+    match operation {
+        Operation::Filter(expr) => filter(expr, batch),
+        Operation::Join(index) => join(index, memory, next, batch),
+        Operation::AsOf(index) => asof(index, memory, batch),
+        Operation::Select(names) => select(names, batch),
+        Operation::SelectBy(selector) => select_by(selector, memory, batch),
+        Operation::Window(keys, windows) => window(keys, windows, memory, batch),
+        Operation::TimeWindow(keys, time, width, aggs, closed) => time_window(keys, time, *width, aggs, *closed, memory, batch),
+        Operation::WithExpr(name, expr) => with_expr(name, expr, batch),
+        Operation::Limit(rows) => Ok(limit(*rows, memory, batch)),
+    }
+}
+
+/// Nothing for each step.
+pub(super) fn start(operations: &[Operation]) -> Vec<Memory>
+    ensures { specs.AllRecall operations.now result (specs.no_history operations.now) }
+{
+    let mut out = Vec::with_capacity(operations.len());
+    let mut rest = operations;
+    while !rest.is_empty() {
+        out.push(Memory::Nothing);
+        rest = &rest[1..];
+    }
+    out
+}
+
+fn next_room(operations: &[Operation], memories: &[Memory]) -> Option<usize>
+    ensures { (histories : _) → specs.AllRecall operations.now memories.now histories → result ≡ specs.next_room operations.now histories }
+{
+    if operations.is_empty() || memories.is_empty() { return None; }
+    room(&operations[0], &memories[0])
+}
+
+/// Take a table through every step, up to the first error.
+pub(super) fn apply(operations: &[Operation], memories: &mut [Memory], batch: RecordBatch) -> Result<RecordBatch, ScanError>
+    ensures long { length memories.new ≡ length memories.old }
+    ensures {
+        (histories : _) → specs.AllRecall operations.now memories.old histories
+          → (after : _) × specs.Passes operations.now histories batch.columns (specs.step_table result) after
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.AllRecall operations.now memories.new after ]
+    }
+{
+    let mut table = batch;
+    let mut i = 0usize;
+    while i < operations.len() {
+        // Every step has its memory, so there is always one here.
+        if i >= memories.len() { return Err(ScanError::Report(crate::ReportError::Failed)); }
+        let next = next_room(&operations[i + 1..], &memories[i + 1..]);
+        table = act(&operations[i], &mut memories[i], next, table)?;
+        i += 1;
+    }
+    Ok(table)
+}
+
+fn is_zero(left: Option<usize>) -> bool
+    ensures { result ≡ specs.is_spent left }
+{
+    match left { Some(left) => left == 0, None => false }
+}
+
+/// Whether some limit lets nothing more through.
+pub(super) fn spent(operations: &[Operation], memories: &[Memory]) -> bool
+    ensures { (histories : _) → specs.AllRecall operations.now memories.now histories → result ≡ specs.spent operations.now histories }
+{
+    let mut steps = operations;
+    let mut kept = memories;
+    while !steps.is_empty() && !kept.is_empty() {
+        if is_zero(room(&steps[0], &kept[0])) { return true; }
+        steps = &steps[1..];
+        kept = &kept[1..];
+    }
+    false
+}
+
+/// What each limit still lets through, in order.
+pub(super) fn rooms(operations: &[Operation], memories: &[Memory]) -> Vec<usize>
+    ensures { (histories : _) → specs.AllRecall operations.now memories.now histories → result ≡ specs.rooms operations.now histories }
+{
+    let mut out = Vec::new();
+    let mut steps = operations;
+    let mut kept = memories;
+    while !steps.is_empty() && !kept.is_empty() {
+        if let Some(left) = room(&steps[0], &kept[0]) { out.push(left); }
+        steps = &steps[1..];
+        kept = &kept[1..];
+    }
+    out
+}

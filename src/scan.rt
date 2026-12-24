@@ -2,16 +2,23 @@ mod sources;
 mod grouped;
 mod files;
 mod joins;
+mod running;
+mod steps;
 pub use files::Input;
 pub use grouped::GroupedScan;
 
 use crate::{Agg, Closed, TimeWindow};
 use crate::{ReportError, BatchError, Expr, ExprError, GroupWindow, RecordBatch, Selector, Window, parquet};
 use crate::batch::DataType;
+use running::Executor;
+use steps::{apply, owned, rooms, start, Fresh, Memory, Operation};
 use std::fmt;
 use std::io::{Read, Seek};
-use std::marker::Unconditional;
 use std::collections::BTreeSet;
+
+ghost { from Rattle.dataframe.types use scan-steps-Operation as Op, time_window-Closed as Closed };
+ghost { from RattleGenerated.Prelude use Err, Ok };
+ghost { from std.List use [], ◌++◌ };
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum ScanError {
@@ -55,19 +62,6 @@ impl fmt::Display for ScanPlan {
     }
 }
 
-#[derive(Clone, Debug, Drop)]
-enum Operation {
-    Filter(Expr),
-    Join(std::sync::Arc<crate::JoinIndex>),
-    AsOf(crate::GroupAsOf),
-    Select(Vec<String>),
-    SelectBy(Selector),
-    Window(Vec<String>, Vec<Window>),
-    TimeWindow(Vec<String>, String, i64, Vec<Agg>, Closed),
-    WithExpr(String, Expr),
-    Limit(usize),
-}
-
 /// Ordered operations shared by the batch sources. Scans can be reused.
 #[derive(Clone, Debug, Default, Drop)]
 pub struct Scan {
@@ -76,183 +70,102 @@ pub struct Scan {
     emit_schema: bool,
 }
 
-// Each execution binds selectors once against the unpruned logical schema.
-#[derive(Drop)]
-struct State {
-    remaining: Vec<usize>,
-    selections: Vec<Vec<String>>,
-    asofs: Vec<crate::GroupAsOf>,
-    join_remaining: Vec<usize>,
-    windows: Vec<GroupWindow>,
-    time_windows: Vec<TimeWindow>,
-}
-
 impl Scan {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self
+        ensures { result ≡ record { operations = []; emit_schema = Bool.false } }
+    {
+        Self { operations: Vec::new(), emit_schema: false }
+    }
 
-    pub fn filter(mut self, expr: Expr) -> Self {
-        self.operations.push(Operation::Filter(expr));
+    fn then(mut self, operation: Operation) -> Self
+        ensures { result ≡ record { operations = self.operations ++ [ operation ]; emit_schema = self.emit_schema } }
+    {
+        self.operations.push(operation);
         self
+    }
+
+    pub fn filter(self, expr: Expr) -> Self
+        ensures { result ≡ specs.with_step self (Op.Filter expr) }
+    {
+        self.then(Operation::Filter(expr))
     }
 
     /// Match the closest admissible timestamp per key. Order is checked
     /// within each key across all batches and files in this execution.
     pub fn asof_join_by(
-        mut self, right: RecordBatch, keys: &[&str], time: &str,
+        self, right: RecordBatch, keys: &[&str], time: &str,
         strategy: crate::AsOfStrategy, tolerance: Option<u64>,
-    ) -> Result<Self, crate::GroupAsOfError> {
-        let index = crate::GroupAsOf::new(right, keys, time, strategy, tolerance)?;
-        self.operations.push(Operation::AsOf(index));
-        Ok(self)
+    ) -> Result<Self, crate::GroupAsOfError>
+        ensures {
+            elim result [
+              Err error ↦ specs.right_side (specs.contents_of keys.now) time.now right.columns ≡ Err error
+            | Ok made ↦ (index : _) × specs.IsPlanFor (specs.contents_of keys.now) time.now strategy tolerance right.columns index.index
+                × (made ≡ specs.with_step self (Op.AsOf index))
+            ]
+        }
+    {
+        match crate::GroupAsOf::new(right, keys, time, strategy, tolerance) {
+            Ok(index) => Ok(self.then(Operation::AsOf(Fresh::new(index)))),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn select(mut self, names: &[&str]) -> Self {
-        self.operations.push(Operation::Select(names.iter().map(|s| s.to_string()).collect()));
-        self
+    pub fn select(self, names: &[&str]) -> Self
+        ensures { result ≡ specs.with_step self (Op.Select (specs.contents_of names.now)) }
+    {
+        self.then(Operation::Select(owned(names)))
     }
 
-    pub fn select_by(mut self, selector: Selector) -> Self {
-        self.operations.push(Operation::SelectBy(selector));
-        self
+    pub fn select_by(self, selector: Selector) -> Self
+        ensures { result ≡ specs.with_step self (Op.SelectBy selector) }
+    {
+        self.then(Operation::SelectBy(selector))
     }
 
     /// Append row-aligned window columns. History belongs to this execution.
-    pub fn window(mut self, keys: &[&str], windows: &[Window]) -> Self {
-        let names = keys.iter().map(|key| key.to_string()).collect();
-        self.operations.push(Operation::Window(names, windows.to_vec()));
-        self
+    pub fn window(self, keys: &[&str], windows: &[Window]) -> Self
+        ensures { result ≡ specs.with_step self (Op.Window (specs.contents_of keys.now) windows.now) }
+    {
+        self.then(Operation::Window(owned(keys), windows.to_vec()))
     }
 
     /// Trailing (t - width, t] in the timestamp column's unit.
-    pub fn time_window(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Self {
+    pub fn time_window(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Self
+        ensures { result ≡ specs.with_step self (Op.TimeWindow (specs.contents_of keys.now) time.now width aggs.now Closed.Right) }
+    {
         self.time_window_closed(keys, time, width, aggs, Closed::Right)
     }
 
-    pub fn time_window_closed(mut self, keys: &[&str], time: &str, width: i64, aggs: &[Agg], closed: Closed) -> Self {
-        let names = keys.iter().map(|key| key.to_string()).collect();
-        self.operations.push(Operation::TimeWindow(names, time.to_string(), width, aggs.to_vec(), closed));
-        self
+    pub fn time_window_closed(self, keys: &[&str], time: &str, width: i64, aggs: &[Agg], closed: Closed) -> Self
+        ensures { result ≡ specs.with_step self (Op.TimeWindow (specs.contents_of keys.now) time.now width aggs.now closed) }
+    {
+        self.then(Operation::TimeWindow(owned(keys), time.to_string(), width, aggs.to_vec(), closed))
     }
 
-    pub fn with_expr(mut self, name: &str, expr: Expr) -> Self {
-        self.operations.push(Operation::WithExpr(name.to_string(), expr));
-        self
+    pub fn with_expr(self, name: &str, expr: Expr) -> Self
+        ensures { result ≡ specs.with_step self (Op.WithExpr name.now expr) }
+    {
+        self.then(Operation::WithExpr(name.to_string(), expr))
     }
 
     /// Bound the number of rows reaching the next operation, across all batches.
-    pub fn limit(mut self, rows: usize) -> Self {
-        self.operations.push(Operation::Limit(rows));
-        self
-    }
-
-    fn state(&self) -> State {
-        let remaining = self.operations.iter().filter_map(|op| match op {
-            Operation::Limit(n) => Some(*n),
-            _ => None,
-        }).collect();
-        let join_remaining = self.operations.iter().filter_map(|op| match op {
-            Operation::Join(index) => Some(index.max_output_rows()),
-            _ => None,
-        }).collect();
-        State { remaining, join_remaining, asofs: Vec::new(), selections: Vec::new(), windows: Vec::new(), time_windows: Vec::new() }
-    }
-
-    fn apply(&self, mut batch: RecordBatch, state: &mut State) -> Result<RecordBatch, ScanError> {
-        let mut limits = state.remaining.iter_mut();
-        let mut selected = 0usize;
-        let mut window = 0usize;
-        let mut timed = 0usize;
-        let mut asof = 0usize;
-        // Each stateful step owns one entry in the state, so a missing one cannot occur.
-        let missing = || ScanError::Report(ReportError::Failed);
-        let mut budgets = state.join_remaining.iter_mut();
-        let mut ops = self.operations.iter().peekable();
-        while let Some(op) = ops.next() {
-            match op {
-                Operation::Join(index) => {
-                    let budget = budgets.next().ok_or_else(missing)?;
-                    // Only an adjacent limit can stop inside a duplicate run.
-                    // A filter or an intervening transform may need more rows.
-                    let limit = if matches!(ops.peek(), Some(Operation::Limit(_))) {
-                        limits.as_slice().first().copied()
-                    } else { None };
-                    batch = index.probe_limit(batch, *budget, limit).map_err(|error| {
-                        ScanError::Join(match error {
-                            crate::JoinError::OutputLimit(_) => crate::JoinError::OutputLimit(index.max_output_rows()),
-                            error => error,
-                        })
-                    })?;
-                    *budget = budget.saturating_sub(batch.len());
-                }
-                Operation::AsOf(index) => {
-                    if asof == state.asofs.len() { state.asofs.push(index.clone()); }
-                    batch = state.asofs.get_mut(asof).ok_or_else(missing)?.update(batch).map_err(ScanError::AsOf)?;
-                    asof = asof.saturating_add(1);
-                }
-                Operation::Filter(expr) => {
-                    batch = batch.into_filter_expr(expr).map_err(ScanError::Expr)?;
-                }
-                Operation::Select(names) => {
-                    let keys: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                    batch = batch.into_project(&keys).map_err(ScanError::Batch)?;
-                }
-                Operation::SelectBy(selector) => {
-                    if selected == state.selections.len() {
-                        let names = selector.names(&batch).map_err(ScanError::Batch)?;
-                        state.selections.push(names.iter().map(|s| s.to_string()).collect());
-                    }
-                    let keys: Vec<&str> = state.selections.get(selected).ok_or_else(missing)?.iter().map(|s| s.as_str()).collect();
-                    batch = batch.into_project(&keys).map_err(ScanError::Batch)?;
-                    selected = selected.saturating_add(1);
-                }
-                Operation::Window(keys, specs) => {
-                    if window == state.windows.len() {
-                        let names: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                        state.windows.push(GroupWindow::new(&names, specs).map_err(ScanError::Window)?);
-                    }
-                    batch = state.windows.get_mut(window).ok_or_else(missing)?.update(batch).map_err(ScanError::Window)?;
-                    window = window.saturating_add(1);
-                }
-                Operation::TimeWindow(keys, time, width, aggs, closed) => {
-                    if timed == state.time_windows.len() {
-                        let names: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                        let plan = TimeWindow::new(&names, time, *width, aggs).map_err(ScanError::TimeWindow)?;
-                        state.time_windows.push(plan.closed(*closed));
-                    }
-                    batch = state.time_windows.get_mut(timed).ok_or_else(missing)?.update(batch).map_err(ScanError::TimeWindow)?;
-                    timed = timed.saturating_add(1);
-                }
-                Operation::WithExpr(name, expr) => {
-                    batch = batch.with_expr(name.clone(), expr).map_err(ScanError::Expr)?;
-                }
-                Operation::Limit(_) => {
-                    let left = limits.next().ok_or_else(missing)?;
-                    if batch.len() > *left { batch = batch.slice(0, *left); }
-                    *left = left.saturating_sub(batch.len());
-                }
-            }
-        }
-        Ok(batch)
-    }
-
-    pub(crate) fn executor<F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(&self, visit: F) -> Executor<'_, F> {
-        Executor {
-            scan: self, state: self.state(), visit, delivered: 0,
-            stopped: false, error: None,
-        }
+    pub fn limit(self, rows: usize) -> Self
+        ensures { result ≡ specs.with_step self (Op.Limit rows) }
+    {
+        self.then(Operation::Limit(rows))
     }
 
     // The first projection fixes the schema visible to all later operations.
     // Include dependencies read before that point, excluding computed names.
-    fn inputs(&self, schema: &RecordBatch, state: &State) -> Vec<String> {
+    fn inputs(&self, schema: &RecordBatch, state: &[Memory]) -> Vec<String> {
         let mut needed = BTreeSet::new();
         let mut added = BTreeSet::new();
-        for op in &self.operations {
+        for (i, op) in self.operations.iter().enumerate() {
             match op {
                 Operation::Select(_) | Operation::SelectBy(_) => {
                     let names = match op {
                         Operation::Select(names) => names.as_slice(),
-                        _ => state.selections.first().map(|names| names.as_slice()).unwrap_or(&[]),
+                        _ => match state.get(i) { Some(Memory::Names(names)) => names.as_slice(), _ => &[] },
                     };
                     for name in names {
                         if !added.contains(name.as_str()) { needed.insert(name.as_str()); }
@@ -308,11 +221,11 @@ impl Scan {
         range
     }
 
-    fn prepare(&self, metadata: parquet::Metadata<'_>, state: &mut State) -> Result<(parquet::Plan, ScanPlan), ScanError> {
+    fn prepare(&self, metadata: parquet::Metadata<'_>, state: &mut [Memory]) -> Result<(parquet::Plan, ScanPlan), ScanError> {
         let schema = metadata.empty_batch();
-        let output_schema = self.apply(schema.clone(), state)?;
+        let output_schema = apply(&self.operations, state, schema.clone())?;
         let read_columns = self.inputs(&schema, state);
-        let limits = state.remaining.clone();
+        let limits = rooms(&self.operations, state);
         let output_columns = output_schema.columns().iter().map(|(name, _)| name.clone()).collect();
         let names: Vec<&str> = read_columns.iter().map(|s| s.as_str()).collect();
         let bounds = self.range();
@@ -329,11 +242,11 @@ impl Scan {
     /// Read the footer and validate the full query without fetching a data page.
     pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
-        let (_, plan) = self.prepare(footer.parse().map_err(ScanError::Parquet)?, &mut self.state())?;
+        let (_, plan) = self.prepare(footer.parse().map_err(ScanError::Parquet)?, &mut start(&self.operations))?;
         Ok(plan)
     }
 
-    pub fn visit_parquet<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+    pub fn visit_parquet<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
@@ -349,50 +262,5 @@ impl Scan {
         let mut output = Vec::new();
         self.visit_parquet(reader, |batch| { output.push(batch); true })?;
         Ok(output)
-    }
-}
-
-#[derive(Drop)]
-pub(crate) struct Executor<'a, F> {
-    scan: &'a Scan,
-    state: State,
-    visit: F,
-    delivered: usize,
-    stopped: bool,
-    error: Option<ScanError>,
-}
-
-impl<'a, F: Drop + FnMut(RecordBatch) -> bool + Unconditional> Executor<'a, F> {
-    fn validate(&mut self, schema: &RecordBatch) -> Result<(), ScanError> {
-        let empty = self.scan.apply(schema.slice(0, 0), &mut self.state)?;
-        if self.scan.emit_schema { self.stopped = !(self.visit)(empty); }
-        Ok(())
-    }
-
-    pub(crate) fn done(&self) -> bool {
-        self.stopped || self.state.remaining.contains(&0)
-    }
-
-    pub(crate) fn accept(&mut self, batch: RecordBatch) -> bool {
-        if self.done() { return false; }
-        match self.scan.apply(batch, &mut self.state) {
-            Ok(output) if !output.is_empty() => {
-                self.delivered = self.delivered.saturating_add(1);
-                self.stopped = !(self.visit)(output);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                self.error = Some(error);
-                self.stopped = true;
-            }
-        }
-        !self.done()
-    }
-
-    pub(crate) fn finish(self) -> Result<usize, ScanError> {
-        match self.error {
-            None => Ok(self.delivered),
-            Some(error) => Err(error),
-        }
     }
 }

@@ -1,9 +1,8 @@
 use super::{Scan, ScanError, Executor};
 use crate::{RecordBatch, Schema, arrow, csv, jsonl};
 use std::io::{Read, Seek};
-use std::marker::Unconditional;
 
-impl<'a, F: Drop + FnMut(RecordBatch) -> bool + Unconditional> Executor<'a, F> {
+impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
     // The schema validates the plan even for a zero limit or a stream with no batches. A list of
     // files has its own schema, which every file must fit.
     fn begin(&mut self, schema: Option<&Schema>, empty: &RecordBatch) -> bool {
@@ -55,7 +54,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool + Unconditional> Executor<'a, F> {
 }
 
 impl Scan {
-    pub fn visit_arrow_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+    pub fn visit_arrow_stream<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let mut exec = self.executor(visit);
@@ -63,7 +62,7 @@ impl Scan {
         exec.finish()
     }
 
-    pub fn visit_arrow_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+    pub fn visit_arrow_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, visit: F,
     ) -> Result<usize, ScanError> {
         let mut exec = self.executor(visit);
@@ -71,7 +70,7 @@ impl Scan {
         exec.finish()
     }
 
-    pub fn visit_jsonl<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+    pub fn visit_jsonl<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, schema: &[(&str, jsonl::JsonType)], batch_rows: usize, visit: F,
     ) -> Result<usize, ScanError> {
         if batch_rows == 0 { return Err(ScanError::JsonLines(jsonl::Error::ZeroBatchSize)); }
@@ -92,16 +91,28 @@ impl Scan {
         Ok(rows)
     }
 
-    pub fn visit_csv<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+    pub fn visit_csv<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
         &self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize, visit: F,
-    ) -> Result<usize, ScanError> {
+    ) -> Result<usize, ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansCsv F-FnMut.post R-Read.read_gives self.now schema.now batch_rows (2 ^ usize_bits - 1) visit reader.old reader.new result end
+              × F-Drop.dropped end
+        }
+    {
+        let empty = match csv::empty_batch(schema) {
+            Ok(empty) => empty,
+            Err(error) => return Err(ScanError::Csv(error)),
+        };
         let mut exec = self.executor(visit);
-        exec.validate(&csv::empty_batch(schema).map_err(ScanError::Csv)?)?;
-        // A rejected report schema must not touch the reader. A valid zero
-        // limit still needs the header check performed by visit_typed.
-        if !exec.stopped {
-            csv::visit_typed(reader, schema, batch_rows, exec.done(), |batch| exec.accept(batch))
-                .map_err(ScanError::Csv)?;
+        exec.validate(&empty)?;
+        // A report that refuses the columns must not touch the reader. A limit of no rows
+        // still has the header checked.
+        if !exec.halted() {
+            let done = exec.done();
+            if let Err(error) = csv::visit_typed(reader, schema, batch_rows, done, |batch| exec.accept(batch)) {
+                return Err(ScanError::Csv(error));
+            }
         }
         exec.finish()
     }
