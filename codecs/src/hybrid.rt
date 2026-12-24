@@ -1,0 +1,95 @@
+//! Parquet's mix of repeated and bit-packed numbers.
+//!
+//! <https://parquet.apache.org/docs/file-format/data-pages/encodings/>
+use crate::cursor::Cursor;
+use crate::snappy::size;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌*◌, ◌≤◌, ◌<◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.List use length, replicate };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Add this many numbers of `width` bits, which lie one after the other from
+/// each byte's lowest bit up.
+#[inline(never)]
+fn unpack(part: &[u8], values: &mut Vec<u32>, many: usize, width: usize)
+    requires width { width ≤ 32 }
+    requires room { many * width ≤ length part.now * 8 }
+    ensures { values.new ≡ values.old ++ specs.unpacked many width (specs.little part.now) }
+{
+    let mut bits = 0u64;
+    let mut have = 0usize;
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < many {
+        while have < width {
+            bits += (part[at] as u64) << have;
+            at += 1;
+            have += 8;
+        }
+        let after = bits >> width;
+        values.push((bits - (after << width)) as u32);
+        bits = after;
+        have -= width;
+        i += 1;
+    }
+}
+
+/// One number, `n` times.
+fn repeated(src: &mut Cursor<'_>, values: &mut Vec<u32>, n: usize, width: usize) -> Option<()>
+    requires width { width ≤ 32 }
+    requires few { length values.old + n ≤ 2 ^ 32 }
+    ensures { elim result [ Some _ ↦ Some (values.new, src.new.rest.now) | None ↦ None ] ≡ specs.repeated_in n width values.old src.old.rest.now }
+{
+    let value = src.number((width + 7) / 8)?;
+    if (value as u64) >> width != 0 { return None; }
+    let len = values.len() + n;
+    values.resize(len, value);
+    Some(())
+}
+
+/// `groups` times eight numbers, of which the first `many` count.
+fn packed(src: &mut Cursor<'_>, values: &mut Vec<u32>, groups: usize, many: usize, width: usize) -> Option<()>
+    requires width { width ≤ 32 }
+    requires groups { groups ≤ 2 ^ 31 }
+    requires many { many ≤ groups * 8 }
+    ensures { elim result [ Some _ ↦ Some (values.new, src.new.rest.now) | None ↦ None ] ≡ specs.packed_in groups many width values.old src.old.rest.now }
+{
+    let part = src.take(groups * width)?;
+    unpack(part, values, many, width);
+    Some(())
+}
+
+fn one_run(src: &mut Cursor<'_>, values: &mut Vec<u32>, count: usize, width: usize) -> Option<()>
+    requires width { width ≤ 32 }
+    requires few { count ≤ 2 ^ 31 }
+    requires left { length values.old < count }
+    ensures run { elim result [ Some _ ↦ Some (values.new, src.new.rest.now) | None ↦ None ] ≡ specs.run_in count width values.old src.old.rest.now }
+    ensures room { result ≡ Some tt → length values.new ≤ count }
+{
+    let header = size(src)? as usize;
+    let n = header / 2;
+    if n == 0 { return None; }
+    let left = count - values.len();
+    if header % 2 == 0 {
+        if n > left { return None; }
+        return repeated(src, values, n, width);
+    }
+    if n > (left + 7) / 8 { return None; }
+    packed(src, values, n, left.min(n * 8), width)
+}
+
+/// These many numbers of up to `width` bits, if the input holds just those.
+/// What fills up the last group of eight is not looked at.
+pub fn decode(input: &[u8], count: usize, width: usize) -> Option<Vec<u32>>
+    ensures { result ≡ specs.hybrid_out count width input.now }
+{
+    if width > 32 || count > 0x8000_0000 { return None; }
+    let mut src = Cursor { rest: input };
+    let mut values = Vec::new();
+    while values.len() < count {
+        one_run(&mut src, &mut values, count, width)?;
+    }
+    if src.rest.is_empty() { Some(values) } else { None }
+}
