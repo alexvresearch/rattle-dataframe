@@ -1,8 +1,17 @@
+use super::pruning::{inputs, range};
+use super::steps::views;
 use super::{Executor, Scan, ScanError};
-use crate::{RecordBatch, Schema, arrow, csv, jsonl, parquet};
+use crate::batch::{DataType, same_type};
+use crate::{RecordBatch, Schema, csv, jsonl, parquet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+ghost { from Prim.Native.Nat use ◌^◌, ◌-◌ };
+ghost { from Rattle.dataframe.types use scan-ScanError as scan_ScanError, scan-files-Format as scan_files_Format, scan-files-Stream as scan_files_Stream };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, usize_bits };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], ◌∷◌, ◌++◌ };
 
 /// What a scan needs from a reader that can also jump to any position.
 trait SeekRead {
@@ -56,152 +65,381 @@ enum Source<'a> {
 pub struct Input<'a>(Source<'a>);
 
 impl<'a> Input<'a> {
-    pub fn parquet<R: Drop + Read + Seek>(reader: &'a mut R) -> Self {
+    pub fn parquet<R: Drop + Read + Seek>(reader: &'a mut R) -> Self
+        ensures { specs.source_now result ≡ specs.lent_reader scan_files_Format.Parquet }
+    {
         Self(Source::Seekable(Seekable(reader), Format::Parquet))
     }
 
-    pub fn arrow_file<R: Drop + Read + Seek>(reader: &'a mut R) -> Self {
+    pub fn arrow_file<R: Drop + Read + Seek>(reader: &'a mut R) -> Self
+        ensures { specs.source_now result ≡ specs.lent_reader scan_files_Format.ArrowFile }
+    {
         Self(Source::Seekable(Seekable(reader), Format::ArrowFile))
     }
 
-    pub fn arrow_stream<R: Drop + Read>(reader: &'a mut R) -> Self {
+    pub fn arrow_stream<R: Drop + Read>(reader: &'a mut R) -> Self
+        ensures { specs.source_now result ≡ specs.lent_reader (scan_files_Format.Sequential scan_files_Stream.Arrow) }
+    {
         Self(Source::Sequential(reader, Stream::Arrow))
     }
 
-    pub fn csv<R: Drop + Read>(reader: &'a mut R, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self {
+    pub fn csv<R: Drop + Read>(reader: &'a mut R, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self
+        ensures { specs.source_now result ≡ specs.lent_reader (scan_files_Format.Sequential (scan_files_Stream.Csv fields rows)) }
+    {
         Self(Source::Sequential(reader, Stream::Csv(fields, rows)))
     }
 
-    pub fn jsonl<R: Drop + Read>(reader: &'a mut R, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self {
+    pub fn jsonl<R: Drop + Read>(reader: &'a mut R, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self
+        ensures { specs.source_now result ≡ specs.lent_reader (scan_files_Format.Sequential (scan_files_Stream.JsonLines fields rows)) }
+    {
         Self(Source::Sequential(reader, Stream::JsonLines(fields, rows)))
     }
 
-    pub fn batch(batch: RecordBatch) -> Self { Self(Source::Batch(batch)) }
+    pub fn batch(batch: RecordBatch) -> Self
+        ensures { specs.source_now result ≡ specs.lent_table batch }
+    { Self(Source::Batch(batch)) }
 
-    pub fn parquet_path(path: &Path) -> Self {
+    pub fn parquet_path(path: &Path) -> Self
+        ensures { specs.source_now result ≡ specs.at_path path.bytes.now scan_files_Format.Parquet }
+    {
         Self(Source::Path(path.to_owned(), Format::Parquet))
     }
 
-    pub fn arrow_file_path(path: &Path) -> Self {
+    pub fn arrow_file_path(path: &Path) -> Self
+        ensures { specs.source_now result ≡ specs.at_path path.bytes.now scan_files_Format.ArrowFile }
+    {
         Self(Source::Path(path.to_owned(), Format::ArrowFile))
     }
 
-    pub fn arrow_stream_path(path: &Path) -> Self {
+    pub fn arrow_stream_path(path: &Path) -> Self
+        ensures { specs.source_now result ≡ specs.at_path path.bytes.now (scan_files_Format.Sequential scan_files_Stream.Arrow) }
+    {
         Self(Source::Path(path.to_owned(), Format::Sequential(Stream::Arrow)))
     }
 
-    pub fn csv_path(path: &Path, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self {
+    pub fn csv_path(path: &Path, fields: &'a [(&'a str, csv::CsvType)], rows: usize) -> Self
+        ensures { specs.source_now result ≡ specs.at_path path.bytes.now (scan_files_Format.Sequential (scan_files_Stream.Csv fields rows)) }
+    {
         Self(Source::Path(path.to_owned(), Format::Sequential(Stream::Csv(fields, rows))))
     }
 
-    pub fn jsonl_path(path: &Path, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self {
+    pub fn jsonl_path(path: &Path, fields: &'a [(&'a str, jsonl::JsonType)], rows: usize) -> Self
+        ensures { specs.source_now result ≡ specs.at_path path.bytes.now (scan_files_Format.Sequential (scan_files_Stream.JsonLines fields rows)) }
+    {
         Self(Source::Path(path.to_owned(), Format::Sequential(Stream::JsonLines(fields, rows))))
     }
 }
 
 impl Scan {
+    /// Visit the files in order, as one scan. Their columns are fitted to the schema.
     #[unconfined]
-    pub fn visit_files<'a, I, F: Drop>(&self, schema: &Schema, files: I, mut visit: F) -> Result<usize, ScanError>
-    where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop, F: Drop + FnMut(RecordBatch) -> bool {
-        let mut exec = self.executor(&mut visit);
-        exec.validate(&schema.empty_batch())?;
-        if exec.done() { return exec.finish(); }
-        for (index, input) in files.into_iter().enumerate() {
-            let result = match input.0 {
-                Source::Batch(batch) => {
-                    exec.aligned(schema, batch);
-                    Ok(())
-                }
-                Source::Sequential(mut reader, format) => exec.stream(schema, &mut reader, format),
-                Source::Seekable(mut reader, format) => exec.read(schema, &mut reader, format),
-                Source::Path(path, format) => match File::open(&path) {
-                    Ok(mut file) => exec.read(schema, &mut file, format),
-                    Err(error) => Err(ScanError::Open { path, kind: error.kind() }),
-                },
-            };
-            if let Some(error) = exec.error.take().or(result.err()) {
-                return Err(ScanError::File { index, error: Box::new(error) });
-            }
-            if exec.done() { break; }
+    pub fn visit_files<'a, I, F: Drop + FnMut(RecordBatch) -> bool>(&self, schema: &Schema, files: I, mut visit: F) -> Result<usize, ScanError>
+    where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (end : F) × specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit (λ scanned held. (result ≡ scanned) × (end ≡ held))
+              × F-Drop.dropped end
         }
-        exec.finish()
+    {
+        self.scan_files(schema, files, &mut visit)
+    }
+
+    #[unconfined]
+    pub(super) fn scan_files<'a, I, F: Drop + FnMut(RecordBatch) -> bool>(&self, schema: &Schema, files: I, visit: &mut F) -> Result<usize, ScanError>
+    where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures { specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit.old (λ scanned held. (result ≡ scanned) × (visit.new ≡ held)) }
+    {
+        let mut exec = self.executor(visit);
+        match exec.validate(&schema.empty_batch()) {
+            Ok(()) => (),
+            Err(error) => return exec.refuse(error),
+        }
+        if exec.done() { return exec.finish(); }
+        let mut inputs = files.into_iter();
+        match exec.each(schema, &mut inputs) {
+            Ok(()) => exec.finish(),
+            Err(error) => exec.refuse(error),
+        }
     }
 
     #[unconfined]
     pub fn collect_files<'a, I>(&self, schema: &Schema, files: I) -> Result<Vec<RecordBatch>, ScanError>
-    where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop {
+    where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
+        ensures {
+            specs.ScansFilesTo I-IntoIter-Iterator.next_gives specs.Gathers usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) []
+              (λ scanned kept. result ≡ specs.all_kept scanned kept)
+        }
+    {
         let mut batches = Vec::new();
-        self.visit_files(schema, files, |batch| { batches.push(batch); true })?;
-        Ok(batches)
+        match self.scan_files(schema, files, &mut |batch: RecordBatch| -> bool
+            ensures told { (result ≡ Bool.true) × (after.batches.old ≡ batches.old ++ batch ∷ []) }
+            ensures keeps { after.batches.new ≡ batches.new }
+        { batches.push(batch); true }) {
+            Ok(_) => Ok(batches),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// What to do with a Parquet file: nothing, or show tables of nulls, or read some of its row groups.
+#[derive(Drop)]
+enum Work {
+    Nothing,
+    Blanks(Schema, Vec<usize>),
+    Whole(parquet::Plan),
+    Part(Schema, parquet::Plan),
+}
+
+/// Whether a column of the file has another type than the schema gives it.
+fn needs_casts(actual: &RecordBatch, logical: &RecordBatch) -> bool
+    ensures { result ≡ specs.needs_casts actual.now.columns logical.now.columns }
+{
+    for (name, column) in actual.columns() {
+        if let Some(target) = logical.column(name) {
+            if !same_type(column.data_type(), target.data_type()) { return true; }
+        }
+    }
+    false
+}
+
+/// Whether the filters in front let no row of this file through.
+fn out_of_reach(bounds: Option<(&str, DataType, i64, i64)>, actual: &RecordBatch) -> bool
+    ensures { result ≡ specs.out_of_reach (specs.range_now bounds) actual.now.columns }
+{
+    match bounds {
+        Some((name, _, low, high)) => !(low <= high) || actual.column(name).is_none(),
+        None => false,
+    }
+}
+
+fn present<'a>(names: &[&'a str], actual: &RecordBatch) -> Vec<&'a str>
+    ensures { specs.contents_of result ≡ specs.names_there (specs.contents_of names.now) actual.now.columns }
+{
+    let mut out: Vec<&'a str> = Vec::with_capacity(names.len());
+    for &name in names {
+        if actual.column(name).is_some() { out.push(name); }
+    }
+    out
+}
+
+fn planned(metadata: parquet::Metadata<'_>, names: Option<&[&str]>, bounds: Option<(&str, DataType, i64, i64)>) -> Result<parquet::Plan, ScanError>
+    ensures {
+        elim result [ Ok it ↦ Ok (specs.plan_now it) | Err error ↦ Err error ]
+          ≡ elim (specs.plan_in metadata.scope metadata.start (metadata.file, specs.columns_now metadata.columns) (specs.asked names) (specs.range_now bounds))
+              [ Ok it ↦ Ok it | Err error ↦ Err (scan_ScanError.Parquet error) ]
+    }
+{
+    match metadata.plan(names, bounds) {
+        Ok(plan) => Ok(plan),
+        Err(error) => Err(ScanError::Parquet(error)),
     }
 }
 
 impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
-    fn stream<R: Drop + Read>(&mut self, schema: &Schema, reader: &mut R, format: Stream<'_>) -> Result<(), ScanError> {
-        match format {
-            Stream::Arrow => {
-                self.read_stream(Some(schema), reader)?;
-            }
-            Stream::Csv(fields, rows) => {
-                schema.validate(&csv::empty_batch(fields).map_err(ScanError::Csv)?).map_err(ScanError::Schema)?;
-                csv::visit_batches(reader, fields, rows, |b| self.aligned(schema, b)).map_err(ScanError::Csv)?;
-            }
-            Stream::JsonLines(fields, rows) => {
-                schema.validate(&jsonl::empty_batch(fields).map_err(ScanError::JsonLines)?).map_err(ScanError::Schema)?;
-                jsonl::visit_batches(reader, fields, rows, |b| self.aligned(schema, b)).map_err(ScanError::JsonLines)?;
-            }
+    #[unconfined]
+    fn each<'b, I: Drop + Iterator<Item = Input<'b>>>(&mut self, schema: &Schema, files: &mut I) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsFiles I-Iterator.next_gives F-FnMut.post usize_bits scan schema.now 0 files.old run result after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let mut index = 0;
+        while let Some(input) = files.next() {
+            let read = self.input(schema, input);
+            if let Some(error) = self.fault(read) { return Err(ScanError::File { index, error: Box::new(error) }); }
+            if self.done() { return Ok(()); }
+            index = index.saturating_add(1);
         }
         Ok(())
     }
 
-    fn read<R: Drop + Read + Seek>(&mut self, schema: &Schema, reader: &mut R, format: Format<'_>) -> Result<(), ScanError> {
-        match format {
-            Format::Sequential(stream) => self.stream(schema, reader, stream),
-            Format::ArrowFile => {
-                self.read_file(Some(schema), reader)?;
+    #[unconfined]
+    fn input(&mut self, schema: &Schema, input: Input<'_>) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsSource F-FnMut.post usize_bits scan schema.now (specs.source_now input) run result after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        match input.0 {
+            Source::Batch(batch) => {
+                self.aligned(schema, batch);
                 Ok(())
             }
+            Source::Sequential(mut reader, format) => self.stream(schema, &mut reader, format),
+            Source::Seekable(mut reader, format) => self.read(schema, &mut reader, format),
+            Source::Path(path, format) => match File::open(&path) {
+                Ok(mut file) => self.read(schema, &mut file, format),
+                Err(error) => Err(ScanError::Open { path, kind: error.kind() }),
+            },
+        }
+    }
+
+    fn stream<R: Drop + Read>(&mut self, schema: &Schema, reader: &mut R, format: Stream<'_>) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsStreamFile F-FnMut.post R-Read.read_gives scan (2 ^ usize_bits - 1) schema.now format run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        match format {
+            Stream::Arrow => self.read_stream(Some(schema), reader),
+            Stream::Csv(fields, rows) => {
+                let empty = match csv::empty_batch(fields) {
+                    Ok(empty) => empty,
+                    Err(error) => return Err(ScanError::Csv(error)),
+                };
+                match schema.validate(&empty) {
+                    Ok(()) => (),
+                    Err(error) => return Err(ScanError::Schema(error)),
+                }
+                match self.read_csv(Some(schema), reader, fields, rows, false) {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(ScanError::Csv(error)),
+                }
+            }
+            Stream::JsonLines(fields, rows) => {
+                let empty = match jsonl::empty_batch(fields) {
+                    Ok(empty) => empty,
+                    Err(error) => return Err(ScanError::JsonLines(error)),
+                };
+                match schema.validate(&empty) {
+                    Ok(()) => (),
+                    Err(error) => return Err(ScanError::Schema(error)),
+                }
+                match self.read_jsonl(Some(schema), reader, fields, rows) {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(ScanError::JsonLines(error)),
+                }
+            }
+        }
+    }
+
+    fn read<R: Drop + Read + Seek>(&mut self, schema: &Schema, reader: &mut R, format: Format<'_>) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsFormat F-FnMut.post usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives scan schema.now format run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        match format {
+            Format::Sequential(stream) => self.stream(schema, reader, stream),
+            Format::ArrowFile => self.read_file(Some(schema), reader),
             Format::Parquet => self.parquet(schema, reader),
         }
     }
 
-    fn parquet<R: Drop + Read + Seek>(&mut self, schema: &Schema, reader: &mut R) -> Result<(), ScanError> {
-        let footer = parquet::open(reader).map_err(ScanError::Parquet)?;
-        let metadata = footer.parse().map_err(ScanError::Parquet)?;
-        let actual = metadata.empty_batch();
-        schema.validate(&actual).map_err(ScanError::Schema)?;
+    fn parquet<R: Drop + Read + Seek>(&mut self, schema: &Schema, reader: &mut R) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsParquetFile F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) scan (specs.fit_of schema.now) run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let footer = match parquet::open(reader) {
+            Ok(footer) => footer,
+            Err(error) => return Err(ScanError::Parquet(error)),
+        };
+        let metadata = match footer.parse() {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(ScanError::Parquet(error)),
+        };
+        let work = match self.arrange(schema, metadata) {
+            Ok(work) => work,
+            Err(error) => return Err(error),
+        };
+        self.carry_out(schema, reader, work)
+    }
 
+    fn carry_out<R: Drop + Read + Seek>(&mut self, schema: &Schema, reader: &mut R, work: Work) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F) × specs.Works F-FnMut.post (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) scan (specs.work_now (specs.fit_of schema.now) work) run reader.old result reader.new after
+                  × specs.RunsAs scan last self.new after
+        }
+    {
+        match work {
+            Work::Nothing => Ok(()),
+            Work::Blanks(target, sizes) => {
+                self.blanks(&target, &sizes);
+                Ok(())
+            }
+            Work::Whole(plan) => match self.read_groups(Some(schema), reader, plan) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(ScanError::Parquet(error)),
+            },
+            Work::Part(target, plan) => match self.read_groups(Some(&target), reader, plan) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(ScanError::Parquet(error)),
+            },
+        }
+    }
+
+    /// The footer tells the heights when every column that is needed is missing.
+    fn blanks(&mut self, target: &Schema, sizes: &[usize])
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run
+              → (after : specs.ScanRun F) × specs.SeesBlanks F-FnMut.post scan target.now.fields sizes.now run after × specs.RunsAs scan last self.new after
+        }
+    {
+        for &rows in sizes {
+            if !self.accept(target.missing_batch(rows)) { return; }
+        }
+    }
+
+    fn arrange(&self, schema: &Schema, metadata: parquet::Metadata<'_>) -> Result<Work, ScanError>
+        ensures {
+            (histories : _) → specs.AllRecall self.now.scan.now.operations self.now.state histories
+              → elim result [ Ok it ↦ Ok (specs.work_now (specs.fit_of schema.now) it) | Err error ↦ Err error ]
+                ≡ specs.file_work metadata.scope metadata.start (metadata.file, specs.columns_now metadata.columns) (specs.fit_of schema.now) self.now.scan.now.operations histories
+        }
+    {
+        let actual = metadata.empty_batch();
+        match schema.validate(&actual) {
+            Ok(()) => (),
+            Err(error) => return Err(ScanError::Schema(error)),
+        }
         // A checked conversion must run before a filter could hide a bad row.
         let logical = schema.empty_batch();
-        let casts = actual.columns().iter().any(|(name, c)| {
-            logical.column(name).is_some_and(|target| c.data_type() != target.data_type())
-        });
-        if casts {
-            let plan = metadata.plan(None, None).map_err(ScanError::Parquet)?;
-            plan.visit(reader, &mut |b| self.aligned(schema, b)).map_err(ScanError::Parquet)?;
-            return Ok(());
+        if needs_casts(&actual, &logical) {
+            return match planned(metadata, None, None) {
+                Ok(plan) => Ok(Work::Whole(plan)),
+                Err(error) => Err(error),
+            };
         }
-
-        let bounds = super::pruning::range(&self.scan.operations);
-        if bounds.is_some_and(|(name, _, lo, hi)| lo > hi || actual.column(name).is_none()) {
+        let bounds = range(&self.scan.operations);
+        if out_of_reach(bounds, &actual) {
             // Validate all chunk metadata even when no row can pass the leading filter.
-            metadata.plan(None, None).map_err(ScanError::Parquet)?;
-            return Ok(());
+            return match planned(metadata, None, None) {
+                Ok(_) => Ok(Work::Nothing),
+                Err(error) => Err(error),
+            };
         }
-        let needed = super::pruning::inputs(&self.scan.operations, &self.state, &logical);
-        let names: Vec<&str> = needed.iter().map(|name| name.as_str()).collect();
-        let target = schema.project(&names).map_err(ScanError::Schema)?;
-        let physical: Vec<&str> = names.into_iter().filter(|s| actual.column(s).is_some()).collect();
+        let needed = inputs(&self.scan.operations, &self.state, &logical);
+        let names = views(&needed);
+        let target = match schema.project(&names) {
+            Ok(target) => target,
+            Err(error) => return Err(ScanError::Schema(error)),
+        };
+        let physical = present(&names, &actual);
         if physical.is_empty() {
-            // The footer supplies the height when every projected field is missing.
-            let plan = metadata.plan(None, bounds).map_err(ScanError::Parquet)?;
-            for rows in plan.group_sizes() {
-                if !self.accept(target.missing_batch(rows)) { break; }
-            }
-        } else {
-            let plan = metadata.plan(Some(&physical), bounds).map_err(ScanError::Parquet)?;
-            plan.visit(reader, &mut |b| self.aligned(&target, b)).map_err(ScanError::Parquet)?;
+            return match planned(metadata, None, bounds) {
+                Ok(plan) => Ok(Work::Blanks(target, plan.group_sizes())),
+                Err(error) => Err(error),
+            };
         }
-        Ok(())
+        match planned(metadata, Some(&physical), bounds) {
+            Ok(plan) => Ok(Work::Part(target, plan)),
+            Err(error) => Err(error),
+        }
     }
 }

@@ -190,10 +190,25 @@ impl GroupedScan {
 
     #[unconfined]
     pub fn collect_files<'a, I>(self, schema: &crate::Schema, files: I) -> Result<RecordBatch, ScanError>
-    where I: Drop + IntoIterator<Item = super::Input<'a>>, I::IntoIter: Drop {
-        let mut fold = Fold { report: self.report, failure: None };
-        self.scan.visit_files(schema, files, |batch| fold.add(&batch))?;
-        fold.finish()
+    where I: Drop + IntoIterator<Item = super::Input<'a>>, I::IntoIter: Drop
+        ensures {
+            (query : _) → specs.Answers query [] self.report
+              → specs.ScansFilesTo I-IntoIter-Iterator.next_gives (specs.Folds query) usize_bits self.scan schema.now (I-IntoIterator.into_iter_gives files) ([], None)
+                  (λ scanned held. specs.table_given result ≡ specs.grouped_as query scanned held)
+        }
+    {
+        let GroupedScan { scan, report } = self;
+        let mut fold = Fold { report, failure: None };
+        match scan.scan_files(schema, files, &mut |batch: RecordBatch| -> bool
+            ensures told {
+                (query : _) (held : _) → specs.FoldsAs query fold.old held
+                  → (then_ : specs.Folded) × specs.Folds query held batch result then_ × specs.FoldsAs query after.fold.old then_
+            }
+            ensures keeps { after.fold.new ≡ fold.new }
+        { fold.add(&batch) }) {
+            Ok(_) => fold.finish(),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn collect_parquet<R: Drop + Read + Seek>(self, reader: &mut R) -> Result<RecordBatch, ScanError>

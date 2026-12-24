@@ -1,0 +1,218 @@
+from Prim.Native.Nat use ◌^◌, ◌-◌
+from Rattle.dataframe.specs.Columns use Table, column_of, type_of
+from Rattle.dataframe.specs.CsvBatches use CsvSchema, VisitsBatches, csv_columns, is_unread, schema_checked
+from Rattle.dataframe.specs.CsvStreams use Visited
+from Rattle.dataframe.specs.JsonStreams use JsonSchema, VisitsLines, is_cut_off, json_checked, json_columns
+from Rattle.dataframe.specs.ParquetPlans use PlanNow, Range, group_sizes, groups_talk, opening_talk, plan_in, plan_now
+from Rattle.dataframe.specs.ParquetScans use footer_known
+from Rattle.dataframe.specs.ParquetSchemas use ColumnsNow, is_nil
+from Rattle.dataframe.specs.Picks use aligned
+from Rattle.dataframe.specs.Pruning use inputs, range_of
+from Rattle.dataframe.specs.Visits use counted
+from Rattle.dataframe.specs.Scans use Accepts, AcceptsAligned, History, Opens, ReadsArrowFile, ReadsStream, ScanRun, TakesBatch, all_read, ended, failed_run, fresh_run, is_over, outcome
+from Rattle.dataframe.specs.Schemas use Fields, accepted, blank_table, header, narrowed, same_type
+from Rattle.dataframe.specs.Talks use Answer, Happens, Meets, Question, Seekers
+from Rattle.dataframe.specs.ThriftBytes use Thrift
+from Rattle.dataframe.types use batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, csv-batches-BatchReadError, jsonl-Error, parquet-Error, parquet-reader-Budget, scan-Scan, scan-ScanError, scan-files-Format, scan-files-Input, scan-files-Source, scan-files-Stream, scan-files-Work, scan-steps-Operation
+from Rattle.std.specs.System.Io.Seeking use Seeking
+from Rattle.std.specs.System.Io.Streams use Giving, Reading
+from RattleGenerated.Prelude use Lift, List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, ℕ
+from RattleIntegers.Integer use leb_ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use map
+from std.Logic use ◌⊎◌
+
+-- Scans of a list of files. The tables of each file should fit one schema.
+
+abbrev pub Fit : Type 0
+Fit = Fields × List Bool
+
+-- ---- Parquet files
+
+-- A column of the file has another type than the schema gives it.
+abbrev pub needs_casts : (actual logical : Table) → Bool
+needs_casts [] _ = false
+needs_casts (first ∷ rest) logical = elim (column_of first.0 logical) [
+    None ↦ needs_casts rest logical
+  | Some column ↦ not (same_type (type_of first.1) (type_of column)) || needs_casts rest logical
+  ]
+
+-- The filters in front let no row of this file through.
+abbrev pub out_of_reach : Option Range → (actual : Table) → Bool
+out_of_reach None _ = false
+out_of_reach (Some (name, (_, (low, high)))) actual = not (leb_ℤ low high) || elim (column_of name actual) [ None ↦ true | Some _ ↦ false ]
+
+abbrev pub names_there : List (List ℕ) → (actual : Table) → List (List ℕ)
+names_there [] _ = []
+names_there (name ∷ rest) actual = elim (column_of name actual) [ None ↦ names_there rest actual | Some _ ↦ name ∷ names_there rest actual ]
+
+-- What to do with a file: nothing, or show tables of blanks with these heights, or read its row groups.
+pub data FileWork : Type 0 where
+  idle : FileWork
+  blanks : Fields → List ℕ → FileWork
+  tables : Fit → PlanNow → FileWork
+
+abbrev pub planned_work : (PlanNow → FileWork) → Result PlanNow parquet-Error → Result FileWork scan-ScanError
+planned_work make (Ok plan) = Ok (make plan)
+planned_work _ (Err error) = Err (scan-ScanError.Parquet error)
+
+abbrev pub read_some_of : parquet-reader-Budget → (start : ℕ) → Thrift × ColumnsNow → Option Range → (names : List (List ℕ)) → Fit → Result FileWork scan-ScanError
+read_some_of scope start file range names target = cond (is_nil names)
+  (planned_work (λ plan. blanks target.0 (group_sizes plan.1.1)) (plan_in scope start file None range))
+  (planned_work (tables target) (plan_in scope start file (Some names) range))
+
+abbrev pub read_needed : parquet-reader-Budget → (start : ℕ) → Thrift × ColumnsNow → Option Range → (needed : List (List ℕ)) → Fit → Result FileWork scan-ScanError
+read_needed scope start file range needed fit = elim (narrowed (map (λ name. record { now = name }) needed) fit.0 fit.1) [
+    Err error ↦ Err (scan-ScanError.Schema error)
+  | Ok target ↦ read_some_of scope start file range (names_there needed (blank_table 0 file.1.0)) target
+  ]
+
+-- A checked conversion has to run before a filter could hide a bad row, so then the whole file is read.
+abbrev pub file_work : parquet-reader-Budget → (start : ℕ) → Thrift × ColumnsNow → Fit → List scan-steps-Operation → List History → Result FileWork scan-ScanError
+file_work scope start file fit operations histories =
+  let actual = blank_table 0 file.1.0 in let logical = blank_table 0 fit.0 in let range = range_of operations None in
+  elim (accepted (header actual) fit.0 fit.1) [
+    Err error ↦ Err (scan-ScanError.Schema error)
+  | Ok _ ↦ cond (needs_casts actual logical) (planned_work (tables fit) (plan_in scope start file None None))
+      (cond (out_of_reach range actual) (planned_work (λ _. idle) (plan_in scope start file None None))
+        (read_needed scope start file range (inputs operations histories logical) fit))
+  ]
+
+abbrev pub fit_of : batch-schema-Schema → Fit
+fit_of schema = (schema.fields, schema.casts)
+
+abbrev pub work_now : Fit → scan-files-Work → FileWork
+work_now _ scan-files-Work.Nothing = idle
+work_now _ (scan-files-Work.Blanks target sizes) = blanks target.fields sizes
+work_now fit (scan-files-Work.Whole plan) = tables fit (plan_now plan)
+work_now _ (scan-files-Work.Part target plan) = tables (fit_of target) (plan_now plan)
+
+-- Tables with these heights go through the scan until no more is wanted.
+abbrev pub SeesBlanks {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → Fields → List ℕ → ScanRun V → ScanRun V → Type 𝓁
+SeesBlanks _ _ _ [] run after = Lift {0, 𝓁} (after ≡ run)
+SeesBlanks {V = V} shows scan fields (rows ∷ rest) run after = (goes : Bool) × (next : ScanRun V) × Accepts shows scan run (blank_table rows fields) goes next
+  × cond goes (SeesBlanks shows scan fields rest next after) (Lift {0, 𝓁} (after ≡ next))
+
+abbrev pub TakesFit {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → scan-Scan → Fit → ScanRun V → Table → (goes : Bool) → ScanRun V → Type 𝓁
+TakesFit shows scan fit run table goes after = elim (aligned fit.0 fit.1 table) [
+    Err error ↦ Lift {0, 𝓁} ((goes ≡ false) × (after ≡ failed_run run (scan-ScanError.Schema error)))
+  | Ok fits ↦ Accepts shows scan run fits goes after
+  ]
+
+abbrev pub Works {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (answers : (question : Question Table) → S → Answer question → S → Type 0) → scan-Scan
+  → FileWork → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+Works _ _ _ idle run before result after end = Lift {0, 𝓁} ((result ≡ Ok tt) × (after ≡ before) × (end ≡ run))
+Works shows _ scan (blanks fields sizes) run before result after end = SeesBlanks shows scan fields sizes run end × (result ≡ Ok tt) × (after ≡ before)
+Works shows answers scan (tables fit plan) run before result after end = (read : Result ℕ parquet-Error)
+  × Happens (Meets answers (TakesFit shows scan fit)) (groups_talk plan plan.1.1 0) (before, run) read (after, end) × (result ≡ all_read scan-ScanError.Parquet read)
+
+abbrev pub ReadsParquetFile {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (answers : (question : Question Table) → S → Answer question → S → Type 0) → scan-Scan → Fit
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsParquetFile {S = S} shows answers scan fit run before result after end =
+  (opened : Result (ℕ × List ℕ) parquet-Error) × (middle : S) × Happens answers (opening_talk parquet-reader-Budget.Group) before opened middle × elim (footer_known opened) [
+    Err error ↦ Lift {0, 𝓁} ((result ≡ Err (scan-ScanError.Parquet error)) × (after ≡ middle) × (end ≡ run))
+  | Ok footer ↦ elim (file_work parquet-reader-Budget.Group footer.0 footer.1 fit scan.operations run.histories) [
+      Err error ↦ Lift {0, 𝓁} ((result ≡ Err error) × (after ≡ middle) × (end ≡ run))
+    | Ok work ↦ Works shows answers scan work run middle result after end
+    ]
+  ]
+
+-- ---- Text files
+
+-- The columns of a text are checked against the schema before anything is read.
+abbrev pub fitting : {E : Type 0} → (E → scan-ScanError) → Fit → Result Table E → Option scan-ScanError
+fitting wrap _ (Err error) = Some (wrap error)
+fitting _ fit (Ok empty) = elim (accepted (header empty) fit.0 fit.1) [ Err error ↦ Some (scan-ScanError.Schema error) | Ok _ ↦ None ]
+
+abbrev pub ReadsText {𝓁} : {V S E : Type 0} → (wrap : E → scan-ScanError) → (no_rows : E) → (fault : Option scan-ScanError) → (size : ℕ) → (visits : Result ℕ E → Type 𝓁)
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsText wrap no_rows (Some error) size visits run before result after end = Lift {0, 𝓁} ((result ≡ Err error) × (after ≡ before) × (end ≡ run))
+ReadsText {E = E} wrap no_rows None size visits run before result after end = cond (eqb size 0)
+  (Lift {0, 𝓁} ((result ≡ Err (wrap no_rows)) × (after ≡ before) × (end ≡ run)))
+  ((read : Result ℕ E) × visits read × (result ≡ all_read wrap read))
+
+abbrev pub ReadsStreamFile {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → (limit : ℕ) → batch-schema-Schema → scan-files-Stream
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsStreamFile shows reads scan limit schema scan-files-Stream.Arrow = ReadsStream shows reads scan limit (Some (record { now = schema }))
+ReadsStreamFile {V = V} {S = S} shows reads scan limit schema (scan-files-Stream.Csv fields size) = λ run before result after end.
+  ReadsText {V = V} {S = S} scan-ScanError.Csv csv-batches-BatchReadError.ZeroBatchSize (fitting scan-ScanError.Csv (fit_of schema) (schema_checked (csv_columns fields.now))) size
+    (λ read. Visited reads (λ broke text read last. VisitsBatches (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit false broke run text read last) (is_unread read) before after read end)
+    run before result after end
+ReadsStreamFile {V = V} {S = S} shows reads scan limit schema (scan-files-Stream.JsonLines fields size) = λ run before result after end.
+  ReadsText {V = V} {S = S} scan-ScanError.JsonLines jsonl-Error.ZeroBatchSize (fitting scan-ScanError.JsonLines (fit_of schema) (json_checked (json_columns fields.now))) size
+    (λ read. Visited reads (λ broke text read last. VisitsLines (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit broke run text read last) (is_cut_off read) before after read end)
+    run before result after end
+
+abbrev pub ReadsFormat {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → Reading S ℕ → Seeking S → Giving S ℕ → scan-Scan → batch-schema-Schema → scan-files-Format
+  → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
+ReadsFormat shows bits reads seeks tells scan schema scan-files-Format.Parquet = ReadsParquetFile shows (Seekers bits reads seeks tells) scan (fit_of schema)
+ReadsFormat shows bits reads seeks tells scan schema scan-files-Format.ArrowFile = ReadsArrowFile shows (Seekers bits reads seeks tells) scan (Some (record { now = schema }))
+ReadsFormat shows bits reads _ _ scan schema (scan-files-Format.Sequential stream) = ReadsStreamFile shows reads scan (2 ^ bits - 1) schema stream
+
+-- ---- One file of the list
+
+-- Rattle's library promises nothing about the bytes that come from a file of the system, or
+-- from a reader whose type is hidden. So these say what is made of the bytes, whatever they were.
+abbrev pub some_bytes : Reading ⊤ ℕ
+some_bytes _ _ _ _ _ = ⊤
+
+abbrev pub some_seek : Seeking ⊤
+some_seek _ _ _ _ = ⊤
+
+abbrev pub some_place : Giving ⊤ ℕ
+some_place _ _ _ = ⊤
+
+abbrev pub ReadsUnknown {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → scan-Scan → batch-schema-Schema → scan-files-Format → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+ReadsUnknown shows bits scan schema format run result end = ReadsFormat shows bits some_bytes some_seek some_place scan schema format run tt result tt end
+
+-- What the caller put in the list.
+pub data SourceNow : Type 0 where
+  lent_reader : scan-files-Format → SourceNow
+  at_path : List ℕ → scan-files-Format → SourceNow
+  lent_table : batch-RecordBatch → SourceNow
+
+abbrev pub source_now : scan-files-Input → SourceNow
+source_now input = elim input.field-0 [
+    scan-files-Source.Seekable _ format ↦ lent_reader format
+  | scan-files-Source.Sequential _ stream ↦ lent_reader (scan-files-Format.Sequential stream)
+  | scan-files-Source.Path path format ↦ at_path path.bytes format
+  | scan-files-Source.Batch batch ↦ lent_table batch
+  ]
+
+-- A path that can't be opened gives an error with the reason that the system gave.
+abbrev pub ReadsSource {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → scan-Scan → batch-schema-Schema → SourceNow → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+ReadsSource shows bits scan schema (lent_reader format) run result end = ReadsUnknown shows bits scan schema format run result end
+ReadsSource shows bits scan schema (at_path path format) run result end = ReadsUnknown shows bits scan schema format run result end
+  ⊎ Lift {0, 𝓁} ((kind : _) × (result ≡ Err (scan-ScanError.Open (record { bytes = path }) kind)) × (end ≡ run))
+ReadsSource shows bits scan schema (lent_table batch) run result end = (goes : Bool) × AcceptsAligned shows scan schema run batch.columns goes end × (result ≡ Ok tt)
+
+-- ---- The whole list
+
+-- What ends the scan after a file: an error of its source, or else one of the scan.
+abbrev pub file_fault : Result ⊤ scan-ScanError → Option scan-ScanError → Option scan-ScanError
+file_fault (Err error) _ = Some error
+file_fault (Ok _) error = error
+
+-- The files are asked for one at a time, and none after the scan is over.
+mod _ {𝓁 𝓂} {I V : Type 0} (gives : I → Option scan-files-Input → I → Type 𝓂) (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) (bits : ℕ) (scan : scan-Scan) (schema : batch-schema-Schema) where
+  pub data ReadsFiles : (index : ℕ) → I → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type (𝓁 ⊔ 𝓂) where
+    no_more_files : {index : ℕ} {files left : I} {run : ScanRun V} → gives files None left → ReadsFiles index files run (Ok tt) run
+    file_failed : {index : ℕ} {files left : I} {run end : ScanRun V} {input : scan-files-Input} {read : Result ⊤ scan-ScanError} {error : scan-ScanError}
+      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read end → file_fault read end.error ≡ Some error
+      → ReadsFiles index files run (Err (scan-ScanError.File index error)) end
+    last_file : {index : ℕ} {files left : I} {run end : ScanRun V} {input : scan-files-Input} {read : Result ⊤ scan-ScanError}
+      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read end → file_fault read end.error ≡ None → is_over scan end ≡ true
+      → ReadsFiles index files run (Ok tt) end
+    next_file : {index : ℕ} {files left : I} {run middle end : ScanRun V} {input : scan-files-Input} {read result : Result ⊤ scan-ScanError}
+      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read middle → file_fault read middle.error ≡ None → is_over scan middle ≡ false
+      → ReadsFiles (counted 18446744073709551615 index) left middle result end → ReadsFiles index files run result end
+
+  -- The steps are tried on the schema first. `Ends` tells what the end of the scan and what the visitor then holds come to.
+  abbrev pub ScansFilesTo : (begins : I → Type 0) → (visit : V) → (Ends : Result ℕ scan-ScanError → V → Type 0) → Type (𝓁 ⊔ 𝓂)
+  ScansFilesTo begins visit Ends = (opened : Result ⊤ scan-ScanError) × (first : ScanRun V) × Lift {𝓁, 𝓂} (Opens shows scan (fresh_run scan.operations visit) (blank_table 0 schema.fields) opened first) × elim opened [
+      Err error ↦ Lift {0, 𝓁 ⊔ 𝓂} (Ends (Err error) visit)
+    | Ok _ ↦ cond (is_over scan first) (Lift {0, 𝓁 ⊔ 𝓂} (Ends (outcome first) first.visitor))
+        ((files : I) × begins files × (read : Result ⊤ scan-ScanError) × (last : ScanRun V) × ReadsFiles 0 files first read last × Ends (ended read last) last.visitor)
+    ]
