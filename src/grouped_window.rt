@@ -17,7 +17,7 @@ ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
 ghost { from native.List use length };
 ghost { from std.Bool use Bool };
 ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
-ghost { from Rattle.dataframe.types use grouped_window-WindowError as grouped_window_WindowError };
+ghost { from Rattle.dataframe.types use grouped_window-Op as grouped_window_Op, grouped_window-WindowError as grouped_window_WindowError };
 ghost { from std.Path use ◌≡◌ };
 
 #[derive(Debug, PartialEq, Drop)]
@@ -49,22 +49,30 @@ pub struct Window {
 }
 
 impl Window {
-    fn named(input: &str, op: Op, output: &str) -> Self {
+    fn named(input: &str, op: Op, output: &str) -> Self
+        ensures { result ≡ record { input = input.now; output = output.now; op = op } }
+    {
         Self { input: input.to_string(), op, output: output.to_string() }
     }
 
     /// Previous value by position, preserving nulls and type. Zero copies the current value.
-    pub fn lag(input: &str, offset: usize, output: &str) -> Self {
+    pub fn lag(input: &str, offset: usize, output: &str) -> Self
+        ensures { result ≡ record { input = input.now; output = output.now; op = grouped_window_Op.Lag offset } }
+    {
         Self::named(input, Op::Lag(offset), output)
     }
 
     /// Null inputs emit null and leave the running total unchanged.
-    pub fn cumulative_sum(input: &str, output: &str) -> Self {
+    pub fn cumulative_sum(input: &str, output: &str) -> Self
+        ensures { result ≡ record { input = input.now; output = output.now; op = grouped_window_Op.CumulativeSum } }
+    {
         Self::named(input, Op::CumulativeSum, output)
     }
 
     /// Mean of the non-null values in the last width positions, including this row.
-    pub fn rolling_mean(input: &str, width: usize, output: &str) -> Self {
+    pub fn rolling_mean(input: &str, width: usize, output: &str) -> Self
+        ensures { result ≡ record { input = input.now; output = output.now; op = grouped_window_Op.RollingMean width } }
+    {
         Self::named(input, Op::RollingMean(width), output)
     }
 }
@@ -112,13 +120,23 @@ fn inputs_for<'a>(batch: &'a RecordBatch, windows: &[Window]) -> Result<Vec<&'a 
 }
 
 impl GroupWindow {
-    pub fn new(keys: &[&str], windows: &[Window]) -> Result<Self, WindowError> {
+    /// The names of the keys and of the new columns must differ.
+    pub fn new(keys: &[&str], windows: &[Window]) -> Result<Self, WindowError>
+        ensures {
+            elim result [
+                Err error ↦ specs.asked_fault (map (λ it. it.now) keys.now) windows.now ≡ Some error
+              | Ok made ↦ (specs.asked_fault (map (λ it. it.now) keys.now) windows.now ≡ None)
+                  × (made.keys ≡ map (λ it. it.now) keys.now) × (made.windows ≡ windows.now) × specs.After [] made ]
+        }
+    {
         if keys.is_empty() { return Err(WindowError::NoKeys); }
         if windows.is_empty() { return Err(WindowError::NoWindows); }
         let mut names = BTreeSet::new();
+        let mut columns = Vec::with_capacity(keys.len());
         for key in keys {
             if key.is_empty() { return Err(WindowError::EmptyName); }
             if !names.insert(*key) { return Err(WindowError::DuplicateName(key.to_string())); }
+            columns.push(key.to_string());
         }
         for window in windows {
             if window.input.is_empty() || window.output.is_empty() { return Err(WindowError::EmptyName); }
@@ -128,8 +146,7 @@ impl GroupWindow {
             if matches!(window.op, Op::RollingMean(0)) { return Err(WindowError::ZeroWindow); }
         }
         Ok(Self {
-            keys: keys.iter().map(|key| key.to_string()).collect(),
-            windows: windows.to_vec(), rows: 0, bound: None, failed: false,
+            keys: columns, windows: windows.to_vec(), rows: 0, bound: None, failed: false,
         })
     }
 
