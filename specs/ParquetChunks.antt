@@ -1,0 +1,296 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.codecs.specs use crc32, gzip_out, snappy_out
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.core.specs.Sequences.Slice.Nested use rows
+from Rattle.dataframe.specs.Columns use cells, is_blank
+from Rattle.dataframe.specs.Compact use bitmap_len, from_buffers
+from Rattle.dataframe.specs.Packing use bitmap, dense, is_there, lanes, packed_from
+from Rattle.dataframe.specs.ParquetPages use level_rows, levels_in, nulls_in
+from Rattle.dataframe.specs.ParquetValues use Taking, numbers_in, on_page, page_rows, page_values, places_in, plain_in
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.ThriftBytes use is_found, length_first, member, member_needed, object_first, on_first, small_at
+from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactColumn, parquet-Compression, parquet-Error, parquet-compact-Value, parquet-pages-Body, parquet-pages-Held, parquet-pages-Page, parquet-pages-Pages, parquet-pages-Shape, parquet-pages-packed-Cells
+from Rattle.lz4.specs use block_out
+from Rattle.zstd.specs use decoded
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The pages of one column chunk.
+
+abbrev pub PageHeader : Type 0
+PageHeader = parquet-compact-Value
+
+abbrev pub held_bytes : parquet-pages-Held → List ℕ
+held_bytes (parquet-pages-Held.Lent bytes) = bytes.now
+held_bytes (parquet-pages-Held.Made bytes) = bytes
+
+abbrev pub shape_of : (optional : Bool) (count data_offset : ℕ) → parquet-Compression → (total : ℕ) → parquet-pages-Shape
+shape_of optional count data_offset compression total = record { optional = optional; count = count; data_offset = data_offset; compression = compression; total = total }
+
+-- ---- A page's header
+
+abbrev pub sum_is : (sum : ℕ) → PageHeader → Bool
+sum_is sum (parquet-compact-Value.Num kind n) = eqb kind 5 && eqb (unsigned 64 n % 4294967296) sum
+sum_is _ _ = false
+
+-- A checksum is of the bytes as they are stored.
+abbrev pub sum_right : List ℕ → PageHeader → Bool
+sum_right bytes header = elim (member (pos 4) header) as (λ _. Bool) [ None ↦ true | Some it ↦ sum_is (crc32 bytes) it ]
+
+abbrev pub holds : PageHeader → (at id : ℤ) → Bool
+holds header at id = cond (eqb_ℤ at id) (is_found (member at header)) (not (is_found (member at header)))
+
+-- The header has the details of this kind of page and of no other.
+abbrev pub detailed : PageHeader → (kind : ℕ) → ℤ → Result ℕ parquet-Error
+detailed header kind id = cond (holds header (pos 5) id && (holds header (pos 6) id && (holds header (pos 7) id && holds header (pos 8) id))) (Ok kind) (Err parquet-Error.InvalidPage)
+
+-- 0 and 3 are the two versions of a data page, 2 is a dictionary.
+abbrev pub page_kind : PageHeader → Result ℕ parquet-Error
+page_kind header = on_page (small_at (pos 1) header) (λ kind. cond (eqb kind 0) (detailed header 0 (pos 5)) (cond (eqb kind 2) (detailed header 2 (pos 7))
+  (cond (eqb kind 3) (detailed header 3 (pos 8)) (Err parquet-Error.UnsupportedFeature))))
+
+abbrev pub opted : parquet-Compression → PageHeader → Result parquet-Compression parquet-Error
+opted codec (parquet-compact-Value.Num kind _) = cond (eqb kind 1) (Ok codec) (cond (eqb kind 2) (Ok parquet-Compression.Uncompressed) (Err parquet-Error.InvalidPage))
+opted _ _ = Err parquet-Error.InvalidPage
+
+-- A page of the second version can say that its values aren't compressed.
+abbrev pub codec_in : parquet-Compression → PageHeader → Result parquet-Compression parquet-Error
+codec_in codec details = elim (member (pos 7) details) as (λ _. Result parquet-Compression parquet-Error) [ None ↦ Ok codec | Some it ↦ opted codec it ]
+
+-- The levels, the payload, and the payload's compression. Only the second version has levels
+-- in front, and they are never compressed.
+abbrev pub split_levels : List ℕ → PageHeader → (kind : ℕ) → parquet-Compression → Result (List ℕ × (List ℕ × parquet-Compression)) parquet-Error
+split_levels bytes header kind codec = cond (eqb kind 3)
+  (on_page (member_needed (pos 8) header) (λ details. on_page (small_at (pos 6) details) (λ nesting. cond (eqb nesting 0)
+    (on_page (codec_in codec details) (λ codec. on_page (small_at (pos 5) details) (λ size.
+      cond (ltb (length bytes) size) (Err parquet-Error.Truncated) (Ok (take size bytes, (drop size bytes, codec)))))) (Err parquet-Error.UnsupportedNesting))))
+  (Ok ([], (bytes, codec)))
+
+abbrev pub or_invalid : Option (List ℕ) → Result (List ℕ) parquet-Error
+or_invalid None = Err parquet-Error.InvalidPage
+or_invalid (Some bytes) = Ok bytes
+
+abbrev pub of_length : (size : ℕ) → Option (List ℕ) → Option (List ℕ)
+of_length _ None = None
+of_length size (Some it) = cond (eqb (length it) size) (Some it) None
+
+abbrev pub raw_block : (size : ℕ) → List ℕ → Option (List ℕ)
+raw_block size payload = cond (ltb (255 * length payload) size) None (of_length size (block_out 0 size [] payload))
+
+abbrev pub unpacked_page : parquet-Compression → (size : ℕ) → List ℕ → Result (List ℕ) parquet-Error
+unpacked_page parquet-Compression.Uncompressed size payload = cond (eqb (length payload) size) (Ok payload) (Err parquet-Error.InvalidPage)
+unpacked_page parquet-Compression.Lz4Raw size payload = or_invalid (raw_block size payload)
+unpacked_page parquet-Compression.Zstd size payload = or_invalid (decoded payload size)
+unpacked_page parquet-Compression.Gzip size payload = or_invalid (gzip_out size payload)
+unpacked_page parquet-Compression.Snappy size payload = or_invalid (snappy_out size payload)
+
+-- ---- Pages one after another
+
+-- The bytes left, how many more there may be unpacked, the rows so far, and if there was no data page yet.
+abbrev pub PagesNow : Type 0
+PagesNow = List ℕ × (ℕ × (ℕ × Bool))
+
+abbrev pub pages_now : parquet-pages-Pages → PagesNow
+pages_now it = (it.rest.now, (it.left, (it.rows, it.fresh)))
+
+-- Where a page starts, its kind, its header, its levels and its values.
+abbrev pub PageBodyNow : Type 0
+PageBodyNow = ℕ × (ℕ × (PageHeader × (List ℕ × List ℕ)))
+
+abbrev pub page_body_now : parquet-pages-Body → PageBodyNow
+page_body_now it = (it.offset, (it.kind, (it.header, (it.levels.now, held_bytes it.values))))
+
+abbrev pub PageBodyRead : Type 0
+PageBodyRead = Result (Option (PageBodyNow × PagesNow)) parquet-Error
+
+-- What follows a header: `size` bytes that unpack to `raw`.
+abbrev pub body_after : parquet-pages-Shape → PagesNow → (header : PageHeader) → (size raw taken : ℕ) → List ℕ → PageBodyRead
+body_after shape (whole, (left, more)) header size raw taken text =
+  cond (ltb (length text) size) (Err parquet-Error.Truncated) (cond (sum_right (take size text) header)
+    (on_page (page_kind header) (λ kind. on_page (split_levels (take size text) header kind shape.compression) (λ parts.
+      cond (ltb raw (length parts.0)) (Err parquet-Error.InvalidPage) (on_page (unpacked_page parts.1.1 (raw - length parts.0) parts.1.0) (λ values.
+        Ok (Some ((shape.total - length whole, (kind, (header, (parts.0, values)))), (drop size text, (left - taken - raw, more)))))))))
+    (Err parquet-Error.InvalidPage))
+
+abbrev pub header_after : parquet-pages-Shape → PagesNow → (header : PageHeader) → List ℕ → PageBodyRead
+header_after shape now header text = on_page (small_at (pos 3) header) (λ size. on_page (small_at (pos 2) header) (λ raw.
+  let taken = length now.0 - length text in
+  cond (ltb (length text) (length now.0)) (cond (ltb now.1.0 taken || ltb (now.1.0 - taken) raw) (Err parquet-Error.InvalidPage) (body_after shape now header size raw taken text))
+    (Err parquet-Error.InvalidPage)))
+
+abbrev pub next_page : parquet-pages-Shape → PagesNow → PageBodyRead
+next_page shape now = cond (is_blank now.0)
+  (cond (eqb now.1.0 0 && eqb now.1.1.0 shape.count) (Ok None) (Err parquet-Error.InvalidPage))
+  (on_first (object_first 512 now.0) (header_after shape now))
+
+-- Which rows have a value, and the values.
+abbrev pub PageLaid : Type 0
+PageLaid = List Bool × List ℕ
+
+-- A page of the first version has its levels in front of the values, after four bytes with their size.
+abbrev pub levels_before : (optional : Bool) (rows : ℕ) → List ℕ → Result PageLaid parquet-Error
+levels_before false rows values = Ok (replicate rows true, values)
+levels_before true rows values = on_first (length_first values) (λ size rest. cond (ltb (length rest) size) (Err parquet-Error.Truncated)
+  (on_page (levels_in rows (take size rest)) (λ levels. Ok (levels, drop size rest))))
+
+abbrev pub plain_levels : List ℕ → (optional : Bool) (rows : ℕ) → Result (List Bool) parquet-Error
+plain_levels prefix true rows = levels_in rows prefix
+plain_levels prefix false rows = cond (is_blank prefix) (Ok (replicate rows true)) (Err parquet-Error.InvalidPage)
+
+-- How many rows, the encoding, and what the page holds.
+abbrev pub first_version : PageHeader → List ℕ → (optional : Bool) (remaining : ℕ) → Result (ℕ × (ℕ × PageLaid)) parquet-Error
+first_version header values optional remaining = on_page (member_needed (pos 5) header) (λ details. on_page (small_at (pos 1) details) (λ rows.
+  cond (ltb remaining rows) (Err parquet-Error.InvalidPage)
+    (on_page (small_at (pos 3) details) (λ definition. cond (eqb definition 3) (on_page (small_at (pos 4) details) (λ repetition. cond (eqb repetition 3)
+      (on_page (small_at (pos 2) details) (λ encoding. on_page (levels_before optional rows values) (λ laid. Ok (rows, (encoding, laid)))))
+      (Err parquet-Error.UnsupportedEncoding))) (Err parquet-Error.UnsupportedEncoding)))))
+
+-- The second version also says how many rows have no value.
+abbrev pub second_version : PageHeader → (prefix values : List ℕ) → (optional : Bool) (remaining : ℕ) → Result (ℕ × (ℕ × PageLaid)) parquet-Error
+second_version header prefix values optional remaining = on_page (member_needed (pos 8) header) (λ details. on_page (small_at (pos 1) details) (λ rows.
+  cond (ltb remaining rows) (Err parquet-Error.InvalidPage)
+    (on_page (small_at (pos 3) details) (λ again. cond (eqb again rows) (on_page (small_at (pos 2) details) (λ nulls. on_page (small_at (pos 4) details) (λ encoding.
+      on_page (plain_levels prefix optional rows) (λ levels. cond (eqb nulls (nulls_in levels)) (Ok (rows, (encoding, (levels, values)))) (Err parquet-Error.InvalidPage)))))
+      (Err parquet-Error.InvalidPage)))))
+
+abbrev pub dictionary_rows : PageHeader → Result ℕ parquet-Error
+dictionary_rows header = on_page (member_needed (pos 7) header) (λ details. on_page (small_at (pos 1) details) (λ rows. cond (ltb 8388608 rows) (Err parquet-Error.Limit)
+  (on_page (small_at (pos 2) details) (λ encoding. cond (eqb encoding 0 || eqb encoding 2) (Ok rows) (Err parquet-Error.UnsupportedEncoding)))))
+
+abbrev pub PageShown : Type 0
+PageShown = parquet-pages-Page × PageLaid
+
+abbrev pub version_of : (kind : ℕ) → PageHeader → (prefix values : List ℕ) → (optional : Bool) (remaining : ℕ) → Result (ℕ × (ℕ × PageLaid)) parquet-Error
+version_of kind header prefix values optional remaining = cond (eqb kind 3) (second_version header prefix values optional remaining) (first_version header values optional remaining)
+
+-- A dictionary can only come first, and data only where the footer says it does.
+abbrev pub open_page : parquet-pages-Shape → PageBodyNow → PagesNow → Result (PageShown × PagesNow) parquet-Error
+open_page shape (offset, (kind, (header, (prefix, values)))) (rest, (left, (rows, fresh))) = cond (eqb kind 2)
+  (cond (not (eqb offset 0) || eqb shape.data_offset 0) (Err parquet-Error.InvalidPage)
+    (on_page (dictionary_rows header) (λ count. Ok ((parquet-pages-Page.Dictionary, (replicate count true, values)), (rest, (left, (rows, fresh)))))))
+  (cond (fresh && not (eqb offset shape.data_offset)) (Err parquet-Error.InvalidPage)
+    (on_page (version_of kind header prefix values shape.optional (shape.count - rows)) (λ it.
+      Ok ((parquet-pages-Page.Data it.1.0, it.1.1), (rest, (left, (rows + it.0, false)))))))
+
+-- One step for each page. Every page takes bytes, so one step more than there are bytes is enough.
+abbrev pub walked : {S : Type 0} → parquet-pages-Shape → (PageShown → S → Result S parquet-Error) → (steps : ℕ) → PagesNow → S → Result S parquet-Error
+walked _ _ zero _ _ = Err parquet-Error.InvalidPage
+walked {S = S} shape add (suc steps) now state = on_page (next_page shape now) (λ next. elim next as (λ _. Result S parquet-Error) [
+    None ↦ Ok state
+  | Some it ↦ on_page (open_page shape it.0 it.1) (λ shown. on_page (add shown.0 state) (walked shape add steps shown.1))
+  ])
+
+abbrev pub first_pages : (uncompressed : ℕ) → List ℕ → PagesNow
+first_pages uncompressed bytes = (bytes, (uncompressed, (0, true)))
+
+-- ---- Columns
+
+-- The column so far, the dictionary, and the budget.
+abbrev pub ChunkNow : Type 0
+ChunkNow = batch-Column × (Option batch-Column × ℕ)
+
+-- A dictionary's own text is not taken from the budget, but it has a limit of the same size.
+abbrev pub filled_page : batch-DataType → PageShown → ChunkNow → Result ChunkNow parquet-Error
+filled_page type (page, (rows, values)) (column, (dictionary, budget)) = elim page as (λ _. Result ChunkNow parquet-Error) [
+    parquet-pages-Page.Dictionary ↦ on_page (plain_in (blank type 0) rows values 268435456) (λ it. Ok (column, (Some it.0, budget)))
+  | parquet-pages-Page.Data encoding ↦ on_page (page_values column dictionary encoding rows values budget) (λ it. Ok (it.0, (dictionary, it.1)))
+  ]
+
+abbrev pub decoded_chunk : batch-DataType → parquet-pages-Shape → (uncompressed : ℕ) → List ℕ → (budget : ℕ) → Result (batch-Column × ℕ) parquet-Error
+decoded_chunk type shape uncompressed bytes budget =
+  on_page (walked shape (filled_page type) (suc (length bytes)) (first_pages uncompressed bytes) (blank type 0, (None, budget)))
+    (λ it. cond (eqb (cells it.0) shape.count) (Ok (it.0, it.1.1)) (Err parquet-Error.InvalidPage))
+
+-- ---- Packed columns
+
+abbrev pub as_word : List ℕ → List ℕ
+as_word it = it
+
+abbrev pub WordRows : Type 0
+WordRows = List (Option (List ℕ))
+
+abbrev pub flags_of : WordRows → List Bool
+flags_of [] = []
+flags_of (row ∷ rest) = is_there row ∷ flags_of rest
+
+abbrev pub CellsAre : (width : ℕ) → WordRows → parquet-pages-packed-Cells → Type 0
+CellsAre width rows cells = (cells.values ≡ lanes as_word width rows) × (cells.flags ≡ flags_of rows)
+
+abbrev pub all_set : List Bool → Bool
+all_set [] = true
+all_set (flag ∷ rest) = flag && all_set rest
+
+abbrev pub flags_byte : List Bool → ℕ
+flags_byte [] = 0
+flags_byte (flag ∷ rest) = cond flag 1 0 + 2 * flags_byte rest
+
+abbrev pub flags_bitmap : (bytes : ℕ) → List Bool → List ℕ
+flags_bitmap zero _ = []
+flags_bitmap (suc bytes) flags = flags_byte (take 8 flags) ∷ flags_bitmap bytes (drop 8 flags)
+
+abbrev pub words_of : (width : ℕ) → List ℕ → List (List ℕ)
+words_of width bytes = rows width (length bytes / width) bytes
+
+abbrev pub word_found : Option (List ℕ) → (next : ℕ) → Result (List ℕ × ℕ) parquet-Error
+word_found None _ = Err parquet-Error.InvalidPage
+word_found (Some it) next = Ok (it, next)
+
+abbrev pub word_of_id : List (List ℕ) → (ids : List ℕ) → Taking (List ℕ) ℕ
+word_of_id words ids at = cond (ltb at (length ids)) (word_found (get_elem? words (get_or ids at 0)) (suc at)) (Err parquet-Error.InvalidPage)
+
+abbrev pub chosen_words : List (List ℕ) → (ids : List ℕ) → List Bool → WordRows → Result WordRows parquet-Error
+chosen_words words ids rows out = on_page (page_rows (word_of_id words ids) rows out 0) (λ it. Ok it.0)
+
+abbrev pub kept_words : (width count : ℕ) → List ℕ → Result (List ℕ) parquet-Error
+kept_words width count bytes = cond (ltb (length bytes / width) count) (Err parquet-Error.Truncated) (cond (eqb (length bytes) (count * width)) (Ok bytes) (Err parquet-Error.InvalidPage))
+
+-- The rows so far, and the dictionary's bytes.
+abbrev pub WordsNow : Type 0
+WordsNow = WordRows × Option (List ℕ)
+
+abbrev pub word_places : (width : ℕ) → Option (List ℕ) → List Bool → List ℕ → WordRows → Result WordRows parquet-Error
+word_places _ None _ _ _ = Err parquet-Error.InvalidPage
+word_places width (Some dictionary) rows values out = on_page (places_in (length rows - nulls_in rows) values) (λ ids. chosen_words (words_of width dictionary) ids rows out)
+
+abbrev pub word_page : (width : ℕ) → PageShown → WordsNow → Result WordsNow parquet-Error
+word_page width (page, (rows, values)) (out, dictionary) = elim page as (λ _. Result WordsNow parquet-Error) [
+    parquet-pages-Page.Dictionary ↦ on_page (kept_words width (length rows) values) (λ it. Ok (out, Some it))
+  | parquet-pages-Page.Data encoding ↦ on_page (cond (eqb encoding 0) (numbers_in as_word width rows out values)
+      (cond (eqb encoding 2 || eqb encoding 8) (word_places width dictionary rows values out) (Err parquet-Error.UnsupportedEncoding))) (λ it. Ok (it, dictionary))
+  ]
+
+abbrev pub or_invalid_column : {E : Type 0} → Result compact-CompactColumn E → Result compact-CompactColumn parquet-Error
+or_invalid_column (Ok it) = Ok it
+or_invalid_column (Err _) = Err parquet-Error.InvalidPage
+
+-- The bitmap is left out if every row has a value.
+abbrev pub words_packed : batch-DataType → (width : ℕ) → WordRows → Result compact-CompactColumn parquet-Error
+words_packed type width rows =
+  or_invalid_column (from_buffers type (length rows) (cond (dense rows) [] (bitmap (bitmap_len (length rows)) rows)) (lanes as_word width rows))
+
+abbrev pub decoded_words : batch-DataType → (width : ℕ) → parquet-pages-Shape → (uncompressed : ℕ) → List ℕ → Result compact-CompactColumn parquet-Error
+decoded_words type width shape uncompressed bytes =
+  on_page (walked shape (word_page width) (suc (length bytes)) (first_pages uncompressed bytes) ([], None))
+    (λ it. cond (eqb (length it.0) shape.count) (words_packed type width it.0) (Err parquet-Error.InvalidPage))
+
+abbrev pub PackedChunk : Type 0
+PackedChunk = Result (compact-CompactColumn × ℕ) parquet-Error
+
+abbrev pub numbers_chunk : batch-DataType → (width : ℕ) → parquet-pages-Shape → (uncompressed : ℕ) → List ℕ → (budget : ℕ) → PackedChunk
+numbers_chunk type width shape uncompressed bytes budget = on_page (decoded_words type width shape uncompressed bytes) (λ it. Ok (it, budget))
+
+abbrev pub packed_chunk : batch-DataType → parquet-pages-Shape → (uncompressed : ℕ) → List ℕ → (budget : ℕ) → PackedChunk
+packed_chunk batch-DataType.Boolean shape uncompressed bytes budget = on_page (decoded_chunk batch-DataType.Boolean shape uncompressed bytes budget) (λ it.
+  on_page (or_invalid_column (packed_from it.0)) (λ made. Ok (made, it.1)))
+packed_chunk batch-DataType.Int32 shape uncompressed bytes budget = numbers_chunk batch-DataType.Int32 4 shape uncompressed bytes budget
+packed_chunk batch-DataType.Float32 shape uncompressed bytes budget = numbers_chunk batch-DataType.Float32 4 shape uncompressed bytes budget
+packed_chunk batch-DataType.Date32 shape uncompressed bytes budget = numbers_chunk batch-DataType.Date32 4 shape uncompressed bytes budget
+packed_chunk batch-DataType.Int64 shape uncompressed bytes budget = numbers_chunk batch-DataType.Int64 8 shape uncompressed bytes budget
+packed_chunk batch-DataType.Float64 shape uncompressed bytes budget = numbers_chunk batch-DataType.Float64 8 shape uncompressed bytes budget
+packed_chunk (batch-DataType.Timestamp unit zone) shape uncompressed bytes budget = numbers_chunk (batch-DataType.Timestamp unit zone) 8 shape uncompressed bytes budget
+packed_chunk _ _ _ _ _ = Err parquet-Error.UnsupportedType

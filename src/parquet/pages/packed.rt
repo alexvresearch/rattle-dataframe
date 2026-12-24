@@ -1,127 +1,204 @@
-use super::{Compression, Cursor, DataType, Error, InvalidPage, PLAIN, RLE, Page, UnsupportedEncoding};
-use super::{walk, boolean_values, dictionary_ids, Levels};
+//! A column chunk as Arrow buffers, without a step in between for the numbers.
+use super::{Compression, DataType, Error, InvalidPage, Page, Pages, PLAIN, Shape, Truncated, UnsupportedEncoding};
+use super::{decode, places, Levels};
 use crate::CompactColumn;
-use crate::compact::{bit, bitmap_len, set_bit};
+use crate::compact::bitmap_len;
 
-fn size(ty: DataType, count: usize) -> Result<usize, Error> {
-    crate::compact::size(ty, count).map_err(|_| Error::UnsupportedType)
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌, ◌*◌, ◌%◌ };
+ghost { from native.List use length };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// The rows so far. An absent one's value is zeros.
+#[derive(Drop)]
+struct Cells {
+    values: Vec<u8>,
+    flags: Vec<bool>,
 }
 
-fn check_plain(data: &[u8], ty: DataType, count: usize) -> Result<(), Error> {
-    let expected = size(ty, count)?;
-    if data.len() < expected { return Err(Error::Truncated); }
-    if data.len() > expected { return Err(InvalidPage); }
+/// Up to eight rows, the first one the lowest bit.
+#[inline(always)]
+fn byte(flags: &[bool]) -> u8
+    requires { length flags.now ≤ 8 }
+    ensures { result ≡ specs.flags_byte flags.now }
+{
+    let mut mask = 0u8;
+    let mut left = flags.len();
+    while left > 0 {
+        left -= 1;
+        mask = mask * 2 + (if flags[left] { 1 } else { 0 });
+    }
+    mask
+}
+
+fn bitmap(flags: &[bool]) -> Vec<u8>
+    ensures { result ≡ specs.flags_bitmap (specs.bitmap_len (length flags.now)) flags.now }
+{
+    let mut out = Vec::with_capacity(bitmap_len(flags.len()));
+    let mut at = 0;
+    while at < flags.len() {
+        let end = if flags.len() - at < 8 { flags.len() } else { at + 8 };
+        out.push(byte(&flags[at..end]));
+        at = end;
+    }
+    out
+}
+
+fn all(flags: &[bool]) -> bool
+    ensures { result ≡ specs.all_set flags.now }
+{
+    let mut i = 0;
+    while i < flags.len() {
+        if !flags[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Add a page's words as they are.
+fn plain_words<const W: usize>(cells: &mut Cells, input: &[u8], levels: &Levels<'_>) -> Result<(), Error>
+    requires { 0 < W }
+    ensures {
+        (rows : _) → specs.CellsAre W rows cells.old →
+          elim result [
+            Ok _ ↦ (after : _) × specs.CellsAre W after cells.new × (specs.numbers_in specs.as_word W (specs.level_rows levels.now) rows input.now ≡ Ok after)
+          | Err error ↦ specs.numbers_in specs.as_word W (specs.level_rows levels.now) rows input.now ≡ Err error
+          ]
+    }
+{
+    if let Levels::Present(count) = levels {
+        let count = *count;
+        if input.len() / W < count { return Err(Truncated); }
+        if input.len() != count * W { return Err(InvalidPage); }
+        cells.values.extend_from_slice(input);
+        cells.flags.resize(cells.flags.len() + count, true);
+        return Ok(());
+    }
+    let words = input.as_chunks::<W>().0;
+    let rows = levels.len();
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            if used >= words.len() { return Err(Truncated); }
+            cells.values.extend_from_slice(&words[used]);
+            cells.flags.push(true);
+            used += 1;
+        } else {
+            cells.values.extend_from_slice(&[0u8; W]);
+            cells.flags.push(false);
+        }
+        i += 1;
+    }
+    if used * W != input.len() { return Err(InvalidPage); }
     Ok(())
 }
 
-fn clear(validity: &mut [u8], row: usize) {
-    if let Some(byte) = validity.get_mut(row / 8) { *byte &= !(1u8 << (row % 8)); }
-}
-
-// Copy one value of four or eight bytes.
-fn place(values: &mut [u8], row: usize, source: &[u8], index: usize, width: usize) -> Option<()> {
-    let to = values.get_mut(row.saturating_mul(width)..)?;
-    let from = source.get(index.saturating_mul(width)..)?;
-    if width == 8 { *to.first_chunk_mut::<8>()? = *from.first_chunk::<8>()?; }
-    else { *to.first_chunk_mut::<4>()? = *from.first_chunk::<4>()?; }
-    Some(())
-}
-
-// PLAIN stores only non-null words. Specialize their width outside the
-// loop and write the output in order, without a zero-fill pass.
-fn expand<const W: usize>(
-    values: &mut Vec<u8>, validity: &mut [u8], offset: usize, levels: &Levels<'_>, bytes: &[u8],
-) {
-    let mut words = bytes.as_chunks::<W>().0.iter();
-    for i in 0..levels.len() {
+/// Add the words that a page has the places of.
+fn chosen_words<const W: usize>(cells: &mut Cells, dictionary: &[u8], ids: &[u32], levels: &Levels<'_>) -> Result<(), Error>
+    requires { 0 < W }
+    ensures {
+        (rows : _) → specs.CellsAre W rows cells.old →
+          elim result [
+            Ok _ ↦ (after : _) × specs.CellsAre W after cells.new × (specs.chosen_words (specs.words_of W dictionary.now) ids.now (specs.level_rows levels.now) rows ≡ Ok after)
+          | Err error ↦ specs.chosen_words (specs.words_of W dictionary.now) ids.now (specs.level_rows levels.now) rows ≡ Err error
+          ]
+    }
+{
+    let words = dictionary.as_chunks::<W>().0;
+    let rows = levels.len();
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
         if levels.present(i) {
-            // The caller checked that there is one word per present value.
-            let Some(word) = words.next() else { return; };
-            values.extend_from_slice(word);
+            if used >= ids.len() { return Err(InvalidPage); }
+            let place = ids[used] as usize;
+            if place >= words.len() { return Err(InvalidPage); }
+            cells.values.extend_from_slice(&words[place]);
+            cells.flags.push(true);
+            used += 1;
         } else {
-            clear(validity, offset.saturating_add(i));
-            values.extend_from_slice(&[0u8; W]);
+            cells.values.extend_from_slice(&[0u8; W]);
+            cells.flags.push(false);
         }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// A dictionary is kept as its page has it.
+fn kept<const W: usize>(input: &[u8], count: usize) -> Result<Vec<u8>, Error>
+    requires { 0 < W }
+    ensures { result ≡ specs.kept_words W count input.now }
+{
+    if input.len() / W < count { return Err(Truncated); }
+    if input.len() != count * W { return Err(InvalidPage); }
+    Ok(input.to_vec())
+}
+
+fn add<const W: usize>(
+    cells: &mut Cells, dictionary: &mut Option<Vec<u8>>, page: Page, levels: &Levels<'_>, input: &[u8],
+) -> Result<(), Error>
+    requires { 0 < W }
+    ensures {
+        (rows : _) → specs.CellsAre W rows cells.old →
+          elim result [
+            Ok _ ↦ (after : _) × specs.CellsAre W after cells.new
+              × (specs.word_page W (page, (specs.level_rows levels.now, input.now)) (rows, dictionary.old) ≡ Ok (after, dictionary.new))
+          | Err error ↦ specs.word_page W (page, (specs.level_rows levels.now, input.now)) (rows, dictionary.old) ≡ Err error
+          ]
+    }
+{
+    match page {
+        Page::Dictionary => {
+            *dictionary = Some(kept::<W>(input, levels.len())?);
+            Ok(())
+        }
+        Page::Data(PLAIN) => plain_words::<W>(cells, input, levels),
+        Page::Data(2 | 8) => match dictionary {
+            Some(words) => chosen_words::<W>(cells, words, &places(input, levels.len() - levels.null_count())?, levels),
+            None => Err(InvalidPage),
+        },
+        Page::Data(_) => Err(UnsupportedEncoding),
+    }
+}
+
+fn words<const W: usize>(input: &[u8], ty: DataType, shape: Shape, uncompressed: usize) -> Result<CompactColumn, Error>
+    requires wide { 0 < W }
+    ensures { result ≡ specs.decoded_words ty W shape uncompressed input.now }
+{
+    let mut pages = Pages { rest: input, left: uncompressed, rows: 0, fresh: true };
+    let mut cells = Cells { values: Vec::new(), flags: Vec::new() };
+    let mut dictionary = None;
+    while let Some(body) = pages.next(shape)? {
+        let (page, levels, values) = pages.open(shape, &body)?;
+        add::<W>(&mut cells, &mut dictionary, page, &levels, values)?;
+    }
+    if cells.flags.len() != shape.count { return Err(InvalidPage); }
+    let validity = if all(&cells.flags) { Vec::new() } else { bitmap(&cells.flags) };
+    match CompactColumn::from_buffers(ty, shape.count, validity, cells.values) {
+        Ok(column) => Ok(column),
+        Err(_) => Err(InvalidPage),
     }
 }
 
 pub(crate) fn decode_compact(
     input: &[u8], ty: DataType, optional: bool, count: usize, data_offset: usize,
-    compression: Compression, uncompressed: usize, _budget: &mut usize,
-) -> Result<CompactColumn, Error> {
-    let bits_only = ty == DataType::Boolean;
-    let width = size(ty, 1)?;
-    let mut values = Vec::with_capacity(size(ty, count)?);
-    let mut validity = Vec::new();
-    let mut dictionary = None;
-    let mut offset = 0usize;
-    walk(input, optional, count, data_offset, compression, uncompressed, |page, levels, bytes| {
-        let n = levels.len();
-        let encoding = match page {
-            Page::Dictionary => {
-                check_plain(bytes, ty, n)?;
-                dictionary = Some((n, bytes.to_vec()));
-                return Ok(());
-            }
-            Page::Data(encoding) => encoding,
-        };
-        let present = n.saturating_sub(levels.null_count());
-        let mut source = Cursor { rest: bytes };
-        let mut ids = None;
-        let mut bits = None;
-        let mut payload = bytes;
-        match encoding {
-            PLAIN => {
-                check_plain(bytes, ty, present)?;
-                // Parquet and Arrow store fixed-width numbers in little-endian order.
-                if !bits_only {
-                    if present == n {
-                        values.extend_from_slice(bytes);
-                    } else {
-                        if validity.is_empty() { validity = vec![255u8; bitmap_len(count)]; }
-                        if width == 8 { expand::<8>(&mut values, &mut validity, offset, &levels, bytes); }
-                        else { expand::<4>(&mut values, &mut validity, offset, &levels, bytes); }
-                    }
-                    offset = offset.saturating_add(n);
-                    return Ok(());
-                }
-            }
-            RLE if bits_only => bits = Some(boolean_values(&mut source, present)?),
-            2 | 8 => {
-                let (entries, data) = dictionary.as_ref().ok_or(InvalidPage)?;
-                let indices = dictionary_ids(&mut source, present)?;
-                if indices.iter().any(|i| *i as usize >= *entries) { return Err(InvalidPage); }
-                payload = data;
-                ids = Some(indices);
-            }
-            _ => return Err(UnsupportedEncoding),
-        }
-
-        // A null consumes a position in Arrow but no encoded Parquet value.
-        // Initialize earlier rows as valid if the first null appears on a later page.
-        if present != n && validity.is_empty() { validity = vec![255u8; bitmap_len(count)]; }
-        values.resize(size(ty, offset.saturating_add(n))?, 0);
-        let mut next = 0usize;
-        for i in 0..n {
-            let row = offset.saturating_add(i);
-            if !levels.present(i) {
-                clear(&mut validity, row);
-                continue;
-            }
-            let index = match &ids { Some(v) => *v.get(next).ok_or(InvalidPage)? as usize, None => next };
-            if bits_only {
-                let value = match &bits { Some(v) => v.get(index) == Some(&1), None => bit(payload, index) };
-                if value { set_bit(&mut values, row); }
-            } else {
-                place(&mut values, row, payload, index, width).ok_or(InvalidPage)?;
-            }
-            next = next.saturating_add(1);
-        }
-        offset = offset.saturating_add(n);
-        Ok(())
-    })?;
-    if count % 8 != 0 && let Some(last) = validity.get_mut(count / 8) {
-        *last &= !(255u8 << (count % 8));
+    compression: Compression, uncompressed: usize, budget: &mut usize,
+) -> Result<CompactColumn, Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, budget.new) | Err error ↦ Err error ]
+          ≡ specs.packed_chunk ty (specs.shape_of optional count data_offset compression (length input.now)) uncompressed input.now budget.old
     }
-    CompactColumn::from_buffers(ty, count, validity, values).map_err(|_| InvalidPage)
+{
+    let shape = Shape { optional, count, data_offset, compression, total: input.len() };
+    match ty {
+        DataType::Boolean => {
+            let column = decode(input, ty, optional, count, data_offset, compression, uncompressed, budget)?;
+            match CompactColumn::pack(&column) { Ok(packed) => Ok(packed), Err(_) => Err(InvalidPage) }
+        }
+        DataType::Int32 | DataType::Float32 | DataType::Date32 => words::<4>(input, ty, shape, uncompressed),
+        DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _) => words::<8>(input, ty, shape, uncompressed),
+        _ => Err(Error::UnsupportedType),
+    }
 }

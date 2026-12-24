@@ -1,0 +1,153 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian, to_f32
+from Rattle.core.specs.Numbers.F64 use from_bits
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.dataframe.specs.Columns use is_blank
+from Rattle.dataframe.specs.Compact use flag, word
+from Rattle.dataframe.specs.ParquetPages use hybrid_values, nulls_in
+from Rattle.dataframe.specs.ThriftBytes use First, byte_first, length_first, on_first
+from Rattle.dataframe.types use batch-Column, parquet-Error
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ℤ
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Row by row
+
+-- Read a value for each row that has one, from where the last one ended.
+abbrev pub Taking : (A S : Type 0) → Type 0
+Taking A S = S → Result (A × S) parquet-Error
+
+abbrev pub on_page : {A B : Type 0} → Result A parquet-Error → (A → Result B parquet-Error) → Result B parquet-Error
+on_page (Ok it) next = next it
+on_page (Err error) _ = Err error
+
+abbrev pub page_rows : {A S : Type 0} → Taking A S → List Bool → List (Option A) → S → Result (List (Option A) × S) parquet-Error
+page_rows _ [] out at = Ok (out, at)
+page_rows one (false ∷ rows) out at = page_rows one rows (out ++ (None ∷ [])) at
+page_rows one (true ∷ rows) out at = on_page (one at) (λ it. page_rows one rows (out ++ (Some it.0 ∷ [])) it.1)
+
+-- ---- Values as they are
+
+abbrev pub int32_word : List ℕ → ℤ
+int32_word bytes = signed 32 (of_little_endian bytes)
+
+abbrev pub int64_word : List ℕ → ℤ
+int64_word bytes = signed 64 (of_little_endian bytes)
+
+abbrev pub float32_word : List ℕ → Float
+float32_word bytes = to_f32 (of_little_endian bytes)
+
+abbrev pub float64_word : List ℕ → Float
+float64_word bytes = from_bits (of_little_endian bytes)
+
+abbrev pub number_from : {A : Type 0} → (List ℕ → A) → (width : ℕ) → List ℕ → Taking A ℕ
+number_from value width bytes at = cond (ltb at (length bytes / width)) (Ok (value (word width bytes at), suc at)) (Err parquet-Error.Truncated)
+
+abbrev pub all_used : {A : Type 0} → (width : ℕ) → List ℕ → A × ℕ → Result A parquet-Error
+all_used width bytes it = cond (eqb (it.1 * width) (length bytes)) (Ok it.0) (Err parquet-Error.InvalidPage)
+
+abbrev pub numbers_in : {A : Type 0} → (List ℕ → A) → (width : ℕ) → List Bool → List (Option A) → List ℕ → Result (List (Option A)) parquet-Error
+numbers_in value width rows out bytes = on_page (page_rows (number_from value width bytes) rows out 0) (all_used width bytes)
+
+abbrev pub all_numbers : {A : Type 0} → (List ℕ → A) → (width count : ℕ) → List (Option A) → List ℕ → Result (List (Option A)) parquet-Error
+all_numbers value width count = numbers_in value width (replicate count true)
+
+abbrev pub boolean_at : List ℕ → Taking Bool ℕ
+boolean_at bytes at = cond (ltb (at / 8) (length bytes)) (Ok (flag bytes at, suc at)) (Err parquet-Error.Truncated)
+
+-- How many bytes these many bits take.
+abbrev pub bytes_of_bits : ℕ → ℕ
+bytes_of_bits bits = bits / 8 + cond (eqb (bits % 8) 0) 0 1
+
+abbrev pub booleans_in : List Bool → List (Option Bool) → List ℕ → Result (List (Option Bool)) parquet-Error
+booleans_in rows out bytes = on_page (page_rows (boolean_at bytes) rows out 0) (λ it. cond (eqb (bytes_of_bits it.1) (length bytes)) (Ok it.0) (Err parquet-Error.InvalidPage))
+
+abbrev pub boolean_values : (count : ℕ) → List ℕ → Result (List ℕ) parquet-Error
+boolean_values count bytes = on_first (length_first bytes) (λ size rest. cond (eqb size (length rest)) (hybrid_values count 1 rest) (Err parquet-Error.InvalidPage))
+
+abbrev pub repeated_at : List ℕ → Taking Bool ℕ
+repeated_at values at = cond (ltb at (length values)) (Ok (eqb (get_or values at 0) 1, suc at)) (Err parquet-Error.InvalidPage)
+
+abbrev pub repeated_booleans : List Bool → List (Option Bool) → List ℕ → Result (List (Option Bool)) parquet-Error
+repeated_booleans rows out bytes = on_page (boolean_values (length rows - nulls_in rows) bytes) (λ values. on_page (page_rows (repeated_at values) rows out 0) (λ it. Ok it.0))
+
+-- Four bytes say how long a value is. It takes that from the budget.
+abbrev pub variable_at : {A : Type 0} → (List ℕ → Result A parquet-Error) → Taking A (List ℕ × ℕ)
+variable_at value (bytes, budget) = on_first (length_first bytes) (λ size rest. cond (ltb budget size) (Err parquet-Error.Limit)
+  (cond (ltb (length rest) size) (Err parquet-Error.Truncated) (on_page (value (take size rest)) (λ it. Ok (it, (drop size rest, budget - size))))))
+
+abbrev pub variable_in : {A : Type 0} → (List ℕ → Result A parquet-Error) → List Bool → List (Option A) → List ℕ → (budget : ℕ) → Result (List (Option A) × ℕ) parquet-Error
+variable_in value rows out bytes budget = on_page (page_rows (variable_at value) rows out (bytes, budget)) (λ it. cond (is_blank it.1.0) (Ok (it.0, it.1.1)) (Err parquet-Error.InvalidPage))
+
+abbrev pub utf8_page : List ℕ → Result (List ℕ) parquet-Error
+utf8_page bytes = cond (is_utf8 bytes) (Ok bytes) (Err parquet-Error.InvalidUtf8)
+
+abbrev pub as_they_are : List ℕ → Result (List ℕ) parquet-Error
+as_they_are bytes = Ok bytes
+
+abbrev pub PageFilled : Type 0
+PageFilled = Result (batch-Column × ℕ) parquet-Error
+
+abbrev pub plain_in : batch-Column → List Bool → List ℕ → (budget : ℕ) → PageFilled
+plain_in (batch-Column.Int32 v) rows bytes budget = on_page (numbers_in int32_word 4 rows v bytes) (λ it. Ok (batch-Column.Int32 it, budget))
+plain_in (batch-Column.Date32 v) rows bytes budget = on_page (numbers_in int32_word 4 rows v bytes) (λ it. Ok (batch-Column.Date32 it, budget))
+plain_in (batch-Column.Int64 v) rows bytes budget = on_page (numbers_in int64_word 8 rows v bytes) (λ it. Ok (batch-Column.Int64 it, budget))
+plain_in (batch-Column.Timestamp unit zone v) rows bytes budget = on_page (numbers_in int64_word 8 rows v bytes) (λ it. Ok (batch-Column.Timestamp unit zone it, budget))
+plain_in (batch-Column.Float32 v) rows bytes budget = on_page (numbers_in float32_word 4 rows v bytes) (λ it. Ok (batch-Column.Float32 it, budget))
+plain_in (batch-Column.Float64 v) rows bytes budget = on_page (numbers_in float64_word 8 rows v bytes) (λ it. Ok (batch-Column.Float64 it, budget))
+plain_in (batch-Column.Boolean v) rows bytes budget = on_page (booleans_in rows v bytes) (λ it. Ok (batch-Column.Boolean it, budget))
+plain_in (batch-Column.Binary v) rows bytes budget = on_page (variable_in as_they_are rows v bytes budget) (λ it. Ok (batch-Column.Binary it.0, it.1))
+plain_in (batch-Column.Utf8 v) rows bytes budget = on_page (variable_in utf8_page rows v bytes budget) (λ it. Ok (batch-Column.Utf8 it.0, it.1))
+plain_in (batch-Column.Categorical _) _ _ _ = Err parquet-Error.UnsupportedType
+
+-- ---- Places in a dictionary
+
+abbrev pub places_in : (count : ℕ) → List ℕ → Result (List ℕ) parquet-Error
+places_in count bytes = cond (eqb count 0 && is_blank bytes) (Ok []) (on_first (byte_first bytes) (λ width rest. hybrid_values count width rest))
+
+-- A dictionary's own rows all have to have a value.
+abbrev pub entry_for : {A : Type 0} → (long : A → ℕ) → Option (Option A) → (next budget : ℕ) → Result (A × (ℕ × ℕ)) parquet-Error
+entry_for long (Some (Some it)) next budget = cond (ltb budget (long it)) (Err parquet-Error.Limit) (Ok (it, (next, budget - long it)))
+entry_for _ _ _ _ = Err parquet-Error.InvalidPage
+
+abbrev pub entry_at : {A : Type 0} → (long : A → ℕ) → List (Option A) → (ids : List ℕ) → Taking A (ℕ × ℕ)
+entry_at long entries ids (at, budget) = cond (ltb at (length ids)) (entry_for long (get_elem? entries (get_or ids at 0)) (suc at) budget) (Err parquet-Error.InvalidPage)
+
+abbrev pub looked_up : {A : Type 0} → (long : A → ℕ) → List (Option A) → (ids : List ℕ) → List Bool → List (Option A) → (budget : ℕ) → Result (List (Option A) × ℕ) parquet-Error
+looked_up long entries ids rows out budget = on_page (page_rows (entry_at long entries ids) rows out (0, budget)) (λ it. Ok (it.0, it.1.1))
+
+abbrev pub costs_nothing : {A : Type 0} → A → ℕ
+costs_nothing _ = 0
+
+abbrev pub chosen_rows : batch-Column → batch-Column → (ids : List ℕ) → List Bool → (budget : ℕ) → PageFilled
+chosen_rows (batch-Column.Int32 v) (batch-Column.Int32 d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Int32 it.0, it.1))
+chosen_rows (batch-Column.Date32 v) (batch-Column.Date32 d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Date32 it.0, it.1))
+chosen_rows (batch-Column.Int64 v) (batch-Column.Int64 d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Int64 it.0, it.1))
+chosen_rows (batch-Column.Timestamp unit zone v) (batch-Column.Timestamp _ _ d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Timestamp unit zone it.0, it.1))
+chosen_rows (batch-Column.Float32 v) (batch-Column.Float32 d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Float32 it.0, it.1))
+chosen_rows (batch-Column.Float64 v) (batch-Column.Float64 d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Float64 it.0, it.1))
+chosen_rows (batch-Column.Boolean v) (batch-Column.Boolean d) ids rows budget = on_page (looked_up costs_nothing d ids rows v budget) (λ it. Ok (batch-Column.Boolean it.0, it.1))
+chosen_rows (batch-Column.Binary v) (batch-Column.Binary d) ids rows budget = on_page (looked_up (λ it. length it) d ids rows v budget) (λ it. Ok (batch-Column.Binary it.0, it.1))
+chosen_rows (batch-Column.Utf8 v) (batch-Column.Utf8 d) ids rows budget = on_page (looked_up (λ it. length it) d ids rows v budget) (λ it. Ok (batch-Column.Utf8 it.0, it.1))
+chosen_rows _ _ _ _ _ = Err parquet-Error.InvalidPage
+
+abbrev pub indexed_in : batch-Column → (dictionary : batch-Column) → List Bool → List ℕ → (budget : ℕ) → PageFilled
+indexed_in column dictionary rows bytes budget = on_page (places_in (length rows - nulls_in rows) bytes) (λ ids. chosen_rows column dictionary ids rows budget)
+
+abbrev pub repeated_in : batch-Column → List Bool → List ℕ → (budget : ℕ) → PageFilled
+repeated_in (batch-Column.Boolean v) rows bytes budget = on_page (repeated_booleans rows v bytes) (λ it. Ok (batch-Column.Boolean it, budget))
+repeated_in _ _ _ _ = Err parquet-Error.UnsupportedEncoding
+
+abbrev pub with_dictionary : batch-Column → Option batch-Column → List Bool → List ℕ → (budget : ℕ) → PageFilled
+with_dictionary column (Some dictionary) rows bytes budget = indexed_in column dictionary rows bytes budget
+with_dictionary _ None _ _ _ = Err parquet-Error.InvalidPage
+
+abbrev pub page_values : batch-Column → Option batch-Column → (encoding : ℕ) → List Bool → List ℕ → (budget : ℕ) → PageFilled
+page_values column dictionary encoding rows bytes budget = cond (eqb encoding 0) (plain_in column rows bytes budget)
+  (cond (eqb encoding 3) (repeated_in column rows bytes budget)
+    (cond (eqb encoding 2 || eqb encoding 8) (with_dictionary column dictionary rows bytes budget) (Err parquet-Error.UnsupportedEncoding)))

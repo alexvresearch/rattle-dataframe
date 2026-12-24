@@ -1,0 +1,264 @@
+//! The values of a data page. A row without one takes nothing from the page.
+use super::{Error, PLAIN, RLE};
+use super::Error::{InvalidPage, InvalidUtf8, Limit, Truncated, UnsupportedEncoding, UnsupportedType};
+use super::compact::Cursor;
+use super::levels::{hybrid, Levels};
+use crate::Column;
+use crate::compact::bit;
+use std::marker::Unconditional;
+
+ghost { from Prim.Native.Nat use ℕ, ◌<◌ };
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from native.List use length };
+ghost { from std.List use List };
+ghost { from std.Path use ◌≡◌ };
+
+/// Numbers that all have a value.
+#[inline(never)]
+fn all_numbers<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + Unconditional>(
+    out: &mut Vec<Option<T>>, input: &[u8], count: usize, read: F,
+) -> Result<(), Error>
+    requires { 0 < W }
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
+          elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ] ≡ specs.all_numbers value W count out.old input.now
+    }
+{
+    if input.len() / W < count { return Err(Truncated); }
+    if input.len() != count * W { return Err(InvalidPage); }
+    out.extend(input.as_chunks::<W>().0.iter().map(|word| Some(read(*word))));
+    Ok(())
+}
+
+fn numbers<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + Unconditional>(
+    out: &mut Vec<Option<T>>, input: &[u8], levels: &Levels<'_>, read: F,
+) -> Result<(), Error>
+    requires { 0 < W }
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
+          elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ] ≡ specs.numbers_in value W (specs.level_rows levels.now) out.old input.now
+    }
+{
+    if let Levels::Present(count) = levels { return all_numbers(out, input, *count, read); }
+    let words = input.as_chunks::<W>().0;
+    let rows = levels.len();
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            if used >= words.len() { return Err(Truncated); }
+            out.push(Some(read(words[used])));
+            used += 1;
+        } else {
+            out.push(None);
+        }
+        i += 1;
+    }
+    if used * W != input.len() { return Err(InvalidPage); }
+    Ok(())
+}
+
+/// One bit for each value, the first one the lowest.
+fn booleans(out: &mut Vec<Option<bool>>, input: &[u8], levels: &Levels<'_>) -> Result<(), Error>
+    ensures { elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ] ≡ specs.booleans_in (specs.level_rows levels.now) out.old input.now }
+{
+    let rows = levels.len();
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            if used / 8 >= input.len() { return Err(Truncated); }
+            out.push(Some(bit(input, used)));
+            used += 1;
+        } else {
+            out.push(None);
+        }
+        i += 1;
+    }
+    if used / 8 + (if used % 8 == 0 { 0 } else { 1 }) != input.len() { return Err(InvalidPage); }
+    Ok(())
+}
+
+/// Booleans as repeated and packed numbers, after four bytes with their size.
+fn repeated_booleans(out: &mut Vec<Option<bool>>, input: &[u8], levels: &Levels<'_>) -> Result<(), Error>
+    ensures { elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ] ≡ specs.repeated_booleans (specs.level_rows levels.now) out.old input.now }
+{
+    let rows = levels.len();
+    let values = boolean_values(input, rows - levels.null_count())?;
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            if used >= values.len() { return Err(InvalidPage); }
+            out.push(Some(values[used] == 1));
+            used += 1;
+        } else {
+            out.push(None);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn boolean_values(input: &[u8], count: usize) -> Result<Vec<u32>, Error>
+    ensures { result ≡ specs.boolean_values count input.now }
+{
+    let mut source = Cursor { rest: input };
+    let size = source.length()?;
+    if size != source.rest.len() { return Err(InvalidPage); }
+    hybrid(source.rest, count, 1)
+}
+
+/// Values of different lengths, each after four bytes with its length. All of
+/// them take from `budget`.
+fn variable<T: Drop, F: Drop + Fn(&[u8]) -> Result<T, Error> + Unconditional>(
+    out: &mut Vec<Option<T>>, input: &[u8], levels: &Levels<'_>, budget: &mut usize, read: F,
+) -> Result<(), Error>
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it.now) →
+          elim result [ Ok _ ↦ Ok (out.new, budget.new) | Err error ↦ Err error ]
+            ≡ specs.variable_in value (specs.level_rows levels.now) out.old input.now budget.old
+    }
+{
+    let rows = levels.len();
+    let mut source = Cursor { rest: input };
+    let mut left = *budget;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            let size = source.length()?;
+            if size > left { return Err(Limit); }
+            out.push(Some(read(source.take(size)?)?));
+            left -= size;
+        } else {
+            out.push(None);
+        }
+        i += 1;
+    }
+    if !source.rest.is_empty() { return Err(InvalidPage); }
+    *budget = left;
+    Ok(())
+}
+
+fn owned(bytes: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ Ok bytes.now }
+{
+    Ok(bytes.to_vec())
+}
+
+fn text(bytes: &[u8]) -> Result<String, Error>
+    ensures { result ≡ specs.utf8_page bytes.now }
+{
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(String::from(text)),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+/// Add the values of a page that holds them as they are.
+pub(super) fn plain(column: &mut Column, input: &[u8], levels: &Levels<'_>, budget: &mut usize) -> Result<(), Error>
+    ensures {
+        elim result [ Ok _ ↦ Ok (column.new, budget.new) | Err error ↦ Err error ]
+          ≡ specs.plain_in column.old (specs.level_rows levels.now) input.now budget.old
+    }
+{
+    match column {
+        Column::Int32(v) | Column::Date32(v) => numbers(v, input, levels, i32::from_le_bytes),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => numbers(v, input, levels, i64::from_le_bytes),
+        Column::Float32(v) => numbers(v, input, levels, f32::from_le_bytes),
+        Column::Float64(v) => numbers(v, input, levels, f64::from_le_bytes),
+        Column::Boolean(v) => booleans(v, input, levels),
+        Column::Binary(v) => variable(v, input, levels, budget, owned),
+        Column::Utf8(v) => variable(v, input, levels, budget, text),
+        Column::Categorical(_) => Err(UnsupportedType),
+    }
+}
+
+/// Places in the dictionary, after a byte that says how many bits each has.
+pub(super) fn places(input: &[u8], count: usize) -> Result<Vec<u32>, Error>
+    ensures { result ≡ specs.places_in count input.now }
+{
+    if count == 0 && input.is_empty() { return Ok(Vec::new()); }
+    let mut source = Cursor { rest: input };
+    let width = source.byte()? as usize;
+    hybrid(source.rest, count, width)
+}
+
+fn lookup<T: Drop + Clone, F: Drop + Fn(&T) -> usize + Unconditional>(
+    out: &mut Vec<Option<T>>, dictionary: &[Option<T>], ids: &[u32], levels: &Levels<'_>, budget: &mut usize, cost: F,
+) -> Result<(), Error>
+    requires { IsEquality T-Clone.is_clone }
+    ensures {
+        (long : _ → ℕ) → ((it : _) (made : _) → F-Fn.post cost it made → made ≡ long it.now) →
+          elim result [ Ok _ ↦ Ok (out.new, budget.new) | Err error ↦ Err error ]
+            ≡ specs.looked_up long dictionary.now ids.now (specs.level_rows levels.now) out.old budget.old
+    }
+{
+    let rows = levels.len();
+    let mut left = *budget;
+    let mut used = 0;
+    let mut i = 0;
+    while i < rows {
+        if levels.present(i) {
+            if used >= ids.len() { return Err(InvalidPage); }
+            let place = ids[used] as usize;
+            if place >= dictionary.len() { return Err(InvalidPage); }
+            let Some(value) = &dictionary[place] else { return Err(InvalidPage); };
+            let size = cost(value);
+            if size > left { return Err(Limit); }
+            left -= size;
+            out.push(Some(value.clone()));
+            used += 1;
+        } else {
+            out.push(None);
+        }
+        i += 1;
+    }
+    *budget = left;
+    Ok(())
+}
+
+/// Add the values of a page that holds their places in the dictionary.
+fn indexed(column: &mut Column, dictionary: &Column, input: &[u8], levels: &Levels<'_>, budget: &mut usize) -> Result<(), Error>
+    ensures {
+        elim result [ Ok _ ↦ Ok (column.new, budget.new) | Err error ↦ Err error ]
+          ≡ specs.indexed_in column.old dictionary.now (specs.level_rows levels.now) input.now budget.old
+    }
+{
+    let ids = places(input, levels.len() - levels.null_count())?;
+    match (column, dictionary) {
+        (Column::Int32(v), Column::Int32(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Date32(v), Column::Date32(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Int64(v), Column::Int64(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Timestamp(_, _, v), Column::Timestamp(_, _, d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Float32(v), Column::Float32(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Float64(v), Column::Float64(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Boolean(v), Column::Boolean(d)) => lookup(v, d, &ids, levels, budget, |_| 0),
+        (Column::Binary(v), Column::Binary(d)) => lookup(v, d, &ids, levels, budget, |bytes| bytes.len()),
+        (Column::Utf8(v), Column::Utf8(d)) => lookup(v, d, &ids, levels, budget, |text| text.len()),
+        _ => Err(InvalidPage),
+    }
+}
+
+/// Add the values of a data page.
+pub(super) fn data_page(
+    column: &mut Column, dictionary: &Option<Column>, encoding: usize, input: &[u8], levels: &Levels<'_>, budget: &mut usize,
+) -> Result<(), Error>
+    ensures {
+        elim result [ Ok _ ↦ Ok (column.new, budget.new) | Err error ↦ Err error ]
+          ≡ specs.page_values column.old dictionary.now encoding (specs.level_rows levels.now) input.now budget.old
+    }
+{
+    match encoding {
+        PLAIN => plain(column, input, levels, budget),
+        RLE => match column {
+            Column::Boolean(out) => repeated_booleans(out, input, levels),
+            _ => Err(UnsupportedEncoding),
+        },
+        2 | 8 => match dictionary {
+            Some(entries) => indexed(column, entries, input, levels, budget),
+            None => Err(InvalidPage),
+        },
+        _ => Err(UnsupportedEncoding),
+    }
+}
