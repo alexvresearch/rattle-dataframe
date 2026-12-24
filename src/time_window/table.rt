@@ -1,0 +1,236 @@
+//! Time windows over a table: which columns they read, the group of each row, and the new columns.
+
+use super::frame::{Span, TimeFault};
+use super::history::TimeHistory;
+use super::TimeWindowError;
+use crate::{Agg, Column, DataType, RecordBatch, ReportError};
+use crate::batch::same_type;
+use crate::grouped_window::sooner;
+use crate::keys::KeyIndex;
+use crate::report::{columns_named, source_of, sources_named};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// What the batches before left.
+#[derive(Debug, Drop)]
+pub(super) struct Bound {
+    index: KeyIndex,
+    clock: DataType,
+    histories: Vec<TimeHistory>,
+}
+
+/// A calculation's place, and the row that it has no result for.
+type Place = (usize, (usize, TimeFault));
+
+/// The batch with its new columns, and what it leaves for the next one.
+pub(super) fn apply(names: &[String], time: &str, aggs: &[Agg], span: Span, rows: usize, bound: Option<Bound>, batch: RecordBatch) -> Result<(RecordBatch, Bound), TimeWindowError>
+    requires fits { rows + specs.height batch.columns ≤ specs.missing }
+    ensures {
+        (past : _) → specs.TimeSince past names.now time.now span.closed span.width aggs.now rows bound
+          → (elim result [ Err error ↦ Err error | Ok made ↦ Ok made.0.columns ] ≡ specs.time_typed names.now time.now span.closed span.width aggs.now past batch.columns)
+              × (elim result [ Err _ ↦ ⊤ | Ok made ↦ specs.TimeKept names.now time.now span.closed span.width aggs.now (past ++ [ batch.columns ]) (Some made.1) ])
+    }
+{
+    let clock = match clock_named(&batch, time) { Ok(clock) => clock, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let keys = match columns_named(&batch, names) { Ok(keys) => keys, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let inputs = match sources_named(&batch, time, aggs, true) { Ok(inputs) => inputs, Err(error) => return Err(TimeWindowError::Report(error)) };
+    let mut bound = match settled(bound, names, time, aggs, span, clock, &keys, &inputs) {
+        Ok(bound) => bound,
+        Err(error) => return Err(TimeWindowError::Report(error)),
+    };
+    let columns = match bound.push(&keys, ticks(clock), &inputs, batch.len()) {
+        Ok(columns) => columns,
+        Err(place) => return Err(row_fault(aggs, rows, place)),
+    };
+    match place_all(batch, aggs, columns) {
+        Ok(batch) => Ok((batch, bound)),
+        Err(error) => Err(TimeWindowError::Report(error)),
+    }
+}
+
+fn clock_named<'a>(batch: &'a RecordBatch, time: &str) -> Result<&'a Column, ReportError>
+    ensures { elim result [ Err error ↦ Err error | Ok column ↦ Ok column.now ] ≡ specs.clock_named time.now batch.now.columns }
+{
+    let Some(column) = batch.column(time) else { return Err(ReportError::UnknownColumn(time.to_string())); };
+    if !matches!(column, Column::Timestamp(_, _, _)) { return Err(ReportError::TypeMismatch(time.to_string())); }
+    Ok(column)
+}
+
+fn ticks(clock: &Column) -> &[Option<i64>]
+    ensures { result.now ≡ specs.ticks clock.now }
+{
+    match clock { Column::Timestamp(_, _, cells) => cells, _ => &[] }
+}
+
+/// The state before this batch, unless a column has a type that is no use here.
+fn settled(old: Option<Bound>, names: &[String], time: &str, aggs: &[Agg], span: Span, clock: &Column, keys: &[&Column], inputs: &[&Column]) -> Result<Bound, ReportError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length aggs.now }
+    ensures first {
+        old ≡ None → elim result [
+            Err error ↦ specs.first_time_fault names.now time.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ Some error
+          | Ok bound ↦ (specs.first_time_fault names.now time.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ None)
+              × (bound.clock ≡ specs.type_of clock.now) × (bound.index.types ≡ map (λ it. specs.type_of it.now) keys.now)
+              × (map (λ it. it.kind) bound.histories ≡ map (λ it. specs.type_of it.now) inputs.now)
+              × specs.TimeFollows names.now time.now span.closed span.width aggs.now [] bound ]
+    }
+    ensures later {
+        (bound : _) → old ≡ Some bound → bound.index.mixed ≡ Bool.false
+          → result ≡ elim (specs.later_time_fault names.now time.now aggs.now bound.clock bound.index.types (map (λ it. it.kind) bound.histories) clock.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now)) [
+              Some error ↦ Err error | None ↦ Ok bound ]
+    }
+{
+    match old {
+        Some(bound) => match changed(&bound, names, time, aggs, clock, keys, inputs) { Some(error) => Err(error), None => Ok(bound) },
+        None => bind(names, time, aggs, span, clock, keys, inputs),
+    }
+}
+
+fn bind(names: &[String], time: &str, aggs: &[Agg], span: Span, clock: &Column, keys: &[&Column], inputs: &[&Column]) -> Result<Bound, ReportError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length aggs.now }
+    ensures {
+        elim result [
+            Err error ↦ specs.first_time_fault names.now time.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ Some error
+          | Ok bound ↦ (specs.first_time_fault names.now time.now aggs.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now) ≡ None)
+              × (bound.clock ≡ specs.type_of clock.now) × (bound.index.types ≡ map (λ it. specs.type_of it.now) keys.now)
+              × (map (λ it. it.kind) bound.histories ≡ map (λ it. specs.type_of it.now) inputs.now)
+              × specs.TimeFollows names.now time.now span.closed span.width aggs.now [] bound ]
+    }
+{
+    let index = match KeyIndex::new(keys, false) {
+        Ok(index) => index,
+        Err(at) => return Err(ReportError::TypeMismatch(names[at].clone())),
+    };
+    let histories = histories_for(time, aggs, span, inputs)?;
+    Ok(Bound { index, clock: clock.data_type(), histories })
+}
+
+fn histories_for(time: &str, aggs: &[Agg], span: Span, inputs: &[&Column]) -> Result<Vec<TimeHistory>, ReportError>
+    requires { length inputs.now ≡ length aggs.now }
+    ensures {
+        elim result [
+            Err error ↦ specs.no_numbers time.now aggs.now (map (λ it. it.now) inputs.now) ≡ Some error
+          | Ok histories ↦ (specs.no_numbers time.now aggs.now (map (λ it. it.now) inputs.now) ≡ None)
+              × (map (λ it. it.kind) histories ≡ map (λ it. specs.type_of it.now) inputs.now)
+              × specs.TimeRecall span.closed span.width [] [] aggs.now (specs.cells_all time.now aggs.now (map (λ it. specs.type_of it.now) inputs.now) []) histories ]
+    }
+{
+    let Some((agg, aggs)) = aggs.split_first() else { return Ok(Vec::new()); };
+    let Some((input, inputs)) = inputs.split_first() else { return Ok(Vec::new()); };
+    let Some(history) = TimeHistory::new(agg.op, span, input.data_type()) else {
+        return Err(ReportError::TypeMismatch(source_of(time, agg).to_string()));
+    };
+    let mut histories = vec![history];
+    histories.append(&mut histories_for(time, aggs, span, inputs)?);
+    Ok(histories)
+}
+
+/// What is wrong with a batch that has other types than the first one.
+fn changed(bound: &Bound, names: &[String], time: &str, aggs: &[Agg], clock: &Column, keys: &[&Column], inputs: &[&Column]) -> Option<ReportError>
+    requires keys { length keys.now ≡ length names.now }
+    ensures {
+        bound.now.index.mixed ≡ Bool.false
+          → result ≡ specs.later_time_fault names.now time.now aggs.now bound.now.clock bound.now.index.types (map (λ it. it.kind) bound.now.histories) clock.now (map (λ it. it.now) keys.now) (map (λ it. it.now) inputs.now)
+    }
+{
+    if !same_type(clock.data_type(), bound.clock) { return Some(ReportError::SchemaMismatch(time.to_string())); }
+    if let Some(at) = bound.index.mismatch(keys) {
+        return Some(ReportError::SchemaMismatch(match names.get(at) { Some(name) => name.clone(), None => String::new() }));
+    }
+    other_input(&bound.histories, time, aggs, inputs)
+}
+
+fn other_input(histories: &[TimeHistory], time: &str, aggs: &[Agg], inputs: &[&Column]) -> Option<ReportError>
+    ensures { result ≡ specs.other_input time.now aggs.now (map (λ it. it.kind) histories.now) (map (λ it. it.now) inputs.now) }
+{
+    let Some((agg, aggs)) = aggs.split_first() else { return None; };
+    let Some((history, histories)) = histories.split_first() else { return None; };
+    let Some((input, inputs)) = inputs.split_first() else { return None; };
+    if !history.takes(input) { return Some(ReportError::SchemaMismatch(source_of(time, agg).to_string())); }
+    other_input(histories, time, aggs, inputs)
+}
+
+impl Bound {
+    /// The new columns for another batch, or the first row that a calculation has no result for.
+    fn push(&mut self, keys: &[&Column], times: &[Option<i64>], inputs: &[&Column], count: usize) -> Result<Vec<Column>, Place>
+        requires ready { specs.Ready self.old.index }
+        requires types { self.old.index.types ≡ map (λ it. specs.key_type self.old.index.mixed it.now) keys.now }
+        requires times { length times.now ≡ count }
+        requires takes { specs.AllTimed self.old.histories (map (λ it. it.now) inputs.now) count }
+        ensures same { (self.new.clock ≡ self.old.clock) × (self.new.index.types ≡ self.old.index.types) × (map (λ it. it.kind) self.new.histories ≡ map (λ it. it.kind) self.old.histories) }
+        ensures row { elim result [ Err place ↦ place.1.0 ≤ count | Ok _ ↦ ⊤ ] }
+        ensures told {
+            (names : _) (time : _) (closed : _) (width : _) (aggs : _) (past : _)
+              → specs.TimeFollows names time closed width aggs past self.old → specs.rows_in past + count ≤ specs.missing
+              → specs.TimeGiven names time closed width aggs past (map (λ it. it.now) keys.now) times.now (map (λ it. it.now) inputs.now) count result self.new
+        }
+    {
+        self.index.attach(keys);
+        let Some(ids) = self.index.group_ids(keys, count) else { return Err((0, (0, TimeFault::NullTime))); };
+        let mut columns = Vec::with_capacity(inputs.len());
+        match push_all(&mut self.histories, times, inputs, 0, self.index.len(), &ids, &mut columns) {
+            Some(place) => Err(place),
+            None => Ok(columns),
+        }
+    }
+}
+
+/// Add the results of every calculation to `columns`. Give the first row that one of them
+/// has no result for. Of two that fail in one row the first counts.
+fn push_all(histories: &mut [TimeHistory], times: &[Option<i64>], inputs: &[&Column], at: usize, count: usize, ids: &[usize], columns: &mut Vec<Column>) -> Option<Place>
+    requires times { length times.now ≡ length ids.now }
+    requires takes { specs.AllTimed histories.old (map (λ it. it.now) inputs.now) (length ids.now) }
+    requires below { specs.AllBelow count ids.now }
+    requires few { at + length inputs.now ≤ specs.missing }
+    ensures same { map (λ it. it.kind) histories.new ≡ map (λ it. it.kind) histories.old }
+    ensures row { elim result [ None ↦ ⊤ | Some fault ↦ fault.1.0 ≤ length ids.now ] }
+    ensures told {
+        (closed : _) (width : _) (aggs : _) (past : _) (clock : _) (befores : _) → specs.TimeRecall closed width past clock aggs befores histories.old
+          → (result ≡ specs.worst at (specs.time_numbered closed width past ids.now clock times.now aggs befores (map (λ it. it.now) inputs.now)))
+              × (columns.new ≡ columns.old ++ specs.given (specs.time_numbered closed width past ids.now clock times.now aggs befores (map (λ it. it.now) inputs.now)))
+              × (elim result [ Some _ ↦ ⊤ | None ↦ specs.TimeRecall closed width (past ++ ids.now) (clock ++ times.now) aggs (specs.cells_joined aggs befores (map (λ it. it.now) inputs.now)) histories.new ])
+    }
+{
+    let Some((history, histories)) = histories.split_first_mut() else { return None; };
+    let Some((input, inputs)) = inputs.split_first() else { return None; };
+    let mine = match history.push(times, input, count, ids) {
+        Ok(column) => { columns.push(column); None }
+        Err(fault) => Some((at, fault)),
+    };
+    let other = push_all(histories, times, inputs, at + 1, count, ids, columns);
+    sooner(mine, other)
+}
+
+fn row_fault(aggs: &[Agg], rows: usize, place: Place) -> TimeWindowError
+    requires { rows + place.1.0 ≤ specs.missing }
+    ensures { result ≡ specs.time_row_fault aggs.now rows place }
+{
+    let (at, (row, fault)) = place;
+    let Some(agg) = aggs.get(at) else { return TimeWindowError::Report(ReportError::Failed); };
+    let row = rows + row;
+    match fault {
+        TimeFault::NullTime => TimeWindowError::NullTimestamp(row),
+        TimeFault::Unsorted => TimeWindowError::Unsorted(row),
+        TimeFault::Overflow => TimeWindowError::Report(ReportError::Overflow { name: agg.output.clone(), row }),
+        TimeFault::NonFinite => TimeWindowError::Report(ReportError::NonFinite { name: agg.output.clone(), row }),
+    }
+}
+
+fn place_all(batch: RecordBatch, aggs: &[Agg], columns: Vec<Column>) -> Result<RecordBatch, ReportError>
+    ensures { elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ] ≡ specs.outputs_placed aggs.now columns batch.columns }
+{
+    let mut batch = batch;
+    let mut aggs = aggs;
+    for column in columns {
+        let Some((agg, rest)) = aggs.split_first() else { break; };
+        batch = match batch.with_column(agg.output.clone(), column) { Ok(batch) => batch, Err(error) => return Err(ReportError::Batch(error)) };
+        aggs = rest;
+    }
+    Ok(batch)
+}

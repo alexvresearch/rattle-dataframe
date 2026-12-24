@@ -1,0 +1,243 @@
+from Rattle.dataframe.specs.Columns use Table, cells, column_of, height, placement, type_of
+from Rattle.dataframe.specs.Joins use same_parts
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, float_at, mismatch_at, place_among, row_keys, with_all
+from Rattle.dataframe.specs.Requests use Aggs, columns_named, names_fault, source_of, sources_named
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.specs.TimeTables use SameCells, TimeRemembers, TimeResults, can_calculate, cells_for, joined_cells, no_cells, time_column
+from Rattle.dataframe.specs.WindowTables use given, rows_in, worst
+from Rattle.dataframe.types use batch-Column, batch-DataType, report-Agg, report-ReportError, time_window-Closed, time_window-TimeWindow, time_window-TimeWindowError, time_window-frame-TimeFault, time_window-history-Cells, time_window-history-TimeHistory, time_window-table-Bound
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌+◌, ℕ, ⊤
+from RattleIntegers.Integer use ℤ, pos, leb_ℤ
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, ◌||◌
+from std.List use map, ◌++◌
+
+-- Time windows over tables that come in batches.
+
+abbrev pub clock_named : (time : List ℕ) → Table → Result batch-Column report-ReportError
+clock_named time table = elim (column_of time table) [
+    None ↦ Err (report-ReportError.UnknownColumn time)
+  | Some column ↦ elim column [
+      batch-Column.Timestamp unit zone cells ↦ Ok (batch-Column.Timestamp unit zone cells)
+    | _ ↦ Err (report-ReportError.TypeMismatch time)
+    ]
+  ]
+
+abbrev pub ticks : batch-Column → List (Option ℤ)
+ticks (batch-Column.Timestamp _ _ cells) = cells
+ticks _ = []
+
+abbrev pub or_empty : Result (List batch-Column) report-ReportError → List batch-Column
+or_empty (Ok columns) = columns
+or_empty (Err _) = []
+
+-- ---- Types
+
+abbrev pub no_numbers : (time : List ℕ) → Aggs → List batch-Column → Option report-ReportError
+no_numbers time (agg ∷ aggs) (input ∷ inputs) =
+  cond (can_calculate agg.op (type_of input)) (no_numbers time aggs inputs) (Some (report-ReportError.TypeMismatch (source_of time agg)))
+no_numbers _ _ _ = None
+
+-- What the first batch may not have: floats as keys, or no numbers for a calculation that needs them.
+abbrev pub first_time_fault : List (List ℕ) → (time : List ℕ) → Aggs → (keys inputs : List batch-Column) → Option report-ReportError
+first_time_fault names time aggs keys inputs = elim (float_at 0 keys) [
+    Some at ↦ Some (report-ReportError.TypeMismatch (get_or names at []))
+  | None ↦ no_numbers time aggs inputs
+  ]
+
+abbrev pub other_input : (time : List ℕ) → Aggs → (kinds : List batch-DataType) → List batch-Column → Option report-ReportError
+other_input time (agg ∷ aggs) (kind ∷ kinds) (input ∷ inputs) =
+  cond (same_type (type_of input) kind) (other_input time aggs kinds inputs) (Some (report-ReportError.SchemaMismatch (source_of time agg)))
+other_input _ _ _ _ = None
+
+-- Every batch has the types of the first one.
+abbrev pub later_time_fault : List (List ℕ) → (time : List ℕ) → Aggs → (clock_kind : batch-DataType) → (key_kinds input_kinds : List batch-DataType)
+  → (clock : batch-Column) → (keys inputs : List batch-Column) → Option report-ReportError
+later_time_fault names time aggs clock_kind key_kinds input_kinds clock keys inputs =
+  cond (same_type (type_of clock) clock_kind)
+    (elim (mismatch_at false 0 key_kinds keys) [
+        Some at ↦ Some (report-ReportError.SchemaMismatch (get_or names at []))
+      | None ↦ other_input time aggs input_kinds inputs
+      ])
+    (Some (report-ReportError.SchemaMismatch time))
+
+-- ---- Rows
+
+abbrev pub keys_named : List (List ℕ) → List Table → List (List Part)
+keys_named _ [] = []
+keys_named names (table ∷ rest) = row_keys (or_empty (columns_named names table)) 0 (height table) ++ keys_named names rest
+
+abbrev pub ticks_named : (time : List ℕ) → List Table → List (Option ℤ)
+ticks_named _ [] = []
+ticks_named time (table ∷ rest) = elim (column_of time table) [ None ↦ ticks_named time rest | Some column ↦ ticks column ++ ticks_named time rest ]
+
+-- What a calculation read of these tables, after `before`.
+abbrev pub cells_named : (time : List ℕ) → report-Agg → (before : time_window-history-Cells) → List Table → time_window-history-Cells
+cells_named _ _ before [] = before
+cells_named time agg before (table ∷ rest) = elim (column_of (source_of time agg) table) [
+    None ↦ cells_named time agg before rest
+  | Some column ↦ cells_named time agg (joined_cells before (cells_for agg.op column)) rest
+  ]
+
+abbrev pub cells_all : (time : List ℕ) → Aggs → (kinds : List batch-DataType) → List Table → List time_window-history-Cells
+cells_all time (agg ∷ aggs) (kind ∷ kinds) tables = cells_named time agg (no_cells agg.op kind) tables ∷ cells_all time aggs kinds tables
+cells_all _ _ _ _ = []
+
+abbrev pub cells_joined : Aggs → List time_window-history-Cells → List batch-Column → List time_window-history-Cells
+cells_joined (agg ∷ aggs) (before ∷ befores) (input ∷ inputs) = joined_cells before (cells_for agg.op input) ∷ cells_joined aggs befores inputs
+cells_joined _ befores _ = befores
+
+abbrev pub time_results : {K : Type 0} → (K → K → Bool) → time_window-Closed → (width : ℤ) → (past keys : List K) → (clock times : List (Option ℤ)) → Aggs
+  → (befores : List time_window-history-Cells) → List batch-Column → List TimeResults
+time_results same closed width past keys clock times (agg ∷ aggs) (before ∷ befores) (input ∷ inputs) =
+  time_column same closed width agg.op past keys clock times before (cells_for agg.op input) ∷ time_results same closed width past keys clock times aggs befores inputs
+time_results _ _ _ _ _ _ _ _ _ _ = []
+
+abbrev pub time_numbered : time_window-Closed → (width : ℤ) → (past ids : List ℕ) → (clock times : List (Option ℤ)) → Aggs → (befores : List time_window-history-Cells) → List batch-Column → List TimeResults
+time_numbered closed width past ids clock times aggs befores inputs = time_results eqb closed width past ids clock times aggs befores inputs
+
+abbrev pub time_row_fault : Aggs → (rows : ℕ) → (ℕ × (ℕ × time_window-frame-TimeFault)) → time_window-TimeWindowError
+time_row_fault aggs rows (at, (row, fault)) = elim (get_elem? aggs at) [
+    None ↦ time_window-TimeWindowError.Report report-ReportError.Failed
+  | Some agg ↦ elim fault [
+      time_window-frame-TimeFault.NullTime ↦ time_window-TimeWindowError.NullTimestamp (rows + row)
+    | time_window-frame-TimeFault.Unsorted ↦ time_window-TimeWindowError.Unsorted (rows + row)
+    | time_window-frame-TimeFault.Overflow ↦ time_window-TimeWindowError.Report (report-ReportError.Overflow agg.output (rows + row))
+    | time_window-frame-TimeFault.NonFinite ↦ time_window-TimeWindowError.Report (report-ReportError.NonFinite agg.output (rows + row))
+    ]
+  ]
+
+-- One new column for each calculation.
+abbrev pub outputs_placed : Aggs → List batch-Column → Table → Result Table report-ReportError
+outputs_placed (agg ∷ aggs) (column ∷ columns) table = elim (placement agg.output column table) [
+    Err error ↦ Err (report-ReportError.Batch error)
+  | Ok table ↦ outputs_placed aggs columns table
+  ]
+outputs_placed _ _ table = Ok table
+
+-- ---- A batch after others
+
+abbrev pub time_type_fault : List (List ℕ) → (time : List ℕ) → Aggs → (past : List Table) → (clock : batch-Column) → (keys inputs : List batch-Column) → Option report-ReportError
+time_type_fault names time aggs [] clock keys inputs = first_time_fault names time aggs keys inputs
+time_type_fault names time aggs (first ∷ _) clock keys inputs = elim (clock_named time first) [
+    Err error ↦ Some error
+  | Ok first_clock ↦ later_time_fault names time aggs (type_of first_clock) (map type_of (or_empty (columns_named names first))) (map type_of (or_empty (sources_named time true aggs first))) clock keys inputs
+  ]
+
+-- The batch with the results of every calculation, or the first row that has none.
+abbrev pub time_computed : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (past : List Table) → Table → (clock : batch-Column) → (keys inputs : List batch-Column) → Result Table time_window-TimeWindowError
+time_computed names time closed width aggs past table clock keys inputs =
+  let results = time_results same_parts closed width (keys_named names past) (row_keys keys 0 (height table)) (ticks_named time past) (ticks clock) aggs (cells_all time aggs (map type_of inputs) past) inputs in
+  elim (worst 0 results) [
+      Some place ↦ Err (time_row_fault aggs (rows_in past) place)
+    | None ↦ elim (outputs_placed aggs (given results) table) [ Err error ↦ Err (time_window-TimeWindowError.Report error) | Ok made ↦ Ok made ]
+    ]
+
+abbrev pub time_typed : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (past : List Table) → Table → Result Table time_window-TimeWindowError
+time_typed names time closed width aggs past table = elim (clock_named time table) [
+    Err error ↦ Err (time_window-TimeWindowError.Report error)
+  | Ok clock ↦ elim (columns_named names table) [
+      Err error ↦ Err (time_window-TimeWindowError.Report error)
+    | Ok keys ↦ elim (sources_named time true aggs table) [
+        Err error ↦ Err (time_window-TimeWindowError.Report error)
+      | Ok inputs ↦ elim (time_type_fault names time aggs past clock keys inputs) [
+          Some error ↦ Err (time_window-TimeWindowError.Report error)
+        | None ↦ time_computed names time closed width aggs past table clock keys inputs
+        ]
+      ]
+    ]
+  ]
+
+-- The batch with its new columns, when the batches of `past` came before.
+abbrev pub time_windowed : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (past : List Table) → Table → Result Table time_window-TimeWindowError
+time_windowed names time closed width aggs past table = cond (ltb (rows_in past + height table) 18446744073709551616)
+  (time_typed names time closed width aggs past table)
+  (Err (time_window-TimeWindowError.Report report-ReportError.RowCountOverflow))
+
+-- ---- What is kept between batches
+
+abbrev pub TimeRecall : time_window-Closed → (width : ℤ) → (past : List ℕ) → (clock : List (Option ℤ)) → Aggs → (befores : List time_window-history-Cells) → List time_window-history-TimeHistory → Type 0
+TimeRecall _ _ _ _ [] [] [] = ⊤
+TimeRecall closed width past clock (agg ∷ aggs) (before ∷ befores) (history ∷ histories) =
+  TimeRemembers closed width agg.op past clock history.state before × (history.op ≡ agg.op) × SameCells before (no_cells agg.op history.kind) × TimeRecall closed width past clock aggs befores histories
+TimeRecall _ _ _ _ _ _ _ = ⊥
+
+-- Each column has the type of its history, and that many rows.
+abbrev pub AllTimed : List time_window-history-TimeHistory → List batch-Column → (rows : ℕ) → Type 0
+AllTimed [] [] _ = ⊤
+AllTimed (history ∷ histories) (input ∷ inputs) rows = (type_of input ≡ history.kind) × (cells input ≡ rows) × AllTimed histories inputs rows
+AllTimed _ _ _ = ⊥
+
+-- The state after the batches of `past`.
+abbrev pub TimeFollows : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → List Table → time_window-table-Bound → Type 0
+TimeFollows names time closed width aggs past bound =
+  let keys = keys_named names past in
+  let seen = with_all [] keys in
+  Ready bound.index × Knows seen (rows_in past) bound.index × (bound.index.mixed ≡ false)
+    × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key seen) keys)
+    × TimeRecall closed width ids (ticks_named time past) aggs (cells_all time aggs (map (λ it. it.kind) bound.histories) past) bound.histories
+
+-- What the first batch settled.
+abbrev pub TimeOpened : List (List ℕ) → (time : List ℕ) → Aggs → Table → time_window-table-Bound → Type 0
+TimeOpened names time aggs first bound =
+  (clock : batch-Column) × (keys : List batch-Column) × (inputs : List batch-Column)
+    × (clock_named time first ≡ Ok clock) × (columns_named names first ≡ Ok keys) × (sources_named time true aggs first ≡ Ok inputs)
+    × (bound.clock ≡ type_of clock) × (bound.index.types ≡ map type_of keys) × (map (λ it. it.kind) bound.histories ≡ map type_of inputs)
+
+abbrev pub TimeKept : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → List Table → Option time_window-table-Bound → Type 0
+TimeKept names time closed width aggs past bound = elim bound [
+    None ↦ past ≡ []
+  | Some bound ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ TimeOpened names time aggs first bound × TimeFollows names time closed width aggs (first ∷ rest) bound ]
+  ]
+
+-- What an open window holds after the batches of `past`.
+abbrev pub TimeSince : List Table → List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (rows : ℕ) → Option time_window-table-Bound → Type 0
+TimeSince past names time closed width aggs rows bound = (rows ≡ rows_in past) × TimeKept names time closed width aggs past bound
+
+abbrev pub TimeAfter : List Table → time_window-TimeWindow → Type 0
+TimeAfter past window = (window.failed ≡ false) × (window.changed ≡ false) × TimeSince past window.keys window.time window.closed window.width window.aggs window.rows window.bound
+
+-- A window that did not fail holds what some batches left.
+abbrev pub IsTimeOpen : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (rows : ℕ) → Option time_window-table-Bound → (broken : Bool) → Type 0
+IsTimeOpen _ _ _ _ _ _ _ true = ⊤
+IsTimeOpen names time closed width aggs rows bound false = (past : List Table) × TimeSince past names time closed width aggs rows bound
+
+-- What the rows of one more batch give, and what they leave.
+abbrev pub TimeGiven : List (List ℕ) → (time : List ℕ) → time_window-Closed → (width : ℤ) → Aggs → (past : List Table) → (keys : List batch-Column) → (times : List (Option ℤ)) → (inputs : List batch-Column) → (count : ℕ)
+  → Result (List batch-Column) (ℕ × (ℕ × time_window-frame-TimeFault)) → time_window-table-Bound → Type 0
+TimeGiven names time closed width aggs past keys times inputs count result new =
+  let before = keys_named names past in
+  let now = row_keys keys 0 count in
+  let cells = cells_all time aggs (map type_of inputs) past in
+  let results = time_results same_parts closed width before now (ticks_named time past) times aggs cells inputs in
+  (result ≡ elim (worst 0 results) [ Some place ↦ Err place | None ↦ Ok (given results) ])
+    × elim result [
+        Err _ ↦ ⊤
+      | Ok _ ↦ Ready new.index × Knows (with_all [] (before ++ now)) (rows_in past + count) new.index × (new.index.mixed ≡ false)
+          × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key (with_all [] (before ++ now))) (before ++ now))
+          × TimeRecall closed width ids (ticks_named time past ++ times) aggs (cells_joined aggs cells inputs) new.histories
+      ]
+
+-- ---- Which windows are allowed
+
+abbrev pub is_empty : Aggs → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub window_fault : (keys : List (List ℕ)) → (time : List ℕ) → (width : ℤ) → Aggs → Option time_window-TimeWindowError
+window_fault keys time width aggs = cond (leb_ℤ (pos 1) width)
+  (cond (is_empty aggs) (Some (time_window-TimeWindowError.Report report-ReportError.NoAggregates))
+    (elim (names_fault [] (time ∷ keys) aggs) [ Some error ↦ Some (time_window-TimeWindowError.Report error) | None ↦ None ]))
+  (Some time_window-TimeWindowError.InvalidWidth)
+
+abbrev pub is_fresh : List Table → Bool
+is_fresh [] = true
+is_fresh (_ ∷ _) = false
+
+abbrev pub same_ends : (one other : time_window-Closed) → Bool
+same_ends time_window-Closed.Right time_window-Closed.Right = true
+same_ends time_window-Closed.Left time_window-Closed.Left = true
+same_ends time_window-Closed.Both time_window-Closed.Both = true
+same_ends time_window-Closed.Neither time_window-Closed.Neither = true
+same_ends _ _ = false

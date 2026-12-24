@@ -1,17 +1,25 @@
 mod frame;
 mod resample;
-mod rolling;
 mod history;
 mod rules;
+mod table;
 mod reals;
 mod extremes;
-use rolling::Rolling;
 pub use resample::Resample;
 
 use crate::{Agg, BatchError, Column, DataType, RecordBatch, ReportError};
 use crate::batch::cell;
-use crate::report::KeyIndex;
+use crate::report::{KeyIndex, names_fault, owned};
+use frame::Span;
+use table::Bound;
 use std::collections::BTreeSet;
+
+ghost { from Rattle.dataframe.types use report-ReportError as report_ReportError, time_window-Closed as time_window_Closed, time_window-TimeWindowError as time_window_TimeWindowError };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from RattleIntegers.Integer use pos, ◌≤ℤ◌ };
+ghost { from std.Bool use Bool, cond, ◌||◌ };
+ghost { from std.List use [], map, ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
 
 /// Row numbers are zero-based across every batch passed to the state.
 #[derive(Debug, PartialEq, Drop)]
@@ -40,7 +48,7 @@ struct Inputs<'a> {
 }
 
 #[derive(Debug, Drop)]
-struct Bound {
+struct PlanBound {
     index: KeyIndex,
     clock: DataType,
     types: Vec<Option<DataType>>,
@@ -53,7 +61,7 @@ struct Plan {
     time: String,
     width: i64,
     aggs: Vec<Agg>,
-    bound: Option<Bound>,
+    bound: Option<PlanBound>,
     rows: usize,
     failed: bool,
     changed: bool,
@@ -115,7 +123,7 @@ impl Plan {
             });
         }
         if self.bound.is_none() {
-            self.bound = Some(Bound {
+            self.bound = Some(PlanBound {
                 index: KeyIndex::new(&self.keys, &keys)?,
                 clock: timestamp.data_type(),
                 types: values.iter().map(|v| v.map(|c| c.data_type())).collect(),
@@ -136,7 +144,7 @@ impl Plan {
     }
 }
 
-impl Bound {
+impl PlanBound {
     fn position(&mut self, input: &Inputs, row: usize, global: usize, labels: bool)
         -> Result<(usize, i64, Option<i64>), TimeWindowError>
     {
@@ -155,76 +163,108 @@ impl Bound {
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum Closed { Right, Left, Both, Neither }
 
-#[derive(Clone, Copy, Drop)]
-struct Tick {
-    now: i64,
-    previous: Option<i64>,
-    start: i128,
-    closed: Closed,
-}
-
-impl Tick {
-    fn expired(self, t: i64) -> bool {
-        if matches!(self.closed, Closed::Both | Closed::Left) { (t as i128) < self.start }
-        else { (t as i128) <= self.start }
-    }
-}
-
 /// Append trailing aggregates in input order. Timestamps must be
 /// nondecreasing within each group. Pass no keys for one global stream.
 #[derive(Debug, Drop)]
 pub struct TimeWindow {
-    plan: Plan,
+    keys: Vec<String>,
+    time: String,
+    width: i64,
+    aggs: Vec<Agg>,
     closed: Closed,
-    rolling: Vec<Rolling>,
+    rows: usize,
+    bound: Option<Bound>,
+    failed: bool,
+    /// The closed ends were set to something else after the first batch.
+    changed: bool,
+
+    ghost wide: { pos 1 ≤ℤ width },
+    /// It holds what some batches left, unless it failed or was changed.
+    ghost open: { specs.IsTimeOpen keys time closed width aggs rows bound (failed || changed) },
 }
 
 impl TimeWindow {
     /// Width is measured in the timestamp column's ticks. Defaults to (t - width, t].
-    pub fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError> {
-        Ok(Self { plan: Plan::new(keys, time, width, aggs)?, closed: Closed::Right, rolling: Vec::new() })
+    pub fn new(keys: &[&str], time: &str, width: i64, aggs: &[Agg]) -> Result<Self, TimeWindowError>
+        ensures {
+            elim result [
+                Err error ↦ specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ Some error
+              | Ok made ↦ (specs.window_fault (map (λ it. it.now) keys.now) time.now width aggs.now ≡ None)
+                  × (made.keys ≡ map (λ it. it.now) keys.now) × (made.time ≡ time.now) × (made.width ≡ width) × (made.aggs ≡ aggs.now)
+                  × (made.closed ≡ time_window_Closed.Right) × specs.TimeAfter [] made ]
+        }
+    {
+        if width <= 0 { return Err(TimeWindowError::InvalidWidth); }
+        if aggs.is_empty() { return Err(TimeWindowError::Report(ReportError::NoAggregates)); }
+        let mut names = vec![time];
+        names.extend_from_slice(keys);
+        if let Some(error) = names_fault(&names, aggs) { return Err(TimeWindowError::Report(error)); }
+        Ok(Self {
+            keys: owned(keys), time: time.to_string(), width, aggs: aggs.to_vec(), closed: Closed::Right,
+            rows: 0, bound: None, failed: false, changed: false,
+        })
     }
 
     /// Set before the first update. An open right endpoint excludes all ties at t.
-    pub fn closed(mut self, closed: Closed) -> Self {
-        if self.plan.bound.is_some() && self.closed != closed { self.plan.changed = true; }
-        self.closed = closed;
-        self
+    pub fn closed(self, closed: Closed) -> Self
+        ensures same { (result.keys ≡ self.keys) × (result.time ≡ self.time) × (result.width ≡ self.width) × (result.aggs ≡ self.aggs) × (result.closed ≡ closed) × (result.failed ≡ self.failed) }
+        ensures told {
+            (past : _) → specs.TimeAfter past self
+              → cond (specs.is_fresh past || specs.same_ends self.closed closed) (specs.TimeAfter past result) (result.changed ≡ Bool.true)
+        }
+    {
+        let changed = self.changed || (self.bound.is_some() && !same_ends(self.closed, closed));
+        let Self { keys, time, width, aggs, closed: _, rows, bound, failed, changed: _ } = self;
+        Self { keys, time, width, aggs, closed, rows, bound, failed, changed }
     }
 
-    pub fn update(&mut self, batch: RecordBatch) -> Result<RecordBatch, TimeWindowError> {
+    /// Append one new column per aggregate. A failed update invalidates this state.
+    /// Errors identify the output alias and zero-based row across input batches.
+    pub fn update(&mut self, batch: RecordBatch) -> Result<RecordBatch, TimeWindowError>
+        ensures same { (self.new.keys ≡ self.old.keys) × (self.new.time ≡ self.old.time) × (self.new.width ≡ self.old.width) × (self.new.aggs ≡ self.old.aggs) × (self.new.closed ≡ self.old.closed) }
+        ensures broken { self.old.failed ≡ Bool.true → (result ≡ Err (time_window_TimeWindowError.Report report_ReportError.Failed)) × (self.new.failed ≡ Bool.true) }
+        ensures started { self.old.failed ≡ Bool.false → self.old.changed ≡ Bool.true → (result ≡ Err time_window_TimeWindowError.Started) × (self.new.failed ≡ Bool.true) }
+        ensures told {
+            (past : _) → specs.TimeAfter past self.old
+              → (elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ] ≡ specs.time_windowed self.old.keys self.old.time self.old.closed self.old.width self.old.aggs past batch.columns)
+                  × (elim result [ Err _ ↦ self.new.failed ≡ Bool.true | Ok _ ↦ specs.TimeAfter (past ++ [ batch.columns ]) self.new ])
+        }
+    {
+        if self.failed { return Err(TimeWindowError::Report(ReportError::Failed)); }
+        if self.changed { self.failed = true; return Err(TimeWindowError::Started); }
+        self.failed = true;
         let result = self.apply(batch);
-        if result.is_err() { self.plan.failed = true; }
+        if result.is_ok() { self.failed = false; }
         result
     }
 
-    fn apply(&mut self, mut batch: RecordBatch) -> Result<RecordBatch, TimeWindowError> {
-        let input = self.plan.bind(&batch, true)?;
-        let end = self.plan.rows.checked_add(batch.len()).ok_or(ReportError::RowCountOverflow)?;
-        let state = self.plan.bound.as_mut().ok_or(ReportError::Failed)?;
-        if self.rolling.is_empty() {
-            for (agg, kind) in self.plan.aggs.iter().zip(&state.types) {
-                self.rolling.push(Rolling::new(agg, *kind)?);
-            }
+    fn apply(&mut self, batch: RecordBatch) -> Result<RecordBatch, TimeWindowError>
+        requires marked { self.old.failed ≡ Bool.true }
+        ensures same {
+            (self.new.keys ≡ self.old.keys) × (self.new.time ≡ self.old.time) × (self.new.width ≡ self.old.width) × (self.new.aggs ≡ self.old.aggs)
+              × (self.new.closed ≡ self.old.closed) × (self.new.failed ≡ self.old.failed) × (self.new.changed ≡ self.old.changed)
         }
-        let mut output = Vec::new();
-        for (agg, rolling) in self.plan.aggs.iter().zip(&self.rolling) {
-            output.push(rolling.output(agg.op, batch.len()));
+        ensures told {
+            (past : _) → specs.TimeSince past self.old.keys self.old.time self.old.closed self.old.width self.old.aggs self.old.rows self.old.bound
+              → (elim result [ Err error ↦ Err error | Ok made ↦ Ok made.columns ] ≡ specs.time_windowed self.old.keys self.old.time self.old.closed self.old.width self.old.aggs past batch.columns)
+                  × (elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.TimeSince (past ++ [ batch.columns ]) self.new.keys self.new.time self.new.closed self.new.width self.new.aggs self.new.rows self.new.bound ])
         }
-        for row in 0..batch.len() {
-            let global = self.plan.rows + row;
-            let (id, now, previous) = state.position(&input, row, global, false)?;
-            let tick = Tick { now, previous, start: now as i128 - self.plan.width as i128, closed: self.closed };
-            for (((agg, value), rolling), output) in
-                self.plan.aggs.iter().zip(&input.values).zip(&mut self.rolling).zip(&mut output)
-            {
-                rolling.push(agg, *value, output, tick, id, row, global)?;
-            }
-        }
-        for (agg, column) in self.plan.aggs.iter().zip(output) {
-            batch = batch.with_column(agg.output.clone(), column)?;
-        }
-        self.plan.rows = end;
+    {
+        let Some(end) = self.rows.checked_add(batch.len()) else { return Err(TimeWindowError::Report(ReportError::RowCountOverflow)); };
+        let span = Span { width: self.width, closed: self.closed };
+        let bound = self.bound.take();
+        let (batch, bound) = table::apply(&self.keys, &self.time, &self.aggs, span, self.rows, bound, batch)?;
+        self.bound = Some(bound);
+        self.rows = end;
         Ok(batch)
+    }
+}
+
+fn same_ends(one: Closed, other: Closed) -> bool
+    ensures { result ≡ specs.same_ends one other }
+{
+    match (one, other) {
+        (Closed::Right, Closed::Right) | (Closed::Left, Closed::Left) | (Closed::Both, Closed::Both) | (Closed::Neither, Closed::Neither) => true,
+        _ => false,
     }
 }
