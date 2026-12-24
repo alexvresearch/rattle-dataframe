@@ -131,6 +131,29 @@ fn plain_records(bytes: &[u8]) -> usize
     limit
 }
 
+// One read that gave something, or zero bytes at the end. Interruptions don't count.
+// A reader that claims more than it was lent has failed too.
+fn pull<R: Drop + Read>(reader: &mut R, space: &mut [u8; 8192]) -> Option<usize>
+    ensures {
+        elim result as (λ _. Type 0) [
+          Some n ↦ (n ≤ length space.new) × specs.Streamed R-Read.read_gives reader.old (take n space.new) reader.new (eqb n 0)
+        | None ↦ specs.Broken R-Read.read_gives reader.old reader.new
+        ]
+    }
+{
+    loop {
+        match reader.read(space) {
+            Ok(n) => {
+                if n > space.len() { return None; }
+                return Some(n);
+            }
+            Err(error) => {
+                if !matches!(error.kind(), ErrorKind::Interrupted) { return None; }
+            }
+        }
+    }
+}
+
 #[derive(Drop)]
 pub(super) struct Input {
     // Everything up to `pos` was handed out.
@@ -148,21 +171,26 @@ impl Input {
     }
 
     // Drop what was handed out and add one read. Zero bytes mark the end.
-    fn fill<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>> {
-        loop {
-            match reader.read(&mut self.space) {
-                Ok(n) => {
-                    self.bytes.drain(..self.pos);
-                    self.pos = 0;
-                    self.bytes.extend_from_slice(&self.space[..n]);
-                    self.done = n == 0;
-                    return Ok(());
-                }
-                Err(error) => {
-                    if !matches!(error.kind(), ErrorKind::Interrupted) { return Err(VisitError::Io); }
-                }
-            }
+    fn fill<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>>
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            elim result as (λ _. Type 0) [
+              Ok _ ↦ (got : List ℕ) × specs.Streamed R-Read.read_gives reader.old got reader.new self.new.done
+                × (self.new.bytes ≡ drop self.old.pos self.old.bytes ++ got) × (self.new.pos ≡ 0) × (self.new.skip_lf ≡ self.old.skip_lf)
+            | Err error ↦ specs.IsIo error × specs.Broken R-Read.read_gives reader.old reader.new
+            ]
         }
+    {
+        let n = match pull(reader, &mut self.space) {
+            Some(n) => n,
+            None => return Err(VisitError::Io),
+        };
+        self.bytes.drain(..self.pos);
+        self.pos = 0;
+        self.bytes.extend_from_slice(&self.space[..n]);
+        self.done = n == 0;
+        Ok(())
     }
 
     // Skip the rest of a CRLF.
@@ -175,6 +203,7 @@ impl Input {
               ≡ specs.unfed self.old.skip_lf (drop self.old.pos self.old.bytes ++ more)
         }
         ensures ready { (self.new.pos < length self.new.bytes) → self.new.skip_lf ≡ false }
+        ensures still { self.old.skip_lf ≡ false → self.new ≡ self.old }
     {
         if self.skip_lf && self.pos < self.bytes.len() {
             self.skip_lf = false;
@@ -202,7 +231,14 @@ impl Input {
 
     // One or more whole records, or nothing at the end. A fault shows only when
     // its record is the next one, so the records before it come first.
-    pub(super) fn records<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, record: usize) -> Result<Option<&str>, VisitError<E>> {
+    pub(super) fn records<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, number: usize) -> Result<Option<&str>, VisitError<E>>
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            specs.Fetches R-Read.read_gives (specs.is_broken result) self.old.done reader.old reader.new self.new.done
+              (specs.NextOf number self.old self.new result)
+        }
+    {
         self.settle();
         let start = self.pos;
         let len = plain_records(&self.bytes[start..]);
@@ -214,37 +250,66 @@ impl Input {
             }
             // Some record isn't text. The first one is whole, so it needs no read.
             if let Framed::End(at) = frame(&self.bytes[start..], 0, State::Start, 1) {
-                self.pos = start + at + 1;
-                self.skip_lf = self.bytes[start + at] == b'\r';
-                return match std::str::from_utf8(&self.bytes[start..self.pos]) {
-                    Ok(text) => Ok(Some(text)),
-                    Err(_) => Err(VisitError::InvalidUtf8 { record }),
-                };
+                return self.cut(at, number);
             }
         }
-        self.record(reader, record)
+        self.record(reader, number)
+    }
+
+    // The record that ends at this byte, a line break.
+    fn cut<E: Drop>(&mut self, at: usize, number: usize) -> Result<Option<&str>, VisitError<E>>
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        requires ready { self.old.skip_lf ≡ false }
+        requires ends { specs.EndsAt (drop self.old.pos self.old.bytes) at }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures same { (self.new.done ≡ self.old.done) × (specs.is_broken result ≡ false) }
+        ensures next { specs.NextOf number self.old self.new result [] }
+    {
+        let start = self.pos;
+        self.pos = start + at + 1;
+        self.skip_lf = self.bytes[start + at] == b'\r';
+        match std::str::from_utf8(&self.bytes[start..self.pos]) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(VisitError::InvalidUtf8 { record: number }),
+        }
+    }
+
+    // The record that the stream ends in, without a line break.
+    fn last<E: Drop>(&mut self, number: usize) -> Result<Option<&str>, VisitError<E>>
+        requires inside { self.old.pos < length self.old.bytes }
+        requires ready { (self.old.skip_lf ≡ false) × (self.old.done ≡ true) }
+        requires runs_on { specs.RunsOn (drop self.old.pos self.old.bytes) }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures same { (self.new.done ≡ true) × (specs.is_broken result ≡ false) }
+        ensures next { specs.NextOf number self.old self.new result [] }
+    {
+        let start = self.pos;
+        self.pos = self.bytes.len();
+        match std::str::from_utf8(&self.bytes[start..]) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(VisitError::InvalidUtf8 { record: number }),
+        }
     }
 
     // The next record alone, with its line break. A CR ends it at once, so it
     // never takes another read to see whether an LF follows.
-    fn record<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, record: usize) -> Result<Option<&str>, VisitError<E>> {
+    fn record<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, number: usize) -> Result<Option<&str>, VisitError<E>>
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            specs.Fetches R-Read.read_gives (specs.is_broken result) self.old.done reader.old reader.new self.new.done
+              (specs.NextOf number self.old self.new result)
+        }
+    {
         let mut state = State::Start;
         let mut field = 1usize;
         let mut seen = 0usize;
         loop {
             self.settle();
             match frame(&self.bytes[self.pos..], seen, state, field) {
-                Framed::End(at) => {
-                    let start = self.pos;
-                    self.pos = start + at + 1;
-                    self.skip_lf = self.bytes[start + at] == b'\r';
-                    return match std::str::from_utf8(&self.bytes[start..self.pos]) {
-                        Ok(text) => Ok(Some(text)),
-                        Err(_) => Err(VisitError::InvalidUtf8 { record }),
-                    };
-                }
-                Framed::Misquoted(field) => return Err(VisitError::Csv(CsvError::InvalidQuote { record, field })),
-                Framed::TooLarge => return Err(VisitError::RecordTooLarge { record }),
+                Framed::End(at) => return self.cut(at, number),
+                Framed::Misquoted(field) => return Err(VisitError::Csv(CsvError::InvalidQuote { record: number, field })),
+                Framed::TooLarge => return Err(VisitError::RecordTooLarge { record: number }),
                 Framed::Open(now, at) => {
                     state = now;
                     field = at;
@@ -253,12 +318,7 @@ impl Input {
             seen = self.bytes.len() - self.pos;
             if self.done {
                 if seen == 0 { return Ok(None); }
-                let start = self.pos;
-                self.pos = self.bytes.len();
-                return match std::str::from_utf8(&self.bytes[start..]) {
-                    Ok(text) => Ok(Some(text)),
-                    Err(_) => Err(VisitError::InvalidUtf8 { record }),
-                };
+                return self.last(number);
             }
             self.fill(reader)?;
         }
