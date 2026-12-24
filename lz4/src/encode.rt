@@ -1,10 +1,11 @@
 use crate::{word, MAGIC, STORED};
 use crate::checksum::checksum;
 
+ghost { from Prim.Native.Nat use ℕ };
 ghost { from RattleGenerated.Prelude use Some };
 ghost { from native.List use length };
-ghost { from std.Bool use Bool };
-ghost { from std.List use [], ◌++◌ };
+ghost { from std.Bool use Bool, false, true };
+ghost { from std.List use List, [], ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
 /// What a length adds beyond the 15 that fit in its token.
@@ -94,26 +95,45 @@ pub fn encode_block(input: &[u8]) -> Vec<u8>
     out
 }
 
-pub fn encode_frame(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&MAGIC.to_le_bytes());
+/// Write one block of a frame, packed if that is shorter.
+fn chunk(out: &mut Vec<u8>, block: &[u8])
+    requires size { (1 ≤ length block.now) × (length block.now ≤ 65536) }
+    ensures {
+        (stored : Bool) × (body : List ℕ) × (out.new ≡ out.old ++ specs.chunk_bytes false (stored, body, []))
+          × ((before : List ℕ) → specs.GoodChunk true 65536 before (stored, body, before ++ block.now))
+    }
+{
+    let packed = encode_block(block);
+    if packed.len() < block.len() {
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+    } else {
+        out.extend_from_slice(&(block.len() as u32 + STORED).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+}
+
+fn header(out: &mut Vec<u8>, size: usize)
+    ensures { out.new ≡ out.old ++ specs.header_bytes 108 64 size }
+{
     // Independent 64 KiB blocks, declared content size and content checksum.
     let mut described = vec![0x6c, 0x40];
-    described.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    described.extend_from_slice(&(size as u64).to_le_bytes());
+    out.extend_from_slice(&MAGIC.to_le_bytes());
     out.extend_from_slice(&described);
-    out.push(checksum(&described).to_le_bytes()[1]);
+    out.push((checksum(&described) / 256 % 256) as u8);
+}
+
+/// Encode a frame. Reading it gives the input back.
+pub fn encode_frame(input: &[u8]) -> Vec<u8>
+    ensures { specs.IsFrame result input.now }
+{
+    let mut out = Vec::new();
+    header(&mut out, input.len());
     let mut pos = 0;
     while pos < input.len() {
         let end = pos + (input.len() - pos).min(65536);
-        let block = &input[pos..end];
-        let packed = encode_block(block);
-        if packed.len() < block.len() {
-            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-            out.extend_from_slice(&packed);
-        } else {
-            out.extend_from_slice(&(STORED | block.len() as u32).to_le_bytes());
-            out.extend_from_slice(block);
-        }
+        chunk(&mut out, &input[pos..end]);
         pos = end;
     }
     out.extend_from_slice(&0u32.to_le_bytes());

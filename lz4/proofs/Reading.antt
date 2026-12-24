@@ -1,0 +1,268 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reading {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.lz4.crate.needs use decode-copy-loop-remaining-init-goal, decode-copy-loop-remaining-preserved-goal, decode-copy-returns-goal, decode-expand-loop-literals-preserved-goal, decode-expand-returns-then-is_empty-clause-read-goal, decode-impl-Cursor-a-sum-loop-more-preserved-goal
+from Rattle.lz4.crate.proofs.Blocks {𝓁} use cut, got-drop, got-take, joined, last-more, long-drop, long-take, no-more, opens, pieces-more, reaches-more, replayed-more, take-all, take-on
+from Rattle.lz4.specs use EndsWell, IsBlock, Piece, Reaches, after_piece, copied, in_token, last_copy, length_bytes, literal_bytes, piece_bytes, pieces_bytes, replayed
+from RattleGenerated.Prelude use Some, ⊤
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, length-append, replicate, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- Sums
+
+again : (n x : ℕ) (rest : List ℕ) → replicate n x ++ (x ∷ rest) ≡ replicate (suc n) x ++ rest
+unfolding replicate
+again zero _ _ = refl
+again (suc n) x rest = ap (λ it. x ∷ it) (again n x rest)
+
+pub decode-impl-Cursor-a-sum-loop-more-preserved : decode-impl-Cursor-a-sum-loop-more-preserved-goal {𝓁}
+decode-impl-Cursor-a-sum-loop-more-preserved known =
+  let (count, len-is, read) = known.loop-more.invariant in
+  let next = known.byte-more.ensures.read known.in_ok-more.field-0 known.in_ok-more.is in
+  let more : known.in_ok-len.field-0 ≡ known.loop-more.len + known.in_ok-more.field-0 = grind (auto, known.checked_add-len.ensures.value, known.in_ok-len.is) in
+  ( suc count
+  , omega (more, len-is, known.if-more-ne255.is)
+  , read ∙ ap (λ it. replicate count 255 ++ it) (next ∙ ap (λ it. it ∷ known.borrow-byte.new.rest.now) known.if-more-ne255.is) ∙ again count 255 known.borrow-byte.new.rest.now )
+
+-- ---- Copies
+
+-- The bytes so far stay, and more follow them.
+copied-keeps : (offset count : ℕ) (out : List ℕ) → (rest : List ℕ) × (copied offset count out ≡ out ++ rest)
+copied-keeps _ zero out = ([], sym (no-more out))
+copied-keeps offset (suc count) out =
+  let last = get_or out (length out - offset) 0 in
+  let (rest, is) = copied-keeps offset count (out ++ [ last ]) in
+  (last ∷ rest, is ∙ joined out [ last ] rest)
+
+pub copied-long : (offset count : ℕ) (out : List ℕ) → length (copied offset count out) ≡ length out + count
+copied-long _ zero out = omega
+copied-long offset (suc count) out =
+  let last = get_or out (length out - offset) 0 in
+  let more : length (out ++ [ last ]) ≡ length out + 1 = length-append out [ last ] in
+  copied-long offset count (out ++ [ last ]) ∙ omega more
+
+got-first : (a b : List ℕ) (i : ℕ) → i < length a → get_or (a ++ b) i 0 ≡ get_or a i 0
+got-first [] _ _ is = absurd (omega is)
+got-first (_ ∷ _) _ zero _ = refl
+got-first (_ ∷ a) b (suc i) is = got-first a b i (omega is)
+
+got-last : (a : List ℕ) (x : ℕ) → get_or (a ++ [ x ]) (length a) 0 ≡ x
+got-last [] _ = refl
+got-last (_ ∷ a) x = got-last a x
+
+copied-got : (offset count : ℕ) (out : List ℕ) (i : ℕ) → i < length out → get_or (copied offset count out) i 0 ≡ get_or out i 0
+copied-got offset count out i small =
+  let (rest, is) = copied-keeps offset count out in
+  ap (λ it. get_or it i 0) is ∙ got-first out rest i small
+
+copied-first : (offset count : ℕ) (out : List ℕ) → out ≡ take (length out) (copied offset count out)
+copied-first offset count out = let (rest, is) = copied-keeps offset count out in sym (ap (take (length out)) is ∙ first out rest)
+  where
+    first : (a b : List ℕ) → take (length a) (a ++ b) ≡ a
+    first [] _ = refl
+    first (x ∷ a) b = ap (λ it. x ∷ it) (first a b)
+
+-- Every new byte is the one that is `offset` before it.
+copied-back : (offset count : ℕ) (out : List ℕ) (i : ℕ) → 1 ≤ offset → offset ≤ length out → length out ≤ i → i < length out + count
+  → get_or (copied offset count out) i 0 ≡ get_or (copied offset count out) (i - offset) 0
+copied-back _ zero _ _ _ _ from below = absurd (omega (from, below))
+copied-back offset (suc count) out i some-offset inside from below = split (copied-back offset count (out ++ [ get_or out (length out - offset) 0 ]) i some-offset) (eqb i (length out)) refl
+  where
+    last : ℕ
+    last = get_or out (length out - offset) 0
+
+    longer : length (out ++ [ last ]) ≡ length out + 1
+    longer = length-append out [ last ]
+
+    split : (offset ≤ length (out ++ [ last ]) → length (out ++ [ last ]) ≤ i → i < length (out ++ [ last ]) + count
+        → get_or (copied offset count (out ++ [ last ])) i 0 ≡ get_or (copied offset count (out ++ [ last ])) (i - offset) 0)
+      → (it : Bool) → eqb i (length out) ≡ it → get_or (copied offset count (out ++ [ last ])) i 0 ≡ get_or (copied offset count (out ++ [ last ])) (i - offset) 0
+    split _ true p =
+      let here : i ≡ length out = grind only p in
+      copied-got offset count (out ++ [ last ]) i (omega (here, longer)) ∙ ap (λ n. get_or (out ++ [ last ]) n 0) here ∙ got-last out last
+        ∙ sym (copied-got offset count (out ++ [ last ]) (i - offset) (omega (here, longer)) ∙ got-first out [ last ] (i - offset) (omega (here, some-offset, inside)) ∙ ap (λ n. get_or out (n - offset) 0) here)
+    split again-back false p =
+      let other : i ≡ length out → ⊥ = λ is. absurd (grind only (p, is)) in
+      let after : length out + 1 ≤ i = grind only (other, from) in
+      again-back (omega (longer, inside)) (omega (longer, after)) (omega (longer, below))
+
+rounds-back : (offset count : ℕ) (out : List ℕ) (rounds j : ℕ) → 1 ≤ offset → offset ≤ length out → length out ≤ j + offset → j + rounds * offset < length out + count
+  → get_or (copied offset count out) (j + rounds * offset) 0 ≡ get_or (copied offset count out) j 0
+rounds-back offset count out zero j _ _ _ _ = ap (λ n. get_or (copied offset count out) n 0) (let it : j + 0 * offset ≡ j = omega in it)
+rounds-back offset count out (suc rounds) j one inside from below =
+  let next : suc rounds * offset ≡ rounds * offset + offset = grind in
+  let back : j + suc rounds * offset - offset ≡ j + rounds * offset = omega next in
+  copied-back offset count out (j + suc rounds * offset) one inside (omega (next, from)) below
+    ∙ ap (λ n. get_or (copied offset count out) n 0) back
+    ∙ rounds-back offset count out rounds j one inside from (omega (next, below))
+
+same-takes : (n : ℕ) (a b : List ℕ) → n ≤ length a → n ≤ length b → ((i : ℕ) → i < n → get_or a i 0 ≡ get_or b i 0) → take n a ≡ take n b
+same-takes zero _ _ _ _ _ = refl
+same-takes (suc _) [] _ is _ _ = absurd (omega is)
+same-takes (suc _) (_ ∷ _) [] _ is _ = absurd (omega is)
+same-takes (suc n) (x ∷ a) (y ∷ b) one two same =
+  let first : x ≡ y = same 0 omega in
+  λ i. first i ∷ same-takes n a b (omega one) (omega two) (λ j small. same (suc j) (omega small)) i
+
+take-full : (list : List ℕ) (n : ℕ) → n ≡ length list → take n list ≡ list
+take-full list n is = ap (λ n. take n list) is ∙ full list
+  where
+    full : (list : List ℕ) → take (length list) list ≡ list
+    full [] = refl
+    full (x ∷ rest) = ap (λ it. x ∷ it) (full rest)
+
+pub decode-copy-loop-remaining-init : decode-copy-loop-remaining-init-goal {𝓁}
+decode-copy-loop-remaining-init known =
+  let one : 1 * known.args.offset ≡ known.args.offset = grind in
+  ( refl, omega, copied-first known.args.offset known.args.len known.args.out.old
+  , (λ _. (1, omega, omega (one, known.base.is, known.len.ensures.value, known.requires.offset.1))) )
+
+pub decode-copy-loop-remaining-preserved : decode-copy-loop-remaining-preserved-goal {𝓁}
+decode-copy-loop-remaining-preserved known =
+  let (sizes, less, begun, whole) = known.loop-remaining.invariant in
+  let offset = known.args.offset in
+  let first = known.args.out.old in
+  let out = known.loop-remaining.out in
+  let base = known.base.result in
+  let left = known.loop-remaining.remaining in
+  let n = known.min-n.result in
+  let full = copied offset known.args.len first in
+  let k = length out in
+  let some-left : 0 < left = grind only known.loop-remaining-test.is in
+  let (rounds, one, away) = whole some-left in
+  let (offset-one, inside) = known.requires.offset in
+  let base-is : base ≡ length first - offset = omega (known.base.is, known.len.ensures.value) in
+  let full-long : length full ≡ length first + known.args.len = copied-long offset known.args.len first in
+  let n-is : n ≡ min left (k - base) = known.min-n.ensures.value ∙ ap (λ it. min left (it - base)) known.len-2.ensures.value in
+  let n-left : n ≤ left = grind only n-is in
+  let n-inside : n ≤ k - base = grind only n-is in
+  let base-inside : base ≤ k = omega away in
+  let added : known.borrow-extend_from_within.new ≡ out ++ drop base (take (base + n) out) = grind (auto, known.extend_from_within.ensures.value) in
+  let same : (i : ℕ) → i < n → get_or (drop base out) i 0 ≡ get_or (drop k full) i 0 = λ i small.
+        let place : k + i ≡ base + i + rounds * offset = omega away in
+        got-drop out base i ∙ ap (λ it. get_or it (base + i) 0) begun ∙ got-take full k (base + i) (omega (small, n-inside, base-inside))
+          ∙ sym (rounds-back offset known.args.len first rounds (base + i) offset-one inside (omega (base-is, inside)) (omega (place, small, n-left, sizes, less)))
+          ∙ ap (λ n. get_or full n 0) (sym place) ∙ sym (got-drop full k i) in
+  let part : drop base (take (base + n) out) ≡ take n (drop k full) =
+        cut out base (base + n) (omega) ∙ ap (λ n. take n (drop base out)) (let it : base + n - base ≡ n = omega in it)
+          ∙ same-takes n (drop base out) (drop k full) (let it = long-drop out base in omega (it, n-inside)) (let it = long-drop full k in omega (it, full-long, n-left, sizes, less)) same in
+  let new-is : known.borrow-extend_from_within.new ≡ take (k + n) full = added ∙ (λ i. begun i ++ part i) ∙ take-on full k n in
+  let new-long : length known.borrow-extend_from_within.new ≡ k + n = ap length new-is ∙ long-take full (k + n) (omega (full-long, sizes, n-left, less)) in
+  ( omega (new-long, known.remaining.is, n-left, sizes)
+  , omega (known.remaining.is, less)
+  , new-is ∙ ap (λ n. take n full) (sym new-long)
+  , (λ more.
+      let all : n ≡ k - base = (let short : n < left = omega (more, known.remaining.is) in grind only (n-is, short)) in
+      let twice : (rounds + rounds) * offset ≡ rounds * offset + rounds * offset = grind in
+      (rounds + rounds, omega one, omega (new-long, all, away, twice))) )
+
+pub decode-copy-returns : decode-copy-returns-goal {𝓁}
+decode-copy-returns known =
+  let (sizes, _, begun, _) = known.loop-remaining.invariant in
+  let full = copied known.args.offset known.args.len known.args.out.old in
+  let long : length known.loop-remaining.out ≡ length full = (let it = copied-long known.args.offset known.args.len known.args.out.old in omega (it, sizes, known.loop-remaining-test.is)) in
+  known.end-out ∙ begun ∙ take-full full (length known.loop-remaining.out) long
+
+-- ---- Blocks
+
+-- A token, a length and literals read together.
+literals-read : (token size : ℕ) (one two three bytes : List ℕ) → token / 16 ≡ in_token size → one ≡ length_bytes size ++ two → length bytes ≡ size → two ≡ bytes ++ three
+  → token ∷ one ≡ literal_bytes (token % 16) bytes ++ three
+literals-read token size one two three bytes high length-is long two-is =
+  let first : token ≡ in_token (length bytes) * 16 + token % 16 = (let same : token / 16 ≡ in_token (length bytes) = high ∙ ap in_token (sym long) in omega same) in
+  let rest : one ≡ (length_bytes (length bytes) ++ bytes) ++ three = length-is ∙ (λ i. length_bytes (sym long i) ++ two-is i) ∙ sym (joined (length_bytes (length bytes)) bytes three) in
+  λ i. first i ∷ rest i
+
+pub two-bytes : (list : List ℕ) {a b : ℕ} → length list ≡ 2 → get_elem? list 0 ≡ some a → get_elem? list 1 ≡ some b → list ≡ a ∷ (b ∷ [])
+two-bytes [] long _ _ = absurd (omega long)
+two-bytes (_ ∷ []) long _ _ = absurd (omega long)
+two-bytes (_ ∷ (_ ∷ [])) _ one two = grind only (one, two)
+two-bytes (_ ∷ (_ ∷ (_ ∷ _))) long _ _ = absurd (omega long)
+
+none-left : (list : List ℕ) → length list ≡ 0 → list ≡ []
+none-left [] _ = refl
+none-left (_ ∷ _) is = absurd (omega is)
+
+pub decode-expand-returns-then-is_empty-clause-read : decode-expand-returns-then-is_empty-clause-read-goal {𝓁}
+decode-expand-returns-then-is_empty-clause-read known _ =
+  let (pieces, input-is, reaches, out-is, last-is) = known.loop-literals.invariant.read in
+  let token = known.in_ok-token.field-0 in
+  let size = known.in_ok-literals.field-0 in
+  let bytes = known.in_ok-bytes.field-0.now in
+  let before = known.args.out.old in
+  let one = known.byte-token.ensures.read token known.in_ok-token.is in
+  let (high, two) = known.length-literals.ensures.read size known.in_ok-literals.is in
+  let (_, long, bytes-are, rest-is) = subst (λ it. elim it [ none ↦ ⊤ | some part ↦ (size ≤ length known.borrow-length.new.rest.now) × (length part.now ≡ size) × (part.now ≡ take size known.borrow-length.new.rest.now) × (known.borrow-take.new.rest.now ≡ drop size known.borrow-length.new.rest.now) ]) known.in_ok-bytes.is (grind only (known.take-bytes.ensures.bytes, known.in_ok-bytes.is)) in
+  let three : known.borrow-length.new.rest.now ≡ bytes ++ known.borrow-take.new.rest.now = sym (take-all known.borrow-length.new.rest.now size) ∙ (λ i. sym bytes-are i ++ sym rest-is i) in
+  let empty : known.borrow-take.new.rest.now ≡ [] = none-left known.borrow-take.new.rest.now (grind only (known.is_empty.ensures.value, known.if-is_empty.is)) in
+  let added : known.borrow-extend_from_slice.new ≡ known.loop-literals.out ++ bytes = grind (auto, known.extend_from_slice.ensures.value) in
+  let new-is : known.args.out.new ≡ replayed before pieces ++ bytes = known.end-out ∙ added ∙ ap (λ it. it ++ bytes) out-is in
+  let ends : EndsWell known.loop-literals.last_match (length bytes) (length known.args.out.new) = elim known.after-match-last_match.branch [
+        inl way ↦ subst (λ it. EndsWell it (length bytes) (length known.args.out.new)) (sym way.in-Some.is)
+          ( omega (long, way.if-literals-lt5.is)
+          , (let same : length known.args.out.new ≡ length known.borrow-extend_from_slice.new = ap length known.end-out in omega (same, way.if-len-lt12.is, way.len-else-literals-lt5.ensures.value)) )
+      | inr way ↦ subst (λ it. EndsWell it (length bytes) (length known.args.out.new)) (sym way.in-None.is) tt
+      ] in
+  ( pieces, bytes, token % 16, omega
+  , input-is ∙ ap (λ it. pieces_bytes pieces ++ it) (one ∙ literals-read token size known.borrow-byte.new.rest.now known.borrow-length.new.rest.now known.borrow-take.new.rest.now bytes high two long three
+      ∙ ap (λ it. literal_bytes (token % 16) bytes ++ it) empty ∙ no-more (literal_bytes (token % 16) bytes))
+  , reaches
+  , new-is
+  , subst (λ it. EndsWell it (length bytes) (length known.args.out.new)) last-is ends )
+
+pub decode-expand-loop-literals-preserved : decode-expand-loop-literals-preserved-goal {𝓁}
+decode-expand-loop-literals-preserved known =
+  let (pieces, input-is, reaches, out-is, last-is) = known.loop-literals.invariant.read in
+  let token = known.in_ok-token.field-0 in
+  let size = known.in_ok-literals.field-0 in
+  let bytes = known.in_ok-bytes.field-0.now in
+  let before = known.args.out.old in
+  let offset = known.offset.result in
+  let more = known.in_ok-more.field-0 in
+  let end = known.borrow-length-2.new.rest.now in
+  let one = known.byte-token.ensures.read token known.in_ok-token.is in
+  let (high, two) = known.length-literals.ensures.read size known.in_ok-literals.is in
+  let (_, long, bytes-are, rest-is) = subst (λ it. elim it [ none ↦ ⊤ | some part ↦ (size ≤ length known.borrow-length.new.rest.now) × (length part.now ≡ size) × (part.now ≡ take size known.borrow-length.new.rest.now) × (known.borrow-take.new.rest.now ≡ drop size known.borrow-length.new.rest.now) ]) known.in_ok-bytes.is (grind only (known.take-bytes.ensures.bytes, known.in_ok-bytes.is)) in
+  let three : known.borrow-length.new.rest.now ≡ bytes ++ known.borrow-take.new.rest.now = sym (take-all known.borrow-length.new.rest.now size) ∙ (λ i. sym bytes-are i ++ sym rest-is i) in
+  let (_, back-long, back-is, back-rest) = subst (λ it. elim it [ none ↦ ⊤ | some part ↦ (2 ≤ length known.borrow-take.new.rest.now) × (length part.now ≡ 2) × (part.now ≡ take 2 known.borrow-take.new.rest.now) × (known.borrow-take-2.new.rest.now ≡ drop 2 known.borrow-take.new.rest.now) ]) known.in_ok-back.is (grind only (known.take-back.ensures.bytes, known.in_ok-back.is)) in
+  let offset-bytes : little_endian 2 offset ≡ known.in_ok-back.field-0.now =
+        ap (little_endian 2) known.offset.is ∙ known.from_le_bytes.ensures.value.1 ∙ sym (two-bytes known.in_ok-back.field-0.now back-long known.element-back.is known.element-back-2.is) in
+  let (low, last) = known.length-more.ensures.read more known.in_ok-more.is in
+  let after : known.borrow-take.new.rest.now ≡ little_endian 2 offset ++ (length_bytes more ++ end) =
+        sym (take-all known.borrow-take.new.rest.now 2) ∙ (λ i. sym (offset-bytes ∙ back-is) i ++ (sym back-rest ∙ last) i) in
+  let piece : Piece = (bytes, offset, more) in
+  let literals = literal_bytes (in_token more) bytes in
+  let whole : known.loop-literals.src.rest.now ≡ piece_bytes piece ++ end =
+        one ∙ literals-read token size known.borrow-byte.new.rest.now known.borrow-length.new.rest.now known.borrow-take.new.rest.now bytes high two long three
+          ∙ (λ i. literal_bytes (low i) bytes ++ after i) ∙ ap (λ it. literals ++ it) (sym (joined (little_endian 2 offset) (length_bytes more) end))
+          ∙ sym (joined literals (little_endian 2 offset ++ length_bytes more) end) in
+  let added : known.borrow-extend_from_slice.new ≡ replayed before pieces ++ bytes = (let it : known.borrow-extend_from_slice.new ≡ known.loop-literals.out ++ bytes = grind only (auto, known.extend_from_slice.ensures.value, known.try_reserve.ensures) in it ∙ ap (λ it. it ++ bytes) out-is) in
+  let added-long : length known.borrow-extend_from_slice.new ≡ length (replayed before pieces) + length bytes = ap length added ∙ length-append (replayed before pieces) bytes in
+  let grown-long : length known.borrow-extend_from_slice.new ≡ length known.loop-literals.out + length bytes = added-long ∙ ap (λ it. length it + length bytes) (sym out-is) in
+  let count : known.in_ok-len.field-0 ≡ more + 4 = grind (auto, known.checked_add-len.ensures.value, known.in_ok-len.is) in
+  let copy-is : known.borrow-copy.new ≡ copied offset (more + 4) known.borrow-extend_from_slice.new = known.copy.ensures.value ∙ (λ i. copied offset (count i) ((let it : known.borrow-try_reserve-2.new ≡ known.borrow-extend_from_slice.new = grind only (known.try_reserve-2.ensures) in it) i)) in
+  let copy-long : length known.borrow-copy.new ≡ length known.borrow-extend_from_slice.new + (more + 4) = ap length copy-is ∙ copied-long offset (more + 4) known.borrow-extend_from_slice.new in
+  let (low-grown, high-grown) = known.loop-literals.invariant.grown in
+  let enough : more + 4 ≤ known.args.limit - length known.borrow-extend_from_slice.new = subst (λ n. more + 4 ≤ known.args.limit - n) known.len-else-offset-len.ensures.value (subst (λ n. n ≤ known.args.limit - known.len-else-offset-len.result) count known.if-len-limit.is) in
+  let fits : length bytes ≤ known.args.limit - length known.loop-literals.out = omega (long, known.if-literals-limit.is, known.len.ensures.value) in
+  let start : known.len-2.result ≡ length (replayed before pieces) + length bytes = known.len-2.ensures.value ∙ added-long in
+  let far : offset ≤ length known.borrow-extend_from_slice.new - known.args.history = subst (λ n. offset ≤ n - known.args.history) known.len-else-offset-eq0.ensures.value known.if-offset-len.is in
+  let positive : 1 ≤ offset = grind only known.if-offset-eq0.is in
+  record {
+    grown = (omega (copy-long, grown-long, low-grown), omega (copy-long, enough));
+    matched = λ start is. (let same : known.len-2.result ≡ start = grind only is in omega (same, known.len-2.ensures.value, copy-long));
+    read =
+      ( pieces ++ [ piece ]
+      , input-is ∙ ap (λ it. pieces_bytes pieces ++ it) whole ∙ sym (joined (pieces_bytes pieces) (piece_bytes piece) end) ∙ ap (λ it. it ++ end) (sym (pieces-more pieces piece))
+      , reaches-more known.args.history before pieces piece reaches (positive, omega (known.offset.is, known.from_le_bytes.range), omega (far, added-long, positive))
+      , copy-is ∙ ap (copied offset (more + 4)) added ∙ sym (replayed-more before pieces piece)
+      , ap some start ∙ sym (last-more before pieces piece) );
+  }

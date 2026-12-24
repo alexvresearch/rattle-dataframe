@@ -1,10 +1,11 @@
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
 from RattleGenerated.Prelude use Some, ⊤
-from native.Bool use leb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, get_or, length, replicate, take
-from std.Bool use Bool, cond
+from std.Bool use Bool, cond, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -140,3 +141,60 @@ xxh_finish hash =
 
 abbrev pub xxh32 : List ℕ → ℕ
 xxh32 bytes = xxh_finish (xxh_rest (xxh_start bytes).1 (low32 ((xxh_start bytes).0 + low32 (length bytes))))
+
+-- ---- Frames
+
+-- One bit of the flags.
+abbrev pub on : (flags bit : ℕ) → Bool
+on flags bit = eqb (flags / bit % 2) 1
+
+-- Version 1, no reserved bits and no external dictionary.
+abbrev pub IsFlags : ℕ → Type 0
+IsFlags flags = (flags / 64 ≡ 1) × (flags % 4 ≡ 0)
+
+-- The most bytes that a block of a frame stands for.
+abbrev pub max_of : (code : ℕ) → Option ℕ
+max_of code = cond (eqb code 64) (some 65536) (cond (eqb code 80) (some 262144) (cond (eqb code 96) (some 1048576) (cond (eqb code 112) (some 4194304) none)))
+
+abbrev pub descriptor : (flags code size : ℕ) → List ℕ
+descriptor flags code size = flags ∷ (code ∷ cond (on flags 8) (little_endian 8 size) [])
+
+abbrev pub header_bytes : (flags code size : ℕ) → List ℕ
+header_bytes flags code size = little_endian 4 407708164 ++ (descriptor flags code size ++ [ xxh32 (descriptor flags code size) / 256 % 256 ])
+
+-- Whether a block is stored as it is, its bytes, and all output up to its end.
+abbrev pub Chunk : Type 0
+Chunk = Bool × List ℕ × List ℕ
+
+abbrev pub chunk_bytes : (summed : Bool) → Chunk → List ℕ
+chunk_bytes summed (stored, body, _) = little_endian 4 (length body + cond stored 2147483648 0) ++ (body ++ cond summed (little_endian 4 (xxh32 body)) [])
+
+abbrev pub chunks_bytes : (summed : Bool) → List Chunk → List ℕ
+chunks_bytes _ [] = []
+chunks_bytes summed (chunk ∷ rest) = chunk_bytes summed chunk ++ chunks_bytes summed rest
+
+abbrev pub Stands : (stored : Bool) → (history : ℕ) → (before body after : List ℕ) → Type 0
+Stands stored history before body after = cond stored (after ≡ before ++ body) (IsBlock history before body after)
+
+-- An independent block copies nothing from the blocks before it.
+abbrev pub GoodChunk : (independent : Bool) → (max : ℕ) → List ℕ → Chunk → Type 0
+GoodChunk independent max before (stored, body, after) =
+    ((stored ≡ true) ⊎ (1 ≤ length body)) × (length body ≤ max) × (length after ≤ length before + max)
+  × Stands stored (cond independent (length before) 0) before body after
+
+abbrev pub GoodChunks : (independent : Bool) → (max : ℕ) → List ℕ → List Chunk → Type 0
+GoodChunks _ _ _ [] = ⊤
+GoodChunks independent max before (chunk ∷ rest) = GoodChunk independent max before chunk × GoodChunks independent max chunk.2 rest
+
+abbrev pub end_of : List ℕ → List Chunk → List ℕ
+end_of before [] = before
+end_of _ (chunk ∷ rest) = end_of chunk.2 rest
+
+abbrev pub frame_end : (flags : ℕ) → List ℕ → List ℕ
+frame_end flags out = little_endian 4 0 ++ cond (on flags 4) (little_endian 4 (xxh32 out)) []
+
+-- Reading this frame gives `out`.
+abbrev pub IsFrame : (frame out : List ℕ) → Type 0
+IsFrame frame out = (flags : ℕ) × (code : ℕ) × (max : ℕ) × (chunks : List Chunk) × IsFlags flags × (max_of code ≡ some max)
+  × (frame ≡ header_bytes flags code (length out) ++ (chunks_bytes (on flags 16) chunks ++ frame_end flags out))
+  × GoodChunks (on flags 32) max [] chunks × (out ≡ end_of [] chunks)

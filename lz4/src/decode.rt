@@ -3,7 +3,10 @@ use crate::checksum::checksum;
 
 ghost { from native.List use length, take, drop };
 ghost { from std.Path use ◌≡◌ };
+ghost { from Prim.Native.Nat use ℕ };
 ghost { from RattleGenerated.Prelude use Some };
+ghost { from std.Bool use Bool, false, true };
+ghost { from std.List use List, [], ◌++◌, ◌∷◌ };
 
 #[derive(Drop)]
 struct Cursor<'a> {
@@ -30,28 +33,54 @@ impl<'a> Cursor<'a> {
 
     fn byte(&mut self) -> Option<u8>
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures read { (it : _) → result ≡ Some it → self.old.rest.now ≡ it ∷ self.new.rest.now }
     {
         Some(self.take(1)?[0])
     }
 
     fn number(&mut self) -> Option<u32>
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures read { (it : _) → result ≡ Some it → self.old.rest.now ≡ specs.bits_of 4 it ++ self.new.rest.now }
     {
         Some(word(self.take(4)?, 0))
     }
 
-    fn length(&mut self, field: u8) -> Option<usize>
+    /// Bytes to add up. The first that isn't 255 is the last.
+    fn sum(&mut self) -> Option<usize>
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures read { (it : _) → result ≡ Some it → self.old.rest.now ≡ specs.summands it ++ self.new.rest.now }
     {
-        let mut len = field as usize;
-        if field == 15 {
-            loop {
-                let more = self.byte()?;
-                len = len.checked_add(more as usize)?;
-                if more != 255 { break; }
-            }
+        let mut len = 0usize;
+        loop {
+            let more = self.byte()?;
+            len = len.checked_add(more as usize)?;
+            if more != 255 { return Some(len); }
         }
-        Some(len)
+    }
+
+    /// The length that a half of the token begins.
+    fn length(&mut self, field: u8) -> Option<usize>
+        requires field { field ≤ 15 }
+        ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures read { (it : _) → result ≡ Some it → (field ≡ specs.in_token it) × (self.old.rest.now ≡ specs.length_bytes it ++ self.new.rest.now) }
+    {
+        if field < 15 { return Some(field as usize); }
+        self.sum()?.checked_add(15)
+    }
+}
+
+/// Add `len` bytes, each the one that is `offset` before it.
+fn copy(out: &mut Vec<u8>, offset: usize, len: usize)
+    requires offset { (1 ≤ offset) × (offset ≤ length out.old) }
+    ensures { out.new ≡ specs.copied offset len out.old }
+{
+    // Doubling the available prefix also handles overlapping runs.
+    let base = out.len() - offset;
+    let mut remaining = len;
+    while remaining != 0 {
+        let n = remaining.min(out.len() - base);
+        out.extend_from_within(base..base + n);
+        remaining -= n;
     }
 }
 
@@ -61,12 +90,13 @@ fn expand(input: &[u8], out: &mut Vec<u8>, history: usize, limit: usize) -> Opti
     requires started { history ≤ length out.old }
     requires room { length out.old ≤ limit }
     ensures grown { result ≡ Some tt → (length out.old ≤ length out.new) × (length out.new ≤ limit) }
+    ensures read { result ≡ Some tt → specs.IsBlock history out.old input.now out.new }
 {
     let mut src = Cursor { rest: input };
     let mut last_match = None;
     loop {
         let token = src.byte()?;
-        let literals = src.length(token >> 4)?;
+        let literals = src.length(token / 16)?;
         if literals > limit - out.len() { return None; }
         let bytes = src.take(literals)?;
         out.try_reserve(literals).ok()?;
@@ -79,26 +109,21 @@ fn expand(input: &[u8], out: &mut Vec<u8>, history: usize, limit: usize) -> Opti
         }
         let back = src.take(2)?;
         let offset = u16::from_le_bytes([back[0], back[1]]) as usize;
-        let len = src.length(token & 15)?.checked_add(4)?;
+        let more = src.length(token % 16)?;
+        let len = more.checked_add(4)?;
         if offset == 0 || offset > out.len() - history || len > limit - out.len() {
             return None;
         }
         last_match = Some(out.len());
         out.try_reserve(len).ok()?;
-        // Doubling the available prefix also handles overlapping runs.
-        let base = out.len() - offset;
-        let mut remaining = len;
-        while remaining != 0 {
-            let n = remaining.min(out.len() - base);
-            out.extend_from_within(base..base + n);
-            remaining -= n;
-        }
+        copy(out, offset, len);
     }
 }
 
 /// Decode a block of known size. Malformed input or another size returns None.
 pub fn decode_block(input: &[u8], expected: usize) -> Option<Vec<u8>>
     ensures size { (it : _) → result ≡ Some it → length it ≡ expected }
+    ensures read { (it : _) → result ≡ Some it → specs.IsBlock 0 [] input.now it }
 {
     if expected > input.len().saturating_mul(255) { return None; }
     let mut out = Vec::new();
@@ -106,48 +131,83 @@ pub fn decode_block(input: &[u8], expected: usize) -> Option<Vec<u8>>
     if out.len() == expected { Some(out) } else { None }
 }
 
+fn max_of(code: u8) -> Option<usize>
+    ensures { result ≡ specs.max_of code }
+{
+    match code {
+        0x40 => Some(65536),
+        0x50 => Some(262144),
+        0x60 => Some(1048576),
+        0x70 => Some(4194304),
+        _ => None,
+    }
+}
+
+fn on(flags: u8, bit: u8) -> bool
+    requires bit { 1 ≤ bit }
+    ensures { result ≡ specs.on flags bit }
+{
+    flags / bit % 2 == 1
+}
+
+/// The flags of a frame and the most bytes in a block of it.
+fn header(src: &mut Cursor<'_>, expected: usize) -> Option<(u8, usize)>
+    ensures read {
+        (flags max : _) → result ≡ Some (flags, max) → specs.IsFlags flags
+          × ((code : ℕ) × (specs.max_of code ≡ Some max) × (src.old.rest.now ≡ specs.header_bytes flags code expected ++ src.new.rest.now))
+    }
+{
+    if src.number()? != MAGIC || src.rest.is_empty() { return None; }
+    let flags = src.rest[0];
+    // Require version 1, zero reserved bits and no external dictionary.
+    if flags / 64 != 1 || flags % 4 != 0 { return None; }
+    let sized = on(flags, 8);
+    let fields = src.take(if sized { 10 } else { 2 })?;
+    if sized && fields[2..] != (expected as u64).to_le_bytes() { return None; }
+    if src.byte()? != (checksum(fields) / 256 % 256) as u8 { return None; }
+    Some((flags, max_of(fields[1])?))
+}
+
+/// Read one block of a frame, or false at the end mark.
+fn chunk(src: &mut Cursor<'_>, out: &mut Vec<u8>, flags: u8, max: usize, expected: usize) -> Option<bool>
+    requires room { length out.old ≤ expected }
+    ensures room { (it : _) → result ≡ Some it → length out.new ≤ expected }
+    ensures more {
+        result ≡ Some true → (stored : Bool) × (body : List ℕ)
+          × (src.old.rest.now ≡ specs.chunk_bytes (specs.on flags 16) (stored, body, out.new) ++ src.new.rest.now)
+          × specs.GoodChunk (specs.on flags 32) max out.old (stored, body, out.new)
+    }
+    ensures done { result ≡ Some false → (src.old.rest.now ≡ specs.bits_of 4 0 ++ src.new.rest.now) × (out.new ≡ out.old) }
+{
+    let tag = src.number()?;
+    if tag == 0 { return Some(false); }
+    let size = (tag % STORED) as usize;
+    if size > max { return None; }
+    let block = src.take(size)?;
+    if on(flags, 16) && src.number()? != checksum(block) { return None; }
+    if tag >= STORED {
+        if size > expected - out.len() { return None; }
+        out.try_reserve(size).ok()?;
+        out.extend_from_slice(block);
+    } else {
+        let history = if on(flags, 32) { out.len() } else { 0 };
+        let limit = expected.min(out.len().checked_add(max)?);
+        expand(block, out, history, limit)?;
+    }
+    Some(true)
+}
+
 /// Decode a frame of known size. Malformed input, a wrong checksum, an
 /// external dictionary or another size returns None.
 pub fn decode_frame(input: &[u8], expected: usize) -> Option<Vec<u8>>
     ensures size { (it : _) → result ≡ Some it → length it ≡ expected }
+    ensures read { (it : _) → result ≡ Some it → specs.IsFrame input.now it }
 {
     if expected > input.len().saturating_mul(255) { return None; }
     let mut src = Cursor { rest: input };
-    if src.number()? != MAGIC { return None; }
-    let described = src.rest;
-    let fields = src.take(2)?;
-    let flags = fields[0];
-    // Require version 1, zero reserved bits and no external dictionary.
-    if flags & 0xc3 != 0x40 { return None; }
-    let max_size = match fields[1] {
-        0x40 => 65536,
-        0x50 => 262144,
-        0x60 => 1048576,
-        0x70 => 4194304,
-        _ => return None,
-    };
-    if flags & 8 != 0 && src.take(8)? != &(expected as u64).to_le_bytes() { return None; }
-    let descriptor = &described[..described.len() - src.rest.len()];
-    if src.byte()? != checksum(descriptor).to_le_bytes()[1] { return None; }
-
+    let (flags, max) = header(&mut src, expected)?;
     let mut out = Vec::new();
-    loop {
-        let tag = src.number()?;
-        if tag == 0 { break; }
-        let size = (tag & !STORED) as usize;
-        if size > max_size { return None; }
-        let block = src.take(size)?;
-        if flags & 16 != 0 && src.number()? != checksum(block) { return None; }
-        if tag & STORED != 0 {
-            if size > expected - out.len() { return None; }
-            out.try_reserve(size).ok()?;
-            out.extend_from_slice(block);
-        } else {
-            let history = if flags & 32 != 0 { out.len() } else { 0 };
-            let limit = expected.min(out.len().checked_add(max_size)?);
-            expand(block, &mut out, history, limit)?;
-        }
-    }
-    if flags & 4 != 0 && src.number()? != checksum(&out) { return None; }
+    while chunk(&mut src, &mut out, flags, max, expected)? {}
+    if on(flags, 4) && src.number()? != checksum(&out) { return None; }
     if src.rest.is_empty() && out.len() == expected { Some(out) } else { None }
 }
