@@ -2,8 +2,10 @@
 
 use super::build::align;
 use crate::arrow::{Compression, Error};
-use crate::compact::{bit_of, bitmap_len, lane};
+use crate::compact::{bit_of, bitmap_len};
 use crate::{Categorical, Column};
+
+ghost { from native.List use replicate };
 
 const MAX_TEXT: usize = i32::MAX as usize;
 
@@ -58,15 +60,17 @@ fn truths(out: &mut Vec<u8>, rows: &[Option<bool>])
 }
 
 /// Every row's bytes, zeros for the ones that aren't there.
-fn lanes<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(out: &mut Vec<u8>, rows: &[Option<T>], bytes: &F)
+fn lanes<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(out: &mut Vec<u8>, rows: &[Option<T>], zero: T, bytes: &F)
     requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    requires blank { (out : _) → F-Fn.post bytes.now zero out → out ≡ replicate W 0 }
     ensures longer { length out.old ≤ length out.new }
     ensures exact {
         (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
           out.new ≡ out.old ++ specs.lanes write W rows.now
     }
 {
-    for row in rows { out.extend_from_slice(&lane(row, bytes)); }
+    // Without a branch on each row, gaps cost nothing.
+    for row in rows { out.extend_from_slice(&bytes((*row).unwrap_or(zero))); }
 }
 
 /// How long the texts are together, if 31 bits can say it.
@@ -206,8 +210,9 @@ impl Body {
         self.finish(start)
     }
 
-    fn fixed<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(&mut self, rows: &[Option<T>], nulls: usize, bytes: F) -> Result<(), Error>
+    fn fixed<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(&mut self, rows: &[Option<T>], nulls: usize, zero: T, bytes: F) -> Result<(), Error>
         requires bytes_fits { (arguments : _) → F-Fn.pre bytes arguments }
+        requires blank { (out : _) → F-Fn.post bytes zero out → out ≡ replicate W 0 }
         requires nulls { nulls ≡ specs.nulls rows.now }
         ensures codec { self.new.codec ≡ self.old.codec }
         ensures goes {
@@ -217,7 +222,8 @@ impl Body {
     {
         self.validity(rows, nulls)?;
         let start = self.data.len();
-        lanes(&mut self.data, rows, &bytes);
+        self.data.reserve(rows.len().saturating_mul(W));
+        lanes(&mut self.data, rows, zero, &bytes);
         self.finish(start)
     }
 
@@ -237,13 +243,15 @@ impl Body {
         ensures codec { self.new.codec ≡ self.old.codec }
         ensures goes { specs.BuffersGo self.old.codec (specs.body_now self.old) (specs.text_buffers (specs.lent rows.now)) result (specs.body_now self.new) }
     {
-        if texts_long(rows).is_none() { return Err(Error::LimitExceeded); }
+        let Some(long) = texts_long(rows) else { return Err(Error::LimitExceeded) };
         self.validity(rows, nulls)?;
         let start = self.data.len();
+        self.data.reserve(rows.len().saturating_mul(4).saturating_add(4));
         self.data.extend_from_slice(&[0u8; 4]);
         ends(&mut self.data, rows);
         self.finish(start)?;
         let start = self.data.len();
+        self.data.reserve(long);
         texts(&mut self.data, rows);
         self.finish(start)
     }
@@ -254,10 +262,10 @@ impl Body {
     {
         let nulls = column.null_count();
         match column {
-            Column::Int32(rows) | Column::Date32(rows) => return self.fixed(rows, nulls, i32::to_le_bytes),
-            Column::Int64(rows) | Column::Timestamp(_, _, rows) => return self.fixed(rows, nulls, i64::to_le_bytes),
-            Column::Float32(rows) => return self.fixed(rows, nulls, f32::to_le_bytes),
-            Column::Float64(rows) => return self.fixed(rows, nulls, f64::to_le_bytes),
+            Column::Int32(rows) | Column::Date32(rows) => return self.fixed(rows, nulls, 0, i32::to_le_bytes),
+            Column::Int64(rows) | Column::Timestamp(_, _, rows) => return self.fixed(rows, nulls, 0, i64::to_le_bytes),
+            Column::Float32(rows) => return self.fixed(rows, nulls, 0.0, f32::to_le_bytes),
+            Column::Float64(rows) => return self.fixed(rows, nulls, 0.0, f64::to_le_bytes),
             Column::Boolean(rows) => return self.booleans(rows, nulls),
             Column::Categorical(rows) => return self.variable(&of_labels(rows), nulls),
             Column::Utf8(rows) => return self.variable(&of_strings(rows), nulls),
@@ -269,8 +277,11 @@ impl Body {
         ensures codec { self.new.codec ≡ self.old.codec }
         ensures goes { specs.BodyGoes self.old.codec (specs.body_now self.old) columns.now result (specs.body_now self.new) }
     {
-        if columns.is_empty() { return Ok(()); }
-        self.column(&columns[0].1)?;
-        self.columns(&columns[1..])
+        let mut rest = columns;
+        while !rest.is_empty() {
+            self.column(&rest[0].1)?;
+            rest = &rest[1..];
+        }
+        Ok(())
     }
 }
