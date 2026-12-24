@@ -29,6 +29,8 @@ as each batch arrives.
 or try the example with Docker. The supported build uses the pinned Linux
 x86-64 toolchain with AVX2. On Apple silicon it runs under translation.
 The community macOS port is outside the tested configuration.
+You can also [use a compiler that you built](docs/getting-started.md#use-a-compiler-that-you-built)
+from Anthropic's source, without Docker.
 
 ```sh
 git clone --branch v0.2.0 https://github.com/alexvresearch/rattle-dataframe.git

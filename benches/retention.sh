@@ -15,7 +15,7 @@ for side in before after; do
     cp benches/retention.rt "$work/$side/benches/query.rt"
     "$work/$side/run" build-benchmark
 done
-image=$(sed -n 's/^image=//p' run)
+image=$(sed -n 's/^image=//p' toolchain.sh)
 printf 'revision,pass,keep_percent,text,ns\n'
 for side in before after after before; do
     docker run --rm --platform linux/amd64 --network none --cap-drop ALL --cpuset-cpus 0 \

@@ -6,6 +6,9 @@ A useful bug report includes a small input, a runnable query, the result you exp
 
 Start Docker with Linux x86-64 and AVX2 support. The first run downloads the pinned Rattle toolchain. Run these commands from the repository root.
 
+To check with your own build of the compiler instead of the pinned image,
+set [`RATTLE_SOURCE`](docs/getting-started.md#use-a-compiler-that-you-built).
+
 ```sh
 ./run
 ./run tests/rows.rt

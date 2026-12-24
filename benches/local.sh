@@ -40,7 +40,7 @@ if [ "$binary" = shapes ]; then
         trap 'rm -rf "$old"' EXIT
         git archive "$baseline" src > "$old/source.tar"
         tar -xf "$old/source.tar" -C "$old"
-        cp run "$old/"
+        cp run toolchain.sh "$old/"
         # That revision was a single crate.
         cat > "$old/crates.sh" <<'EOF'
 names=
