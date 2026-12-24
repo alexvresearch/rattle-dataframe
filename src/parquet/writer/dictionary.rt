@@ -1,0 +1,101 @@
+//! A dictionary of at most 256 values, each with an id of one byte.
+
+use crate::arrow::align;
+use crate::keys::Names;
+use crate::parquet::low32;
+use super::values::packed_run;
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from std.List use ◌∷◌, [] };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Drop)]
+struct Dictionary {
+    names: Names,
+    /// Whether each value has its length before it.
+    long: bool,
+    entries: Vec<u8>,
+    ids: Vec<u8>,
+    /// How many bytes the values take without a dictionary.
+    plain: usize,
+}
+
+impl Dictionary {
+    fn new(long: bool) -> Self
+        ensures numbers { specs.Counts result.names [] }
+        ensures now { specs.dictionary_now result ≡ ([], ([], 0)) }
+        ensures long { result.long ≡ long }
+    {
+        Self { names: Names::new(), long, entries: Vec::new(), ids: Vec::new(), plain: 0 }
+    }
+
+    /// Add a row's value. There's no more room if it's false.
+    #[inline(always)]
+    fn add(&mut self, value: &[u8]) -> bool
+        ensures long { self.new.long ≡ self.old.long }
+        ensures entered {
+            (seen : List (List ℕ)) → specs.Counts self.old.names seen → length seen ≤ 256 →
+              specs.Chooses self.old.long value.now (seen, specs.dictionary_now self.old) result self.new
+        }
+    {
+        let count = self.names.len();
+        let Some(id) = self.names.enter(value) else { return false; };
+        if id > 255 { return false; }
+        if id == count {
+            if self.long { self.entries.extend_from_slice(&low32(value.len())); }
+            self.entries.extend_from_slice(value);
+        }
+        self.ids.push(id as u8);
+        self.plain = self.plain.saturating_add(value.len()).saturating_add(if self.long { 4 } else { 0 });
+        true
+    }
+
+    /// The number of values, the values and the page with the ids, if they're shorter than the rows are.
+    fn finish(self) -> Option<(usize, Vec<u8>, Vec<u8>)>
+        ensures {
+            (seen : List (List ℕ)) → specs.Counts self.names seen → result ≡ specs.chosen_end (seen, specs.dictionary_now self)
+        }
+    {
+        let Self { names, entries, ids, plain, .. } = self;
+        // Allow for the page's header, the ids' width and the length of their run.
+        if plain <= entries.len() { return None; }
+        let room = plain - entries.len();
+        if room <= 64 || room - 64 <= ids.len() { return None; }
+        let mut ids = ids;
+        let mut data = vec![8u8];
+        packed_run(&mut data, ids.len());
+        align(&mut ids, 8);
+        data.extend_from_slice(&ids);
+        Some((names.len(), entries, data))
+    }
+}
+
+pub(super) fn fixed_dictionary<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
+    rows: &[Option<T>], bytes: &F,
+) -> Option<(usize, Vec<u8>, Vec<u8>)>
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes.now arguments }
+    ensures exact {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes.now it out → out ≡ write it) →
+          result ≡ specs.dictionary_of false (specs.written_rows write rows.now)
+    }
+{
+    let mut all = Dictionary::new(false);
+    for row in rows {
+        if let Some(it) = row {
+            if !all.add(&bytes(*it)) { return None; }
+        }
+    }
+    all.finish()
+}
+
+pub(super) fn text_dictionary(rows: &[Option<&[u8]>]) -> Option<(usize, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.dictionary_of true (specs.lent rows.now) }
+{
+    let mut all = Dictionary::new(true);
+    for row in rows {
+        if let Some(text) = row {
+            if !all.add(text) { return None; }
+        }
+    }
+    all.finish()
+}

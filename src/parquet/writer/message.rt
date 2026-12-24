@@ -1,0 +1,120 @@
+//! Metadata in Thrift's compact encoding. Fields go in by rising id.
+
+ghost { from Prim.Native.Nat use ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌<◌ };
+ghost { from native.List use length };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Seven bits a byte, the lowest first. All but the last byte have 128 added.
+pub(super) fn varint(out: &mut Vec<u8>, number: u64)
+    ensures { out.new ≡ out.old ++ specs.varint_bytes number }
+{
+    let mut n = number;
+    while n >= 128 {
+        out.push((n % 128) as u8 + 128);
+        n /= 128;
+    }
+    out.push(n as u8);
+}
+
+/// A number that isn't negative, as signed numbers are written.
+pub(super) fn signed(out: &mut Vec<u8>, number: usize)
+    ensures { out.new ≡ out.old ++ specs.signed_bytes number }
+{
+    varint(out, (number as u64 % 0x8000_0000_0000_0000) * 2);
+}
+
+pub(super) fn string(out: &mut Vec<u8>, text: &[u8])
+    ensures { out.new ≡ out.old ++ specs.string_bytes text.now }
+{
+    varint(out, text.len() as u64);
+    out.extend_from_slice(text);
+}
+
+#[derive(Drop)]
+pub(super) struct Message {
+    bytes: Vec<u8>,
+    last: u8,
+}
+
+impl Message {
+    pub(super) fn new() -> Self
+        ensures { specs.thrift_now result ≡ ([], 0) }
+    {
+        Self { bytes: Vec::new(), last: 0 }
+    }
+
+    /// Start a field. Its value comes next.
+    fn field(&mut self, id: u8, kind: u8)
+        requires small { kind < 16 }
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (id, (kind, [])) }
+    {
+        self.bytes.push(id.saturating_sub(self.last) % 16 * 16 + kind);
+        self.last = id;
+    }
+
+    pub(super) fn flag(&mut self, id: u8, on: bool)
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.flag_field id on) }
+    {
+        self.field(id, if on { 1 } else { 2 });
+    }
+
+    pub(super) fn small(&mut self, id: u8, number: usize)
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.small_field id number) }
+    {
+        self.field(id, 5);
+        signed(&mut self.bytes, number);
+    }
+
+    pub(super) fn large(&mut self, id: u8, number: usize)
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.large_field id number) }
+    {
+        self.field(id, 6);
+        signed(&mut self.bytes, number);
+    }
+
+    /// The bits of an unsigned number as a signed one.
+    pub(super) fn bits(&mut self, id: u8, word: u32)
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.bits_field id word) }
+    {
+        self.field(id, 5);
+        let zigzag = if word < 0x8000_0000 { word as u64 * 2 } else { (0xffff_ffff - word as u64) * 2 + 1 };
+        varint(&mut self.bytes, zigzag);
+    }
+
+    pub(super) fn text(&mut self, id: u8, text: &[u8])
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.string_field id text.now) }
+    {
+        self.field(id, 8);
+        string(&mut self.bytes, text);
+    }
+
+    pub(super) fn nested(&mut self, id: u8, other: Message)
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.struct_field id (specs.message_end (specs.thrift_now other))) }
+    {
+        self.field(id, 12);
+        other.finish(&mut self.bytes);
+    }
+
+    /// A list of `count` values that are written already.
+    pub(super) fn list(&mut self, id: u8, kind: u8, count: usize, items: &[u8])
+        requires small { kind < 16 }
+        ensures { specs.thrift_now self.new ≡ specs.with_thrift (specs.thrift_now self.old) (specs.items_field id kind count items.now) }
+    {
+        self.field(id, 9);
+        if count < 15 {
+            self.bytes.push(count as u8 * 16 + kind);
+        } else {
+            self.bytes.push(240 + kind);
+            varint(&mut self.bytes, count as u64);
+        }
+        self.bytes.extend_from_slice(items);
+    }
+
+    pub(super) fn finish(self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ specs.message_end (specs.thrift_now self) }
+    {
+        out.extend_from_slice(&self.bytes);
+        out.push(0);
+    }
+}

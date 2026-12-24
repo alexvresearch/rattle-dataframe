@@ -1,0 +1,509 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.codecs.specs use crc32, gzip_out, snappy_out
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Bits use of_f32 as f32_bits
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.dataframe.specs.ArrowBodies use Rows, label_rows, rows_long
+from Rattle.dataframe.specs.ArrowBuilding use evened
+from Rattle.dataframe.specs.ArrowWriting use Batches, same_shape
+from Rattle.dataframe.specs.Columns use Table, cells, height, nulls, of_cells, same_name, type_of
+from Rattle.dataframe.specs.Compact use bitmap_len, capped
+from Rattle.dataframe.specs.Numbering use name_number
+from Rattle.dataframe.specs.Packing use bitmap, true_rows
+from Rattle.dataframe.specs.ParquetPages use codec_id, physical_type
+from Rattle.dataframe.types use batch-Column, keys-names-Names, parquet-Compression, parquet-DataPageVersion, parquet-Error, parquet-WriteOptions, parquet-writer-dictionary-Dictionary, parquet-writer-message-Message, parquet-writer-values-Values
+from Rattle.lz4.specs use IsBlock
+from Rattle.zstd.specs use IsFrame
+from RattleIntegers.Integer use ℤ, leb_ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use ◌++◌
+
+-- Parquet files as they are written.
+
+-- ---- Thrift's compact encoding
+
+-- Nine bytes with seven bits each and one more hold every number of 64 bits.
+abbrev pub varint_to : (left : ℕ) → ℕ → List ℕ
+varint_to zero n = n ∷ []
+varint_to (suc left) n = cond (ltb n 128) (n ∷ []) ((n % 128 + 128) ∷ varint_to left (n / 128))
+
+abbrev pub varint_bytes : ℕ → List ℕ
+varint_bytes = varint_to 9
+
+-- A number from zero on, as signed ones are written: twice as large.
+abbrev pub signed_bytes : ℕ → List ℕ
+signed_bytes n = varint_bytes (n % 9223372036854775808 * 2)
+
+abbrev pub string_bytes : List ℕ → List ℕ
+string_bytes text = varint_bytes (length text) ++ text
+
+-- An id, a kind and the bytes of the value.
+abbrev pub FieldOut : Type 0
+FieldOut = ℕ × (ℕ × List ℕ)
+
+abbrev pub flag_field : (id : ℕ) → Bool → FieldOut
+flag_field id on = (id, (cond on 1 2, []))
+
+abbrev pub small_field : (id n : ℕ) → FieldOut
+small_field id n = (id, (5, signed_bytes n))
+
+abbrev pub large_field : (id n : ℕ) → FieldOut
+large_field id n = (id, (6, signed_bytes n))
+
+-- The upper half stands for the negative numbers.
+abbrev pub bits_field : (id word : ℕ) → FieldOut
+bits_field id word = (id, (5, varint_bytes (cond (ltb word 2147483648) (word * 2) ((4294967295 - word) * 2 + 1))))
+
+abbrev pub string_field : (id : ℕ) → List ℕ → FieldOut
+string_field id text = (id, (8, string_bytes text))
+
+abbrev pub struct_field : (id : ℕ) → List ℕ → FieldOut
+struct_field id value = (id, (12, value))
+
+abbrev pub items_field : (id kind count : ℕ) → List ℕ → FieldOut
+items_field id kind count items = (id, (9, cond (ltb count 15) ((count * 16 + kind) ∷ items) ((240 + kind) ∷ (varint_bytes count ++ items))))
+
+-- The bytes so far and the last id.
+abbrev pub Written : Type 0
+Written = List ℕ × ℕ
+
+abbrev pub thrift_now : parquet-writer-message-Message → Written
+thrift_now it = (it.bytes, it.last)
+
+abbrev pub with_thrift : Written → FieldOut → Written
+with_thrift (bytes, last) (id, (kind, value)) = (bytes ++ (((id - last) % 16 * 16 + kind) ∷ value), id)
+
+abbrev pub with_thrifts : Written → List FieldOut → Written
+with_thrifts so_far [] = so_far
+with_thrifts so_far (first ∷ rest) = with_thrifts (with_thrift so_far first) rest
+
+abbrev pub told : List FieldOut → Written
+told fields = with_thrifts ([], 0) fields
+
+abbrev pub message_end : Written → List ℕ
+message_end (bytes, _) = bytes ++ (0 ∷ [])
+
+abbrev pub struct_bytes : List FieldOut → List ℕ
+struct_bytes fields = message_end (told fields)
+
+-- ---- Values
+
+abbrev pub level_bytes : {A : Type 0} → List (Option A) → List ℕ
+level_bytes [] = []
+level_bytes (first ∷ rest) = varint_bytes (bitmap_len (length (first ∷ rest)) * 2 + 1) ++ bitmap (bitmap_len (length (first ∷ rest))) (first ∷ rest)
+
+abbrev pub written_rows : {A : Type 0} → (A → List ℕ) → List (Option A) → Rows
+written_rows _ [] = []
+written_rows write (None ∷ rest) = None ∷ written_rows write rest
+written_rows write (Some it ∷ rest) = Some (write it) ∷ written_rows write rest
+
+abbrev pub length_word : ℕ → List ℕ
+length_word n = little_endian 4 (n % 2 ^ 32)
+
+-- A value of any length has it in front.
+abbrev pub prefixed : (long : Bool) → List ℕ → List ℕ
+prefixed long value = cond long (length_word (length value) ++ value) value
+
+abbrev pub plain_rows : (long : Bool) → Rows → List ℕ
+plain_rows _ [] = []
+plain_rows long (None ∷ rest) = plain_rows long rest
+plain_rows long (Some value ∷ rest) = prefixed long value ++ plain_rows long rest
+
+abbrev pub kept_rows : {A : Type 0} → List (Option A) → List (Option A)
+kept_rows [] = []
+kept_rows (None ∷ rest) = kept_rows rest
+kept_rows (Some it ∷ rest) = Some it ∷ kept_rows rest
+
+abbrev pub packed_flags : List (Option Bool) → List ℕ
+packed_flags rows = bitmap (bitmap_len (length rows)) (true_rows rows)
+
+abbrev pub flags_run : List (Option Bool) → List ℕ
+flags_run [] = []
+flags_run (first ∷ rest) = varint_bytes (bitmap_len (length (first ∷ rest)) * 2 + 1) ++ packed_flags (first ∷ rest)
+
+abbrev pub boolean_bytes : (run : Bool) → List (Option Bool) → List ℕ
+boolean_bytes run rows = cond run (length_word (length (flags_run rows)) ++ flags_run rows) (packed_flags rows)
+
+-- ---- Dictionaries
+
+abbrev pub place_from : (at : ℕ) → List ℕ → List (List ℕ) → Option ℕ
+place_from _ _ [] = None
+place_from at name (first ∷ rest) = cond (same_name name first) (Some at) (place_from (suc at) name rest)
+
+-- The names are numbered in this order.
+abbrev pub Counts : keys-names-Names → List (List ℕ) → Type 0
+Counts names seen = (names.count ≡ length seen) × ((name : List ℕ) → name_number names name ≡ place_from 0 name seen)
+
+-- The entries' bytes, the rows' ids, and how many bytes the rows take without a dictionary.
+abbrev pub ChoiceNow : Type 0
+ChoiceNow = List ℕ × (List ℕ × ℕ)
+
+abbrev pub dictionary_now : parquet-writer-dictionary-Dictionary → ChoiceNow
+dictionary_now it = (it.entries, (it.ids, it.plain))
+
+abbrev pub Choice : Type 0
+Choice = List (List ℕ) × ChoiceNow
+
+abbrev pub plain_after : (long : Bool) → (plain : ℕ) → List ℕ → ℕ
+plain_after long plain value = capped (capped (plain + length value) + cond long 4 0)
+
+abbrev pub chosen_at : (long : Bool) → List ℕ → Choice → Option ℕ → Option Choice
+chosen_at long value (seen, (entries, (ids, plain))) (Some id) = Some (seen, (entries, (ids ++ (id ∷ []), plain_after long plain value)))
+chosen_at long value (seen, (entries, (ids, plain))) None = cond (ltb 255 (length seen)) None
+  (Some (seen ++ (value ∷ []), (entries ++ prefixed long value, (ids ++ (length seen ∷ []), plain_after long plain value))))
+
+abbrev pub choose : (long : Bool) → List ℕ → Choice → Option Choice
+choose long value so_far = chosen_at long value so_far (place_from 0 value so_far.0)
+
+abbrev pub ChoiceIs : Option Choice → Bool → parquet-writer-dictionary-Dictionary → Type 0
+ChoiceIs None result _ = result ≡ false
+ChoiceIs (Some it) result now = (result ≡ true) × (Counts now.names it.0 × ((length it.0 ≤ 256) × (dictionary_now now ≡ it.1)))
+
+abbrev pub Chooses : (long : Bool) → List ℕ → Choice → Bool → parquet-writer-dictionary-Dictionary → Type 0
+Chooses long value so_far result now = ChoiceIs (choose long value so_far) result now
+
+abbrev pub Dictionaried : Type 0
+Dictionaried = Option (ℕ × List ℕ × List ℕ)
+
+-- The ids are packed in one run, eight at a time. The first byte says that each has eight bits.
+abbrev pub ids_page : List ℕ → List ℕ
+ids_page ids = ((8 ∷ []) ++ varint_bytes (bitmap_len (length ids) * 2 + 1)) ++ evened 8 ids
+
+-- A dictionary has to save some bytes.
+abbrev pub chosen_end : Choice → Dictionaried
+chosen_end (seen, (entries, (ids, plain))) = cond (ltb (length entries + (64 + length ids)) plain) (Some (length seen, entries, ids_page ids)) None
+
+abbrev pub choices : (long : Bool) → Rows → Choice → Dictionaried
+choices _ [] so_far = chosen_end so_far
+choices long (None ∷ rest) so_far = choices long rest so_far
+choices long (Some value ∷ rest) so_far = elim (choose long value so_far) [ None ↦ None | Some more ↦ choices long rest more ]
+
+abbrev pub dictionary_of : (long : Bool) → Rows → Dictionaried
+dictionary_of long rows = choices long rows ([], ([], ([], 0)))
+
+abbrev pub plain_values : List ℕ → parquet-writer-values-Values
+plain_values bytes = record { dictionary = None; encoding = 0; bytes = bytes }
+
+abbrev pub chosen_or_plain : List ℕ → Dictionaried → parquet-writer-values-Values
+chosen_or_plain plain None = plain_values plain
+chosen_or_plain _ (Some (count, entries, ids)) = record { dictionary = Some (count, entries); encoding = 8; bytes = ids }
+
+abbrev pub with_choice : (long : Bool) → Rows → parquet-writer-values-Values
+with_choice long rows = chosen_or_plain (plain_rows long rows) (dictionary_of long rows)
+
+abbrev pub int32_bytes : ℤ → List ℕ
+int32_bytes it = little_endian 4 (unsigned 32 it)
+
+abbrev pub int64_bytes : ℤ → List ℕ
+int64_bytes it = little_endian 8 (unsigned 64 it)
+
+abbrev pub boolean_page : parquet-DataPageVersion → List (Option Bool) → parquet-writer-values-Values
+boolean_page parquet-DataPageVersion.V1 rows = plain_values (boolean_bytes false (kept_rows rows))
+boolean_page parquet-DataPageVersion.V2 rows = record { dictionary = None; encoding = 3; bytes = boolean_bytes true (kept_rows rows) }
+
+abbrev pub values_of : parquet-DataPageVersion → batch-Column → parquet-writer-values-Values
+values_of _ (batch-Column.Int32 rows) = with_choice false (written_rows int32_bytes rows)
+values_of _ (batch-Column.Date32 rows) = with_choice false (written_rows int32_bytes rows)
+values_of _ (batch-Column.Timestamp _ _ rows) = with_choice false (written_rows int64_bytes rows)
+values_of _ (batch-Column.Float32 rows) = with_choice false (written_rows (λ it. little_endian 4 (f32_bits it)) rows)
+values_of _ (batch-Column.Int64 rows) = plain_values (plain_rows false (written_rows int64_bytes rows))
+values_of _ (batch-Column.Float64 rows) = plain_values (plain_rows false (written_rows (λ it. little_endian 8 (to_bits it)) rows))
+values_of _ (batch-Column.Categorical it) = with_choice true (label_rows it.labels it.codes)
+values_of _ (batch-Column.Utf8 rows) = with_choice true rows
+values_of _ (batch-Column.Binary rows) = with_choice true rows
+values_of version (batch-Column.Boolean rows) = boolean_page version rows
+
+-- ---- Statistics
+
+abbrev pub ltb_ℤ : ℤ → ℤ → Bool
+ltb_ℤ a b = not (leb_ℤ b a)
+
+abbrev pub reaching : {A : Type 0} → (A → ℤ) → A → Option (A × A) → Option (A × A)
+reaching _ it None = Some (it, it)
+reaching number it (Some (low, high)) = Some (cond (ltb_ℤ (number it) (number low)) it low, cond (ltb_ℤ (number high) (number it)) it high)
+
+abbrev pub extremes : {A : Type 0} → (A → ℤ) → Option (A × A) → List (Option A) → Option (A × A)
+extremes _ found [] = found
+extremes number found (None ∷ rest) = extremes number found rest
+extremes number found (Some it ∷ rest) = extremes number (reaching number it found) rest
+
+abbrev pub limit_fields : (ℤ → List ℕ) → Option (ℤ × ℤ) → List FieldOut
+limit_fields _ None = []
+limit_fields write (Some (low, high)) = string_field 5 (write high) ∷ (string_field 6 (write low) ∷ [])
+
+abbrev pub limits_of : batch-Column → List FieldOut
+limits_of (batch-Column.Int32 rows) = limit_fields int32_bytes (extremes (λ n. n) None rows)
+limits_of (batch-Column.Date32 rows) = limit_fields int32_bytes (extremes (λ n. n) None rows)
+limits_of (batch-Column.Int64 rows) = limit_fields int64_bytes (extremes (λ n. n) None rows)
+limits_of (batch-Column.Timestamp _ _ rows) = limit_fields int64_bytes (extremes (λ n. n) None rows)
+limits_of (batch-Column.Float32 _) = []
+limits_of (batch-Column.Float64 _) = []
+limits_of (batch-Column.Boolean _) = []
+limits_of (batch-Column.Binary _) = []
+limits_of (batch-Column.Utf8 _) = []
+limits_of (batch-Column.Categorical _) = []
+
+abbrev pub statistics_of : batch-Column → List FieldOut
+statistics_of column = large_field 3 (of_cells (λ _. nulls) column) ∷ limits_of column
+
+-- ---- The schema
+
+abbrev pub empty_struct : List ℕ
+empty_struct = struct_bytes []
+
+abbrev pub is_utc : TimeZone → Bool
+is_utc TimeZone.Utc = true
+is_utc TimeZone.Naive = false
+
+-- A time's unit is the only field of a struct that has one for each unit.
+abbrev pub time_kind : TimeZone → (unit : ℕ) → FieldOut
+time_kind zone unit = struct_field 10 (struct_bytes (struct_field 8 (struct_bytes (flag_field 1 (is_utc zone)
+  ∷ (struct_field 2 (struct_bytes (struct_field unit empty_struct ∷ [])) ∷ []))) ∷ []))
+
+abbrev pub simple_kind : (id : ℕ) → FieldOut
+simple_kind id = struct_field 10 (struct_bytes (struct_field id empty_struct ∷ []))
+
+-- The older code of a type, and its newer description.
+abbrev pub logical_fields : batch-Column → List FieldOut
+logical_fields (batch-Column.Utf8 _) = small_field 6 0 ∷ (simple_kind 1 ∷ [])
+logical_fields (batch-Column.Categorical _) = small_field 6 0 ∷ (simple_kind 1 ∷ [])
+logical_fields (batch-Column.Date32 _) = small_field 6 6 ∷ (simple_kind 6 ∷ [])
+logical_fields (batch-Column.Timestamp TimeUnit.Second _ _) = []
+logical_fields (batch-Column.Timestamp TimeUnit.Millisecond zone _) = small_field 6 9 ∷ (time_kind zone 1 ∷ [])
+logical_fields (batch-Column.Timestamp TimeUnit.Microsecond zone _) = small_field 6 10 ∷ (time_kind zone 2 ∷ [])
+logical_fields (batch-Column.Timestamp TimeUnit.Nanosecond zone _) = time_kind zone 3 ∷ []
+logical_fields (batch-Column.Int32 _) = []
+logical_fields (batch-Column.Int64 _) = []
+logical_fields (batch-Column.Float32 _) = []
+logical_fields (batch-Column.Float64 _) = []
+logical_fields (batch-Column.Boolean _) = []
+logical_fields (batch-Column.Binary _) = []
+
+abbrev pub leaf_bytes : List ℕ × batch-Column → List ℕ
+leaf_bytes (name, column) = struct_bytes (small_field 1 (physical_type (type_of column)) ∷ (small_field 3 1 ∷ (string_field 4 name ∷ logical_fields column)))
+
+abbrev pub leaves_bytes : Table → List ℕ
+leaves_bytes [] = []
+leaves_bytes (first ∷ rest) = leaf_bytes first ++ leaves_bytes rest
+
+abbrev pub schema_name : List ℕ
+schema_name = 115 ∷ 99 ∷ 104 ∷ 101 ∷ 109 ∷ 97 ∷ []
+
+abbrev pub schema_items : Table → List ℕ
+schema_items columns = struct_bytes (string_field 4 schema_name ∷ (small_field 5 (length columns) ∷ [])) ++ leaves_bytes columns
+
+-- ---- Pages
+
+-- What a codec may store for these bytes: a reader that undoes it gets them back.
+abbrev pub PageStored : parquet-Compression → (raw stored : List ℕ) → Type 0
+PageStored parquet-Compression.Uncompressed raw stored = stored ≡ raw
+PageStored parquet-Compression.Snappy raw stored = snappy_out (length raw) stored ≡ Some raw
+PageStored parquet-Compression.Gzip raw stored = gzip_out (length raw) stored ≡ Some raw
+PageStored parquet-Compression.Lz4Raw raw stored = IsBlock 0 [] stored raw
+PageStored parquet-Compression.Zstd raw stored = IsFrame stored raw
+
+abbrev pub or_raw : Option (List ℕ) → (raw : List ℕ) → List ℕ
+or_raw None raw = raw
+or_raw (Some stored) _ = stored
+
+-- A page's length has 31 bits.
+abbrev pub Compresses : parquet-Compression → (raw : List ℕ) → Result (Option (List ℕ)) parquet-Error → Type 0
+Compresses codec raw result = cond (ltb 2147483647 (length raw)) (result ≡ Err parquet-Error.Limit)
+  ((stored : Option (List ℕ)) × ((result ≡ Ok stored) × PageStored codec raw (or_raw stored raw)))
+
+abbrev pub detail_id : (kind : ℕ) → ℕ
+detail_id kind = cond (eqb kind 2) 7 (cond (eqb kind 3) 8 5)
+
+abbrev pub page_header : (raw : ℕ) → (body : List ℕ) → (checksum : Bool) → (kind : ℕ) → (detail : List ℕ) → List ℕ
+page_header raw body checksum kind detail = struct_bytes (small_field 1 kind ∷ (small_field 2 raw ∷ (small_field 3 (length body)
+  ∷ cond checksum (bits_field 4 (crc32 body) ∷ (struct_field (detail_id kind) detail ∷ [])) (struct_field (detail_id kind) detail ∷ []))))
+
+-- A page after what is there, and its length before it was compressed.
+abbrev pub PageOut : Type 0
+PageOut = List ℕ × ℕ
+
+abbrev pub page_out : parquet-WriteOptions → (raw : ℕ) → (body : List ℕ) → (kind : ℕ) → List FieldOut → PageOut
+page_out options raw body kind detail =
+  (page_header raw body options.checksum kind (struct_bytes detail) ++ body, capped (length (page_header raw body options.checksum kind (struct_bytes detail)) + raw))
+
+abbrev pub PageGoes : parquet-WriteOptions → (raw : List ℕ) → (List ℕ → PageOut) → (before : List ℕ) → Result ℕ parquet-Error → (after : List ℕ) → Type 0
+PageGoes options raw page before result after = cond (ltb 2147483647 (length raw)) (result ≡ Err parquet-Error.Limit)
+  ((stored : List ℕ) × (PageStored options.compression raw stored × ((result ≡ Ok (page stored).1) × (after ≡ before ++ (page stored).0))))
+
+abbrev pub DictionaryGoes : parquet-WriteOptions → (before : List ℕ) → Option (ℕ × List ℕ) → Result ℕ parquet-Error → (after : List ℕ) → Type 0
+DictionaryGoes _ before None result after = (result ≡ Ok 0) × (after ≡ before)
+DictionaryGoes options before (Some (count, entries)) result after =
+  PageGoes options entries (λ stored. page_out options (length entries) stored 2 (small_field 1 count ∷ (small_field 2 0 ∷ []))) before result after
+
+-- The levels, with their length, and the values.
+abbrev pub first_body : (levels bytes : List ℕ) → List ℕ
+first_body levels bytes = (length_word (length levels) ++ levels) ++ bytes
+
+abbrev pub FirstGoes : parquet-WriteOptions → (rows encoding : ℕ) → (levels bytes before : List ℕ) → Result ℕ parquet-Error → (after : List ℕ) → Type 0
+FirstGoes options rows encoding levels bytes before result after =
+  PageGoes options (first_body levels bytes) (λ stored. page_out options (length (first_body levels bytes)) stored 0
+    (small_field 1 rows ∷ (small_field 2 encoding ∷ (small_field 3 3 ∷ (small_field 4 3 ∷ []))))) before result after
+
+-- The levels stay as they are, and so do the values if the codec doesn't make them shorter.
+abbrev pub second_out : parquet-WriteOptions → (rows nulls encoding : ℕ) → (levels bytes stored : List ℕ) → PageOut
+second_out options rows nulls encoding levels bytes stored =
+  page_out options (capped (length levels + length bytes)) (levels ++ cond (ltb (length stored) (length bytes)) stored bytes) 3
+    (small_field 1 rows ∷ (small_field 2 nulls ∷ (small_field 3 rows ∷ (small_field 4 encoding ∷ (small_field 5 (length levels)
+      ∷ (small_field 6 0 ∷ (flag_field 7 (ltb (length stored) (length bytes)) ∷ [])))))))
+
+abbrev pub SecondGoes : parquet-WriteOptions → (rows nulls encoding : ℕ) → (levels bytes before : List ℕ) → Result ℕ parquet-Error → (after : List ℕ) → Type 0
+SecondGoes options rows nulls encoding levels bytes before result after =
+  PageGoes options bytes (second_out options rows nulls encoding levels bytes) before result after
+
+-- ---- Columns
+
+abbrev pub levels_of : batch-Column → List ℕ
+levels_of column = of_cells (λ _. level_bytes) column
+
+abbrev pub DataGoes : parquet-WriteOptions → parquet-DataPageVersion → batch-Column → parquet-writer-values-Values → (before : List ℕ) → Result ℕ parquet-Error → (after : List ℕ) → Type 0
+DataGoes options parquet-DataPageVersion.V1 column all before result after = FirstGoes options (cells column) all.encoding (levels_of column) all.bytes before result after
+DataGoes options parquet-DataPageVersion.V2 column all before result after =
+  SecondGoes options (cells column) (of_cells (λ _. nulls) column) all.encoding (levels_of column) all.bytes before result after
+
+abbrev pub encodings_of : ℕ → ℕ × List ℕ
+encodings_of encoding = cond (eqb encoding 3) (1, signed_bytes 3)
+  (cond (eqb encoding 0) (2, signed_bytes 0 ++ signed_bytes 3) (3, (signed_bytes 0 ++ signed_bytes 3) ++ signed_bytes encoding))
+
+-- The place of the dictionary comes only if there is one.
+abbrev pub last_fields : (start place : ℕ) → batch-Column → List FieldOut
+last_fields start place column = cond (eqb place start) (struct_field 12 (struct_bytes (statistics_of column)) ∷ [])
+  (large_field 11 start ∷ (struct_field 12 (struct_bytes (statistics_of column)) ∷ []))
+
+abbrev pub column_fields : parquet-WriteOptions → List ℕ → batch-Column → (encoding start place end long : ℕ) → List FieldOut
+column_fields options name column encoding start place end long =
+  small_field 1 (physical_type (type_of column)) ∷ (items_field 2 5 (encodings_of encoding).0 (encodings_of encoding).1 ∷ (items_field 3 8 1 (string_bytes name)
+    ∷ (small_field 4 (codec_id options.compression) ∷ (large_field 5 (cells column) ∷ (large_field 6 long ∷ (large_field 7 (end - start) ∷ (large_field 9 place
+    ∷ last_fields start place column)))))))
+
+abbrev pub chunk_bytes : List FieldOut → List ℕ
+chunk_bytes fields = struct_bytes (large_field 2 0 ∷ (struct_field 3 (struct_bytes fields) ∷ []))
+
+abbrev pub Described : Type 0
+Described = Result (List ℕ × ℕ) parquet-Error
+
+abbrev pub column_done : parquet-WriteOptions → List ℕ → batch-Column → (before mid after : List ℕ) → (one two : ℕ) → List ℕ × ℕ
+column_done options name column before mid after one two =
+  (chunk_bytes (column_fields options name column (values_of options.version column).encoding (length before) (length mid) (length after) (capped (one + two))), capped (one + two))
+
+abbrev pub ColumnGoes : parquet-WriteOptions → (before name : List ℕ) → batch-Column → Described → (after : List ℕ) → Type 0
+ColumnGoes options before name column result after =
+  (first : Result ℕ parquet-Error) × ((mid : List ℕ) × (DictionaryGoes options before (values_of options.version column).dictionary first mid
+    × elim first as (λ _. Type 0) [
+        Err error ↦ result ≡ Err error
+      | Ok one ↦ (second : Result ℕ parquet-Error) × (DataGoes options options.version column (values_of options.version column) mid second after
+          × elim second as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok two ↦ result ≡ Ok (column_done options name column before mid after one two) ])
+      ]))
+
+-- One column after another. What describes them adds up, and so do their lengths.
+abbrev pub ColumnsGo : parquet-WriteOptions → (before : List ℕ) → Table → (chunks : List ℕ) → (long : ℕ) → Described → (after : List ℕ) → Type 0
+ColumnsGo _ before [] chunks long result after = (result ≡ Ok (chunks, long)) × (after ≡ before)
+ColumnsGo options before (column ∷ rest) chunks long result after =
+  (one : Described) × ((mid : List ℕ) × (ColumnGoes options before column.0 column.1 one mid
+    × elim one as (λ _. Type 0) [
+        Err error ↦ result ≡ Err error
+      | Ok it ↦ ColumnsGo options mid rest (chunks ++ it.0) (capped (long + it.1)) result after
+      ]))
+
+abbrev pub Bytes : Type 0
+Bytes = Result (List ℕ) parquet-Error
+
+abbrev pub group_bytes : Table → (chunks : List ℕ) → (long : ℕ) → List ℕ
+group_bytes columns chunks long = struct_bytes (items_field 1 12 (length columns) chunks ∷ (large_field 2 long ∷ (large_field 3 (height columns) ∷ [])))
+
+abbrev pub GroupGoes : parquet-WriteOptions → (before : List ℕ) → Table → Bytes → (after : List ℕ) → Type 0
+GroupGoes options before columns result after = (all : Described) × (ColumnsGo options before columns [] 0 all after
+  × elim all as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok it ↦ result ≡ Ok (group_bytes columns it.0 it.1) ])
+
+abbrev pub GroupsGo : parquet-WriteOptions → (before : List ℕ) → Batches → (groups : List ℕ) → Bytes → (after : List ℕ) → Type 0
+GroupsGo _ before [] groups result after = (result ≡ Ok groups) × (after ≡ before)
+GroupsGo options before (batch ∷ rest) groups result after =
+  (one : Bytes) × ((mid : List ℕ) × (GroupGoes options before batch.columns one mid
+    × elim one as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok it ↦ GroupsGo options mid rest (groups ++ it) result after ]))
+
+-- ---- Limits
+
+abbrev pub RoomLeft : Type 0
+RoomLeft = Result ℕ parquet-Error
+
+abbrev pub text_room_after : (room size : ℕ) → RoomLeft
+text_room_after room size = cond (ltb room size) (Err parquet-Error.Limit) (Ok (room - size))
+
+abbrev pub text_size : batch-Column → ℕ
+text_size (batch-Column.Categorical it) = rows_long (label_rows it.labels it.codes)
+text_size (batch-Column.Utf8 rows) = rows_long rows
+text_size (batch-Column.Binary rows) = rows_long rows
+text_size (batch-Column.Int32 _) = 0
+text_size (batch-Column.Date32 _) = 0
+text_size (batch-Column.Int64 _) = 0
+text_size (batch-Column.Timestamp _ _ _) = 0
+text_size (batch-Column.Float32 _) = 0
+text_size (batch-Column.Float64 _) = 0
+text_size (batch-Column.Boolean _) = 0
+
+abbrev pub room_after_columns : (room : ℕ) → Table → RoomLeft
+room_after_columns room [] = Ok room
+room_after_columns room (first ∷ rest) = cond (ltb room (length first.0)) (Err parquet-Error.Limit)
+  (elim (text_room_after (room - length first.0) (text_size first.1)) [ Err error ↦ Err error | Ok left ↦ room_after_columns left rest ])
+
+-- Every batch has the first one's columns. There are at most so many rows and bytes of text.
+abbrev pub rows_within : Table → (most rows room : ℕ) → Batches → RoomLeft
+rows_within _ _ rows _ [] = Ok rows
+rows_within first most rows room (batch ∷ rest) = cond (same_shape batch.columns first)
+  (cond (ltb (most - rows) (height batch.columns)) (Err parquet-Error.Limit)
+    (elim (room_after_columns room batch.columns) [ Err error ↦ Err error | Ok left ↦ rows_within first most (rows + height batch.columns) left rest ]))
+  (Err parquet-Error.SchemaMismatch)
+
+abbrev pub in_seconds : batch-Column → Bool
+in_seconds (batch-Column.Timestamp TimeUnit.Second _ _) = true
+in_seconds _ = false
+
+abbrev pub has_seconds : Table → Bool
+has_seconds [] = false
+has_seconds (first ∷ rest) = in_seconds first.1 || has_seconds rest
+
+-- ---- Files
+
+abbrev pub order_items : ℕ → List ℕ
+order_items zero = []
+order_items (suc count) = struct_bytes (struct_field 1 empty_struct ∷ []) ++ order_items count
+
+abbrev pub created_by : List ℕ
+created_by = 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 45 ∷ 100 ∷ 97 ∷ 116 ∷ 97 ∷ 102 ∷ 114 ∷ 97 ∷ 109 ∷ 101 ∷ []
+
+abbrev pub file_metadata : Table → (rows batches : ℕ) → (groups : List ℕ) → List ℕ
+file_metadata columns rows batches groups = struct_bytes (small_field 1 1 ∷ (items_field 2 12 (length columns + 1) (schema_items columns) ∷ (large_field 3 rows
+  ∷ (items_field 4 12 batches groups ∷ (string_field 6 created_by ∷ (items_field 7 12 (length columns) (order_items (length columns)) ∷ []))))))
+
+abbrev pub parquet_magic : List ℕ
+parquet_magic = 80 ∷ 65 ∷ 82 ∷ 49 ∷ []
+
+abbrev pub whole_file : (body metadata : List ℕ) → List ℕ
+whole_file body metadata = ((body ++ metadata) ++ length_word (length metadata)) ++ parquet_magic
+
+abbrev pub default_options : parquet-WriteOptions
+default_options = record { version = parquet-DataPageVersion.V1; compression = parquet-Compression.Uncompressed; checksum = false }
+
+abbrev pub FileGoes : parquet-WriteOptions → Table → Batches → (rows : ℕ) → Bytes → Type 0
+FileGoes options columns batches rows result = (groups : Bytes) × ((body : List ℕ) × (GroupsGo options parquet_magic batches [] groups body
+  × elim groups as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok it ↦ result ≡ Ok (whole_file body (file_metadata columns rows (length batches) it)) ]))
+
+abbrev pub ParquetWritten : parquet-WriteOptions → Batches → Bytes → Type 0
+ParquetWritten _ [] result = result ≡ Err parquet-Error.MissingSchema
+ParquetWritten options (first ∷ rest) result =
+  let columns = first.columns in
+  let width = length columns in
+  cond (eqb width 0 || (ltb 4096 width || ltb (16384 / width) (length (first ∷ rest)))) (result ≡ Err parquet-Error.Limit)
+    (cond (has_seconds columns) (result ≡ Err parquet-Error.UnsupportedType)
+      (elim (rows_within columns (8388608 / width) 0 268435456 (first ∷ rest)) as (λ _. Type 0) [
+        Err error ↦ result ≡ Err error
+      | Ok rows ↦ FileGoes options columns (first ∷ rest) rows result
+      ]))

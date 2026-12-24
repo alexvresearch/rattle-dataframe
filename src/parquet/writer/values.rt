@@ -1,0 +1,205 @@
+//! The values of a column as Parquet stores them. Rows without a value take no room.
+
+use crate::Column;
+use crate::arrow::{bits, of_bytes, of_labels, of_strings, truths};
+use crate::compact::bitmap_len;
+use crate::parquet::{low32, DataPageVersion, PLAIN, RLE};
+use super::dictionary::{fixed_dictionary, text_dictionary};
+use super::message::{varint, Message};
+
+ghost { from Prim.Native.Nat use ◌*◌, ◌+◌ };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// What comes before the bytes for this many packed bits or, eight times as many, packed ids.
+pub(super) fn packed_run(out: &mut Vec<u8>, count: usize)
+    ensures { out.new ≡ out.old ++ specs.varint_bytes (specs.bitmap_len count * 2 + 1) }
+{
+    varint(out, bitmap_len(count) as u64 * 2 + 1);
+}
+
+/// One bit for each row, for whether it's there.
+fn levels<T: Drop>(rows: &[Option<T>]) -> Vec<u8>
+    ensures { result ≡ specs.level_bytes rows.now }
+{
+    let mut out = Vec::new();
+    if rows.is_empty() { return out; }
+    packed_run(&mut out, rows.len());
+    bits(&mut out, rows);
+    out
+}
+
+pub(super) fn column_levels(column: &Column) -> Vec<u8>
+    ensures { result ≡ specs.of_cells (λ _. specs.level_bytes) column.now }
+{
+    match column {
+        Column::Int32(rows) | Column::Date32(rows) => return levels(rows),
+        Column::Int64(rows) | Column::Timestamp(_, _, rows) => return levels(rows),
+        Column::Float32(rows) => return levels(rows),
+        Column::Float64(rows) => return levels(rows),
+        Column::Binary(rows) => return levels(rows),
+        Column::Categorical(rows) => return levels(rows.codes()),
+        Column::Utf8(rows) => return levels(rows),
+        Column::Boolean(rows) => return levels(rows),
+    }
+}
+
+fn words<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(rows: &[Option<T>], bytes: F) -> Vec<u8>
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes arguments }
+    ensures exact {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes it out → out ≡ write it) →
+          result ≡ specs.plain_rows false (specs.written_rows write rows.now)
+    }
+{
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(W));
+    for row in rows {
+        if let Some(it) = row { out.extend_from_slice(&bytes(*it)); }
+    }
+    out
+}
+
+fn texts(rows: &[Option<&[u8]>]) -> Vec<u8>
+    ensures { result ≡ specs.plain_rows true (specs.lent rows.now) }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(text) = row {
+            out.extend_from_slice(&low32(text.len()));
+            out.extend_from_slice(text);
+        }
+    }
+    out
+}
+
+fn kept(rows: &[Option<bool>]) -> Vec<Option<bool>>
+    ensures { result ≡ specs.kept_rows rows.now }
+{
+    let mut all = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.is_some() { all.push(*row); }
+    }
+    all
+}
+
+/// One bit for each value. Pages of the second version say how many bytes there are, and that they're one run.
+fn booleans(rows: &[Option<bool>], run: bool) -> Vec<u8>
+    ensures { result ≡ specs.boolean_bytes run (specs.kept_rows rows.now) }
+{
+    let there = kept(rows);
+    let mut out = Vec::new();
+    if run && !there.is_empty() { packed_run(&mut out, there.len()); }
+    truths(&mut out, &there);
+    if !run { return out; }
+    let mut whole = Vec::with_capacity(out.len().saturating_add(4));
+    whole.extend_from_slice(&low32(out.len()));
+    whole.extend_from_slice(&out);
+    whole
+}
+
+/// What a column's data page holds, and its dictionary page if there is one.
+#[derive(Drop)]
+pub(super) struct Values {
+    pub(super) dictionary: Option<(usize, Vec<u8>)>,
+    pub(super) encoding: usize,
+    pub(super) bytes: Vec<u8>,
+}
+
+const INDEXED: usize = 8;
+
+fn plain(bytes: Vec<u8>) -> Values
+    ensures { result ≡ specs.plain_values bytes }
+{
+    Values { dictionary: None, encoding: PLAIN, bytes }
+}
+
+fn fixed<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(rows: &[Option<T>], bytes: F) -> Values
+    requires bytes_fits { (arguments : _) → F-Fn.pre bytes arguments }
+    ensures exact {
+        (write : _ → List ℕ) → ((it : _) (out : _) → F-Fn.post bytes it out → out ≡ write it) →
+          result ≡ specs.with_choice false (specs.written_rows write rows.now)
+    }
+{
+    match fixed_dictionary(rows, &bytes) {
+        Some((count, entries, ids)) => Values { dictionary: Some((count, entries)), encoding: INDEXED, bytes: ids },
+        None => plain(words(rows, bytes)),
+    }
+}
+
+fn variable(rows: &[Option<&[u8]>]) -> Values
+    ensures { result ≡ specs.with_choice true (specs.lent rows.now) }
+{
+    match text_dictionary(rows) {
+        Some((count, entries, ids)) => Values { dictionary: Some((count, entries)), encoding: INDEXED, bytes: ids },
+        None => plain(texts(rows)),
+    }
+}
+
+pub(super) fn values(column: &Column, version: DataPageVersion) -> Values
+    ensures { result ≡ specs.values_of version column.now }
+{
+    match column {
+        Column::Int32(rows) | Column::Date32(rows) => return fixed(rows, i32::to_le_bytes),
+        Column::Timestamp(_, _, rows) => return fixed(rows, i64::to_le_bytes),
+        Column::Float32(rows) => return fixed(rows, f32::to_le_bytes),
+        // Dictionaries of these were rarely worth their time.
+        Column::Int64(rows) => return plain(words(rows, i64::to_le_bytes)),
+        Column::Float64(rows) => return plain(words(rows, f64::to_le_bytes)),
+        Column::Categorical(rows) => return variable(&of_labels(rows)),
+        Column::Utf8(rows) => return variable(&of_strings(rows)),
+        Column::Binary(rows) => return variable(&of_bytes(rows)),
+        Column::Boolean(rows) => match version {
+            DataPageVersion::V1 => return plain(booleans(rows, false)),
+            DataPageVersion::V2 => return Values { dictionary: None, encoding: RLE, bytes: booleans(rows, true) },
+        },
+    }
+}
+
+/// The least and the greatest value.
+fn extremes<T: Drop + Copy, F: Drop + Fn(T) -> i64>(rows: &[Option<T>], wide: F) -> Option<(T, T)>
+    requires wide_fits { (arguments : _) → F-Fn.pre wide arguments }
+    ensures {
+        (number : _ → ℤ) → ((it : _) (out : _) → F-Fn.post wide it out → out ≡ number it) →
+          result ≡ specs.extremes number None rows.now
+    }
+{
+    let mut found: Option<(T, T)> = None;
+    for row in rows {
+        let Some(it) = row else { continue; };
+        found = match found {
+            None => Some((*it, *it)),
+            Some((low, high)) => Some((
+                if wide(*it) < wide(low) { *it } else { low },
+                if wide(high) < wide(*it) { *it } else { high },
+            )),
+        };
+    }
+    found
+}
+
+fn note<const W: usize>(message: &mut Message, low: [u8; W], high: [u8; W])
+    ensures { specs.thrift_now message.new ≡ specs.with_thrift (specs.with_thrift (specs.thrift_now message.old) (specs.string_field 5 high)) (specs.string_field 6 low) }
+{
+    message.text(5, &high);
+    message.text(6, &low);
+}
+
+pub(super) fn statistics(column: &Column) -> Message
+    ensures { specs.thrift_now result ≡ specs.told (specs.statistics_of column.now) }
+{
+    let mut message = Message::new();
+    message.large(3, column.null_count());
+    match column {
+        Column::Int32(rows) | Column::Date32(rows) => {
+            if let Some((low, high)) = extremes(rows, |n: i32| n as i64) {
+                note(&mut message, low.to_le_bytes(), high.to_le_bytes());
+            }
+        }
+        Column::Int64(rows) | Column::Timestamp(_, _, rows) => {
+            if let Some((low, high)) = extremes(rows, |n: i64| n) {
+                note(&mut message, low.to_le_bytes(), high.to_le_bytes());
+            }
+        }
+        _ => {}
+    }
+    message
+}

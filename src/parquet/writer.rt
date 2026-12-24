@@ -1,458 +1,403 @@
+//! Parquet files: one row group for each batch, one data page for each column.
+
+mod dictionary;
+mod message;
+mod values;
+
 use crate::{Column, RecordBatch, TimeUnit, TimeZone};
-use super::{DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
-use super::{Compression, DataPageVersion, WriteOptions};
+use crate::arrow::same_shape;
 use ::codecs::{crc::crc32, gzip, snappy};
-use crate::compact::bitmap_len;
-use std::collections::BTreeMap;
-use std::marker::Unconditional;
-use super::{low32, Error, BOOLEAN, physical, PLAIN, RLE, MAX_CELLS, MAX_TEXT};
+use super::{DATE, MAX_CELLS, MAX_TEXT, PLAIN, RLE, TIMESTAMP_MICROS, TIMESTAMP_MILLIS};
+use super::{low32, physical, Compression, DataPageVersion, Error, WriteOptions};
+use message::{signed, string, Message};
+use values::{column_levels, statistics, values};
 
-fn varint(out: &mut Vec<u8>, mut n: u64) {
-    while n >= 128 {
-        out.push((n & 127) as u8 | 128);
-        n >>= 7;
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// How long a page may be, before and after it's compressed.
+const MAX_PAGE: usize = i32::MAX as usize;
+
+/// What the type means beyond its bytes, and the older code for it.
+fn logical(leaf: &mut Message, column: &Column)
+    ensures { specs.thrift_now leaf.new ≡ specs.with_thrifts (specs.thrift_now leaf.old) (specs.logical_fields column.now) }
+{
+    let mut kind = Message::new();
+    match column {
+        Column::Utf8(_) | Column::Categorical(_) => {
+            leaf.small(6, 0);
+            kind.nested(1, Message::new());
+        }
+        Column::Date32(_) => {
+            leaf.small(6, DATE);
+            kind.nested(6, Message::new());
+        }
+        Column::Timestamp(unit, zone, _) => {
+            let mut precision = Message::new();
+            match unit {
+                TimeUnit::Second => return,
+                TimeUnit::Millisecond => {
+                    leaf.small(6, TIMESTAMP_MILLIS);
+                    precision.nested(1, Message::new());
+                }
+                TimeUnit::Microsecond => {
+                    leaf.small(6, TIMESTAMP_MICROS);
+                    precision.nested(2, Message::new());
+                }
+                TimeUnit::Nanosecond => precision.nested(3, Message::new()),
+            }
+            let mut time = Message::new();
+            time.flag(1, is_utc(*zone));
+            time.nested(2, precision);
+            kind.nested(8, time);
+        }
+        _ => return,
     }
-    out.push(n as u8);
+    leaf.nested(10, kind);
 }
 
-// Fields are written in increasing order using the compact field-id delta.
-#[derive(Drop)]
-struct Message {
-    bytes: Vec<u8>,
-    last: u8,
+fn is_utc(zone: TimeZone) -> bool
+    ensures { result ≡ specs.is_utc zone }
+{
+    match zone { TimeZone::Utc => true, TimeZone::Naive => false }
 }
 
-impl Message {
-    fn new() -> Self { Self { bytes: Vec::new(), last: 0 } }
-
-    fn field(&mut self, id: u8, kind: u8) {
-        self.bytes.push((id.saturating_sub(self.last) << 4) | kind);
-        self.last = id;
-    }
-
-    fn small(&mut self, id: u8, n: usize) {
-        self.field(id, 5);
-        varint(&mut self.bytes, (n as u64) << 1);
-    }
-
-    fn large(&mut self, id: u8, n: usize) {
-        self.field(id, 6);
-        varint(&mut self.bytes, (n as u64) << 1);
-    }
-
-    fn binary(&mut self, id: u8, value: &[u8]) {
-        self.field(id, 8);
-        self.string(value);
-    }
-
-    fn string(&mut self, value: &[u8]) {
-        varint(&mut self.bytes, value.len() as u64);
-        self.bytes.extend_from_slice(value);
-    }
-
-    fn nested(&mut self, id: u8, other: Message) {
-        self.field(id, 12);
-        other.finish(&mut self.bytes);
-    }
-
-    fn list(&mut self, id: u8, kind: u8, len: usize) {
-        self.field(id, 9);
-        self.bytes.push(((len.min(15) as u8) << 4) | kind);
-        if len >= 15 { varint(&mut self.bytes, len as u64); }
-    }
-
-    fn finish(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.bytes);
-        out.push(0);
-    }
-}
-
-fn schema(file: &mut Message, batch: &RecordBatch) -> Result<(), Error> {
-    let count = batch.columns().len();
-    file.list(2, 12, count + 1);
+/// The root and then every column.
+fn schema(columns: &[(String, Column)]) -> Vec<u8>
+    ensures { result ≡ specs.schema_items columns.now }
+{
     let mut root = Message::new();
-    root.binary(4, b"schema");
-    root.small(5, count);
-    root.finish(&mut file.bytes);
-    for (name, col) in batch.columns() {
-        let mut leaf = Message::new();
-        leaf.small(1, physical(col.data_type()));
-        leaf.small(3, 1); // optional
-        leaf.binary(4, name.as_bytes());
-        let mut logical = Message::new();
-        match col {
-            Column::Utf8(_) | Column::Categorical(_) => {
-                leaf.small(6, 0); // UTF8
-                logical.nested(1, Message::new()); // STRING
-            }
-            Column::Date32(_) => {
-                leaf.small(6, DATE);
-                logical.nested(6, Message::new()); // DATE
-            }
-            Column::Timestamp(unit, zone, _) => {
-                let mut precision = Message::new();
-                match unit {
-                    TimeUnit::Second => return Err(Error::UnsupportedType),
-                    TimeUnit::Millisecond => {
-                        leaf.small(6, TIMESTAMP_MILLIS);
-                        precision.nested(1, Message::new());
-                    }
-                    TimeUnit::Microsecond => {
-                        leaf.small(6, TIMESTAMP_MICROS);
-                        precision.nested(2, Message::new());
-                    }
-                    TimeUnit::Nanosecond => precision.nested(3, Message::new()),
-                }
-                let mut timestamp = Message::new();
-                timestamp.field(1, if *zone == TimeZone::Utc { 1 } else { 2 });
-                timestamp.nested(2, precision);
-                logical.nested(8, timestamp);
-            }
-            _ => {}
-        }
-        if !logical.bytes.is_empty() { leaf.nested(10, logical); }
-        leaf.finish(&mut file.bytes);
-    }
-    Ok(())
-}
-
-// Definition levels use the RLE/bit-packed hybrid with one bit per entry.
-fn levels<T: Drop>(values: &[Option<T>]) -> Vec<u8> {
-    let mut packed = Vec::new();
-    if !values.is_empty() {
-        let groups = bitmap_len(values.len());
-        varint(&mut packed, (groups as u64) * 2 + 1);
-        for chunk in values.chunks(8) {
-            let mut bits = 0u8;
-            for (bit, v) in chunk.iter().enumerate() {
-                bits |= (v.is_some() as u8) << (bit % 8);
-            }
-            packed.push(bits);
-        }
-    }
-    packed
-}
-
-fn append_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&low32(bytes.len()));
-    out.extend_from_slice(bytes);
-}
-
-fn plain_values(col: &Column) -> Vec<u8> {
+    root.text(4, b"schema");
+    root.small(5, columns.len());
     let mut out = Vec::new();
-    match col {
-        Column::Int32(values) | Column::Date32(values) => {
-            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
-        }
-        Column::Int64(values) | Column::Timestamp(_, _, values) => {
-            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
-        }
-        Column::Float32(values) => {
-            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
-        }
-        Column::Float64(values) => {
-            for n in values.iter().flatten() { out.extend_from_slice(&n.to_le_bytes()); }
-        }
-        Column::Binary(values) => {
-            for bytes in values.iter().flatten() { append_bytes(&mut out, bytes); }
-        }
-        Column::Utf8(values) => {
-            for text in values.iter().flatten() { append_bytes(&mut out, text.as_bytes()); }
-        }
-        Column::Categorical(v) => {
-            for code in v.codes().iter().flatten() {
-                append_bytes(&mut out, v.label(*code).as_bytes());
-            }
-        }
-        Column::Boolean(values) => {
-            let mut bits = 0u8;
-            let mut bit = 0u32;
-            for value in values.iter().flatten() {
-                bits |= (*value as u8) << (bit % 8);
-                bit = bit.wrapping_add(1);
-                if bit == 8 {
-                    out.push(bits);
-                    bits = 0;
-                    bit = 0;
-                }
-            }
-            if bit != 0 { out.push(bits); }
-        }
+    root.finish(&mut out);
+    let mut rest = columns;
+    while !rest.is_empty() {
+        let (name, column) = &rest[0];
+        let mut leaf = Message::new();
+        leaf.small(1, physical(column.data_type()));
+        // Every column may have rows without a value.
+        leaf.small(3, 1);
+        leaf.text(4, name.as_bytes());
+        logical(&mut leaf, column);
+        leaf.finish(&mut out);
+        rest = &rest[1..];
     }
     out
 }
 
-fn bounds<T: Drop + Copy + Ord>(values: &[Option<T>]) -> Option<(T, T)> {
-    let mut nums = values.iter().flatten();
-    let first = *nums.next()?;
-    let (mut low, mut high) = (first, first);
-    for &n in nums {
-        if n < low { low = n; }
-        if n > high { high = n; }
-    }
-    Some((low, high))
+/// A page's bytes as the codec stores them, unless they stay as they are.
+fn compress(raw: &[u8], codec: Compression) -> Result<Option<Vec<u8>>, Error>
+    ensures { specs.Compresses codec raw.now result }
+{
+    if raw.len() > MAX_PAGE { return Err(Error::Limit); }
+    Ok(match codec {
+        Compression::Uncompressed => None,
+        Compression::Snappy => Some(snappy::encode(raw)),
+        Compression::Lz4Raw => Some(::lz4::encode_block(raw)),
+        Compression::Zstd => Some(::zstd::encode(raw)),
+        Compression::Gzip => Some(gzip::encode(raw)),
+    })
 }
 
-fn statistics(col: &Column) -> Message {
-    let mut result = Message::new();
-    result.large(3, col.null_count());
-    match col {
-        Column::Int32(values) | Column::Date32(values) => {
-            if let Some((low, high)) = bounds(values) {
-                result.binary(5, &high.to_le_bytes());
-                result.binary(6, &low.to_le_bytes());
-            }
-        }
-        Column::Int64(values) | Column::Timestamp(_, _, values) => {
-            if let Some((low, high)) = bounds(values) {
-                result.binary(5, &high.to_le_bytes());
-                result.binary(6, &low.to_le_bytes());
-            }
-        }
-        _ => {}
-    }
-    result
+fn or_raw<'a>(stored: &'a Option<Vec<u8>>, raw: &'a [u8]) -> &'a [u8]
+    ensures { result.now ≡ specs.or_raw stored.now raw.now }
+{
+    match stored { Some(bytes) => bytes, None => raw }
 }
 
-// Keep a one-byte index for low-cardinality values. One bit-packed run
-// covers all present values, padded to a multiple of eight at the end.
-fn dictionary<'a, T: Drop, K: Drop + Ord + AsRef<[u8]>, F: Drop + Fn(&'a T) -> K + Unconditional>(
-    values: &'a [Option<T>], variable: bool, encode: F,
-) -> Option<(usize, Vec<u8>, Vec<u8>)> {
-    let mut keys = BTreeMap::new();
-    let mut entries = Vec::new();
-    let mut ids = Vec::new();
-    let mut plain_bytes = 0usize;
-    for value in values.iter().flatten() {
-        let key = encode(value);
-        let bytes = key.as_ref();
-        plain_bytes = plain_bytes.saturating_add(bytes.len()).saturating_add(if variable { 4 } else { 0 });
-        if let Some(id) = keys.get(&key) {
-            ids.push(*id);
-        } else {
-            let Ok(id) = u8::try_from(keys.len()) else { return None; };
-            if variable {
-                entries.extend_from_slice(&low32(bytes.len()));
-            }
-            entries.extend_from_slice(bytes);
-            keys.insert(key, id);
-            ids.push(id);
-        }
-    }
-    // Allow for the dictionary header, offsets and packed run length.
-    if entries.len().saturating_add(ids.len()).saturating_add(64) >= plain_bytes { return None; }
-    let mut data = Vec::new();
-    data.push(8);
-    let groups = bitmap_len(ids.len());
-    varint(&mut data, ((groups as u64) << 1) | 1);
-    ids.resize(groups.saturating_mul(8), 0);
-    data.extend_from_slice(&ids);
-    Some((keys.len(), entries, data))
-}
-
-fn compress(raw: Vec<u8>, codec: Compression, allow_plain: bool) -> (Vec<u8>, bool) {
-    let encoded = match codec {
-        Compression::Uncompressed => return (raw, false),
-        Compression::Snappy => snappy::encode(&raw),
-        Compression::Lz4Raw => ::lz4::encode_block(&raw),
-        Compression::Zstd => ::zstd::encode(&raw),
-        Compression::Gzip => gzip::encode(&raw),
-    };
-    if allow_plain && encoded.len() >= raw.len() { (raw, false) } else { (encoded, true) }
-}
-
-fn write_page(
-    out: &mut Vec<u8>, raw_len: usize, body: &[u8], checksum: bool, kind: usize, detail: Message,
-) -> usize {
-    let start = out.len();
+/// Add a page, and say how long it is before it's compressed.
+fn page(out: &mut Vec<u8>, raw: usize, body: &[u8], checksum: bool, kind: usize, detail: Message) -> usize
+    ensures bytes { out.new ≡ out.old ++ (specs.page_header raw body.now checksum kind (specs.message_end (specs.thrift_now detail)) ++ body.now) }
+    ensures long { result ≡ specs.capped (length (specs.page_header raw body.now checksum kind (specs.message_end (specs.thrift_now detail))) + raw) }
+{
     let mut header = Message::new();
     header.small(1, kind);
-    header.small(2, raw_len);
+    header.small(2, raw);
     header.small(3, body.len());
-    if checksum {
-        // The unsigned CRC bit pattern occupies a signed Thrift i32.
-        let crc = crc32(body);
-        header.field(4, 5);
-        let shifted = crc << 1;
-        varint(&mut header.bytes, if crc >> 31 == 1 { !shifted } else { shifted } as u64);
-    }
-    let detail_id = match kind { 2 => 7, 3 => 8, _ => 5 };
-    header.nested(detail_id, detail);
-    header.finish(out);
-    let uncompressed = out.len().saturating_sub(start).saturating_add(raw_len);
+    if checksum { header.bits(4, crc32(body)); }
+    header.nested(match kind { 2 => 7, 3 => 8, _ => 5 }, detail);
+    let mut bytes = Vec::new();
+    header.finish(&mut bytes);
+    out.extend_from_slice(&bytes);
     out.extend_from_slice(body);
-    uncompressed
+    bytes.len().saturating_add(raw)
 }
 
-// Boolean RLE has a four-byte length even on V2 pages. The packed run
-// uses the same LSB-first bit order as PLAIN booleans.
-fn boolean_rle(bits: &[u8]) -> Vec<u8> {
-    let mut run = Vec::new();
-    if !bits.is_empty() {
-        varint(&mut run, (bits.len() as u64) * 2 + 1);
-        run.extend_from_slice(bits);
+/// The values of the dictionary, or nothing if there is none.
+fn dictionary_page(out: &mut Vec<u8>, dictionary: &Option<(usize, Vec<u8>)>, options: WriteOptions) -> Result<usize, Error>
+    ensures { specs.DictionaryGoes options out.old dictionary.now result out.new }
+{
+    let Some((count, entries)) = dictionary else { return Ok(0); };
+    let mut detail = Message::new();
+    detail.small(1, *count);
+    detail.small(2, PLAIN);
+    let stored = compress(entries, options.compression)?;
+    Ok(page(out, entries.len(), or_raw(&stored, entries), options.checksum, 2, detail))
+}
+
+/// The levels and the values together.
+fn first_page(out: &mut Vec<u8>, rows: usize, encoding: usize, levels: &[u8], bytes: &[u8], options: WriteOptions) -> Result<usize, Error>
+    ensures { specs.FirstGoes options rows encoding levels.now bytes.now out.old result out.new }
+{
+    let mut detail = Message::new();
+    detail.small(1, rows);
+    detail.small(2, encoding);
+    detail.small(3, RLE);
+    detail.small(4, RLE);
+    let mut body = Vec::with_capacity(levels.len().saturating_add(bytes.len()).saturating_add(4));
+    body.extend_from_slice(&low32(levels.len()));
+    body.extend_from_slice(levels);
+    body.extend_from_slice(bytes);
+    let stored = compress(&body, options.compression)?;
+    Ok(page(out, body.len(), or_raw(&stored, &body), options.checksum, 0, detail))
+}
+
+/// Only the values are compressed, and only if that makes them shorter. The header has the levels' length.
+fn second_page(out: &mut Vec<u8>, rows: usize, nulls: usize, encoding: usize, levels: &[u8], bytes: &[u8], options: WriteOptions) -> Result<usize, Error>
+    ensures { specs.SecondGoes options rows nulls encoding levels.now bytes.now out.old result out.new }
+{
+    let stored = compress(bytes, options.compression)?;
+    let stored = or_raw(&stored, bytes);
+    let shorter = stored.len() < bytes.len();
+    let mut detail = Message::new();
+    detail.small(1, rows);
+    detail.small(2, nulls);
+    detail.small(3, rows);
+    detail.small(4, encoding);
+    detail.small(5, levels.len());
+    // A flat schema has no repetition levels.
+    detail.small(6, 0);
+    detail.flag(7, shorter);
+    let mut body = Vec::with_capacity(levels.len().saturating_add(bytes.len()));
+    body.extend_from_slice(levels);
+    body.extend_from_slice(if shorter { stored } else { bytes });
+    Ok(page(out, levels.len().saturating_add(bytes.len()), &body, options.checksum, 3, detail))
+}
+
+/// The encodings that a column uses, by rising number.
+fn encodings(encoding: usize) -> (usize, Vec<u8>)
+    ensures { result ≡ specs.encodings_of encoding }
+{
+    let mut list = Vec::new();
+    if encoding == RLE {
+        signed(&mut list, RLE);
+        return (1, list);
     }
-    let mut out = low32(run.len()).to_vec();
-    out.extend_from_slice(&run);
-    out
+    signed(&mut list, PLAIN);
+    signed(&mut list, RLE);
+    if encoding == PLAIN { return (2, list); }
+    signed(&mut list, encoding);
+    (3, list)
 }
 
-fn write_column(
-    out: &mut Vec<u8>, name: &str, col: &Column, options: WriteOptions,
-) -> (Message, usize) {
+/// Add a column's pages. The result describes them, and says how long they are before they're compressed.
+fn write_column(out: &mut Vec<u8>, name: &str, column: &Column, options: WriteOptions) -> Result<(Vec<u8>, usize), Error>
+    ensures { specs.ColumnGoes options out.old name.now column.now result out.new }
+{
     let start = out.len();
-    let mut uncompressed = 0usize;
-    let dictionary = match col {
-        Column::Categorical(v) => dictionary(v.codes(), true, |code| v.label(*code).as_bytes()),
-        Column::Utf8(values) => dictionary(values, true, |s| s.as_bytes()),
-        Column::Binary(values) => dictionary(values, true, |b| b.as_slice()),
-        Column::Int32(values) | Column::Date32(values) => dictionary(values, false, |n| n.to_le_bytes()),
-        Column::Timestamp(_, _, values) => dictionary(values, false, |n| n.to_le_bytes()),
-        Column::Float32(values) => dictionary(values, false, |n| n.to_le_bytes()),
-        _ => None,
+    let all = values(column, options.version);
+    let levels = column_levels(column);
+    let first = dictionary_page(out, &all.dictionary, options)?;
+    let data = out.len();
+    let second = match options.version {
+        DataPageVersion::V1 => first_page(out, column.len(), all.encoding, &levels, &all.bytes, options)?,
+        DataPageVersion::V2 => second_page(out, column.len(), column.null_count(), all.encoding, &levels, &all.bytes, options)?,
     };
-    let (encoding, raw) = if let Some((len, entries, data)) = dictionary {
-        let mut header = Message::new();
-        header.small(1, len);
-        header.small(2, PLAIN);
-        let size = entries.len();
-        let (encoded, _) = compress(entries, options.compression, false);
-        uncompressed = uncompressed.saturating_add(write_page(out, size, &encoded, options.checksum, 2, header));
-        (8, data) // RLE_DICTIONARY
-    } else if physical(col.data_type()) == BOOLEAN && options.version == DataPageVersion::V2 {
-        (RLE, boolean_rle(&plain_values(col)))
-    } else {
-        (PLAIN, plain_values(col))
-    };
-    let mut defs = match col {
-        Column::Int32(values) | Column::Date32(values) => levels(values),
-        Column::Int64(values) | Column::Timestamp(_, _, values) => levels(values),
-        Column::Float32(values) => levels(values),
-        Column::Float64(values) => levels(values),
-        Column::Binary(values) => levels(values),
-        Column::Categorical(v) => levels(v.codes()),
-        Column::Utf8(values) => levels(values),
-        Column::Boolean(values) => levels(values),
-    };
-    let data_start = out.len();
-    let mut data = Message::new();
-    data.small(1, col.len());
-    match options.version {
-        DataPageVersion::V1 => {
-            data.small(2, encoding);
-            data.small(3, RLE);
-            data.small(4, RLE);
-            let mut body = Vec::with_capacity(defs.len().saturating_add(raw.len()).saturating_add(4));
-            body.extend_from_slice(&low32(defs.len()));
-            body.extend_from_slice(&defs);
-            body.extend_from_slice(&raw);
-            let size = body.len();
-            let (encoded, _) = compress(body, options.compression, false);
-            uncompressed = uncompressed.saturating_add(write_page(out, size, &encoded, options.checksum, 0, data));
-        }
-        DataPageVersion::V2 => {
-            // Only values may be compressed. The level length lives in the header.
-            let size = defs.len().saturating_add(raw.len());
-            let (encoded, compressed) = compress(raw, options.compression, true);
-            data.small(2, col.null_count());
-            data.small(3, col.len());
-            data.small(4, encoding);
-            data.small(5, defs.len());
-            data.small(6, 0); // no repetition levels in a flat schema
-            data.field(7, if compressed { 1 } else { 2 });
-            defs.extend_from_slice(&encoded);
-            uncompressed = uncompressed.saturating_add(write_page(out, size, &defs, options.checksum, 3, data));
-        }
-    }
-
+    let long = first.saturating_add(second);
     let mut metadata = Message::new();
-    metadata.small(1, physical(col.data_type()));
-    let encodings = match encoding { RLE => 1, PLAIN => 2, _ => 3 };
-    metadata.list(2, 5, encodings);
-    if encoding != RLE { varint(&mut metadata.bytes, (PLAIN as u64) << 1); }
-    varint(&mut metadata.bytes, (RLE as u64) << 1);
-    if encoding == 8 { varint(&mut metadata.bytes, (encoding as u64) << 1); }
-    metadata.list(3, 8, 1);
-    metadata.string(name.as_bytes());
+    metadata.small(1, physical(column.data_type()));
+    let (count, list) = encodings(all.encoding);
+    metadata.list(2, 5, count, &list);
+    let mut path = Vec::new();
+    string(&mut path, name.as_bytes());
+    metadata.list(3, 8, 1, &path);
     metadata.small(4, options.compression.id());
-    metadata.large(5, col.len());
-    metadata.large(6, uncompressed);
+    metadata.large(5, column.len());
+    metadata.large(6, long);
     metadata.large(7, out.len().saturating_sub(start));
-    metadata.large(9, data_start);
-    if data_start != start { metadata.large(11, start); }
-    metadata.nested(12, statistics(col));
+    metadata.large(9, data);
+    if data != start { metadata.large(11, start); }
+    metadata.nested(12, statistics(column));
     let mut chunk = Message::new();
     chunk.large(2, 0);
     chunk.nested(3, metadata);
-    (chunk, uncompressed)
+    let mut bytes = Vec::new();
+    chunk.finish(&mut bytes);
+    Ok((bytes, long))
+}
+
+/// Add a batch's columns, and describe them.
+fn write_group(out: &mut Vec<u8>, batch: &RecordBatch, options: WriteOptions) -> Result<Vec<u8>, Error>
+    ensures { specs.GroupGoes options out.old batch.now.columns result out.new }
+{
+    let mut chunks = Vec::new();
+    let mut long = 0usize;
+    let mut rest = batch.columns();
+    while !rest.is_empty() {
+        let (name, column) = &rest[0];
+        let (chunk, size) = write_column(out, name, column, options)?;
+        chunks.extend_from_slice(&chunk);
+        long = long.saturating_add(size);
+        rest = &rest[1..];
+    }
+    let mut group = Message::new();
+    group.list(1, 12, batch.columns().len(), &chunks);
+    group.large(2, long);
+    group.large(3, batch.len());
+    let mut bytes = Vec::new();
+    group.finish(&mut bytes);
+    Ok(bytes)
+}
+
+fn write_groups(out: &mut Vec<u8>, batches: &[RecordBatch], options: WriteOptions) -> Result<Vec<u8>, Error>
+    ensures { specs.GroupsGo options out.old batches.now [] result out.new }
+{
+    let mut groups = Vec::new();
+    let mut rest = batches;
+    while !rest.is_empty() {
+        let group = write_group(out, &rest[0], options)?;
+        groups.extend_from_slice(&group);
+        rest = &rest[1..];
+    }
+    Ok(groups)
+}
+
+/// What's left of the room for text after a column's rows.
+fn text_room(rows: &[Option<&[u8]>], room: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.text_room_after room (specs.rows_long (specs.lent rows.now)) }
+{
+    let mut left = room;
+    for row in rows {
+        if let Some(text) = row {
+            if text.len() > left { return Err(Error::Limit); }
+            left -= text.len();
+        }
+    }
+    Ok(left)
+}
+
+fn column_room(column: &Column, room: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.text_room_after room (specs.text_size column.now) }
+{
+    match column {
+        Column::Categorical(rows) => return text_room(&crate::arrow::of_labels(rows), room),
+        Column::Utf8(rows) => return text_room(&crate::arrow::of_strings(rows), room),
+        Column::Binary(rows) => return text_room(&crate::arrow::of_bytes(rows), room),
+        _ => return Ok(room),
+    }
+}
+
+/// What's left of the room for text after some columns.
+fn columns_room(columns: &[(String, Column)], room: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.room_after_columns room columns.now }
+{
+    let mut left = room;
+    let mut rest = columns;
+    while !rest.is_empty() {
+        let (name, column) = &rest[0];
+        if name.len() > left { return Err(Error::Limit); }
+        left = column_room(column, left - name.len())?;
+        rest = &rest[1..];
+    }
+    Ok(left)
+}
+
+/// How many rows there are, if the batches have the same columns and stay within the limits.
+fn count_rows(batches: &[RecordBatch], first: &[(String, Column)], most: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.rows_within first.now most 0 268435456 batches.now }
+{
+    let mut rows = 0usize;
+    let mut room = MAX_TEXT;
+    let mut rest = batches;
+    while !rest.is_empty() {
+        let batch = &rest[0];
+        if !same_shape(batch.columns(), first) { return Err(Error::SchemaMismatch); }
+        if batch.len() > most - rows { return Err(Error::Limit); }
+        rows += batch.len();
+        room = columns_room(batch.columns(), room)?;
+        rest = &rest[1..];
+    }
+    Ok(rows)
+}
+
+/// Parquet has no timestamps in seconds.
+fn has_seconds(columns: &[(String, Column)]) -> bool
+    ensures { result ≡ specs.has_seconds columns.now }
+{
+    let mut rest = columns;
+    while !rest.is_empty() {
+        if let Column::Timestamp(TimeUnit::Second, _, _) = &rest[0].1 { return true; }
+        rest = &rest[1..];
+    }
+    false
+}
+
+/// The order of each column's values: the one that goes with its type.
+fn orders(count: usize) -> Vec<u8>
+    ensures { result ≡ specs.order_items count }
+{
+    let mut out = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let mut order = Message::new();
+        order.nested(1, Message::new());
+        order.finish(&mut out);
+        left -= 1;
+    }
+    out
+}
+
+/// The metadata of the whole file.
+fn footer(columns: &[(String, Column)], rows: usize, batches: usize, groups: &[u8]) -> Vec<u8>
+    requires few { length columns.now ≤ 4096 }
+    ensures { result ≡ specs.file_metadata columns.now rows batches groups.now }
+{
+    let mut file = Message::new();
+    file.small(1, 1);
+    file.list(2, 12, columns.len() + 1, &schema(columns));
+    file.large(3, rows);
+    file.list(4, 12, batches, groups);
+    file.text(6, b"rattle-dataframe");
+    file.list(7, 12, columns.len(), &orders(columns.len()));
+    let mut out = Vec::new();
+    file.finish(&mut out);
+    out
 }
 
 /// Write one row group per batch, each with the same ordered, flat schema.
-pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
-    write_file_with_compression(batches, Compression::Uncompressed)
+pub fn write_file(batches: &[RecordBatch]) -> Result<Vec<u8>, Error>
+    ensures { specs.ParquetWritten specs.default_options batches.now result }
+{
+    write_file_with_options(batches, WriteOptions::default())
 }
 
 pub fn write_file_with_compression(
     batches: &[RecordBatch], compression: Compression,
-) -> Result<Vec<u8>, Error> {
-    write_file_with_options(batches, WriteOptions { compression, ..WriteOptions::default() })
+) -> Result<Vec<u8>, Error>
+    ensures { specs.ParquetWritten (record { version = types.parquet-DataPageVersion.V1; compression = compression; checksum = false }) batches.now result }
+{
+    write_file_with_options(batches, WriteOptions { version: DataPageVersion::V1, compression, checksum: false })
 }
 
 /// Select data page framing, compression and optional per-page CRC32.
 pub fn write_file_with_options(
     batches: &[RecordBatch], options: WriteOptions,
-) -> Result<Vec<u8>, Error> {
-    let first = batches.first().ok_or(Error::MissingSchema)?;
-    let width = first.columns().len();
-    if width > 4096 || batches.len() > 16384usize.checked_div(width).unwrap_or(0) { return Err(Error::Limit); }
-    let mut text = MAX_TEXT;
-    let mut total = 0usize;
+) -> Result<Vec<u8>, Error>
+    ensures { specs.ParquetWritten options batches.now result }
+{
+    let Some(first) = batches.first() else { return Err(Error::MissingSchema); };
+    let columns = first.columns();
+    let width = columns.len();
+    if width == 0 || width > 4096 || batches.len() > 16384 / width { return Err(Error::Limit); }
+    if has_seconds(columns) { return Err(Error::UnsupportedType); }
+    let rows = count_rows(batches, columns, MAX_CELLS / width)?;
     let mut out = b"PAR1".to_vec();
-    let mut groups = Vec::new();
-    for batch in batches {
-        if batch.columns().len() != width { return Err(Error::SchemaMismatch); }
-        if batch.len() > MAX_CELLS.checked_div(width).unwrap_or(0).saturating_sub(total) { return Err(Error::Limit); }
-        total = total.saturating_add(batch.len());
-        let mut group = Message::new();
-        group.list(1, 12, width);
-        let mut uncompressed = 0usize;
-        for ((name, col), (expected, ty)) in batch.columns().iter().zip(first.columns()) {
-            if name != expected || col.wire_type() != ty.wire_type() { return Err(Error::SchemaMismatch); }
-            text = text.checked_sub(name.len()).ok_or(Error::Limit)?;
-            let bytes = match col {
-                Column::Categorical(v) => v.codes().iter().flatten().fold(0usize, |n, &code| {
-                    n.saturating_add(v.label(code).len())
-                }),
-                Column::Utf8(values) => values.iter().flatten().map(|v| v.len()).sum(),
-                Column::Binary(values) => values.iter().flatten().map(|v| v.len()).sum(),
-                _ => 0,
-            };
-            text = text.checked_sub(bytes).ok_or(Error::Limit)?;
-            let (chunk, size) = write_column(&mut out, name, col, options);
-            uncompressed = uncompressed.saturating_add(size);
-            chunk.finish(&mut group.bytes);
-        }
-        group.large(2, uncompressed);
-        group.large(3, batch.len());
-        group.finish(&mut groups);
-    }
-    let mut file = Message::new();
-    file.small(1, 1);
-    schema(&mut file, first)?;
-    file.large(3, total);
-    file.list(4, 12, batches.len());
-    file.bytes.extend_from_slice(&groups);
-    file.binary(6, b"rattle-dataframe");
-    file.list(7, 12, width);
-    for _ in 0..width {
-        let mut order = Message::new();
-        order.nested(1, Message::new());
-        order.finish(&mut file.bytes);
-    }
-    let start = out.len();
-    file.finish(&mut out);
-    let size = low32(out.len().saturating_sub(start));
-    out.extend_from_slice(&size);
+    let groups = write_groups(&mut out, batches, options)?;
+    let metadata = footer(columns, rows, batches.len(), &groups);
+    out.extend_from_slice(&metadata);
+    out.extend_from_slice(&low32(metadata.len()));
     out.extend_from_slice(b"PAR1");
     Ok(out)
 }

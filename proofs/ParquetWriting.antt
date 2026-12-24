@@ -1,0 +1,407 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ParquetWriting {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dataframe.crate.needs use parquet-writer-page-returns-clause-bytes-goal
+from Rattle.dataframe.crate.needs use parquet-writer-first_page-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-second_page-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-write_column-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-write_group-loop-rest-preserved-goal
+from Rattle.dataframe.crate.needs use parquet-writer-write_group-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-write_file_with_options-returns-in_err-groups-goal
+from Rattle.dataframe.crate.needs use parquet-writer-write_file_with_options-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-dictionary-impl-Dictionary-add-returns-clause-entered-goal
+from Rattle.dataframe.crate.needs use parquet-writer-message-varint-loop-n-init-goal
+from Rattle.dataframe.crate.needs use parquet-writer-message-varint-loop-n-preserved-goal
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.codecs.specs use crc32
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.dataframe.crate.proofs.Packing use join-assoc, join-nil, next-of, past-end
+from Rattle.dataframe.specs use Batches, Bytes, ChoiceIs, ChoiceNow, Chooses, ColumnGoes, ColumnsGo, Compresses, Counts, DataGoes, Described, DictionaryGoes, FieldOut, FileGoes, FirstGoes, GroupGoes, GroupsGo, NameEntered, PageGoes, PageOut, PageStored, ParquetWritten, SecondGoes, Written, bits_field, capped, cells, codec_id, chosen_at, column_done, column_fields, detail_id, dictionary_now, encodings_of, file_metadata, first_body, flag_field, prefixed, group_bytes, has_seconds, height, items_field, large_field, last_fields, length_word, levels_of, message_end, missing, name_number, nulls, of_cells, or_raw, page_header, page_out, parquet_magic, physical_type, place_from, rows_within, same_name, second_out, small_field, statistics_of, string_bytes, struct_field, thrift_now, told, type_of, values_of, varint_bytes, varint_to, whole_file, with_thrift, with_thrifts
+from Rattle.dataframe.types use batch-Column, batch-RecordBatch, keys-names-Names, parquet-Compression, parquet-DataPageVersion, parquet-Error, parquet-WriteOptions, parquet-writer-dictionary-Dictionary, parquet-writer-message-Message, parquet-writer-values-Values
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- Numbers of seven bits a byte
+
+record Shorter (left n : ℕ) : Type 0 where
+  less : ℕ
+  small : n / 128 < 2 ^ (7 * less + 7)
+  is : varint_to left n ≡ (n % 128 + 128) ∷ varint_to less (n / 128)
+
+shorter : (left n : ℕ) → 128 ≤ n → n < 2 ^ (7 * left + 7) → Shorter left n
+shorter zero n long small = absurd (let top : 2 ^ (7 * 0 + 7) ≡ 128 = refl in omega (long, small, top))
+shorter (suc left) n long small = record {
+    less = left;
+    small = (let top : 2 ^ (7 * suc left + 7) ≡ 2 ^ (suc (suc (suc (suc (suc (suc (suc (7 * left + 7)))))))) = ap (λ k. 2 ^ k) (let it : 7 * suc left + 7 ≡ suc (suc (suc (suc (suc (suc (suc (7 * left + 7))))))) = omega in it) in
+      let it : n / 128 < 2 ^ (7 * left + 7) = omega (small, top) in it);
+    is = ap (λ b. cond b (n ∷ []) ((n % 128 + 128) ∷ varint_to left (n / 128))) (let it : ltb n 128 ≡ false = grind only long in it);
+  }
+
+-- ---- Fields one after another
+
+added : {before w now : Written} (field : FieldOut) → now ≡ with_thrift before field → before ≡ w → now ≡ with_thrift w field
+added field is had = is ∙ ap (λ it. with_thrift it field) had
+
+-- ---- Dictionaries
+
+place-below : (at : ℕ) (name : List ℕ) (seen : List (List ℕ)) (id : ℕ) → place_from at name seen ≡ Some id → id < at + length seen
+place-below at name [] id never = absurd (grind only never)
+place-below at name (first ∷ rest) id is = split (place-below (suc at) name rest id) (same_name name first) refl
+  where
+    split : (place_from (suc at) name rest ≡ Some id → id < suc at + length rest) → (b : Bool) → same_name name first ≡ b → id < at + suc (length rest)
+    split _ true p = (let same : Some at ≡ Some id = sym (ap (λ b. cond b (Some at) (place_from (suc at) name rest)) p) ∙ is in let it : at ≡ id = grind only same in omega it)
+    split below false p = (let less = below (sym (ap (λ b. cond b (Some at) (place_from (suc at) name rest)) p) ∙ is) in omega less)
+
+abbrev or_last : Option ℕ → (last : Option ℕ) → Option ℕ
+or_last None last = last
+or_last (Some id) _ = Some id
+
+place-more : (at : ℕ) (name other : List ℕ) (seen : List (List ℕ)) → place_from at other (seen ++ (name ∷ [])) ≡ or_last (place_from at other seen) (cond (same_name other name) (Some (at + length seen)) None)
+place-more at name other [] = ap (λ n. cond (same_name other name) (Some n) None) (let it : at ≡ at + 0 = omega in it)
+place-more at name other (first ∷ rest) = split (place-more (suc at) name other rest) (same_name other first) refl
+  where
+    split : place_from (suc at) other (rest ++ (name ∷ [])) ≡ or_last (place_from (suc at) other rest) (cond (same_name other name) (Some (suc at + length rest)) None) → (b : Bool) → same_name other first ≡ b
+      → cond (same_name other first) (Some at) (place_from (suc at) other (rest ++ (name ∷ []))) ≡ or_last (cond (same_name other first) (Some at) (place_from (suc at) other rest)) (cond (same_name other name) (Some (at + suc (length rest))) None)
+    split _ true p = ap (λ b. cond b (Some at) (place_from (suc at) other (rest ++ (name ∷ [])))) p ∙ sym (ap (λ b. or_last (cond b (Some at) (place_from (suc at) other rest)) (cond (same_name other name) (Some (at + suc (length rest))) None)) p)
+    split more false p = ap (λ b. cond b (Some at) (place_from (suc at) other (rest ++ (name ∷ [])))) p ∙ more
+      ∙ ap (λ n. or_last (place_from (suc at) other rest) (cond (same_name other name) (Some n) None)) (let it : suc at + length rest ≡ at + suc (length rest) = omega in it)
+      ∙ sym (ap (λ b. or_last (cond b (Some at) (place_from (suc at) other rest)) (cond (same_name other name) (Some (at + suc (length rest))) None)) p)
+
+counts-same : (old new : keys-names-Names) (name : List ℕ) (id : ℕ) (seen : List (List ℕ)) → Counts old seen → new.count ≡ old.count → place_from 0 name seen ≡ Some id
+  → ((other : List ℕ) → name_number new other ≡ cond (same_name name other) (Some id) (name_number old other)) → Counts new seen
+counts-same old new name id seen (count, each) kept there after = (kept ∙ count, λ other. split other (same_name name other) refl)
+  where
+    split : (other : List ℕ) (b : Bool) → same_name name other ≡ b → name_number new other ≡ place_from 0 other seen
+    split other true p = after other ∙ ap (λ b. cond b (Some id) (name_number old other)) p ∙ sym there ∙ ap (λ it. place_from 0 it seen) ((text_eq-eq name other).0 p)
+    split other false p = after other ∙ ap (λ b. cond b (Some id) (name_number old other)) p ∙ each other
+
+counts-more : (old new : keys-names-Names) (name : List ℕ) (id : ℕ) (seen : List (List ℕ)) → Counts old seen → id ≡ length seen → new.count ≡ suc old.count → place_from 0 name seen ≡ None
+  → ((other : List ℕ) → name_number new other ≡ cond (same_name name other) (Some id) (name_number old other)) → Counts new (seen ++ (name ∷ []))
+counts-more old new name id seen (count, each) last grown gone after =
+    ( grown ∙ ap suc count ∙ (let it : suc (length seen) ≡ length (seen ++ (name ∷ [])) = grind auto in it)
+    , λ other. split other (same_name name other) refl )
+  where
+    split : (other : List ℕ) (b : Bool) → same_name name other ≡ b → name_number new other ≡ place_from 0 other (seen ++ (name ∷ []))
+    split other true p =
+      let same = (text_eq-eq name other).0 p in
+      let back : same_name other name ≡ true = (text_eq-eq other name).1 (sym same) in
+      after other ∙ ap (λ b. cond b (Some id) (name_number old other)) p ∙ ap Some (last ∙ (let it : length seen ≡ 0 + length seen = omega in it))
+        ∙ sym (ap (λ b. cond b (Some (0 + length seen)) None) back) ∙ ap (λ it. or_last it (cond (same_name other name) (Some (0 + length seen)) None)) (sym gone ∙ ap (λ it. place_from 0 it seen) same)
+        ∙ sym (place-more 0 name other seen)
+    split other false p =
+      let away : same_name other name ≡ false = apart (same_name other name) refl in
+      after other ∙ ap (λ b. cond b (Some id) (name_number old other)) p ∙ each other ∙ alone (place_from 0 other seen)
+        ∙ sym (ap (λ b. or_last (place_from 0 other seen) (cond b (Some (0 + length seen)) None)) away) ∙ sym (place-more 0 name other seen)
+      where
+        apart : (b : Bool) → same_name other name ≡ b → same_name other name ≡ false
+        apart false q = q
+        apart true q = absurd (let back : same_name name other ≡ true = (text_eq-eq name other).1 (sym ((text_eq-eq other name).0 q)) in grind only (sym p ∙ back))
+        alone : (it : Option ℕ) → it ≡ or_last it None
+        alone None = refl
+        alone (Some _) = refl
+
+pub parquet-writer-message-varint-loop-n-init : parquet-writer-message-varint-loop-n-init-goal {𝓁}
+parquet-writer-message-varint-loop-n-init known =
+  (9, (let top : 2 ^ (7 * 9 + 7) ≡ 1180591620717411303424 = refl in let less = known.ranges.number in omega (top, less), refl))
+
+pub parquet-writer-message-varint-loop-n-preserved : parquet-writer-message-varint-loop-n-preserved-goal {𝓁}
+parquet-writer-message-varint-loop-n-preserved known =
+  let s = known.loop-n in
+  let next = shorter s.invariant.0 s.n known.loop-n-test.is s.invariant.1.0 in
+  ( next.less
+  , ( subst (λ n. n < 2 ^ (7 * next.less + 7)) (sym known.n.is) next.small
+    , (λ i. known.push.ensures.value i ++ varint_to next.less (known.n.is i)) ∙ join-assoc s.out ((s.n % 128 + 128) ∷ []) (varint_to next.less (s.n / 128))
+        ∙ ap (λ it. s.out ++ it) (sym next.is) ∙ s.invariant.1.1 ) )
+
+choice-entered : (long : Bool) (value : List ℕ) (seen : List (List ℕ)) (now : ChoiceNow) (new : parquet-writer-dictionary-Dictionary) (old names : keys-names-Names) (id : ℕ) → (found : Option ℕ) → place_from 0 value seen ≡ found
+  → Counts old seen → length seen ≤ 256 → id ≤ 255 → NameEntered old value id names → names ≡ new.names
+  → (id ≡ old.count → new.entries ≡ now.0 ++ prefixed long value) → ((id ≡ old.count → ⊥) → new.entries ≡ now.0) → new.ids ≡ now.1.0 ++ (id ∷ []) → new.plain ≡ capped (capped (now.1.1 + length value) + cond long 4 0)
+  → Chooses long value (seen, now) true new
+choice-entered long value seen now new old names id (Some found) place counts few less entered names-is more same ids plain =
+  let had : name_number old value ≡ Some found = counts.1 value ∙ place in
+  let (is, kept) = transport (λ i. elim (had i) as (λ _. Type 0) [ None ↦ (id ≡ old.count) × (names.count ≡ suc old.count) | Some found ↦ (id ≡ found) × (names.count ≡ old.count) ]) entered.0 in
+  let below = place-below 0 value seen found place in
+  let away : id ≡ old.count → ⊥ = λ it. omega (it, is, below, counts.0) in
+  subst (λ it. ChoiceIs it true new) (sym (ap (chosen_at long value (seen, now)) place))
+    ( refl
+    , ( subst (λ it. Counts it seen) names-is (counts-same old names value id seen counts kept (place ∙ ap Some (sym is)) entered.1)
+      , ( few, (λ i. (same away i, ((ids ∙ ap (λ n. now.1.0 ++ (n ∷ [])) is) i, plain i))) ) ) )
+choice-entered long value seen now new old names id None place counts few less entered names-is more same ids plain =
+  let had : name_number old value ≡ None = counts.1 value ∙ place in
+  let (is, grown) = transport (λ i. elim (had i) as (λ _. Type 0) [ None ↦ (id ≡ old.count) × (names.count ≡ suc old.count) | Some found ↦ (id ≡ found) × (names.count ≡ old.count) ]) entered.0 in
+  let last : id ≡ length seen = is ∙ counts.0 in
+  let room : ltb 255 (length seen) ≡ false = (let it : length seen ≤ 255 = omega (last, less) in grind only it) in
+  let after : List (List ℕ) × ChoiceNow = (seen ++ (value ∷ []), (now.0 ++ prefixed long value, (now.1.0 ++ (length seen ∷ []), capped (capped (now.1.1 + length value) + cond long 4 0)))) in
+  subst (λ it. ChoiceIs it true new) (sym (ap (chosen_at long value (seen, now)) place ∙ ap (λ b. cond b None (Some after)) room))
+    ( refl
+    , ( subst (λ it. Counts it (seen ++ (value ∷ []))) names-is (counts-more old names value id seen counts last grown place entered.1)
+      , ( (let long-is : length (seen ++ (value ∷ [])) ≡ suc (length seen) = grind auto in omega (long-is, last, less))
+        , (λ i. (more is i, ((ids ∙ ap (λ n. now.1.0 ++ (n ∷ [])) last) i, plain i))) ) ) )
+
+pub parquet-writer-dictionary-impl-Dictionary-add-returns-clause-entered : parquet-writer-dictionary-impl-Dictionary-add-returns-clause-entered-goal {𝓁}
+parquet-writer-dictionary-impl-Dictionary-add-returns-clause-entered known =
+  λ seen counts few.
+  let old = known.args.self.old in let value = known.args.value.now in let id = known.in-Some.field-0 in
+  let entered : NameEntered old.names value id known.borrow-enter.new = subst (λ (it : Option ℕ). elim it as (λ _. Type 0) [ None ↦ ⊤ | Some id ↦ NameEntered old.names value id known.borrow-enter.new ]) known.in-Some.is
+        (loosened known.enter-id.result known.enter-id.ensures.entered) in
+  let count-is = known.len-count.ensures.value in
+  let word : (n : ℕ) → n ≡ length value → length_word n ≡ length_word (length value) = λ n is. ap length_word is in
+  let after = ap (λ (it : parquet-writer-dictionary-Dictionary). it.entries) known.end-self in
+  let more : id ≡ old.names.count → known.args.self.new.entries ≡ old.entries ++ prefixed old.long value = λ last. after ∙ elim known.if-id-count.branch [
+        inl way ↦ (let whole : way.borrow-extend_from_slice-then-id-count.new ≡ way.if-long.self-entries ++ value = grind (auto, way.extend_from_slice-then-id-count.ensures.value) in
+          way.self-entries-is ∙ whole ∙ elim way.if-long.branch [
+              inl long ↦ (let first : long.borrow-extend_from_slice.new ≡ old.entries ++ long.low32.result = grind (auto, long.extend_from_slice.ensures.value) in
+                ap (λ it. it ++ value) (long.self-entries-is ∙ first ∙ ap (λ it. old.entries ++ it) (long.low32.ensures.value ∙ ap length_word long.len.ensures.value))
+                  ∙ join-assoc old.entries (length_word (length value)) value ∙ ap (λ b. old.entries ++ prefixed b value) (sym long.if-long.is))
+            | inr short ↦ (ap (λ it. it ++ value) short.self-entries-is ∙ ap (λ b. old.entries ++ prefixed b value) (sym short.if-long.is))
+            ])
+      | inr way ↦ absurd (way.if-id-count.is (last ∙ sym count-is))
+      ] in
+  let same : (id ≡ old.names.count → ⊥) → known.args.self.new.entries ≡ old.entries = λ away. after ∙ elim known.if-id-count.branch [
+        inl way ↦ absurd (away (way.if-id-count.is ∙ count-is))
+      | inr way ↦ way.self-entries-is
+      ] in
+  let first : known.saturating_add.result ≡ capped (old.plain + known.len-2.result) = grind auto in
+  let second : known.saturating_add-plain.result ≡ capped (known.saturating_add.result + known.if-long-2.value) = grind auto in
+  let extra : known.if-long-2.value ≡ cond old.long 4 0 = elim known.if-long-2.branch [
+        inl way ↦ way.value-is ∙ ap (λ b. cond b 4 0) (sym way.if-long-2.is)
+      | inr way ↦ way.value-is ∙ ap (λ b. cond b 4 0) (sym way.if-long-2.is)
+      ] in
+  choice-entered old.long value seen (dictionary_now old) known.args.self.new old.names known.borrow-enter.new id (place_from 0 value seen) refl counts few known.if-id-gt255.is entered
+    (sym (ap (λ (it : parquet-writer-dictionary-Dictionary). it.names) known.end-self)) more same
+    (ap (λ (it : parquet-writer-dictionary-Dictionary). it.ids) known.end-self ∙ known.push.ensures.value)
+    (ap (λ (it : parquet-writer-dictionary-Dictionary). it.plain) known.end-self ∙ second ∙ (λ i. capped (first i + extra i)) ∙ ap (λ n. capped (capped (old.plain + n) + cond old.long 4 0)) known.len-2.ensures.value)
+  where
+    loosened : (got : Option ℕ) → elim got as (λ _. Type 0) [ None ↦ known.args.self.old.names.count ≡ missing | Some id ↦ NameEntered known.args.self.old.names known.args.value.now id known.borrow-enter.new ]
+      → elim got as (λ _. Type 0) [ None ↦ ⊤ | Some id ↦ NameEntered known.args.self.old.names known.args.value.now id known.borrow-enter.new ]
+    loosened None _ = tt
+    loosened (Some _) it = it
+
+-- ---- Pages
+
+header-ends : (raw : ℕ) (body detail : List ℕ) (checksum : Bool) (kind : ℕ) (so_far : Written)
+  → so_far ≡ told (small_field 1 kind ∷ (small_field 2 raw ∷ (small_field 3 (length body) ∷ [])))
+  → message_end (with_thrift (cond checksum (with_thrift so_far (bits_field 4 (crc32 body))) so_far) (struct_field (detail_id kind) detail)) ≡ page_header raw body checksum kind detail
+header-ends raw body detail true kind so_far is = ap (λ it. message_end (with_thrift (with_thrift it (bits_field 4 (crc32 body))) (struct_field (detail_id kind) detail))) is
+header-ends raw body detail false kind so_far is = ap (λ it. message_end (with_thrift it (struct_field (detail_id kind) detail))) is
+
+pub parquet-writer-page-returns-clause-bytes : parquet-writer-page-returns-clause-bytes-goal {𝓁}
+parquet-writer-page-returns-clause-bytes known =
+  let raw = known.args.raw in let body = known.args.body.now in let kind = known.args.kind in let detail = message_end (thrift_now known.args.detail) in
+  let start = added (small_field 3 known.len.result) known.small-3.ensures.value (added (small_field 2 raw) known.small-2.ensures.value (added (small_field 1 kind) known.small.ensures.value known.new-header.ensures.value))
+        ∙ ap (λ n. told (small_field 1 kind ∷ (small_field 2 raw ∷ (small_field 3 n ∷ [])))) known.len.ensures.value in
+  let so_far = thrift_now known.borrow-small-3.new in
+  let summed : thrift_now known.if-checksum.header ≡ cond known.args.checksum (with_thrift so_far (bits_field 4 (crc32 body))) so_far = elim known.if-checksum.branch [
+        inl way ↦ ap thrift_now way.header-is ∙ way.bits.ensures.value ∙ ap (λ n. with_thrift so_far (bits_field 4 n)) way.crc32.ensures.value
+          ∙ ap (λ b. cond b (with_thrift so_far (bits_field 4 (crc32 body))) so_far) (sym way.if-checksum.is)
+      | inr way ↦ ap thrift_now way.header-is ∙ ap (λ b. cond b (with_thrift so_far (bits_field 4 (crc32 body))) so_far) (sym way.if-checksum.is)
+      ] in
+  let id : known.match-kind.value ≡ detail_id kind = elim known.match-kind.branch [
+        inl way ↦ way.value-is ∙ ap detail_id (sym way.in_2.is)
+      | inr (inl way) ↦ way.value-is ∙ ap detail_id (sym way.in_3.is)
+      | inr (inr way) ↦ way.value-is ∙ (let it : 5 ≡ detail_id kind = grind (auto, way.in_default.is) in it)
+      ] in
+  let header : known.borrow-finish.new ≡ page_header raw body known.args.checksum kind detail =
+        known.finish.ensures.value ∙ ap (λ it. it ++ message_end (thrift_now known.borrow-nested.new)) known.new-bytes.ensures.value
+          ∙ ap message_end (known.nested.ensures.value ∙ (λ i. with_thrift (summed i) (struct_field (id i) detail)))
+          ∙ header-ends raw body detail known.args.checksum kind so_far start in
+  let one : known.borrow-extend_from_slice.new ≡ known.args.out.old ++ known.borrow-finish.new = grind (auto, known.extend_from_slice.ensures.value) in
+  let two : known.args.out.new ≡ known.borrow-extend_from_slice.new ++ body = grind (auto, known.extend_from_slice-2.ensures.value) in
+  two ∙ ap (λ it. it ++ body) (one ∙ ap (λ it. known.args.out.old ++ it) header) ∙ join-assoc known.args.out.old (page_header raw body known.args.checksum kind detail) body
+
+page-goes : (options : parquet-WriteOptions) (raw : List ℕ) (page : List ℕ → PageOut) (before : List ℕ) (got : Result (Option (List ℕ)) parquet-Error) (stored : Option (List ℕ)) (size : ℕ) (after : List ℕ)
+  → Compresses options.compression raw got → got ≡ Ok stored → size ≡ (page (or_raw stored raw)).1 → after ≡ before ++ (page (or_raw stored raw)).0 → PageGoes options raw page before (Ok size) after
+page-goes options raw page before got stored size after goes is size-is after-is =
+  let sized : Result ℕ parquet-Error = Ok size in split sized refl (ltb 2147483647 (length raw)) goes
+  where
+    split : (sized : Result ℕ parquet-Error) → sized ≡ Ok size → (b : Bool) → cond b (got ≡ Err parquet-Error.Limit) ((stored : Option (List ℕ)) × ((got ≡ Ok stored) × PageStored options.compression raw (or_raw stored raw)))
+      → cond b (sized ≡ Err parquet-Error.Limit) ((stored : List ℕ) × (PageStored options.compression raw stored × ((sized ≡ Ok (page stored).1) × (after ≡ before ++ (page stored).0))))
+    split _ _ true failed = absurd (let never : Ok stored ≡ Err parquet-Error.Limit = sym is ∙ failed in grind only never)
+    split sized sized-is false (other, (other-is, good)) =
+      let same : other ≡ stored = (let both : Ok other ≡ Ok stored = sym other-is ∙ is in grind only both) in
+      (or_raw stored raw, (subst (λ it. PageStored options.compression raw (or_raw it raw)) same good, (sized-is ∙ ap Ok size-is, after-is)))
+
+pub parquet-writer-first_page-returns : parquet-writer-first_page-returns-goal {𝓁}
+parquet-writer-first_page-returns known =
+  let args = known.args in let body = first_body args.levels.now args.bytes.now in let stored = known.in_ok-stored.field-0 in
+  let detail = added (small_field 4 3) known.small-4.ensures.value (added (small_field 3 3) known.small-3.ensures.value (added (small_field 2 args.encoding) known.small-2.ensures.value (added (small_field 1 args.rows) known.small.ensures.value known.new-detail.ensures.value))) in
+  let one : known.borrow-extend_from_slice.new ≡ known.with_capacity-body.result ++ known.low32.result = grind (auto, known.extend_from_slice.ensures.value) in
+  let two : known.borrow-extend_from_slice-2.new ≡ known.borrow-extend_from_slice.new ++ args.levels.now = grind (auto, known.extend_from_slice-2.ensures.value) in
+  let three : known.borrow-extend_from_slice-3.new ≡ known.borrow-extend_from_slice-2.new ++ args.bytes.now = grind (auto, known.extend_from_slice-3.ensures.value) in
+  let word : known.borrow-extend_from_slice.new ≡ length_word (length args.levels.now) = one ∙ (λ i. known.with_capacity-body.ensures.value i ++ known.low32.ensures.value i) ∙ ap length_word known.len-3.ensures.value in
+  let whole : known.borrow-extend_from_slice-3.new ≡ body = three ∙ ap (λ it. it ++ args.bytes.now) (two ∙ ap (λ it. it ++ args.levels.now) word) in
+  let raw : known.deref.result.now ≡ body = (let it : known.deref.result.now ≡ known.borrow-extend_from_slice-3.new = grind auto in it) ∙ whole in
+  let raw-too : known.deref-2.result.now ≡ body = (let it : known.deref-2.result.now ≡ known.borrow-extend_from_slice-3.new = grind auto in it) ∙ whole in
+  let size : known.len-4.result ≡ length body = known.len-4.ensures.value ∙ ap length whole in
+  let written : known.or_raw.result.now ≡ or_raw stored body = known.or_raw.ensures.value ∙ ap (or_raw stored) raw-too in
+  page-goes args.options body (λ stored. page_out args.options (length body) stored 0 (small_field 1 args.rows ∷ (small_field 2 args.encoding ∷ (small_field 3 3 ∷ (small_field 4 3 ∷ []))))) args.out.old known.compress-stored.result stored known.page.result args.out.new
+    (subst (λ it. Compresses args.options.compression it known.compress-stored.result) raw known.compress-stored.ensures.value) known.in_ok-stored.is
+    (known.page.ensures.long ∙ (λ i. capped (length (page_header (size i) (written i) args.options.checksum 0 (message_end (detail i))) + size i)))
+    (known.page.ensures.bytes ∙ (λ i. args.out.old ++ (page_header (size i) (written i) args.options.checksum 0 (message_end (detail i)) ++ written i)))
+
+pub parquet-writer-second_page-returns : parquet-writer-second_page-returns-goal {𝓁}
+parquet-writer-second_page-returns known =
+  let args = known.args in let levels = args.levels.now in let bytes = args.bytes.now in let stored = known.in_ok-stored.field-0 in let written = or_raw stored bytes in
+  let short : known.shorter.result ≡ ltb (length written) (length bytes) = known.shorter.is ∙ (λ i. ltb ((known.len.ensures.value ∙ ap length known.or_raw-stored.ensures.value) i) (known.len-2.ensures.value i)) in
+  let detail = added (flag_field 7 known.shorter.result) known.flag.ensures.value (added (small_field 6 0) known.small-6.ensures.value (added (small_field 5 known.len-3.result) known.small-5.ensures.value (added (small_field 4 args.encoding) known.small-4.ensures.value
+        (added (small_field 3 args.rows) known.small-3.ensures.value (added (small_field 2 args.nulls) known.small-2.ensures.value (added (small_field 1 args.rows) known.small.ensures.value known.new-detail.ensures.value))))))
+        ∙ (λ i. told (small_field 1 args.rows ∷ (small_field 2 args.nulls ∷ (small_field 3 args.rows ∷ (small_field 4 args.encoding ∷ (small_field 5 (known.len-3.ensures.value i) ∷ (small_field 6 0 ∷ (flag_field 7 (short i) ∷ [])))))))) in
+  let kept : known.if-shorter.value.now ≡ cond (ltb (length written) (length bytes)) written bytes = elim known.if-shorter.branch [
+        inl way ↦ ap (λ it. it.now) way.value-is ∙ known.or_raw-stored.ensures.value ∙ ap (λ b. cond b written bytes) (sym way.if-shorter.is ∙ short)
+      | inr way ↦ ap (λ it. it.now) way.value-is ∙ ap (λ b. cond b written bytes) (sym way.if-shorter.is ∙ short)
+      ] in
+  let one : known.borrow-extend_from_slice.new ≡ known.with_capacity-body.result ++ levels = grind (auto, known.extend_from_slice.ensures.value) in
+  let two : known.borrow-extend_from_slice-2.new ≡ known.borrow-extend_from_slice.new ++ known.if-shorter.value.now = grind (auto, known.extend_from_slice-2.ensures.value) in
+  let whole : known.deref.result.now ≡ levels ++ cond (ltb (length written) (length bytes)) written bytes = (let it : known.deref.result.now ≡ known.borrow-extend_from_slice-2.new = grind auto in it) ∙ two
+        ∙ (λ i. (one ∙ ap (λ it. it ++ levels) known.with_capacity-body.ensures.value) i ++ kept i) in
+  let size : known.saturating_add-2.result ≡ capped (length levels + length bytes) = (let it : known.saturating_add-2.result ≡ capped (known.len-6.result + known.len-7.result) = grind auto in it)
+        ∙ (λ i. capped (known.len-6.ensures.value i + known.len-7.ensures.value i)) in
+  page-goes args.options bytes (second_out args.options args.rows args.nulls args.encoding levels bytes) args.out.old known.compress-stored.result stored known.page.result args.out.new
+    known.compress-stored.ensures.value known.in_ok-stored.is
+    (known.page.ensures.long ∙ (λ i. capped (length (page_header (size i) (whole i) args.options.checksum 3 (message_end (detail i))) + size i)))
+    (known.page.ensures.bytes ∙ (λ i. args.out.old ++ (page_header (size i) (whole i) args.options.checksum 3 (message_end (detail i)) ++ whole i)))
+
+-- ---- Columns
+
+pub parquet-writer-write_column-returns : parquet-writer-write_column-returns-goal {𝓁}
+parquet-writer-write_column-returns known =
+  let args = known.args in let options = args.options in let column = args.column.now in let name = args.name.now in
+  let before = args.out.old in let mid = known.borrow-dictionary_page.new in let after = known.match-version.out in
+  let one = known.in_ok-first.field-0 in let two = known.match-version.second in
+  let V = values_of options.version column in let all : known.values-all.result ≡ V = known.values-all.ensures.value in
+  let first : DictionaryGoes options before V.dictionary (Ok one) mid = transport (λ i. DictionaryGoes options before (all i).dictionary (known.in_ok-first.is i) mid) known.dictionary_page-first.ensures.value in
+  let second : DataGoes options options.version column V mid (Ok two) after = elim known.match-version.branch [
+        inl way ↦ (let levels : way.deref.result.now ≡ levels_of column = (let it : way.deref.result.now ≡ known.column_levels-levels.result = grind auto in it) ∙ known.column_levels-levels.ensures.value in
+          let bytes : way.deref-in-V1.result.now ≡ V.bytes = (let it : way.deref-in-V1.result.now ≡ known.values-all.result.bytes = grind auto in it) ∙ ap (λ (it : parquet-writer-values-Values). it.bytes) all in
+          let got : way.first_page-second.result ≡ Ok two = way.in_ok-second.is ∙ ap Ok (sym way.second-is) in
+          subst (λ v. DataGoes options v column V mid (Ok two) after) (sym way.in-V1.is)
+            (transport (λ i. FirstGoes options (way.len.ensures.value i) (all i).encoding (levels i) (bytes i) mid (got i) (sym way.out-is i)) way.first_page-second.ensures.value))
+      | inr way ↦ (let levels : way.deref-in-V2.result.now ≡ levels_of column = (let it : way.deref-in-V2.result.now ≡ known.column_levels-levels.result = grind auto in it) ∙ known.column_levels-levels.ensures.value in
+          let bytes : way.deref-in-V2-2.result.now ≡ V.bytes = (let it : way.deref-in-V2-2.result.now ≡ known.values-all.result.bytes = grind auto in it) ∙ ap (λ (it : parquet-writer-values-Values). it.bytes) all in
+          let got : way.second_page-second.result ≡ Ok two = way.in_ok-second-2.is ∙ ap Ok (sym way.second-is) in
+          subst (λ v. DataGoes options v column V mid (Ok two) after) (sym way.in-V2.is)
+            (transport (λ i. SecondGoes options (way.len-in-V2.ensures.value i) (way.null_count.ensures.value i) (all i).encoding (levels i) (bytes i) mid (got i) (sym way.out-is i)) way.second_page-second.ensures.value))
+      ] in
+  let long : known.saturating_add-long.result ≡ capped (one + two) = grind auto in
+  let kind : known.physical.result ≡ physical_type (type_of column) = known.physical.ensures.value ∙ ap physical_type known.data_type.ensures.value in
+  let encodings : known.encodings-count.result ≡ encodings_of V.encoding = known.encodings-count.ensures.value ∙ ap (λ (it : parquet-writer-values-Values). encodings_of it.encoding) all in
+  let list : known.deref-2.result.now ≡ (encodings_of V.encoding).1 = (let it : known.deref-2.result.now ≡ known.encodings-count.result.1 = grind auto in it) ∙ ap (λ (it : ℕ × List ℕ). it.1) encodings in
+  let text : known.as_bytes.result.now ≡ name = grind auto in
+  let path : known.deref-3.result.now ≡ string_bytes name = (let it : known.deref-3.result.now ≡ known.borrow-string.new = grind auto in it) ∙ known.string.ensures.value ∙ (λ i. known.new-path.ensures.value i ++ string_bytes (text i)) in
+  let start : known.len-start.result ≡ length before = known.len-start.ensures.value in
+  let place : known.len-data.result ≡ length mid = known.len-data.ensures.value in
+  let end : known.saturating_sub.result ≡ length after - length before = known.saturating_sub.ensures.value ∙ (λ i. known.len-3.ensures.value i - start i) in
+  let fields : Written = with_thrift (with_thrift (with_thrift (with_thrift (with_thrift (with_thrift (with_thrift (with_thrift ([], 0) (small_field 1 (physical_type (type_of column)))) (items_field 2 5 (encodings_of V.encoding).0 (encodings_of V.encoding).1))
+        (items_field 3 8 1 (string_bytes name))) (small_field 4 (codec_id options.compression))) (large_field 5 (cells column))) (large_field 6 (capped (one + two)))) (large_field 7 (length after - length before))) (large_field 9 (length mid)) in
+  let m1 = known.small.ensures.value ∙ (λ i. with_thrift (known.new-metadata.ensures.value i) (small_field 1 (kind i))) in
+  let m2 = known.list.ensures.value ∙ (λ i. with_thrift (m1 i) (items_field 2 5 (encodings i).0 (list i))) in
+  let m3 = known.list-2.ensures.value ∙ (λ i. with_thrift (m2 i) (items_field 3 8 1 (path i))) in
+  let m4 = known.small-2.ensures.value ∙ (λ i. with_thrift (m3 i) (small_field 4 (known.id.ensures.value i))) in
+  let m5 = known.large.ensures.value ∙ (λ i. with_thrift (m4 i) (large_field 5 (known.len-2.ensures.value i))) in
+  let m6 = known.large-2.ensures.value ∙ (λ i. with_thrift (m5 i) (large_field 6 (long i))) in
+  let m7 = known.large-3.ensures.value ∙ (λ i. with_thrift (m6 i) (large_field 7 (end i))) in
+  let m8 : thrift_now known.borrow-large-4.new ≡ fields = known.large-4.ensures.value ∙ (λ i. with_thrift (m7 i) (large_field 9 (place i))) in
+  let last : FieldOut = struct_field 12 (message_end (told (statistics_of column))) in
+  let m9 : thrift_now known.borrow-nested.new ≡ with_thrifts fields (last_fields (length before) (length mid) column) =
+        known.nested.ensures.value ∙ ap (λ it. with_thrift (thrift_now known.if-data-start.metadata) (struct_field 12 (message_end it))) known.statistics.ensures.value ∙ elim known.if-data-start.branch [
+            inl way ↦ (let away : eqb (length mid) (length before) ≡ false = (let it : ¬ (length mid ≡ length before) = λ same. way.if-data-start.is (place ∙ same ∙ sym start) in grind only it) in
+              ap (λ it. with_thrift (thrift_now it) last) way.metadata-is ∙ ap (λ it. with_thrift it last) (way.large-then-data-start.ensures.value ∙ (λ i. with_thrift (m8 i) (large_field 11 (start i))))
+                ∙ ap (λ b. with_thrifts fields (cond b (last ∷ []) (large_field 11 (length before) ∷ (last ∷ [])))) (sym away))
+          | inr way ↦ (let same : eqb (length mid) (length before) ≡ true = (let it : length mid ≡ length before = sym place ∙ way.if-data-start.is ∙ start in grind only it) in
+              ap (λ it. with_thrift (thrift_now it) last) way.metadata-is ∙ ap (λ it. with_thrift it last) m8
+                ∙ ap (λ b. with_thrifts fields (cond b (last ∷ []) (large_field 11 (length before) ∷ (last ∷ [])))) (sym same))
+          ] in
+  let described : known.borrow-finish.new ≡ (column_done options name column before mid after one two).0 =
+        known.finish.ensures.value ∙ (λ i. known.new-bytes.ensures.value i ++ message_end ((known.nested-2.ensures.value ∙ (λ i. with_thrift ((known.large-5.ensures.value ∙ ap (λ it. with_thrift it (large_field 2 0)) known.new-chunk.ensures.value) i) (struct_field 3 (message_end (m9 i))))) i)) in
+  subst (λ it. ColumnGoes options before name column (Ok (known.borrow-finish.new, known.saturating_add-long.result)) it) (sym known.end-out)
+    (Ok one, (mid, (first, (Ok two, (second, ap Ok (λ i. (described i, long i)))))))
+
+-- ---- Groups
+
+pub parquet-writer-write_group-loop-rest-preserved : parquet-writer-write_group-loop-rest-preserved-goal {𝓁}
+parquet-writer-write_group-loop-rest-preserved known =
+  λ result after goes.
+  let s = known.loop-rest in let options = known.args.options in let column = known.element-rest.value in let chunk = known.in_ok-chunk.field-0 in
+  let rest : known.index-rest.result.now ≡ drop 1 s.rest.now = grind (auto, known.index-rest.ensures.value) in
+  let there : s.rest.now ≡ column ∷ drop 1 s.rest.now = next-of s.rest.now 0 column known.element-rest.is in
+  let name : known.deref.result.now ≡ column.0 = grind auto in
+  let one : ColumnGoes options s.out column.0 column.1 (Ok chunk) known.borrow-write_column.new = transport (λ i. ColumnGoes options s.out (name i) column.1 (known.in_ok-chunk.is i) known.borrow-write_column.new) known.write_column-chunk.ensures.value in
+  let more : known.borrow-extend_from_slice.new ≡ s.chunks ++ chunk.0 = (let a : known.borrow-extend_from_slice.new ≡ s.chunks ++ known.deref-2.result.now = grind (auto, known.extend_from_slice.ensures.value) in a) ∙ ap (λ it. s.chunks ++ it) (let b : known.deref-2.result.now ≡ chunk.0 = grind auto in b) in
+  let long : known.saturating_add-long.result ≡ capped (s.long + chunk.1) = grind auto in
+  s.invariant result after (subst (λ it. ColumnsGo options s.out it s.chunks s.long result after) (sym there)
+    (Ok chunk, (known.borrow-write_column.new, (one, transport (λ i. ColumnsGo options known.borrow-write_column.new (rest i) (more i) (long i) result after) goes))))
+
+pub parquet-writer-write_group-returns : parquet-writer-write_group-returns-goal {𝓁}
+parquet-writer-write_group-returns known =
+  let s = known.loop-rest in let options = known.args.options in let columns = known.args.batch.now.columns in
+  let empty : s.rest.now ≡ [] = (let it : eqb (length s.rest.now) 0 ≡ true = sym known.is_empty.ensures.value ∙ known.loop-rest-test.is in past-end s.rest.now 0 (let zero-long : length s.rest.now ≡ 0 = grind only it in omega zero-long)) in
+  let all = s.invariant (Ok (s.chunks, s.long)) s.out (subst (λ it. ColumnsGo options s.out it s.chunks s.long (Ok (s.chunks, s.long)) s.out) (sym empty) (refl, refl)) in
+  let shown : known.columns.result.now ≡ columns = grind auto in
+  let width : known.len.result ≡ length columns = known.len.ensures.value ∙ ap length shown in
+  let chunks : known.deref-3.result.now ≡ s.chunks = grind auto in
+  let g1 = known.list.ensures.value ∙ (λ i. with_thrift (known.new-group.ensures.value i) (items_field 1 12 (width i) (chunks i))) in
+  let g2 = known.large.ensures.value ∙ ap (λ it. with_thrift it (large_field 2 s.long)) g1 in
+  let g3 = known.large-2.ensures.value ∙ (λ i. with_thrift (g2 i) (large_field 3 (known.len-2.ensures.value i))) in
+  let described : known.borrow-finish.new ≡ group_bytes columns s.chunks s.long = known.finish.ensures.value ∙ (λ i. known.new-bytes.ensures.value i ++ message_end (g3 i)) in
+  subst (λ it. GroupGoes options known.args.out.old columns (Ok known.borrow-finish.new) it) (sym known.end-out) (Ok (s.chunks, s.long), (all, ap Ok described))
+
+-- ---- Files
+
+written-file : (options : parquet-WriteOptions) (first : batch-RecordBatch) (rest : Batches) (rows : ℕ) (result : Bytes) → ¬ (length first.columns ≡ 0) → length first.columns ≤ 4096 → length (first ∷ rest) ≤ 16384 / length first.columns
+  → has_seconds first.columns ≡ false → rows_within first.columns (8388608 / length first.columns) 0 268435456 (first ∷ rest) ≡ Ok rows → FileGoes options first.columns (first ∷ rest) rows result → ParquetWritten options (first ∷ rest) result
+written-file options first rest rows result some few short plain within goes =
+  let width = length first.columns in
+  let a : eqb width 0 ≡ false = grind only some in
+  let b : ltb 4096 width ≡ false = grind only few in
+  let c : ltb (16384 / width) (length (first ∷ rest)) ≡ false = grind only short in
+  let inside = elim (rows_within first.columns (8388608 / width) 0 268435456 (first ∷ rest)) as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok rows ↦ FileGoes options first.columns (first ∷ rest) rows result ] in
+  let there : inside = subst (λ (it : Result ℕ parquet-Error). elim it as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok rows ↦ FileGoes options first.columns (first ∷ rest) rows result ]) (sym within) goes in
+  transport (λ i. cond (sym a i || (sym b i || sym c i)) (result ≡ Err parquet-Error.Limit) (cond (sym plain i) (result ≡ Err parquet-Error.UnsupportedType) inside)) there
+
+file-goes : (options : parquet-WriteOptions) (batches : Batches) (first : batch-RecordBatch) (rows : ℕ) (result : Bytes) → get_elem? batches 0 ≡ Some first → ¬ (length first.columns ≡ 0) → length first.columns ≤ 4096
+  → length batches ≤ 16384 / length first.columns → has_seconds first.columns ≡ false → rows_within first.columns (8388608 / length first.columns) 0 268435456 batches ≡ Ok rows → FileGoes options first.columns batches rows result → ParquetWritten options batches result
+file-goes options batches first rows result is some few short plain within goes =
+  let there : batches ≡ first ∷ drop 1 batches = next-of batches 0 first is in
+  subst (λ it. ParquetWritten options it result) (sym there) (written-file options first (drop 1 batches) rows result some few
+    (subst (λ it. length it ≤ 16384 / length first.columns) there short) plain (subst (λ it. rows_within first.columns (8388608 / length first.columns) 0 268435456 it ≡ Ok rows) there within)
+    (subst (λ it. FileGoes options first.columns it rows result) there goes))
+
+pub parquet-writer-write_file_with_options-returns-in_err-groups : parquet-writer-write_file_with_options-returns-in_err-groups-goal {𝓁}
+parquet-writer-write_file_with_options-returns-in_err-groups known =
+  let args = known.args in let batches = args.batches.now in let first = known.in-Some.field-0.now in let rows = known.in_ok-rows.field-0 in
+  let is : get_elem? batches 0 ≡ Some first = grind (auto, known.first-first.ensures.value, known.in-Some.is) in
+  let columns : known.columns-columns.result.now ≡ first.columns = grind auto in
+  let width : known.len-width.result ≡ length first.columns = known.len-width.ensures.value ∙ ap length columns in
+  let start : known.to_vec-out.result ≡ parquet_magic = grind auto in
+  let goes = file-goes args.options batches first rows (Err known.in_err-groups.field-0) is (λ none. known.if-width-eq0.is (width ∙ none)) (let few = known.if-width-gt4096.is in omega (few, width))
+        (subst (λ n. length batches ≤ 16384 / n) width (let short = known.if-len-width.is in let long = known.len.ensures.value in omega (short, long)))
+        (sym (ap has_seconds columns) ∙ sym known.has_seconds.ensures.value ∙ known.if-has_seconds.is)
+        ((λ i. rows_within (sym columns i) (8388608 / sym width i) 0 268435456 batches) ∙ sym known.count_rows-rows.ensures.value ∙ known.in_ok-rows.is) in
+  goes (Err known.in_err-groups.field-0, (known.borrow-write_groups.new, (transport (λ i. GroupsGo args.options (start i) batches [] (known.in_err-groups.is i) known.borrow-write_groups.new) known.write_groups-groups.ensures.value, refl)))
+
+pub parquet-writer-write_file_with_options-returns : parquet-writer-write_file_with_options-returns-goal {𝓁}
+parquet-writer-write_file_with_options-returns known =
+  let args = known.args in let batches = args.batches.now in let first = known.in-Some.field-0.now in let rows = known.in_ok-rows.field-0 in
+  let is : get_elem? batches 0 ≡ Some first = grind (auto, known.first-first.ensures.value, known.in-Some.is) in
+  let columns : known.columns-columns.result.now ≡ first.columns = grind auto in
+  let width : known.len-width.result ≡ length first.columns = known.len-width.ensures.value ∙ ap length columns in
+  let start : known.to_vec-out.result ≡ parquet_magic = grind auto in
+  let goes = file-goes args.options batches first rows (Ok known.borrow-extend_from_slice-3.new) is (λ none. known.if-width-eq0.is (width ∙ none)) (let few = known.if-width-gt4096.is in omega (few, width))
+        (subst (λ n. length batches ≤ 16384 / n) width (let short = known.if-len-width.is in let long = known.len.ensures.value in omega (short, long)))
+        (sym (ap has_seconds columns) ∙ sym known.has_seconds.ensures.value ∙ known.if-has_seconds.is)
+        ((λ i. rows_within (sym columns i) (8388608 / sym width i) 0 268435456 batches) ∙ sym known.count_rows-rows.ensures.value ∙ known.in_ok-rows.is) in
+  let groups = known.in_ok-groups.field-0 in let body = known.borrow-write_groups.new in let metadata = file_metadata first.columns rows (length batches) groups in
+  let shown : known.deref.result.now ≡ groups = grind auto in
+  let described : known.footer-metadata.result ≡ metadata = known.footer-metadata.ensures.value ∙ (λ i. file_metadata (columns i) rows (known.len-2.ensures.value i) (shown i)) in
+  let one : known.borrow-extend_from_slice.new ≡ body ++ known.footer-metadata.result = grind (auto, known.extend_from_slice.ensures.value) in
+  let two : known.borrow-extend_from_slice-2.new ≡ known.borrow-extend_from_slice.new ++ known.low32.result = grind (auto, known.extend_from_slice-2.ensures.value) in
+  let three : known.borrow-extend_from_slice-3.new ≡ known.borrow-extend_from_slice-2.new ++ parquet_magic = grind (auto, known.extend_from_slice-3.ensures.value) in
+  let word : known.low32.result ≡ length_word (length metadata) = known.low32.ensures.value ∙ ap length_word (known.len-3.ensures.value ∙ ap length described) in
+  let whole : known.borrow-extend_from_slice-3.new ≡ whole_file body metadata = three ∙ ap (λ it. it ++ parquet_magic) (two ∙ (λ i. (one ∙ ap (λ it. body ++ it) described) i ++ word i)) in
+  goes (Ok groups, (body, (transport (λ i. GroupsGo args.options (start i) batches [] (known.in_ok-groups.is i) body) known.write_groups-groups.ensures.value, ap Ok whole)))
