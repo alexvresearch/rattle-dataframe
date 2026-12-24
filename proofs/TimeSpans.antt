@@ -1,0 +1,263 @@
+from RattleGenerated.Prelude use ThisTarget
+mod TimeSpans ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.dataframe.crate.proofs.RowKeys use map-append
+from Rattle.dataframe.crate.proofs.Stepping use append-nil, append-three
+from Rattle.dataframe.specs use AllFrom, AllUntil, Every, InOrder, OnSpan, Framed, TimeRow, arriving, enter, in_order, keep_rows, last_time, leave, reached, recent, slide_frame, valued
+from Rattle.dataframe.types use time_window-Closed, time_window-frame-Frame, time_window-frame-Span
+from RattleIntegers.Integer use pos, ℤ, ◌≤ℤ◌
+from native.List use drop, length, length-append
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev Rows : Type 0 → Type 0
+Rows A = List (ℤ × A)
+
+abbrev values : {A : Type 0} → Rows A → List A
+values rows = map (λ row. row.1) rows
+
+abbrev except : (ℤ → Bool) → ℤ → Bool
+except here time = not (here time)
+
+-- ---- Rows that are kept
+
+keep-append : {A : Type 0} (here : ℤ → Bool) (a b : Rows A) → keep_rows here (a ++ b) ≡ keep_rows here a ++ keep_rows here b
+keep-append _ [] _ = refl
+keep-append {A = A} here (row ∷ a) b = split (here row.0) (keep-append here a b)
+  where
+    split : (it : Bool) → {x y z : Rows A} → x ≡ y ++ z → cond it (row ∷ x) x ≡ cond it (row ∷ y) y ++ z
+    split true same = ap (λ it. row ∷ it) same
+    split false same = same
+
+keep-same : {A : Type 0} (p q : ℤ → Bool) → ((time : ℤ) → p time ≡ q time) → (rows : Rows A) → keep_rows p rows ≡ keep_rows q rows
+keep-same _ _ _ [] = refl
+keep-same p q same (row ∷ rest) = λ i. cond (same row.0 i) (row ∷ keep-same p q same rest i) (keep-same p q same rest i)
+
+keep-swap : {A : Type 0} (p q : ℤ → Bool) (rows : Rows A) → keep_rows p (keep_rows q rows) ≡ keep_rows q (keep_rows p rows)
+keep-swap _ _ [] = refl
+keep-swap {A = A} p q (row ∷ rest) = split (p row.0) refl (q row.0) refl (keep-swap p q rest)
+  where
+    split : (x : Bool) → p row.0 ≡ x → (y : Bool) → q row.0 ≡ y → keep_rows p (keep_rows q rest) ≡ keep_rows q (keep_rows p rest)
+      → keep_rows p (cond (q row.0) (row ∷ keep_rows q rest) (keep_rows q rest)) ≡ keep_rows q (cond (p row.0) (row ∷ keep_rows p rest) (keep_rows p rest))
+    split x px y qy same = ap (λ it. keep_rows p (cond it (row ∷ keep_rows q rest) (keep_rows q rest))) qy ∙ middle x px y qy ∙ sym (ap (λ it. keep_rows q (cond it (row ∷ keep_rows p rest) (keep_rows p rest))) px)
+      where
+        middle : (x : Bool) → p row.0 ≡ x → (y : Bool) → q row.0 ≡ y → keep_rows p (cond y (row ∷ keep_rows q rest) (keep_rows q rest)) ≡ keep_rows q (cond x (row ∷ keep_rows p rest) (keep_rows p rest))
+        middle true px true qy = ap (λ it. cond it (row ∷ keep_rows p (keep_rows q rest)) (keep_rows p (keep_rows q rest))) px ∙ ap (λ it. row ∷ it) same ∙ sym (ap (λ it. cond it (row ∷ keep_rows q (keep_rows p rest)) (keep_rows q (keep_rows p rest))) qy)
+        middle true px false qy = same ∙ sym (ap (λ it. cond it (row ∷ keep_rows q (keep_rows p rest)) (keep_rows q (keep_rows p rest))) qy)
+        middle false px true qy = ap (λ it. cond it (row ∷ keep_rows p (keep_rows q rest)) (keep_rows p (keep_rows q rest))) px ∙ same
+        middle false px false qy = same
+
+-- A stricter test after a looser one.
+keep-both : {A : Type 0} (p q : ℤ → Bool) → ((time : ℤ) → p time ≡ true → q time ≡ true) → (rows : Rows A) → keep_rows p (keep_rows q rows) ≡ keep_rows p rows
+keep-both _ _ _ [] = refl
+keep-both p q wider (row ∷ rest) = split (q row.0) refl (p row.0) refl (keep-both p q wider rest)
+  where
+    split : (y : Bool) → q row.0 ≡ y → (x : Bool) → p row.0 ≡ x → keep_rows p (keep_rows q rest) ≡ keep_rows p rest → keep_rows p (keep_rows q (row ∷ rest)) ≡ keep_rows p (row ∷ rest)
+    split true qy _ _ same = ap (λ it. keep_rows p (cond it (row ∷ keep_rows q rest) (keep_rows q rest))) qy ∙ ap (λ it. cond (p row.0) (row ∷ it) it) same
+    split false qy false px same = ap (λ it. keep_rows p (cond it (row ∷ keep_rows q rest) (keep_rows q rest))) qy ∙ same ∙ sym (ap (λ it. cond it (row ∷ keep_rows p rest) (keep_rows p rest)) px)
+    split false qy true px _ = absurd (let never : true ≡ false = sym (wider row.0 px) ∙ qy in grind only never)
+
+-- The other test drops what the first one kept.
+keep-none : {A : Type 0} (p q : ℤ → Bool) → ((time : ℤ) → q time ≡ true → p time ≡ true) → (rows : Rows A) → keep_rows (except p) (keep_rows q rows) ≡ []
+keep-none _ _ _ [] = refl
+keep-none p q wider (row ∷ rest) = split (q row.0) refl (keep-none p q wider rest)
+  where
+    split : (y : Bool) → q row.0 ≡ y → keep_rows (except p) (keep_rows q rest) ≡ [] → keep_rows (except p) (cond (q row.0) (row ∷ keep_rows q rest) (keep_rows q rest)) ≡ []
+    split false qy same = ap (λ it. keep_rows (except p) (cond it (row ∷ keep_rows q rest) (keep_rows q rest))) qy ∙ same
+    split true qy same = ap (λ it. keep_rows (except p) (cond it (row ∷ keep_rows q rest) (keep_rows q rest))) qy
+      ∙ ap (λ it. cond (not it) (row ∷ keep_rows (except p) (keep_rows q rest)) (keep_rows (except p) (keep_rows q rest))) (wider row.0 qy) ∙ same
+
+-- ---- Rows in order
+
+-- A test that holds for later rows if it holds for a row.
+abbrev Later : (ℤ → Bool) → Type 0
+Later here = (a b : ℤ) → a ≤ℤ b → here a ≡ true → here b ≡ true
+
+abbrev Earlier : (ℤ → Bool) → Type 0
+Earlier here = (a b : ℤ) → a ≤ℤ b → here b ≡ true → here a ≡ true
+
+keep-from : {A : Type 0} (here : ℤ → Bool) → Later here → (time : ℤ) → here time ≡ true → (rows : Rows A) → AllFrom time rows → keep_rows here rows ≡ rows
+keep-from _ _ _ _ [] _ = refl
+keep-from here later time good (row ∷ rest) (first, more) =
+  ap (λ it. cond it (row ∷ keep_rows here rest) (keep_rows here rest)) (later time row.0 first good) ∙ ap (λ it. row ∷ it) (keep-from here later time good rest more)
+
+drop-from : {A : Type 0} (here : ℤ → Bool) → Earlier here → (time : ℤ) → here time ≡ false → (rows : Rows A) → AllFrom time rows → keep_rows here rows ≡ []
+drop-from _ _ _ _ [] _ = refl
+drop-from here earlier time bad (row ∷ rest) (first, more) = split (here row.0) refl (drop-from here earlier time bad rest more)
+  where
+    split : (it : Bool) → here row.0 ≡ it → keep_rows here rest ≡ [] → keep_rows here (row ∷ rest) ≡ []
+    split false p same = ap (λ it. cond it (row ∷ keep_rows here rest) (keep_rows here rest)) p ∙ same
+    split true p _ = absurd (let never : true ≡ false = sym (earlier time row.0 first p) ∙ bad in grind only never)
+
+except-later : (here : ℤ → Bool) → Earlier here → Later (except here)
+except-later here earlier a b less is = split (here b) refl
+  where
+    split : (it : Bool) → here b ≡ it → not (here b) ≡ true
+    split false p = ap not p
+    split true p = absurd (let never : true ≡ false = sym is ∙ ap not (earlier a b less p) in grind only never)
+
+-- The rows that the window reaches come first.
+parted : {A : Type 0} (here : ℤ → Bool) → Earlier here → (rows : Rows A) → InOrder rows → rows ≡ keep_rows here rows ++ keep_rows (except here) rows
+parted _ _ [] _ = refl
+parted here earlier (row ∷ rest) (after, order) = split (here row.0) refl (parted here earlier rest order)
+  where
+    split : (it : Bool) → here row.0 ≡ it → rest ≡ keep_rows here rest ++ keep_rows (except here) rest → row ∷ rest ≡ keep_rows here (row ∷ rest) ++ keep_rows (except here) (row ∷ rest)
+    split true p same = ap (λ it. row ∷ it) same ∙ sym (λ i. cond (p i) (row ∷ keep_rows here rest) (keep_rows here rest) ++ cond (not (p i)) (row ∷ keep_rows (except here) rest) (keep_rows (except here) rest))
+    split false p _ = sym ((λ i. cond (p i) (row ∷ keep_rows here rest) (keep_rows here rest) ++ cond (not (p i)) (row ∷ keep_rows (except here) rest) (keep_rows (except here) rest))
+      ∙ (λ i. drop-from here earlier row.0 p rest after i ++ (row ∷ keep-from (except here) (except-later here earlier) row.0 (ap not p) rest after i)))
+
+keep-after : {A : Type 0} (here : ℤ → Bool) (time : ℤ) (rows : Rows A) → AllFrom time rows → AllFrom time (keep_rows here rows)
+keep-after _ _ [] _ = tt
+keep-after here time (row ∷ rest) (first, more) = split (here row.0) (keep-after here time rest more)
+  where
+    split : (it : Bool) → AllFrom time (keep_rows here rest) → AllFrom time (cond it (row ∷ keep_rows here rest) (keep_rows here rest))
+    split true all = (first, all)
+    split false all = all
+
+keep-order : {A : Type 0} (here : ℤ → Bool) (rows : Rows A) → InOrder rows → InOrder (keep_rows here rows)
+keep-order _ [] _ = tt
+keep-order here (row ∷ rest) (after, order) = split (here row.0) (keep-order here rest order)
+  where
+    split : (it : Bool) → InOrder (keep_rows here rest) → InOrder (cond it (row ∷ keep_rows here rest) (keep_rows here rest))
+    split true all = (keep-after here row.0 rest after, all)
+    split false all = all
+
+keep-until : {A : Type 0} (here : ℤ → Bool) (time : ℤ) (rows : Rows A) → AllUntil time rows → AllUntil time (keep_rows here rows)
+keep-until _ _ [] _ = tt
+keep-until here time (row ∷ rest) (first, more) = split (here row.0) (keep-until here time rest more)
+  where
+    split : (it : Bool) → AllUntil time (keep_rows here rest) → AllUntil time (cond it (row ∷ keep_rows here rest) (keep_rows here rest))
+    split true all = (first, all)
+    split false all = all
+
+keep-every : {A : Type 0} (Good : A → Type 0) (here : ℤ → Bool) (rows : Rows A) → Every Good rows → Every Good (keep_rows here rows)
+keep-every _ _ [] _ = tt
+keep-every Good here (row ∷ rest) (first, more) = split (here row.0) (keep-every Good here rest more)
+  where
+    split : (it : Bool) → Every Good (keep_rows here rest) → Every Good (cond it (row ∷ keep_rows here rest) (keep_rows here rest))
+    split true all = (first, all)
+    split false all = all
+
+until-later : {A : Type 0} (a b : ℤ) → a ≤ℤ b → (rows : Rows A) → AllUntil a rows → AllUntil b rows
+until-later _ _ _ [] _ = tt
+until-later a b less (row ∷ rest) (first, more) = ((let it : row.0 ≤ℤ b = grind (first, less) in it), until-later a b less rest more)
+
+every-append : {A : Type 0} (Good : A → Type 0) (a b : Rows A) → Every Good a → Every Good b → Every Good (a ++ b)
+every-append _ [] _ _ all = all
+every-append Good (_ ∷ a) b (first, more) all = (first, every-append Good a b more all)
+
+arrive-after : {A : Type 0} (time now : ℤ) (value : Option A) (rows : Rows A) → time ≤ℤ now → AllFrom time rows → AllFrom time (rows ++ arriving now value)
+arrive-after _ _ none [] _ _ = tt
+arrive-after _ _ (some _) [] less _ = (less, tt)
+arrive-after time now value (_ ∷ rest) less (first, more) = (first, arrive-after time now value rest less more)
+
+arrive-order : {A : Type 0} (now : ℤ) (value : Option A) (rows : Rows A) → InOrder rows → AllUntil now rows → InOrder (rows ++ arriving now value)
+arrive-order _ none [] _ _ = tt
+arrive-order _ (some _) [] _ _ = (tt, tt)
+arrive-order now value (row ∷ rest) (after, order) (first, more) = (arrive-after row.0 now value rest first after, arrive-order now value rest order more)
+
+arrive-until : {A : Type 0} (now : ℤ) (value : Option A) (rows : Rows A) → AllUntil now rows → AllUntil now (rows ++ arriving now value)
+arrive-until _ none [] _ = tt
+arrive-until now (some _) [] _ = ((let it : now ≤ℤ now = grind in it), tt)
+arrive-until now value (_ ∷ rest) (first, more) = (first, arrive-until now value rest more)
+
+drop-first : {A : Type 0} (a b : List A) → drop (length a) (a ++ b) ≡ b
+drop-first [] _ = refl
+drop-first (_ ∷ a) b = drop-first a b
+
+keep-long : {A : Type 0} (here : ℤ → Bool) (rows : Rows A) → length (keep_rows here rows) ≤ length rows
+keep-long _ [] = omega
+keep-long here (row ∷ rest) = split (here row.0) (keep-long here rest)
+  where
+    split : (it : Bool) → length (keep_rows here rest) ≤ length rest → length (cond it (row ∷ keep_rows here rest) (keep_rows here rest)) ≤ suc (length rest)
+    split true less = omega less
+    split false less = omega less
+
+values-long : {A : Type 0} (rows : Rows A) → length (values rows) ≡ length rows
+values-long [] = refl
+values-long (_ ∷ rest) = ap suc (values-long rest)
+
+-- ---- What leaves and what enters
+
+leave-out : {A S : Type 0} (removed : S → A → S) (old : ℤ → Bool) → Earlier old → (rows : Rows A) (state : S) → InOrder rows → leave removed old rows 0 state ≡ (keep_rows (except old) rows, 0, state)
+leave-out _ _ _ [] _ _ = refl
+leave-out removed old earlier (row ∷ rest) state (after, order) = split (old row.0) refl (leave-out removed old earlier rest state order)
+  where
+    split : (it : Bool) → old row.0 ≡ it → leave removed old rest 0 state ≡ (keep_rows (except old) rest, 0, state) → leave removed old (row ∷ rest) 0 state ≡ (keep_rows (except old) (row ∷ rest), 0, state)
+    split true p same = ap (λ it. cond it (leave removed old rest 0 state) (row ∷ rest, 0, state)) p ∙ same
+      ∙ sym (ap (λ it. (cond (not it) (row ∷ keep_rows (except old) rest) (keep_rows (except old) rest), 0, state)) p)
+    split false p _ = ap (λ it. cond it (leave removed old rest 0 state) (row ∷ rest, 0, state)) p
+      ∙ sym (λ i. ((ap (λ it. cond (not it) (row ∷ keep_rows (except old) rest) (keep_rows (except old) rest)) p ∙ ap (λ it. row ∷ it) (keep-from (except old) (except-later old earlier) row.0 (ap not p) rest after)) i, 0, state))
+
+from-parts : {A : Type 0} (time : ℤ) (a b : Rows A) → AllFrom time (a ++ b) → AllFrom time a × AllFrom time b
+from-parts _ [] _ all = (tt, all)
+from-parts time (_ ∷ a) b (first, more) = let it = from-parts time a b more in ((first, it.0), it.1)
+
+-- Rows leave from the front, so the running value loses its first ones.
+abbrev Removes : {A S : Type 0} → (N : ℕ) → (Good : A → Type 0) → (Is : S → List A → Type 0) → (S → A → S) → Type 0
+Removes {A} {S} N Good Is removed = (state : S) (row : ℤ × A) (rest : Rows A) → suc (length rest) ≤ N → Good row.1 → Every Good rest → Is state (row.1 ∷ values rest) → Is (removed state row.1) (values rest)
+
+abbrev Adds : {A S : Type 0} → (N : ℕ) → (Good : A → Type 0) → (Is : S → List A → Type 0) → (S → A → S) → Type 0
+Adds {A} {S} N Good Is added = (state : S) (row : ℤ × A) (rows : Rows A) → suc (length rows) ≤ N → Good row.1 → Every Good rows → Is state (values rows) → Is (added state row.1) (values rows ++ [ row.1 ])
+
+leave-in : {A S : Type 0} (N : ℕ) (Good : A → Type 0) (Is : S → List A → Type 0) (removed : S → A → S) → Removes N Good Is removed → (old : ℤ → Bool) → Earlier old → (here away : Rows A) (state : S)
+  → InOrder (here ++ away) → Every Good here → length here ≤ N → Is state (values here)
+  → (new : S) × (leave removed old (here ++ away) (length here) state ≡ (keep_rows (except old) here ++ keep_rows (except old) away, length (keep_rows (except old) here), new)) × Is new (values (keep_rows (except old) here))
+leave-in _ _ _ removed _ old earlier [] away state order _ _ is = (state, leave-out removed old earlier away state order, is)
+leave-in {A = A} {S = S} N Good Is removed removes old earlier (row ∷ here) away state (after, order) (good, all) small is =
+  split (old row.0) refl (leave-in N Good Is removed removes old earlier here away (removed state row.1) order all (omega small) (removes state row here small good all is))
+  where
+    kept : Bool → Rows A
+    kept it = cond (not it) (row ∷ keep_rows (except old) here) (keep_rows (except old) here)
+    split : (it : Bool) → old row.0 ≡ it
+      → (new : S) × (leave removed old (here ++ away) (length here) (removed state row.1) ≡ (keep_rows (except old) here ++ keep_rows (except old) away, length (keep_rows (except old) here), new)) × Is new (values (keep_rows (except old) here))
+      → (new : S) × (cond (old row.0) (leave removed old (here ++ away) (length here) (removed state row.1)) (row ∷ here ++ away, suc (length here), state)
+          ≡ (kept (old row.0) ++ keep_rows (except old) away, length (kept (old row.0)), new)) × Is new (values (kept (old row.0)))
+    split true p (new, same, then-is) =
+      ( new
+      , ap (λ it. cond it (leave removed old (here ++ away) (length here) (removed state row.1)) (row ∷ here ++ away, suc (length here), state)) p ∙ same
+          ∙ sym (ap (λ it. (kept it ++ keep_rows (except old) away, length (kept it), new)) p)
+      , subst (λ it. Is new (values (kept it))) (sym p) then-is )
+    split false p _ =
+      let stay = except-later old earlier in
+      let parts = from-parts row.0 here away after in
+      let one : kept false ≡ row ∷ here = ap (λ it. row ∷ it) (keep-from (except old) stay row.0 (ap not p) here parts.0) in
+      let two = keep-from (except old) stay row.0 (ap not p) away parts.1 in
+      ( state
+      , ap (λ it. cond it (leave removed old (here ++ away) (length here) (removed state row.1)) (row ∷ here ++ away, suc (length here), state)) p
+          ∙ sym ((λ i. (kept (p i) ++ two i, length (kept (p i)), state)) ∙ (λ i. (one i ++ away, length (one i), state)))
+      , subst (λ it. Is state (values it)) (sym (ap kept p ∙ one)) is )
+
+enter-in : {A S : Type 0} (N : ℕ) (Good : A → Type 0) (Is : S → List A → Type 0) (added : S → A → S) → Adds N Good Is added → (there : ℤ → Bool) → Earlier there → (before rows : Rows A) (state : S)
+  → InOrder rows → Every Good before → Every Good rows → length before + length rows ≤ N → Is state (values before)
+  → (new : S) × (enter added there rows (length before) state ≡ (length before + length (keep_rows there rows), new)) × Is new (values (before ++ keep_rows there rows))
+enter-in _ _ Is _ _ _ _ before [] state _ _ _ _ is = (state, (λ i. ((let it : length before ≡ length before + 0 = omega in it) i, state)), subst (λ it. Is state (values it)) (sym (append-nil before)) is)
+enter-in {A = A} {S = S} N Good Is added adds there earlier before (row ∷ rest) state (after, order) all (good, more) small is =
+  split (there row.0) refl
+    (enter-in N Good Is added adds there earlier (before ++ [ row ]) rest (added state row.1) order (every-append Good before [ row ] all (good, tt)) more
+      (omega (small, length-append before [ row ]))
+      (subst (Is (added state row.1)) (sym (map-append (λ (row : ℤ × A). row.1) before [ row ])) (adds state row before (omega small) good all is)))
+  where
+    entered : Bool → Rows A
+    entered it = cond it (row ∷ keep_rows there rest) (keep_rows there rest)
+    split : (it : Bool) → there row.0 ≡ it
+      → (new : S) × (enter added there rest (length (before ++ [ row ])) (added state row.1) ≡ (length (before ++ [ row ]) + length (keep_rows there rest), new)) × Is new (values ((before ++ [ row ]) ++ keep_rows there rest))
+      → (new : S) × (cond (there row.0) (enter added there rest (suc (length before)) (added state row.1)) (length before, state) ≡ (length before + length (entered (there row.0)), new)) × Is new (values (before ++ entered (there row.0)))
+    split true p (new, same, then-is) =
+      let one : length (before ++ [ row ]) ≡ suc (length before) = omega (length-append before [ row ]) in
+      ( new
+      , ap (λ it. cond it (enter added there rest (suc (length before)) (added state row.1)) (length before, state)) p
+          ∙ ap (λ n. enter added there rest n (added state row.1)) (sym one) ∙ same
+          ∙ (λ i. ((let it : length (before ++ [ row ]) + length (keep_rows there rest) ≡ length before + suc (length (keep_rows there rest)) = omega one in it) i, new))
+          ∙ sym (ap (λ it. (length before + length (entered it), new)) p)
+      , subst (λ it. Is new (values it)) (append-three before [ row ] (keep_rows there rest) ∙ sym (ap (λ it. before ++ entered it) p)) then-is )
+    split false p _ =
+      let nothing : entered (there row.0) ≡ [] = ap entered p ∙ drop-from there earlier row.0 p rest after in
+      ( state
+      , ap (λ it. cond it (enter added there rest (suc (length before)) (added state row.1)) (length before, state)) p
+          ∙ (λ i. ((let it : length before ≡ length before + 0 = omega in it) i, state)) ∙ sym (ap (λ it. (length before + length it, state)) nothing)
+      , subst (λ it. Is state (values it)) (sym (ap (λ it. before ++ it) nothing ∙ append-nil before)) is )

@@ -1,0 +1,100 @@
+use super::frame::{Frame, Span, Tally, TimeFault};
+use crate::grouped_window::Rule;
+use floats::{Float, count, wide};
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+pub(super) type Row<T> = (Option<i64>, Option<T>);
+
+/// Counting needs nothing but the frame.
+#[derive(Clone, Copy, Debug, Drop)]
+struct Nothing;
+
+impl Tally<()> for Nothing {
+    ghost added = { λ it _. it };
+    ghost removed = { λ it _. it };
+
+    fn add(&mut self, _value: ()) {}
+
+    fn remove(&mut self, _value: ()) {}
+}
+
+/// How many rows of the window have a value.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeCount { pub(super) span: Span }
+
+impl Rule<Row<()>> for TimeCount {
+    type State = Frame<()>;
+    type Out = Option<i64>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.on_window rule.span.closed rule.span.width specs.how_many };
+    ghost Keeps = { λ rule past state. specs.OnSpan rule.span (λ _. ⊤) (λ _ _. ⊤) past state tt };
+
+    fn start(&self) -> Frame<()> { Frame::new() }
+
+    fn step(&self, state: &mut Frame<()>, row: Row<()>) -> Result<Option<i64>, TimeFault> {
+        if let Err(fault) = state.advance(&mut Nothing, self.span, row.0, row.1) { return Err(fault); }
+        match i64::try_from(state.inside) { Ok(n) => Ok(Some(n)), Err(_) => Err(TimeFault::Overflow) }
+    }
+}
+
+/// The sum of the values in a window. It is wide enough for every row that fits
+/// in memory.
+#[derive(Clone, Copy, Debug, Drop)]
+struct Total { sum: i128 }
+
+impl Tally<i64> for Total {
+    ghost added = { specs.with_added };
+    ghost removed = { specs.with_removed };
+
+    fn add(&mut self, value: i64) { self.sum = self.sum.wrapping_add(value as i128); }
+
+    fn remove(&mut self, value: i64) { self.sum = self.sum.wrapping_sub(value as i128); }
+}
+
+#[derive(Debug, Drop)]
+pub(super) struct Sums { frame: Frame<i64>, total: Total }
+
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeSum { pub(super) span: Span }
+
+impl Rule<Row<i64>> for TimeSum {
+    type State = Sums;
+    type Out = Option<i64>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.on_window rule.span.closed rule.span.width specs.sum_long };
+    ghost Keeps = { λ rule past state. specs.OnSpan rule.span specs.IsShort specs.SumsUp past state.frame state.total };
+
+    fn start(&self) -> Sums { Sums { frame: Frame::new(), total: Total { sum: 0 } } }
+
+    fn step(&self, state: &mut Sums, row: Row<i64>) -> Result<Option<i64>, TimeFault> {
+        if let Err(fault) = state.frame.advance(&mut state.total, self.span, row.0, row.1) { return Err(fault); }
+        if state.frame.inside == 0 { return Ok(None); }
+        match i64::try_from(state.total.sum) { Ok(sum) => Ok(Some(sum)), Err(_) => Err(TimeFault::Overflow) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeMean { pub(super) span: Span }
+
+impl Rule<Row<i64>> for TimeMean {
+    type State = Sums;
+    type Out = Option<Float>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.on_window rule.span.closed rule.span.width specs.mean_long };
+    ghost Keeps = { λ rule past state. specs.OnSpan rule.span specs.IsShort specs.SumsUp past state.frame state.total };
+
+    fn start(&self) -> Sums { Sums { frame: Frame::new(), total: Total { sum: 0 } } }
+
+    fn step(&self, state: &mut Sums, row: Row<i64>) -> Result<Option<Float>, TimeFault> {
+        if let Err(fault) = state.frame.advance(&mut state.total, self.span, row.0, row.1) { return Err(fault); }
+        if state.frame.inside == 0 { return Ok(None); }
+        Ok(Some(wide(state.total.sum) / count(state.frame.inside)))
+    }
+}

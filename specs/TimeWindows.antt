@@ -1,8 +1,12 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
-from Rattle.dataframe.types use time_window-Closed, time_window-frame-Frame, time_window-frame-TimeFault
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.dataframe.types use time_window-Closed, time_window-frame-Frame, time_window-frame-Span, time_window-frame-TimeFault, time_window-rules-Total
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤
-from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, ℤ, ◌-ℤ◌
-from native.List use drop, take
+from Rattle.dataframe.specs.Expressions use in_range
+from Rattle.dataframe.specs.Reductions use mean_of
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from native.List use drop, length
 from std.Bool use Bool, cond, not
 from std.List use map, ◌++◌
 
@@ -58,3 +62,98 @@ time_fault last (Some now) = cond (in_order last now) None (Some time_window-fra
 
 abbrev pub no_rows : {A : Type 0} → time_window-frame-Frame A
 no_rows = record { rows = []; inside = 0; last = None }
+
+-- ---- The rows in a window
+
+abbrev pub keep_rows : {A : Type 0} → (ℤ → Bool) → List (ℤ × A) → List (ℤ × A)
+keep_rows _ [] = []
+keep_rows here (row ∷ rest) = cond (here row.0) (row ∷ keep_rows here rest) (keep_rows here rest)
+
+-- The rows with a value. A row without a time never gets this far.
+abbrev pub valued : {A : Type 0} → List (Option ℤ × Option A) → List (ℤ × A)
+valued [] = []
+valued ((Some time, Some value) ∷ rest) = (time, value) ∷ valued rest
+valued ((Some _, None) ∷ rest) = valued rest
+valued ((None, _) ∷ rest) = valued rest
+
+abbrev pub last_time : {A : Type 0} → List (Option ℤ × Option A) → Option ℤ
+last_time [] = None
+last_time (row ∷ []) = row.0
+last_time (_ ∷ row ∷ rest) = last_time (row ∷ rest)
+
+-- The values of the rows that a window at `now` covers.
+abbrev pub in_window : {A : Type 0} → time_window-Closed → (width now : ℤ) → List (Option ℤ × Option A) → List A
+in_window closed width now rows = map (λ row. row.1) (keep_rows (reached closed now) (keep_rows (recent closed width now) (valued rows)))
+
+-- ---- What a window gives for a row
+
+abbrev pub TimeRow : Type 0 → Type 0
+TimeRow A = Option ℤ × Option A
+
+-- Times have to be there and in order. Then the values in the window decide.
+abbrev pub on_window : {A B : Type 0} → time_window-Closed → (width : ℤ) → (List A → Result B time_window-frame-TimeFault) → List (TimeRow A) → TimeRow A → Result B time_window-frame-TimeFault
+on_window closed width f past (None, _) = Err time_window-frame-TimeFault.NullTime
+on_window closed width f past (Some now, value) =
+  cond (in_order (last_time past) now) (f (in_window closed width now (past ++ [ (Some now, value) ]))) (Err time_window-frame-TimeFault.Unsorted)
+
+abbrev pub in_long : ℤ → Result (Option ℤ) time_window-frame-TimeFault
+in_long n = cond (in_range 64 n) (Ok (Some n)) (Err time_window-frame-TimeFault.Overflow)
+
+abbrev pub how_many : {A : Type 0} → List A → Result (Option ℤ) time_window-frame-TimeFault
+how_many values = in_long (pos (length values))
+
+abbrev pub all_sum : List ℤ → ℤ
+all_sum [] = pos 0
+all_sum (value ∷ rest) = value +ℤ all_sum rest
+
+abbrev pub sum_long : List ℤ → Result (Option ℤ) time_window-frame-TimeFault
+sum_long [] = Ok None
+sum_long (value ∷ rest) = in_long (all_sum (value ∷ rest))
+
+abbrev pub mean_long : List ℤ → Result (Option Float) time_window-frame-TimeFault
+mean_long values = Ok (mean_of (all_sum values, length values))
+
+-- ---- What a frame keeps
+
+abbrev pub AllFrom : {A : Type 0} → (time : ℤ) → List (ℤ × A) → Type 0
+AllFrom _ [] = ⊤
+AllFrom time (row ∷ rest) = (time ≤ℤ row.0) × AllFrom time rest
+
+abbrev pub AllUntil : {A : Type 0} → (time : ℤ) → List (ℤ × A) → Type 0
+AllUntil _ [] = ⊤
+AllUntil time (row ∷ rest) = (row.0 ≤ℤ time) × AllUntil time rest
+
+abbrev pub InOrder : {A : Type 0} → List (ℤ × A) → Type 0
+InOrder [] = ⊤
+InOrder (row ∷ rest) = AllFrom row.0 rest × InOrder rest
+
+-- The rows in the window, then those that it will reach later. The running value
+-- is right for the first ones.
+abbrev pub Framed : {A S : Type 0} → time_window-Closed → (width now : ℤ) → (Is : S → List A → Type 0) → List (ℤ × A) → List (ℤ × A) → ℕ → S → Type 0
+Framed closed width now Is all rows inside state =
+  let recents = keep_rows (recent closed width now) all in
+  let here = keep_rows (reached closed now) recents in
+  (rows ≡ here ++ keep_rows (λ time. not (reached closed now time)) recents) × (inside ≡ length here) × Is state (map (λ row. row.1) here)
+
+abbrev pub Every : {A : Type 0} → (Good : A → Type 0) → List (ℤ × A) → Type 0
+Every _ [] = ⊤
+Every Good (row ∷ rest) = Good row.1 × Every Good rest
+
+-- What a frame holds after the rows of `past`, if the window has a width.
+abbrev pub OnSpan : {A S : Type 0} → time_window-frame-Span → (Good : A → Type 0) → (Is : S → List A → Type 0) → (past : List (TimeRow A)) → time_window-frame-Frame A → S → Type 0
+OnSpan span Good Is past frame state = pos 1 ≤ℤ span.width → (frame.last ≡ last_time past) × InOrder (valued past) × Every Good (valued past) × elim frame.last [
+    None ↦ (valued past ≡ []) × (frame.rows ≡ []) × (frame.inside ≡ 0) × Is state []
+  | Some now ↦ AllUntil now (valued past) × Framed span.closed span.width now Is (valued past) frame.rows frame.inside state
+  ]
+
+abbrev pub with_added : time_window-rules-Total → ℤ → time_window-rules-Total
+with_added total value = record { sum = wrapped 128 (total.sum +ℤ value) }
+
+abbrev pub with_removed : time_window-rules-Total → ℤ → time_window-rules-Total
+with_removed total value = record { sum = wrapped 128 (total.sum -ℤ value) }
+
+abbrev pub IsShort : ℤ → Type 0
+IsShort value = in_range 64 value ≡ true
+
+abbrev pub SumsUp : time_window-rules-Total → List ℤ → Type 0
+SumsUp total values = total.sum ≡ all_sum values
