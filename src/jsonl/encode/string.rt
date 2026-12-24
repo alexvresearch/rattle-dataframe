@@ -1,0 +1,69 @@
+use crate::jsonl::MAX_LINE_BYTES;
+
+#[inline(always)]
+fn is_plain(byte: u8) -> bool
+    ensures { result ≡ specs.is_plain_byte byte }
+{
+    byte > 31 && byte != b'"' && byte != b'\\'
+}
+
+// Where the bytes end that need no escape. Kept out of line, or the loop gets slower.
+#[inline(never)]
+fn run_end(bytes: &[u8], from: usize) -> usize
+    requires inside { from ≤ length bytes.now }
+    ensures { result ≡ from + specs.plain_run (drop from bytes.now) }
+{
+    let mut pos = from;
+    while pos < bytes.len() && is_plain(bytes[pos]) { pos += 1; }
+    pos
+}
+
+fn hex(digit: u8) -> u8
+    requires { digit < 16 }
+    ensures { result ≡ specs.hex_symbol digit }
+{
+    if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }
+}
+
+fn escape(out: &mut Vec<u8>, byte: u8)
+    ensures { out.new ≡ out.old ++ specs.escaped_byte byte }
+{
+    match byte {
+        8 => out.extend_from_slice(b"\\b"),
+        9 => out.extend_from_slice(b"\\t"),
+        10 => out.extend_from_slice(b"\\n"),
+        12 => out.extend_from_slice(b"\\f"),
+        13 => out.extend_from_slice(b"\\r"),
+        34 => out.extend_from_slice(b"\\\""),
+        92 => out.extend_from_slice(b"\\\\"),
+        _ => {
+            out.extend_from_slice(b"\\u00");
+            out.push(b'0' + byte / 16);
+            out.push(hex(byte % 16));
+        }
+    }
+}
+
+/// Add a string with its quotes. False if it alone is too long for a line.
+pub(super) fn quote(out: &mut Vec<u8>, value: &str) -> bool
+    ensures {
+        elim result as (λ _. Type 0) [
+          true ↦ out.new ≡ out.old ++ specs.quoted_text value.now
+        | false ↦ specs.line_limit ≤ length (specs.quoted_text value.now)
+        ]
+    }
+{
+    let bytes = value.as_bytes();
+    if bytes.len() >= MAX_LINE_BYTES { return false; }
+    out.push(b'"');
+    let mut pos = 0usize;
+    loop {
+        let end = run_end(bytes, pos);
+        out.extend_from_slice(&bytes[pos..end]);
+        if end == bytes.len() { break; }
+        escape(out, bytes[end]);
+        pos = end + 1;
+    }
+    out.push(b'"');
+    true
+}

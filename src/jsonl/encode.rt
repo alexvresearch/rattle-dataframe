@@ -1,104 +1,156 @@
+mod float;
+mod string;
+mod time;
+
 use super::{Error, MAX_LINE_BYTES};
 use crate::batch::cell;
-use crate::{Column, RecordBatch, TimeUnit, TimeZone, temporal};
+use crate::{Column, RecordBatch};
 use std::io::Write;
 
-/// Encode rows in column order. Categories use their labels. A failed conversion
-/// leaves earlier lines written and never sends a partial object to the writer.
-pub fn write_batch<W: Drop + Write>(writer: &mut W, batch: &RecordBatch) -> Result<(), Error> {
-    for (name, column) in batch.columns() {
-        if matches!(column, Column::Binary(_)) {
-            return Err(Error::UnsupportedType { field: name.clone() });
-        }
+ghost { from native.List use get_or };
+
+/// What came of one cell. After `Long` only a part of it may be written.
+#[derive(Clone, Copy, Drop)]
+pub(super) enum Cell { Written, Invalid, Long }
+
+fn finished(fits: bool) -> Cell
+    ensures { (before it after : List ℕ) → (fits ≡ true → after ≡ before ++ it) → (fits ≡ false → specs.line_limit ≤ length (before ++ it)) → specs.CellGoes before (Some it) result after }
+{
+    if fits { Cell::Written } else { Cell::Long }
+}
+
+fn null(out: &mut Vec<u8>) -> Cell
+    ensures { specs.CellGoes out.old (Some specs.null_text) result out.new }
+{
+    out.extend_from_slice(b"null");
+    Cell::Written
+}
+
+fn integer(out: &mut Vec<u8>, value: i64) -> Cell
+    ensures { specs.CellGoes out.old (Some (specs.integer_text value)) result out.new }
+{
+    out.extend_from_slice(value.to_string().as_bytes());
+    Cell::Written
+}
+
+fn boolean(out: &mut Vec<u8>, value: bool) -> Cell
+    ensures { specs.CellGoes out.old (Some (specs.bool_text value)) result out.new }
+{
+    if value { out.extend_from_slice(b"true"); } else { out.extend_from_slice(b"false"); }
+    Cell::Written
+}
+
+fn text(out: &mut Vec<u8>, value: Option<&str>) -> Cell
+    ensures { specs.CellGoes out.old (specs.or_null (λ text. Some (specs.quoted_text text)) (specs.text_in value)) result out.new }
+{
+    match value {
+        Some(value) => finished(string::quote(out, value)),
+        None => null(out),
     }
-    let mut out = String::new();
-    for row in 0..batch.len() {
-        let line = row + 1;
-        out.clear();
-        out.push('{');
-        for (index, (name, column)) in batch.columns().iter().enumerate() {
-            if index != 0 { out.push(','); }
-            quote(&mut out, name, line)?;
-            out.push(':');
-            let start = out.len();
-            let invalid = || Error::Conversion { line, field: name.clone() };
-            match column {
-                Column::Int32(v) => if let Some(x) = cell(v, row) { out.push_str(&x.to_string()); },
-                Column::Int64(v) => if let Some(x) = cell(v, row) { out.push_str(&x.to_string()); },
-                Column::Float32(v) => if let Some(x) = cell(v, row) {
-                    if !x.is_finite() { return Err(invalid()); }
-                    out.push_str(&format!("{x:?}"));
-                },
-                Column::Float64(v) => if let Some(x) = cell(v, row) {
-                    if !x.is_finite() { return Err(invalid()); }
-                    out.push_str(&format!("{x:?}"));
-                },
-                Column::Boolean(v) => if let Some(x) = cell(v, row) {
-                    out.push_str(if x { "true" } else { "false" });
-                },
-                Column::Utf8(v) => if let Some(Some(s)) = v.get(row) { quote(&mut out, s, line)?; },
-                Column::Categorical(v) => if let Some(s) = v.get(row) { quote(&mut out, s, line)?; },
-                Column::Date32(v) => if let Some(x) = cell(v, row) {
-                    let (year, month, day) = temporal::date_parts(x);
-                    if year < 0 || year > 9999 { return Err(invalid()); }
-                    out.push_str(&format!("\"{year:04}-{month:02}-{day:02}\""));
-                },
-                Column::Timestamp(unit, zone, v) => if let Some(x) = cell(v, row) {
-                    timestamp(&mut out, x, *unit, *zone).ok_or_else(invalid)?;
-                },
-                Column::Binary(_) => return Err(Error::UnsupportedType { field: name.clone() }),
-            }
-            if out.len() == start { out.push_str("null"); }
-            if out.len() >= MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
-        }
-        out.push_str("}\n");
-        writer.write_all(out.as_bytes()).map_err(|_| Error::Io)?;
+}
+
+fn text_at(values: &[Option<String>], row: usize) -> Option<&str>
+    ensures { specs.text_in result ≡ get_or values.now row None }
+{
+    if row >= values.len() { return None; }
+    match &values[row] {
+        Some(value) => Some(value.as_str()),
+        None => None,
     }
+}
+
+/// Add a cell's value. Categories are written as their labels.
+fn write_cell(out: &mut Vec<u8>, column: &Column, row: usize) -> Cell
+    ensures { specs.WritesCell column.now row out.old result out.new }
+{
+    match column {
+        Column::Int32(v) => match cell(v, row) {
+            Some(value) => integer(out, value as i64),
+            None => null(out),
+        },
+        Column::Int64(v) => match cell(v, row) {
+            Some(value) => integer(out, value),
+            None => null(out),
+        },
+        Column::Float32(v) => match cell(v, row) {
+            Some(value) => float::single(out, value),
+            None => null(out),
+        },
+        Column::Float64(v) => match cell(v, row) {
+            Some(value) => float::double(out, value),
+            None => null(out),
+        },
+        Column::Boolean(v) => match cell(v, row) {
+            Some(value) => boolean(out, value),
+            None => null(out),
+        },
+        Column::Utf8(v) => text(out, text_at(v, row)),
+        Column::Categorical(v) => text(out, v.get(row)),
+        Column::Date32(v) => match cell(v, row) {
+            Some(value) => time::date(out, value),
+            None => null(out),
+        },
+        Column::Timestamp(unit, zone, v) => match cell(v, row) {
+            Some(value) => time::timestamp(out, value, *unit, *zone),
+            None => null(out),
+        },
+        Column::Binary(_) => Cell::Invalid,
+    }
+}
+
+// Every field, as one object with a line feed after it.
+fn write_line(out: &mut Vec<u8>, columns: &[(String, Column)], row: usize) -> Result<(), Error>
+    requires counted { row < 2 ^ usize_bits - 1 }
+    requires empty { out.old ≡ [] }
+    ensures { specs.LineWritten row columns.now (elim result [ Ok _ ↦ Ok out.new | Err error ↦ Err error ]) }
+{
+    let line = row + 1;
+    out.push(b'{');
+    let mut i = 0usize;
+    while i < columns.len() {
+        if out.len() != 1 { out.push(b','); }
+        let named = string::quote(out, &columns[i].0);
+        out.push(b':');
+        let written = write_cell(out, &columns[i].1, row);
+        if matches!(written, Cell::Invalid) {
+            return Err(Error::Conversion { line, field: columns[i].0.clone() });
+        }
+        if !named || matches!(written, Cell::Long) || out.len() >= MAX_LINE_BYTES {
+            return Err(Error::LineTooLarge { line });
+        }
+        i += 1;
+    }
+    out.push(b'}');
+    out.push(b'\n');
     Ok(())
 }
 
-fn timestamp(out: &mut String, ticks: i64, unit: TimeUnit, zone: TimeZone) -> Option<()> {
-    let (year, month, day) = temporal::timestamp_parts(ticks, unit);
-    if year < 0 || year > 9999 { return None; }
-    let scale = match unit {
-        TimeUnit::Second => 1,
-        TimeUnit::Millisecond => 1000,
-        TimeUnit::Microsecond => 1000000,
-        TimeUnit::Nanosecond => 1000000000,
-    };
-    let seconds = ticks.div_euclid(scale).rem_euclid(86400);
-    let hour = seconds / 3600;
-    let minute = seconds / 60 % 60;
-    let second = seconds % 60;
-    out.push_str(&format!("\"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"));
-    let n = ticks.rem_euclid(scale);
-    match unit {
-        TimeUnit::Second => {}
-        TimeUnit::Millisecond => out.push_str(&format!(".{n:03}")),
-        TimeUnit::Microsecond => out.push_str(&format!(".{n:06}")),
-        TimeUnit::Nanosecond => out.push_str(&format!(".{n:09}")),
+fn first_binary(columns: &[(String, Column)]) -> Option<&String>
+    ensures { specs.text_in result ≡ specs.first_binary columns.now }
+{
+    let mut i = 0usize;
+    while i < columns.len() {
+        if matches!(columns[i].1, Column::Binary(_)) { return Some(&columns[i].0); }
+        i += 1;
     }
-    if zone == TimeZone::Utc { out.push('Z'); }
-    out.push('"');
-    Some(())
+    None
 }
 
-fn quote(out: &mut String, value: &str, line: usize) -> Result<(), Error> {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\0'..='\x1f' => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            _ => out.push(ch),
-        }
-        if out.len() >= MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
+/// Encode rows in column order. Categories use their labels. A failed conversion
+/// leaves earlier lines written and never sends a partial object to the writer.
+pub fn write_batch<W: Drop + Write>(writer: &mut W, batch: &RecordBatch) -> Result<(), Error>
+    ensures { specs.TableWritten W-Write.write_all_gives batch.now.columns (specs.height batch.now.columns) writer.old result writer.new }
+{
+    if let Some(field) = first_binary(batch.columns()) {
+        return Err(Error::UnsupportedType { field: field.clone() });
     }
-    out.push('"');
+    let mut out = Vec::new();
+    let mut row = 0usize;
+    while row < batch.len() {
+        out.clear();
+        write_line(&mut out, batch.columns(), row)?;
+        if writer.write_all(&out).is_err() { return Err(Error::Io); }
+        row += 1;
+    }
     Ok(())
 }

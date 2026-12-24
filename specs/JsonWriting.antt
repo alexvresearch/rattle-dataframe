@@ -1,0 +1,223 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.calendar.specs use ClockOfTick, IsDate, second_ticks
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.FloatDigits use binary32, binary64, last_digits, text
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.Writing use symbol
+from Rattle.dataframe.specs.Columns use Table, height
+from Rattle.dataframe.specs.JsonStreams use line_limit
+from Rattle.dataframe.specs.JsonValues use null_text
+from Rattle.dataframe.specs.Labels use label_at
+from Rattle.dataframe.specs.TypedCells use bool_text
+from Rattle.dataframe.types use batch-Column, jsonl-Error, jsonl-encode-Cell
+from Rattle.std.specs.System.Io.Streams use Writing
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use ◌++◌
+from std.Logic use ◌⊎◌
+
+-- ---- Strings
+
+-- A quote, a backslash and the bytes below 32 can't stand in a JSON string.
+abbrev pub is_plain_byte : ℕ → Bool
+is_plain_byte byte = ltb 31 byte && (cond (eqb byte 34) false (cond (eqb byte 92) false true))
+
+abbrev pub hex_symbol : ℕ → ℕ
+hex_symbol = symbol false
+
+abbrev pub escaped_byte : ℕ → List ℕ
+escaped_byte byte =
+  cond (eqb byte 8) [ 92, 98 ] (
+  cond (eqb byte 9) [ 92, 116 ] (
+  cond (eqb byte 10) [ 92, 110 ] (
+  cond (eqb byte 12) [ 92, 102 ] (
+  cond (eqb byte 13) [ 92, 114 ] (
+  cond (eqb byte 34) [ 92, 34 ] (
+  cond (eqb byte 92) [ 92, 92 ] (
+  [ 92, 117, 48, 48, 48 + byte / 16, hex_symbol (byte % 16) ])))))))
+
+abbrev pub escaped_text : List ℕ → List ℕ
+escaped_text [] = []
+escaped_text (byte ∷ rest) = cond (is_plain_byte byte) (byte ∷ []) (escaped_byte byte) ++ escaped_text rest
+
+abbrev pub quoted_text : List ℕ → List ℕ
+quoted_text text = 34 ∷ (escaped_text text ++ [ 34 ])
+
+abbrev pub plain_run : List ℕ → ℕ
+plain_run [] = 0
+plain_run (byte ∷ rest) = cond (is_plain_byte byte) (suc (plain_run rest)) 0
+
+-- ---- Floats
+
+-- The place of the first such byte, or the end.
+abbrev pub before_byte : ℕ → List ℕ → ℕ
+before_byte _ [] = 0
+before_byte byte (first ∷ rest) = cond (eqb first byte) 0 (suc (before_byte byte rest))
+
+abbrev pub zeros : List ℕ → ℕ
+zeros [] = 0
+zeros (byte ∷ rest) = cond (eqb byte 48) (suc (zeros rest)) 0
+
+-- Without the zeros at the end.
+abbrev pub without_zeros : List ℕ → List ℕ
+without_zeros [] = []
+without_zeros (byte ∷ rest) = elim (without_zeros rest) [ [] ↦ cond (eqb byte 48) [] (byte ∷ []) | next ∷ more ↦ byte ∷ next ∷ more ]
+
+-- A digit, and a point before any others.
+abbrev pub spread : (first others : List ℕ) → List ℕ
+spread first [] = first
+spread first (next ∷ others) = first ++ (46 ∷ next ∷ others)
+
+-- Numbers of 17 digits before the point or 4 zeros after it get an exponent. Others get a point if they have none.
+abbrev pub shaped : List ℕ → List ℕ
+shaped digits =
+  let whole = before_byte 46 digits in
+  let none = zeros (drop 2 digits) in
+  cond (ltb 16 whole) (spread (take 1 digits) (without_zeros (drop 1 digits)) ++ (101 ∷ of_natural (whole - 1)))
+    (cond (eqb whole 1 && (eqb (zeros digits) 1 && (leb 4 none && ltb (2 + none) (length digits)))) (spread (take 1 (drop (2 + none) digits)) (drop 1 (drop (2 + none) digits)) ++ (101 ∷ 45 ∷ of_natural (none + 1)))
+      (cond (eqb whole (length digits)) (digits ++ [ 46, 48 ]) digits))
+
+abbrev pub json_float : List ℕ → List ℕ
+json_float [] = shaped []
+json_float (byte ∷ rest) = cond (eqb byte 45) (45 ∷ shaped rest) (shaped (byte ∷ rest))
+
+abbrev pub single_text : Float → Option (List ℕ)
+single_text x = cond (is_finite x) (Some (json_float (text binary32 (of_f32 x)))) None
+
+abbrev pub double_text : Float → Option (List ℕ)
+double_text x = cond (is_finite x) (Some (json_float (text binary64 (to_bits x)))) None
+
+abbrev pub integer_text : ℤ → List ℕ
+integer_text = of_integer
+
+abbrev pub natural_text : ℕ → List ℕ
+natural_text = of_natural
+
+-- ---- Dates
+
+abbrev pub last_digits_of : (count n : ℕ) → List ℕ
+last_digits_of = last_digits
+
+abbrev pub ticks_per_second : TimeUnit → ℕ
+ticks_per_second = second_ticks
+
+abbrev pub date_digits : (year month day : ℕ) → List ℕ
+date_digits year month day = last_digits 4 year ++ (45 ∷ (last_digits 2 month ++ (45 ∷ last_digits 2 day)))
+
+abbrev pub clock_digits : (seconds : ℕ) → List ℕ
+clock_digits seconds = last_digits 2 (seconds / 3600) ++ (58 ∷ (last_digits 2 (seconds / 60 % 60) ++ (58 ∷ last_digits 2 (seconds % 60))))
+
+abbrev pub fraction_digits : TimeUnit → ℕ → List ℕ
+fraction_digits TimeUnit.Second _ = []
+fraction_digits TimeUnit.Millisecond part = 46 ∷ last_digits 3 part
+fraction_digits TimeUnit.Microsecond part = 46 ∷ last_digits 6 part
+fraction_digits TimeUnit.Nanosecond part = 46 ∷ last_digits 9 part
+
+abbrev pub zone_mark : TimeZone → List ℕ
+zone_mark TimeZone.Naive = []
+zone_mark TimeZone.Utc = [ 90 ]
+
+abbrev pub tick_digits : TimeUnit → TimeZone → (year month day part : ℕ) → List ℕ
+tick_digits unit zone year month day part =
+  date_digits year month day ++ (84 ∷ (clock_digits (part / second_ticks unit) ++ (fraction_digits unit (part % second_ticks unit) ++ zone_mark zone)))
+
+-- Four digits write the years from 0 to 9999.
+abbrev pub in_years : ℤ → (ℕ → List ℕ) → Option (List ℕ)
+in_years (pos year) digits = cond (leb year 9999) (Some (34 ∷ (digits year ++ [ 34 ]))) None
+in_years (negsuc _) _ = None
+
+abbrev pub DateWritten : (days : ℤ) → Option (List ℕ) → Type 0
+DateWritten days it = (year : ℤ) × (month : ℕ) × (day : ℕ) × IsDate days year month day × (it ≡ in_years year (λ n. date_digits n month day))
+
+abbrev pub TickWritten : TimeUnit → TimeZone → (ticks : ℤ) → Option (List ℕ) → Type 0
+TickWritten unit zone ticks it = (year : ℤ) × (month : ℕ) × (day : ℕ) × (part : ℕ) × ClockOfTick unit ticks year month day part
+  × (it ≡ in_years year (λ n. tick_digits unit zone n month day part))
+
+-- ---- Cells
+
+abbrev pub or_null : {A : Type 0} → (A → Option (List ℕ)) → Option A → Option (List ℕ)
+or_null _ None = Some null_text
+or_null writes (Some it) = writes it
+
+-- What a cell is written as, or nothing if JSON has no such value.
+abbrev pub CellWritten : batch-Column → (row : ℕ) → Option (List ℕ) → Type 0
+CellWritten (batch-Column.Int32 v) row it = it ≡ or_null (λ n. Some (integer_text n)) (get_or v row None)
+CellWritten (batch-Column.Int64 v) row it = it ≡ or_null (λ n. Some (integer_text n)) (get_or v row None)
+CellWritten (batch-Column.Float32 v) row it = it ≡ or_null single_text (get_or v row None)
+CellWritten (batch-Column.Float64 v) row it = it ≡ or_null double_text (get_or v row None)
+CellWritten (batch-Column.Boolean v) row it = it ≡ or_null (λ b. Some (bool_text b)) (get_or v row None)
+CellWritten (batch-Column.Utf8 v) row it = it ≡ or_null (λ text. Some (quoted_text text)) (get_or v row None)
+CellWritten (batch-Column.Categorical v) row it = it ≡ or_null (λ text. Some (quoted_text text)) (label_at v.labels v.codes row)
+CellWritten (batch-Column.Date32 v) row it = elim (get_or v row None) [
+    None ↦ it ≡ Some null_text
+  | Some days ↦ DateWritten days it
+  ]
+CellWritten (batch-Column.Timestamp unit zone v) row it = elim (get_or v row None) [
+    None ↦ it ≡ Some null_text
+  | Some ticks ↦ TickWritten unit zone ticks it
+  ]
+CellWritten (batch-Column.Binary _) _ it = it ≡ None
+
+-- The text went on, or it can't, or it would get too long.
+abbrev pub CellGoes : (before : List ℕ) → Option (List ℕ) → jsonl-encode-Cell → (after : List ℕ) → Type 0
+CellGoes before (Some it) jsonl-encode-Cell.Written after = after ≡ before ++ it
+CellGoes _ None jsonl-encode-Cell.Invalid _ = Unit {0}
+CellGoes before (Some it) jsonl-encode-Cell.Long _ = line_limit ≤ length (before ++ it)
+CellGoes _ _ _ _ = ⊥
+
+abbrev pub CellOutcome : (Option (List ℕ) → Type 0) → (before : List ℕ) → jsonl-encode-Cell → (after : List ℕ) → Type 0
+CellOutcome Writes before result after = (it : Option (List ℕ)) × Writes it × CellGoes before it result after
+
+abbrev pub WritesCell : batch-Column → (row : ℕ) → (before : List ℕ) → jsonl-encode-Cell → (after : List ℕ) → Type 0
+WritesCell column row = CellOutcome (CellWritten column row)
+
+-- ---- Lines
+
+abbrev pub name_part : (before name : List ℕ) → List ℕ
+name_part before name = before ++ (cond (eqb (length before) 1) [] [ 44 ] ++ (quoted_text name ++ [ 58 ]))
+
+abbrev pub conversion : (line : ℕ) (name : List ℕ) → Result (List ℕ) jsonl-Error
+conversion line name = Err (jsonl-Error.Conversion line name)
+
+abbrev pub too_large : (line : ℕ) → Result (List ℕ) jsonl-Error
+too_large line = Err (jsonl-Error.LineTooLarge line)
+
+-- The fields from here on, after what is written. A line with its braces may have as many bytes as a line that is read.
+abbrev pub FieldsWritten : (row : ℕ) (before : List ℕ) → Table → Result (List ℕ) jsonl-Error → Type 0
+FieldsWritten _ before [] result = result ≡ Ok before
+FieldsWritten row before (column ∷ rest) result = (cell : Option (List ℕ)) × CellWritten column.1 row cell × elim cell [
+    None ↦ result ≡ conversion (suc row) column.0
+  | Some it ↦ let now = name_part before column.0 ++ it in
+      ((line_limit ≤ length now) × (result ≡ too_large (suc row))) ⊎ ((length now < line_limit) × FieldsWritten row now rest result)
+  ]
+
+abbrev pub LineWritten : (row : ℕ) → Table → Result (List ℕ) jsonl-Error → Type 0
+LineWritten row columns result = (made : Result (List ℕ) jsonl-Error) × FieldsWritten row [ 123 ] columns made
+  × (result ≡ elim made [ Ok it ↦ Ok (it ++ [ 125, 10 ]) | Err error ↦ Err error ])
+
+abbrev pub first_binary : Table → Option (List ℕ)
+first_binary [] = None
+first_binary (column ∷ rest) = elim column.1 as (λ _. Option (List ℕ)) [ batch-Column.Binary _ ↦ Some column.0 | _ ↦ first_binary rest ]
+
+mod _ {S : Type 0} (writes : Writing S ⊤) (columns : Table) (rows : ℕ) where
+  -- One line after the other, each with one call of the writer.
+  pub data RowsWritten : (row : ℕ) (before : S) → Result ⊤ jsonl-Error → (after : S) → Type 0 where
+    rows_end : {row : ℕ} {writer : S} → rows ≤ row → RowsWritten row writer (Ok tt) writer
+    row_wrong : {row : ℕ} {writer : S} {error : jsonl-Error} → row < rows → LineWritten row columns (Err error) → RowsWritten row writer (Err error) writer
+    row_lost : {row error : ℕ} {before after : S} {line : List ℕ} → row < rows → LineWritten row columns (Ok line) → writes before line (Err error) after
+      → RowsWritten row before (Err jsonl-Error.Io) after
+    row_written : {row : ℕ} {before middle after : S} {line : List ℕ} {result : Result ⊤ jsonl-Error} → row < rows → LineWritten row columns (Ok line) → writes before line (Ok tt) middle
+      → RowsWritten (suc row) middle result after → RowsWritten row before result after
+
+  abbrev pub TableWritten : (before : S) → Result ⊤ jsonl-Error → (after : S) → Type 0
+  TableWritten before result after = elim (first_binary columns) [
+      Some name ↦ (result ≡ Err (jsonl-Error.UnsupportedType name)) × (after ≡ before)
+    | None ↦ RowsWritten 0 before result after
+    ]
