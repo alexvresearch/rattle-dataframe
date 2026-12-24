@@ -1,0 +1,111 @@
+from Rattle.core.specs.Numbers.Int use magnitude
+from Rattle.dataframe.specs.Buckets use is_before, newest_time
+from Rattle.dataframe.specs.Joins use missing, same_parts
+from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, place_among, with_all
+from Rattle.dataframe.specs.Reductions use paired
+from Rattle.dataframe.specs.Windows use EachKeeps, over
+from Rattle.dataframe.types use named_join-asof-order-OrderFault, named_join-asof-order-Timed, named_join-asof-trails-Cursor, named_join-asof-trails-Trails
+from Rattle.frame.specs use passes
+pub from Rattle.frame.specs use is_forward
+from Rattle.frame.types use asof-AsOfStrategy
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌+◌, ℕ, ⊤
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from RattleIntegers.Integer use ℤ, ◌-ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+
+-- Joins of each row with the one that is nearest in time.
+
+-- ---- The order of time
+
+-- A row's time, unless it is null or before the last one of its key.
+abbrev pub order_after : List (Option ℤ) → Option ℤ → Result ℤ named_join-asof-order-OrderFault
+order_after _ None = Err named_join-asof-order-OrderFault.Null
+order_after past (Some tick) = cond (is_before tick (newest_time past)) (Err named_join-asof-order-OrderFault.Unsorted) (Ok tick)
+
+abbrev pub Ticks : Type 0
+Ticks = Result (List ℤ) (ℕ × named_join-asof-order-OrderFault)
+
+-- The time of every row, or the first row that has none or comes too late.
+abbrev pub ordered_ticks : (past_keys : List (List Part)) → (past_times : List (Option ℤ)) → (keys : List (List Part)) → (times : List (Option ℤ)) → Ticks
+ordered_ticks past_keys past_times keys times = over same_parts order_after (paired past_keys past_times) 0 (paired keys times)
+
+-- What is left after rows with these keys and times.
+abbrev pub TimedHolds : (keys : List (List Part)) → (times : List (Option ℤ)) → (limit : ℕ) → named_join-asof-order-Timed → Type 0
+TimedHolds keys times limit timed =
+  Ready timed.index × Knows (with_all [] keys) limit timed.index
+    × (ids : List ℕ) × (map Some ids ≡ map (λ key. place_among 0 key (with_all [] keys)) keys) × (length times ≡ length ids)
+    × EachKeeps (λ past state. state ≡ newest_time past) (paired ids times) timed.last
+
+-- The number of each row's key, and its time.
+abbrev pub TimedGiven : (past_keys : List (List Part)) → (past_times : List (Option ℤ)) → (limit : ℕ) → (keys : List (List Part)) → (times : List (Option ℤ)) → (count : ℕ)
+  → Result (List ℕ × List ℤ) (ℕ × named_join-asof-order-OrderFault) → named_join-asof-order-Timed → Type 0
+TimedGiven past_keys past_times limit keys times count result new = elim result [
+    Err fault ↦ ordered_ticks past_keys past_times keys times ≡ Err fault
+  | Ok made ↦ (ordered_ticks past_keys past_times keys times ≡ Ok made.1)
+      × (map Some made.0 ≡ map (λ key. place_among 0 key (with_all [] (past_keys ++ keys))) keys) × TimedHolds (past_keys ++ keys) (past_times ++ times) (limit + count) new
+  ]
+
+-- ---- The nearest row
+
+-- A row and its time.
+abbrev pub Step : Type 0
+Step = ℕ × ℤ
+
+-- Move ahead over the steps that come before `tick`, or at it too unless `strict`.
+-- Gives the last one that was passed, and what is ahead.
+abbrev pub passing : (strict : Bool) → (tick : ℤ) → (passed : Option Step) → List Step → Option Step × List Step
+passing _ _ passed [] = (passed, [])
+passing strict tick passed (step ∷ rest) = cond (passes strict tick step.1) (passing strict tick (Some step) rest) (passed, step ∷ rest)
+
+abbrev pub first_step : List Step → Option Step
+first_step [] = None
+first_step (step ∷ _) = Some step
+
+-- The nearer of two steps, or the first of them on an equal distance.
+abbrev pub nearer_step : (tick : ℤ) → (before after : Option Step) → Option Step
+nearer_step _ None after = after
+nearer_step _ (Some before) None = Some before
+nearer_step tick (Some before) (Some after) = cond (leb (magnitude (tick -ℤ before.1)) (magnitude (tick -ℤ after.1))) (Some before) (Some after)
+
+abbrev pub picked_step : asof-AsOfStrategy → (tick : ℤ) → (before after : Option Step) → Option Step
+picked_step asof-AsOfStrategy.Backward _ before _ = before
+picked_step asof-AsOfStrategy.Forward _ _ after = after
+picked_step asof-AsOfStrategy.Nearest tick before after = nearer_step tick before after
+
+-- The row of a step, unless it is further away than the tolerance.
+abbrev pub close_row : (tick : ℤ) → (tolerance : Option ℕ) → Option Step → ℕ
+close_row _ _ None = missing
+close_row _ None (Some step) = step.0
+close_row tick (Some limit) (Some step) = cond (leb (magnitude (tick -ℤ step.1)) limit) step.0 missing
+
+-- The row among sorted steps that a strategy picks for a time.
+abbrev pub nearest_row : asof-AsOfStrategy → (tolerance : Option ℕ) → List Step → (tick : ℤ) → ℕ
+nearest_row strategy tolerance steps tick =
+  let here = passing (is_forward strategy) tick None steps in
+  close_row tick tolerance (picked_step strategy tick here.0 (first_step here.1))
+
+-- ---- Trails
+
+-- The rows with this number, and their times.
+abbrev pub steps_of : (id : ℕ) → (at : ℕ) → (ids : List ℕ) → (ticks : List ℤ) → List Step
+steps_of id at (one ∷ ids) (tick ∷ ticks) = cond (eqb one id) ((at, tick) ∷ steps_of id (at + 1) ids ticks) (steps_of id (at + 1) ids ticks)
+steps_of _ _ _ _ = []
+
+-- Following `next` from `at` takes these steps and ends.
+abbrev pub Trail : (ticks : List ℤ) → (next : List ℕ) → (at : ℕ) → List Step → Type 0
+Trail _ _ at [] = at ≡ missing
+Trail ticks next at (step ∷ rest) = (at ≡ step.0) × (step.0 < missing) × (get_elem? ticks step.0 ≡ Some step.1) × Trail ticks next (get_or next step.0 missing) rest
+
+abbrev pub Stands : (ticks : List ℤ) → (at : ℕ) → Option Step → Type 0
+Stands _ at None = at ≡ missing
+Stands ticks at (Some step) = (at ≡ step.0) × (step.0 < missing) × (get_elem? ticks step.0 ≡ Some step.1)
+
+-- A cursor on these steps. From its last time on, it finds what a search from the start would.
+abbrev pub Resumes : (strict : Bool) → named_join-asof-trails-Trails → List Step → named_join-asof-trails-Cursor → Type 0
+Resumes strict trails steps cursor =
+  Trail trails.ticks trails.next cursor.head steps
+    × (passed : Option Step) × (ahead : List Step) × Stands trails.ticks cursor.before passed × Trail trails.ticks trails.next cursor.after ahead
+    × ((tick : ℤ) → cursor.last ≤ℤ tick → passing strict tick passed ahead ≡ passing strict tick None steps)

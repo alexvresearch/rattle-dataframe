@@ -1,0 +1,79 @@
+//! The order of time within every key.
+
+use crate::Column;
+use crate::grouped_window::{Rule, run};
+use crate::keys::KeyIndex;
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from native.List use length };
+ghost { from std.Bool use Bool };
+ghost { from std.List use [], map };
+ghost { from std.Path use ◌≡◌ };
+
+/// Why a row has no place in time.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) enum OrderFault { Null, Unsorted }
+
+struct Order;
+
+impl Rule<Option<i64>> for Order {
+    type State = Option<i64>;
+    type Out = i64;
+    type Fault = OrderFault;
+
+    ghost after = { λ _. specs.order_after };
+    ghost Keeps = { λ _ past state. state ≡ specs.newest_time past };
+
+    fn start(&self) -> Option<i64> { None }
+
+    fn step(&self, state: &mut Option<i64>, value: Option<i64>) -> Result<i64, OrderFault> {
+        let Some(now) = value else { return Err(OrderFault::Null); };
+        if let Some(last) = *state { if now < last { return Err(OrderFault::Unsorted); } }
+        *state = Some(now);
+        Ok(now)
+    }
+}
+
+/// The number and the last time of every key.
+#[derive(Clone, Debug, Drop)]
+pub(super) struct Timed {
+    pub(super) index: KeyIndex,
+    last: Vec<Option<i64>>,
+}
+
+impl Timed {
+    /// Nothing for columns of these types yet, or the place of a column that can't be a key.
+    pub(super) fn new(keys: &[&Column]) -> Result<Self, usize>
+        ensures {
+            elim result [
+                Err at ↦ specs.float_at 0 (map (λ it. it.now) keys.now) ≡ Some at
+              | Ok timed ↦ (specs.float_at 0 (map (λ it. it.now) keys.now) ≡ None)
+                  × (timed.index.types ≡ map (λ it. specs.wire_type it.now) keys.now) × specs.TimedHolds [] [] 0 timed ]
+        }
+    {
+        match KeyIndex::new(keys, true) {
+            Ok(index) => Ok(Self { index, last: Vec::new() }),
+            Err(at) => Err(at),
+        }
+    }
+
+    /// The number of each row's key and its time, or the first row that is out of order.
+    pub(super) fn take(&mut self, keys: &[&Column], times: Vec<Option<i64>>) -> Result<(Vec<usize>, Vec<i64>), (usize, OrderFault)>
+        requires types { self.old.index.types ≡ map (λ it. specs.wire_type it.now) keys.now }
+        requires mixed { self.old.index.mixed ≡ Bool.true }
+        requires counted { (before : _) × (past : _) × (limit : _) × specs.TimedHolds before past limit self.old × (limit + length times ≤ specs.missing) }
+        ensures same { (self.new.index.types ≡ self.old.index.types) × (self.new.index.mixed ≡ self.old.index.mixed) }
+        ensures told {
+            (before : _) (past : _) (limit : _) → specs.TimedHolds before past limit self.old → limit + length times ≤ specs.missing
+              → specs.TimedGiven before past limit (specs.row_keys (map (λ it. it.now) keys.now) 0 (length times)) times (length times) result self.new
+        }
+    {
+        self.index.attach(keys);
+        let Some(ids) = self.index.group_ids(keys, times.len()) else { return Err((0, OrderFault::Null)); };
+        match run(&Order, &mut self.last, self.index.len(), &ids, times) {
+            Ok(ticks) => Ok((ids, ticks)),
+            Err(fault) => Err(fault),
+        }
+    }
+}

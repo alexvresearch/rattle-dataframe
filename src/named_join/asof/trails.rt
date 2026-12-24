@@ -1,0 +1,131 @@
+//! The rows of every key in the order of time, and cursors that move along them.
+
+use super::super::MISSING;
+use crate::AsOfStrategy;
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.List use get_or, length };
+ghost { from std.Path use ◌≡◌ };
+
+/// Each row leads to the next one with the same number.
+#[derive(Debug, Drop)]
+pub(super) struct Trails {
+    ticks: Vec<i64>,
+    next: Vec<usize>,
+    heads: Vec<usize>,
+
+    ghost fits: { length ticks ≤ specs.missing },
+}
+
+/// A place between two rows of a trail.
+#[derive(Clone, Debug, Drop)]
+pub(super) struct Cursor {
+    head: usize,
+    last: i64,
+    before: usize,
+    after: usize,
+}
+
+impl Cursor {
+    pub(super) fn new(head: usize) -> Self
+        ensures {
+            (strict : _) (trails : _) (steps : _) → specs.Trail trails.ticks trails.next head steps → specs.Resumes strict trails steps result
+        }
+    {
+        Self { head, last: i64::MIN, before: MISSING, after: head }
+    }
+}
+
+impl Trails {
+    pub(super) fn new(ids: &[usize], ticks: Vec<i64>, count: usize) -> Self
+        requires below { specs.AllBelow count ids.now }
+        requires long { length ticks ≡ length ids.now }
+        requires fits { length ids.now ≤ specs.missing }
+        ensures { (id : _) → specs.Trail result.ticks result.next (get_or result.heads id specs.missing) (specs.steps_of id 0 ids.now ticks) }
+    {
+        let mut next = vec![MISSING; ids.len()];
+        let mut heads = vec![MISSING; count];
+        let mut row = ids.len();
+        while 0 < row {
+            row -= 1;
+            let id = ids[row];
+            next[row] = heads[id];
+            heads[id] = row;
+        }
+        Self { ticks, next, heads }
+    }
+
+    /// Where the rows with this number start.
+    pub(super) fn head(&self, id: usize) -> usize
+        ensures { result ≡ get_or self.now.heads id specs.missing }
+    {
+        if id < self.heads.len() { self.heads[id] } else { MISSING }
+    }
+
+    /// The row that is nearest to a time by this strategy. Times mostly come in order, and the cursor starts again if not.
+    #[inline]
+    pub(super) fn step(&self, cursor: &mut Cursor, tick: i64, strategy: AsOfStrategy, tolerance: Option<u64>) -> usize
+        ensures {
+            (steps : _) → specs.Resumes (specs.is_forward strategy) self.now steps cursor.old
+              → (result ≡ specs.nearest_row strategy tolerance steps tick) × specs.Resumes (specs.is_forward strategy) self.now steps cursor.new
+        }
+    {
+        if tick < cursor.last {
+            cursor.before = MISSING;
+            cursor.after = cursor.head;
+        }
+        let (before, after) = self.pass(strategy == AsOfStrategy::Forward, tick, cursor.before, cursor.after);
+        cursor.last = tick;
+        cursor.before = before;
+        cursor.after = after;
+        self.choose(tick, before, after, strategy, tolerance)
+    }
+
+    #[inline]
+    fn pass(&self, strict: bool, tick: i64, from: usize, to: usize) -> (usize, usize)
+        ensures {
+            (passed : _) (ahead : _) → specs.Stands self.now.ticks from passed → specs.Trail self.now.ticks self.now.next to ahead
+              → specs.Stands self.now.ticks result.0 (specs.passing strict tick passed ahead).0
+                  × specs.Trail self.now.ticks self.now.next result.1 (specs.passing strict tick passed ahead).1
+        }
+    {
+        let mut before = from;
+        let mut after = to;
+        while after < self.ticks.len() {
+            let stamp = self.ticks[after];
+            if !(if strict { stamp < tick } else { stamp <= tick }) { return (before, after); }
+            before = after;
+            after = if after < self.next.len() { self.next[after] } else { MISSING };
+        }
+        (before, after)
+    }
+
+    #[inline]
+    fn choose(&self, tick: i64, before: usize, after: usize, strategy: AsOfStrategy, tolerance: Option<u64>) -> usize
+        ensures {
+            (one : _) (other : _) → specs.Stands self.now.ticks before one → specs.Stands self.now.ticks after other
+              → result ≡ specs.close_row tick tolerance (specs.picked_step strategy tick one other)
+        }
+    {
+        let best = match strategy {
+            AsOfStrategy::Backward => before,
+            AsOfStrategy::Forward => after,
+            AsOfStrategy::Nearest => self.nearer(tick, before, after),
+        };
+        if best >= self.ticks.len() { return MISSING; }
+        let Some(limit) = tolerance else { return best; };
+        if tick.abs_diff(self.ticks[best]) <= limit { best } else { MISSING }
+    }
+
+    fn nearer(&self, tick: i64, before: usize, after: usize) -> usize
+        ensures {
+            (one : _) (other : _) → specs.Stands self.now.ticks before one → specs.Stands self.now.ticks after other
+              → specs.Stands self.now.ticks result (specs.nearer_step tick one other)
+        }
+    {
+        if before >= self.ticks.len() { return after; }
+        if after >= self.ticks.len() { return before; }
+        if tick.abs_diff(self.ticks[before]) <= tick.abs_diff(self.ticks[after]) { before } else { after }
+    }
+}
