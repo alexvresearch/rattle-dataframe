@@ -4,14 +4,18 @@ use crate::MAX_BLOCK;
 use crate::bits::{field, log2, power, Bits};
 use crate::fse::Fse;
 
-ghost { from Prim.Native.Nat use ◌^◌, ◌<◌, ◌≤◌ };
-ghost { from RattleGenerated.Prelude use Some };
-ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌*◌, ◌^◌, ◌<◌, ◌≤◌, ◌+◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.List use length, replicate, take };
+ghost { from std.List use ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
 // Two alternating FSE states encode the explicit weights. When a transition
 // would overrun the bitstream, the other state supplies the final symbol.
-fn compressed_weights(input: &[u8]) -> Option<Vec<u8>> {
+fn packed_weights(input: &[u8]) -> Option<Vec<u8>>
+    requires few { length input.now ≤ 131072 }
+    ensures { result ≡ specs.packed_weights input.now }
+{
     let (fse, used) = Fse::parse(input, 11, 6)?;
     let mut bits = Bits::new(input.get(used..)?)?;
     let mut current = fse.start(&mut bits)?;
@@ -19,18 +23,68 @@ fn compressed_weights(input: &[u8]) -> Option<Vec<u8>> {
     let mut weights = Vec::new();
     // The 256th symbol's weight is implicit. This bound also prevents a cycle
     // of zero-width transitions from consuming unbounded time.
-    while weights.len() < 254 {
+    let mut left = 254usize;
+    while left > 0 {
         let entry = fse.state(current)?;
         weights.push(entry.symbol);
         if entry.width as usize > bits.remaining() {
-            weights.push(fse.state(other)?.symbol);
+            weights.push(fse.symbol(other)? as u8);
             return Some(weights);
         }
         let next = fse.next(current, &mut bits)?;
         current = other;
         other = next;
+        left -= 1;
     }
     None
+}
+
+/// Weights of four bits each.
+fn nibbles(packed: &[u8], count: usize) -> Vec<u8>
+    requires room { count ≤ 2 * length packed.now }
+    ensures { result ≡ take count (specs.nibbles packed.now) }
+{
+    let mut weights = Vec::with_capacity(count + 1);
+    let mut i = 0usize;
+    while i < count {
+        let byte = packed[i / 2];
+        weights.push(if i % 2 == 0 { byte / 16 } else { byte % 16 });
+        i += 1;
+    }
+    weights
+}
+
+/// The weights but the last one, and how many bytes they take up.
+fn weights(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { specs.weights_in input.now ≡ elim result [ Some it ↦ Some (it.0, it.1) | None ↦ None ] }
+{
+    if input.is_empty() { return None; }
+    let first = input[0] as usize;
+    let rest = &input[1..];
+    if first < 128 {
+        Some((packed_weights(rest.get(..first)?)?, 1 + first))
+    } else {
+        let long = (first - 126) / 2;
+        Some((nibbles(rest.get(..long)?, first - 127), 1 + long))
+    }
+}
+
+/// How much of the table the weights fill.
+fn occupied(weights: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.occupied weights.now }
+    ensures few { (it : _) → result ≡ Some it → (0 < it) × (it < 2048) }
+{
+    let mut rest = weights;
+    let mut sum = 0usize;
+    while !rest.is_empty() {
+        let weight = rest[0] as usize;
+        if weight > 11 { return None; }
+        if weight != 0 { sum += power(weight - 1); }
+        if sum >= 2048 { return None; }
+        rest = &rest[1..];
+    }
+    if sum == 0 { return None; }
+    Some(sum)
 }
 
 /// Every code of up to `depth` bits, padded to that length, with its symbol
@@ -43,88 +97,101 @@ pub(crate) struct Huffman {
     ghost full: { length codes ≡ 2 ^ depth },
 }
 
-impl Huffman {
-    fn parse(input: &[u8]) -> Option<(Self, usize)> {
-        let first = *input.first()? as usize;
-        let (mut weights, used) = if first < 128 {
-            (compressed_weights(input.get(1..1 + first)?)?, 1 + first)
-        } else {
-            let count = first - 127;
-            let used = 1 + (count + 1) / 2;
-            let packed = input.get(1..used)?;
-            let mut weights = Vec::with_capacity(count + 1);
-            let mut i = 0usize;
-            while i < count {
-                let byte = packed[i / 2];
-                weights.push(if i % 2 == 0 { byte / 16 } else { byte % 16 });
-                i += 1;
-            }
-            (weights, used)
-        };
-        if weights.len() > 255 { return None; }
+fn fill(codes: &mut Vec<(u8, u8)>, symbol: u8, width: u8, count: usize)
+    ensures { codes.new ≡ codes.old ++ replicate count (symbol, width) }
+{
+    let mut left = count;
+    while left > 0 {
+        codes.push((symbol, width));
+        left -= 1;
+    }
+}
 
-        // The omitted symbol must fill exactly one power-of-two region.
-        let mut occupied = 0usize;
-        let mut i = 0usize;
-        while i < weights.len() {
-            let weight = weights[i] as usize;
-            if weight > 11 { return None; }
-            if weight != 0 { occupied += power(weight - 1); }
-            if occupied >= 2048 { return None; }
-            i += 1;
-        }
-        if occupied == 0 { return None; }
-        let depth = log2(occupied) + 1;
+/// The places of all symbols of one weight.
+fn row(weights: &[u8], rank: usize, width: u8, codes: &mut Vec<(u8, u8)>)
+    requires few { length weights.now ≤ 256 }
+    requires low { (1 ≤ rank) × (rank ≤ 11) }
+    ensures { codes.new ≡ codes.old ++ specs.row_of weights.now 0 rank width }
+{
+    let mut rest = weights;
+    let mut symbol = 0usize;
+    while !rest.is_empty() {
+        if rest[0] as usize == rank { fill(codes, symbol as u8, width, power(rank - 1)); }
+        symbol += 1;
+        rest = &rest[1..];
+    }
+}
+
+impl Huffman {
+    fn with(weights: &[u8], depth: usize) -> Option<Self>
+        requires few { length weights.now ≤ 256 }
+        requires low { (1 ≤ depth) × (depth ≤ 11) }
+        ensures { specs.tree_with weights.now depth ≡ elim result [ Some it ↦ Some (it.depth, it.codes) | None ↦ None ] }
+    {
         let size = power(depth);
-        let gap = size - occupied;
-        if !gap.is_power_of_two() { return None; }
-        weights.push((log2(gap) + 1) as u8);
         let mut codes = Vec::with_capacity(size);
-        let mut rank = 1usize;
+        row(weights, 1, depth as u8, &mut codes);
+        if codes.len() < 2 { return None; }
+        let mut rank = 2usize;
         while rank <= depth {
-            let width = (depth + 1 - rank) as u8;
-            let mut symbol = 0usize;
-            while symbol < weights.len() {
-                if weights[symbol] as usize == rank {
-                    let mut left = power(rank - 1);
-                    while left > 0 {
-                        codes.push((symbol as u8, width));
-                        left -= 1;
-                    }
-                }
-                symbol += 1;
-            }
-            if rank == 1 && codes.len() < 2 { return None; }
+            row(weights, rank, (depth + 1 - rank) as u8, &mut codes);
             rank += 1;
         }
         if codes.len() != size { return None; }
-        Some((Self { depth, codes }, used))
+        Some(Self { depth, codes })
+    }
+
+    /// The omitted symbol must fill exactly one power-of-two region.
+    fn of(weights: Vec<u8>) -> Option<Self>
+        ensures { specs.tree_of weights ≡ elim result [ Some it ↦ Some (it.depth, it.codes) | None ↦ None ] }
+    {
+        if weights.len() > 255 { return None; }
+        let sum = occupied(&weights)?;
+        let depth = log2(sum) + 1;
+        let gap = power(depth) - sum;
+        let last = log2(gap);
+        if power(last) != gap { return None; }
+        let mut weights = weights;
+        weights.push((last + 1) as u8);
+        Self::with(&weights, depth)
+    }
+
+    fn parse(input: &[u8]) -> Option<(Self, usize)>
+        ensures { specs.tree_in input.now ≡ elim result [ Some it ↦ Some ((it.0.depth, it.0.codes), it.1) | None ↦ None ] }
+    {
+        let (weights, used) = weights(input)?;
+        Some((Self::of(weights)?, used))
     }
 
     fn stream(&self, input: &[u8], n: usize, out: &mut Vec<u8>) -> Option<()>
+        requires few { length input.now ≤ 131072 }
         ensures more { result ≡ Some tt → length out.new ≡ length out.old + n }
+        ensures exact {
+            specs.stream_from (self.now.depth, self.now.codes) input.now n out.old ≡ elim result [ Some _ ↦ Some out.new | None ↦ None ]
+        }
     {
         let mut bits = Bits::new(input)?;
-        let mut i = 0usize;
-        while i < n {
+        let mut left = n;
+        while left > 0 {
             // Pad only the table lookup. The code itself must fit.
             let (symbol, width) = self.codes[bits.peek(self.depth)?];
             bits.skip(width as usize)?;
             out.push(symbol);
-            i += 1;
+            left -= 1;
         }
         if bits.remaining() == 0 { Some(()) } else { None }
     }
 
     fn decode(&self, input: &[u8], n: usize, four: bool) -> Option<Vec<u8>>
         requires few { n ≤ 131072 }
+        requires short { length input.now ≤ 131072 }
         ensures size { (it : _) → result ≡ Some it → length it ≡ n }
+        ensures exact { result ≡ specs.coded (self.now.depth, self.now.codes) input.now n four }
     {
         let mut out = Vec::with_capacity(n);
         if four {
             if n < 6 || input.len() < 10 { return None; }
             let segment = (n + 3) / 4;
-            let last = n.checked_sub(3 * segment)?;
             let mut pos = 6usize;
             let mut i = 0usize;
             while i < 3 {
@@ -133,7 +200,7 @@ impl Huffman {
                 pos += len;
                 i += 1;
             }
-            self.stream(input.get(pos..)?, last, &mut out)?;
+            self.stream(&input[pos..], n - 3 * segment, &mut out)?;
         } else {
             self.stream(input, n, &mut out)?;
         }
@@ -141,23 +208,33 @@ impl Huffman {
     }
 }
 
+/// How long the header of plain literals is, and how many there are.
+fn plain_header(input: &[u8], first: usize) -> Option<(usize, usize)>
+    ensures { result ≡ specs.plain_header input.now first }
+{
+    let format = first / 4 % 4;
+    if format == 1 { return Some((2, field(input, 4, 12)?)); }
+    if format == 3 { return Some((3, field(input, 4, 20)?)); }
+    Some((1, first / 8))
+}
+
 /// Decode a literals section of at most `max` bytes. Also return how much of
 /// the input it takes up. A later section may use the same table.
 pub(crate) fn literals(
     input: &[u8], table: &mut Option<Huffman>, max: usize,
 ) -> Option<(Vec<u8>, usize)>
+    requires few { length input.now ≤ 131072 }
     ensures size { (it : _) → result ≡ Some it → (length it.0 ≤ max) × (length it.0 ≤ 131072) }
+    ensures exact {
+        specs.literals_in input.now (specs.tree_now table.old) max
+            ≡ elim result [ Some it ↦ Some ((it.0, it.1), specs.tree_now table.new) | None ↦ None ]
+    }
 {
     let first = *input.first()? as usize;
     let kind = first % 4;
-    let format = first / 4 % 4;
     let limit = max.min(MAX_BLOCK);
     if kind < 2 {
-        let (header, count) = match format {
-            1 => (2, field(input, 4, 12)?),
-            3 => (3, field(input, 4, 20)?),
-            _ => (1, first / 8),
-        };
+        let (header, count) = plain_header(input, first)?;
         if count > limit { return None; }
         if kind == 0 {
             return Some((input.get(header..header + count)?.to_vec(), header + count));
@@ -165,7 +242,8 @@ pub(crate) fn literals(
         return Some((vec![*input.get(header)?; count], header + 1));
     }
 
-    let width = match format { 2 => 14, 3 => 18, _ => 10 };
+    let format = first / 4 % 4;
+    let width = if format == 2 { 14 } else if format == 3 { 18 } else { 10 };
     let header = (4 + 2 * width) / 8;
     let count = field(input, 4, width)?;
     let size = field(input, 4 + width, width)?;
@@ -173,13 +251,13 @@ pub(crate) fn literals(
     let end = header + size;
     let section = input.get(header..end)?;
     let four = format != 0;
-    let decoded = if kind == 2 {
+    if kind == 2 {
         let (tree, used) = Huffman::parse(section)?;
         let out = tree.decode(section.get(used..)?, count, four)?;
         *table = Some(tree);
-        out
+        Some((out, end))
     } else {
-        table.as_ref()?.decode(section, count, four)?
-    };
-    Some((decoded, end))
+        let out = table.as_ref()?.decode(section, count, four)?;
+        Some((out, end))
+    }
 }

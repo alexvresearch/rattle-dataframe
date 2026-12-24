@@ -1,0 +1,152 @@
+-- Literals, RFC 8878 sections 3.1.1.3.1 and 4.2.
+mod Literals where
+
+from Prim.Native.Nat use log2, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.zstd.specs.Reading use back_end, back_field, field_at, on_some, peeked
+from Rattle.zstd.specs.Tables use Table, next_state, symbol_at, table_in
+from Rattle.zstd.types use fse-State, huffman-Huffman
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Weights
+
+-- Two states take turns. When the bits run out for one, the other gives the last weight.
+abbrev pub weights_from : (steps : ℕ) → List fse-State → List ℕ → (current other end : ℕ) → (weights : List ℕ) → Option (List ℕ)
+weights_from zero _ _ _ _ _ _ = none
+weights_from (suc steps) states input current other end weights = on_some (get_elem? states current) (λ entry.
+  cond (ltb end entry.width) (on_some (symbol_at states other) (λ last. some ((weights ++ [ entry.symbol ]) ++ [ last ])))
+    (on_some (next_state states current input end) (λ next. weights_from steps states input other next.0 next.1 (weights ++ [ entry.symbol ]))))
+
+abbrev pub weights_with : Table → List ℕ → Option (List ℕ)
+weights_with (log, states) input = on_some (back_end input) (λ end. on_some (back_field input end log) (λ first. on_some (back_field input first.1 log) (λ second.
+  weights_from 254 states input first.0 second.0 second.1 [])))
+
+abbrev pub packed_weights : List ℕ → Option (List ℕ)
+packed_weights input = on_some (table_in input 11 6) (λ table. cond (ltb (length input) table.1) none (weights_with table.0 (drop table.1 input)))
+
+abbrev pub nibbles : List ℕ → List ℕ
+nibbles [] = []
+nibbles (byte ∷ rest) = byte / 16 ∷ (byte % 16 ∷ nibbles rest)
+
+-- The weights but the last one, and how many bytes they take up. The first byte says how they are stored.
+abbrev pub weights_in : List ℕ → Option (List ℕ × ℕ)
+weights_in [] = none
+weights_in (first ∷ rest) = cond (ltb first 128)
+  (cond (ltb (length rest) first) none (on_some (packed_weights (take first rest)) (λ weights. some (weights, 1 + first))))
+  (cond (ltb (length rest) ((first - 126) / 2)) none (some (take (first - 127) (nibbles (take ((first - 126) / 2) rest)), 1 + (first - 126) / 2)))
+
+-- ---- Codes
+
+abbrev pub region : (weight : ℕ) → ℕ
+region weight = cond (eqb weight 0) 0 (2 ^ (weight - 1))
+
+abbrev pub regions : List ℕ → ℕ
+regions [] = 0
+regions (weight ∷ rest) = region weight + regions rest
+
+abbrev pub all_low : List ℕ → Bool
+all_low [] = true
+all_low (weight ∷ rest) = cond (ltb 11 weight) false (all_low rest)
+
+abbrev pub occupied : List ℕ → Option ℕ
+occupied weights = cond (all_low weights && (ltb (regions weights) 2048 && ltb 0 (regions weights))) (some (regions weights)) none
+
+-- A symbol of this weight fills this many places with itself and its code's length.
+abbrev pub row_of : List ℕ → (symbol rank width : ℕ) → List (ℕ × ℕ)
+row_of [] _ _ _ = []
+row_of (weight ∷ rest) symbol rank width = cond (eqb weight rank) (replicate (2 ^ (rank - 1)) (symbol, width)) [] ++ row_of rest (suc symbol) rank width
+
+abbrev pub rows_of : (count : ℕ) → List ℕ → (rank depth : ℕ) → List (ℕ × ℕ)
+rows_of zero _ _ _ = []
+rows_of (suc count) weights rank depth = row_of weights 0 rank (depth + 1 - rank) ++ rows_of count weights (suc rank) depth
+
+abbrev pub Tree : Type 0
+Tree = ℕ × List (ℕ × ℕ)
+
+-- All places of the table by rank. At least two codes have the full length.
+abbrev pub tree_with : List ℕ → (depth : ℕ) → Option Tree
+tree_with weights depth = cond (ltb (length (row_of weights 0 1 depth)) 2) none
+  (cond (eqb (length (row_of weights 0 1 depth ++ rows_of (depth - 1) weights 2 depth)) (2 ^ depth))
+    (some (depth, row_of weights 0 1 depth ++ rows_of (depth - 1) weights 2 depth)) none)
+
+-- The last weight fills up the next power of two.
+abbrev pub tree_of : List ℕ → Option Tree
+tree_of weights = cond (ltb 255 (length weights)) none (on_some (occupied weights) (λ sum.
+  let depth = log2 sum + 1 in
+  let gap = 2 ^ depth - sum in
+  cond (eqb (2 ^ log2 gap) gap) (tree_with (weights ++ [ log2 gap + 1 ]) depth) none))
+
+abbrev pub tree_in : List ℕ → Option (Tree × ℕ)
+tree_in input = on_some (weights_in input) (λ weights. on_some (tree_of weights.0) (λ tree. some (tree, weights.1)))
+
+-- ---- Streams
+
+-- The next bits say which place of the table to look at. The code there takes up its own length.
+abbrev pub symbols_from : (count : ℕ) → Tree → List ℕ → (end : ℕ) → (out : List ℕ) → Option (List ℕ)
+symbols_from zero _ _ end out = cond (eqb end 0) (some out) none
+symbols_from (suc count) tree input end out = on_some (peeked input end tree.0) (λ place. on_some (get_elem? tree.1 place) (λ code.
+  cond (ltb end code.1) none (symbols_from count tree input (end - code.1) (out ++ [ code.0 ]))))
+
+abbrev pub stream_from : Tree → List ℕ → (count : ℕ) → (out : List ℕ) → Option (List ℕ)
+stream_from tree input count out = on_some (back_end input) (λ end. symbols_from count tree input end out)
+
+-- The input starts with the lengths of the first three streams.
+abbrev pub streams_from : (steps : ℕ) → Tree → List ℕ → (count i pos : ℕ) → (out : List ℕ) → Option (ℕ × List ℕ)
+streams_from zero _ _ _ _ pos out = some (pos, out)
+streams_from (suc steps) tree input count i pos out =
+  let long = of_little_endian (take 2 (drop (2 * i) input)) in
+  cond (ltb (length input) (pos + long)) none (on_some (stream_from tree (take long (drop pos input)) count out) (λ out.
+    streams_from steps tree input count (suc i) (pos + long) out))
+
+abbrev pub coded : Tree → List ℕ → (count : ℕ) → (four : Bool) → Option (List ℕ)
+coded tree input count false = stream_from tree input count []
+coded tree input count true = cond (ltb count 6 || ltb (length input) 10) none
+  (on_some (streams_from 3 tree input ((count + 3) / 4) 0 6 []) (λ three.
+    stream_from tree (drop three.0 input) (count - 3 * ((count + 3) / 4)) three.1))
+
+-- ---- Sections
+
+abbrev pub Section : Type 0
+Section = (List ℕ × ℕ) × Option Tree
+
+-- How long the header is, and how many literals there are.
+abbrev pub plain_header : List ℕ → (first : ℕ) → Option (ℕ × ℕ)
+plain_header input first = cond (eqb (first / 4 % 4) 1) (on_some (field_at input 4 12) (λ count. some (2, count)))
+  (cond (eqb (first / 4 % 4) 3) (on_some (field_at input 4 20) (λ count. some (3, count))) (some (1, first / 8)))
+
+abbrev pub plain_literals : List ℕ → (first most : ℕ) → Option Tree → Option Section
+plain_literals input first most tree = on_some (plain_header input first) (λ header. cond (ltb most header.1) none
+  (cond (eqb (first % 4) 0)
+    (cond (ltb (length input) (header.0 + header.1)) none (some ((take header.1 (drop header.0 input), header.0 + header.1), tree)))
+    (on_some (get_elem? input header.0) (λ byte. some ((replicate header.1 byte, header.0 + 1), tree)))))
+
+abbrev pub size_width : (format : ℕ) → ℕ
+size_width format = cond (eqb format 2) 14 (cond (eqb format 3) 18 10)
+
+abbrev pub section_out : List ℕ → (kind count : ℕ) → (four : Bool) → (end : ℕ) → Option Tree → Option Section
+section_out section kind count four end tree = cond (eqb kind 2)
+  (on_some (tree_in section) (λ new. cond (ltb (length section) new.1) none
+    (on_some (coded new.0 (drop new.1 section) count four) (λ out. some ((out, end), some new.0)))))
+  (on_some tree (λ old. on_some (coded old section count four) (λ out. some ((out, end), some old))))
+
+abbrev pub coded_literals : List ℕ → (first most : ℕ) → Option Tree → Option Section
+coded_literals input first most tree =
+  let format = first / 4 % 4 in
+  let width = size_width format in
+  let start = (4 + 2 * width) / 8 in
+  on_some (field_at input 4 width) (λ count. on_some (field_at input (4 + width) width) (λ size.
+    cond (ltb most count || ltb (length input) (start + size)) none
+      (section_out (take size (drop start input)) (first % 4) count (cond (eqb format 0) false true) (start + size) tree)))
+
+-- The literals, how many bytes the section takes up, and the codes for a later one.
+abbrev pub literals_in : List ℕ → Option Tree → (most : ℕ) → Option Section
+literals_in input tree most = on_some (get_elem? input 0) (λ first.
+  cond (ltb (first % 4) 2) (plain_literals input first (min most 131072) tree) (coded_literals input first (min most 131072) tree))
+
+abbrev pub tree_now : Option huffman-Huffman → Option Tree
+tree_now none = none
+tree_now (some tree) = some (tree.depth, tree.codes)

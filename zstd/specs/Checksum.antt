@@ -1,0 +1,94 @@
+-- XXH64 with seed zero, https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
+mod Checksum where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian, rotate_left
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub p1 : ℕ
+p1 = 11400714785074694791
+
+abbrev pub p2 : ℕ
+p2 = 14029467366897019727
+
+abbrev pub p3 : ℕ
+p3 = 1609587929392839161
+
+abbrev pub p4 : ℕ
+p4 = 9650029242287828579
+
+abbrev pub p5 : ℕ
+p5 = 2870177450012600261
+
+-- Sums and products keep the low 64 bits.
+abbrev pub plus_64 : (a b : ℕ) → ℕ
+plus_64 a b = (a + b) % 2 ^ 64
+
+abbrev pub times_64 : (a b : ℕ) → ℕ
+times_64 a b = a * b % 2 ^ 64
+
+abbrev pub turned : (n places : ℕ) → ℕ
+turned n places = rotate_left 64 n places
+
+abbrev pub mix : (state word : ℕ) → ℕ
+mix state word = times_64 (turned (plus_64 state (times_64 word p2)) 31) p1
+
+abbrev pub join : (sum lane : ℕ) → ℕ
+join sum lane = plus_64 (times_64 (bit_xor sum (mix 0 lane)) p1) p4
+
+abbrev pub long_at : List ℕ → (start : ℕ) → ℕ
+long_at bytes start = of_little_endian (take 8 (drop start bytes))
+
+abbrev pub Lanes : Type 0
+Lanes = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub lanes : Lanes
+lanes = (plus_64 p1 p2, p2, 0, 2 ^ 64 - p1)
+
+abbrev pub joined_lanes : (a b c d : ℕ) → ℕ
+joined_lanes a b c d =
+  join (join (join (join (plus_64 (plus_64 (plus_64 (turned a 1) (turned b 7)) (turned c 12)) (turned d 18)) a) b) c) d
+
+-- The sum of all whole rounds, and the bytes after them.
+abbrev pub rounds : (steps : ℕ) → Lanes → List ℕ → ℕ × List ℕ
+rounds zero lanes bytes = (joined_lanes lanes.0 lanes.1 lanes.2 lanes.3, bytes)
+rounds (suc steps) (a, b, c, d) bytes = cond (ltb (length bytes) 32) (joined_lanes a b c d, bytes)
+  (rounds steps (mix a (long_at bytes 0), mix b (long_at bytes 8), mix c (long_at bytes 16), mix d (long_at bytes 24)) (drop 32 bytes))
+
+abbrev pub add_long : (sum word : ℕ) → ℕ
+add_long sum word = plus_64 (times_64 (turned (bit_xor sum (mix 0 word)) 27) p1) p4
+
+abbrev pub add_word : (sum word : ℕ) → ℕ
+add_word sum word = plus_64 (times_64 (turned (bit_xor sum (times_64 word p1)) 23) p2) p3
+
+abbrev pub add_byte : (sum byte : ℕ) → ℕ
+add_byte sum byte = times_64 (turned (bit_xor sum (times_64 byte p5)) 11) p1
+
+abbrev pub add_bytes : (sum : ℕ) → List ℕ → ℕ
+add_bytes sum [] = sum
+add_bytes sum (byte ∷ rest) = add_bytes (add_byte sum byte) rest
+
+abbrev pub short_tail : (sum : ℕ) → List ℕ → ℕ
+short_tail sum bytes = cond (ltb (length bytes) 4) (add_bytes sum bytes) (add_bytes (add_word sum (of_little_endian (take 4 bytes))) (drop 4 bytes))
+
+abbrev pub tail : (steps sum : ℕ) → List ℕ → ℕ
+tail zero sum bytes = short_tail sum bytes
+tail (suc steps) sum bytes = cond (ltb (length bytes) 8) (short_tail sum bytes) (tail steps (add_long sum (long_at bytes 0)) (drop 8 bytes))
+
+abbrev pub avalanche : (sum : ℕ) → ℕ
+avalanche sum =
+  let one = times_64 (bit_xor sum (sum / 2 ^ 33)) p2 in
+  let two = times_64 (bit_xor one (one / 2 ^ 29)) p3 in
+  bit_xor two (two / 2 ^ 32)
+
+abbrev pub xxh64 : List ℕ → ℕ
+xxh64 bytes =
+  let start : ℕ × List ℕ = cond (ltb (length bytes) 32) (p5, bytes) (rounds (length bytes) lanes bytes) in
+  avalanche (tail (length start.1) (plus_64 start.0 (length bytes)) start.1)
+
+-- A frame keeps its low 32 bits.
+abbrev pub xxh64_low : List ℕ → ℕ
+xxh64_low bytes = xxh64 bytes % 2 ^ 32

@@ -3,9 +3,10 @@
 
 use crate::bits::{log2, low, power, Bits, Fields};
 
-ghost { from Prim.Native.Nat use ◌^◌, ◌<◌, ◌≤◌ };
-ghost { from RattleGenerated.Prelude use Some };
-ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌^◌, ◌<◌, ◌≤◌, ◌+◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
+ghost { from native.List use get_elem?, length, replicate };
+ghost { from std.List use ◌++◌ };
 ghost { from std.Path use ◌≡◌ };
 
 #[derive(Drop)]
@@ -21,118 +22,223 @@ pub(crate) struct Fse {
     states: Vec<State>,
 }
 
+/// A code is a symbol's count and one more. Zero stands for a probability
+/// below one, which still takes one state.
+#[inline]
+fn slots(code: u16) -> usize
+    ensures { result ≡ specs.slots_of code }
+{
+    if code == 0 { 1 } else { code as usize - 1 }
+}
+
+/// Each symbol's number of states, if they fill the table.
+fn ranks(codes: &[u16], size: usize) -> Option<Vec<usize>>
+    requires small { size ≤ 512 }
+    ensures { result ≡ specs.ranks_of codes.now size }
+{
+    let mut rest = codes;
+    let mut out = Vec::with_capacity(codes.len());
+    let mut total = 0usize;
+    let mut present = 0usize;
+    while !rest.is_empty() {
+        let n = slots(rest[0]);
+        total += n;
+        if total > size { return None; }
+        if n != 0 { present += 1; }
+        out.push(n);
+        rest = &rest[1..];
+    }
+    if total != size || present < 2 { return None; }
+    Some(out)
+}
+
+/// Low-probability symbols occupy the last slots in reverse order.
+fn set_lows(codes: &[u16], table: &mut Vec<usize>) -> usize
+    requires room { specs.lows_in codes.now ≤ length table.old }
+    ensures { specs.lows_set codes.now 0 (length table.old) table.old ≡ (result, table.new) }
+    ensures long { length table.new ≡ length table.old }
+{
+    let mut rest = codes;
+    let mut limit = table.len();
+    let mut symbol = 0usize;
+    while !rest.is_empty() {
+        if rest[0] == 0 {
+            limit -= 1;
+            table[limit] = symbol;
+        }
+        symbol += 1;
+        rest = &rest[1..];
+    }
+    limit
+}
+
+/// The other symbols, each as often as it has states.
+fn order(codes: &[u16], size: usize) -> Vec<usize>
+    requires few { specs.total_of codes.now ≤ 512 }
+    ensures { result ≡ specs.order_of codes.now 0 }
+{
+    let mut rest = codes;
+    let mut out = Vec::with_capacity(size);
+    let mut symbol = 0usize;
+    while !rest.is_empty() {
+        if rest[0] > 1 {
+            let n = rest[0] as usize - 1;
+            out.resize(out.len() + n, symbol);
+        }
+        symbol += 1;
+        rest = &rest[1..];
+    }
+    out
+}
+
+/// Steps of a fixed size meet every slot once.
+fn walk(order: &[usize], limit: usize, log: usize, table: &mut Vec<usize>)
+    requires small { log ≤ 9 }
+    requires sized { length table.old ≡ 2 ^ log }
+    ensures { table.new ≡ specs.walked (2 ^ log) (2 ^ log) limit 0 order.now table.old }
+    ensures long { length table.new ≡ length table.old }
+{
+    let size = power(log);
+    let step = size / 2 + size / 8 + 3;
+    let mut rest = order;
+    let mut place = 0usize;
+    let mut left = size;
+    while left > 0 {
+        if !rest.is_empty() && place < limit {
+            table[place] = rest[0];
+            rest = &rest[1..];
+        }
+        place = low(place + step, log);
+        left -= 1;
+    }
+}
+
+/// Each state of a symbol has the next higher rank.
+fn states(table: &[usize], ranks: Vec<usize>, log: usize) -> Option<Vec<State>>
+    requires small { log ≤ 9 }
+    requires few { length ranks ≤ 256 }
+    ensures { result ≡ specs.states_of log table.now ranks }
+{
+    let size = power(log);
+    let mut ranks = ranks;
+    let mut rest = table;
+    let mut out = Vec::with_capacity(table.len());
+    while !rest.is_empty() {
+        let symbol = rest[0];
+        // Between the symbol's count and twice that, so within two sizes.
+        let r = *ranks.get(symbol)?;
+        if r == 0 || r >= 2 * size { return None; }
+        let width = log - log2(r);
+        out.push(State { symbol: symbol as u8, width: width as u8, base: (r * power(width) - size) as u16 });
+        ranks[symbol] = r + 1;
+        rest = &rest[1..];
+    }
+    Some(out)
+}
+
+/// With `left` states to give, normalized counts use a truncated binary code.
+fn code(fields: &mut Fields<'_>, left: usize) -> Option<usize>
+    requires few { left ≤ 512 }
+    ensures most { (it : _) → result ≡ Some it → it ≤ left + 1 }
+    ensures input { fields.new.input ≡ fields.old.input }
+    ensures exact { specs.code_at fields.old.input.now fields.old.pos left ≡ elim result [ Some it ↦ Some (it, fields.new.pos) | None ↦ None ] }
+{
+    let width = log2(left + 1);
+    let half = power(width);
+    let short = 2 * half - (left + 2);
+    let code = fields.read(width)?;
+    if code < short { return Some(code); }
+    if fields.read(1)? == 1 { Some(code + half - short) } else { Some(code) }
+}
+
+/// After a count of zero, two bits say how many more follow, and three of
+/// them that two more bits do.
+fn zeros(fields: &mut Fields<'_>, highest: usize, codes: &mut Vec<u16>) -> Option<()>
+    requires few { highest ≤ 255 }
+    ensures input { fields.new.input ≡ fields.old.input }
+    ensures long { result ≡ Some tt → length codes.old ≤ length codes.new }
+    ensures exact {
+        specs.zeros_at (highest + 1) fields.old.input.now highest codes.old fields.old.pos
+            ≡ elim result [ Some _ ↦ Some (codes.new, fields.new.pos) | None ↦ None ]
+    }
+{
+    loop {
+        let more = fields.read(2)?;
+        if codes.len() + more > highest { return None; }
+        codes.resize(codes.len() + more, 1);
+        if more != 3 { return Some(()); }
+    }
+}
+
 impl Fse {
-    pub(crate) fn rle(symbol: u8) -> Self {
+    pub(crate) fn rle(symbol: u8) -> Self
+        ensures log { result.log ≡ 0 }
+        ensures states { result.states ≡ specs.rle_states symbol }
+    {
         Self { log: 0, states: vec![State { symbol, width: 0, base: 0 }] }
     }
 
-    pub(crate) fn new(counts: &[i16], log: usize) -> Option<Self> {
-        if log < 5 || log > 9 || counts.len() > 256 { return None; }
+    pub(crate) fn new(codes: &[u16], log: usize) -> Option<Self>
+        ensures { specs.table_of codes.now log ≡ elim result [ Some it ↦ Some (it.log, it.states) | None ↦ None ] }
+    {
+        if log < 5 || log > 9 || codes.len() > 256 { return None; }
         let size = power(log);
-        let mut symbols = vec![0usize; size];
-        let mut rank = Vec::with_capacity(counts.len());
-        let mut limit = size;
-        let mut total = 0usize;
-        let mut present = 0usize;
-        let mut symbol = 0usize;
-        while symbol < counts.len() {
-            let count = counts[symbol];
-            if count < -1 { return None; }
-            let n = if count == -1 { 1 } else { count as usize };
-            total += n;
-            if total > size { return None; }
-            if n != 0 { present += 1; }
-            rank.push(n);
-            // Low-probability symbols occupy the last slots in reverse order.
-            if count == -1 {
-                limit -= 1;
-                symbols[limit] = symbol;
-            }
-            symbol += 1;
-        }
-        if total != size || present < 2 { return None; }
-        let step = size / 2 + size / 8 + 3;
-        let mut pos = 0usize;
-        let mut symbol = 0usize;
-        while symbol < counts.len() {
-            let mut left = counts[symbol].max(0) as usize;
-            while left > 0 {
-                symbols[pos] = symbol;
-                loop {
-                    pos = low(pos + step, log);
-                    if pos < limit { break; }
-                }
-                left -= 1;
-            }
-            symbol += 1;
-        }
-        let mut states = Vec::with_capacity(size);
-        let mut i = 0usize;
-        while i < symbols.len() {
-            let symbol = symbols[i];
-            // Between the symbol's count and twice that, so within two sizes.
-            let r = *rank.get(symbol)?;
-            if r == 0 || r >= 2 * size { return None; }
-            let width = log - log2(r);
-            states.push(State { symbol: symbol as u8, width: width as u8, base: (r * power(width) - size) as u16 });
-            rank[symbol] = r + 1;
-            i += 1;
-        }
-        Some(Self { log, states })
+        let ranks = ranks(codes, size)?;
+        let mut table = vec![0usize; size];
+        let limit = set_lows(codes, &mut table);
+        walk(&order(codes, size), limit, log, &mut table);
+        Some(Self { log, states: states(&table, ranks, log)? })
     }
 
     /// Read the counts from the front of the input. Also return its length.
-    pub(crate) fn parse(input: &[u8], max_symbol: usize, max_log: usize) -> Option<(Self, usize)> {
+    pub(crate) fn parse(input: &[u8], highest: usize, most: usize) -> Option<(Self, usize)>
+        requires few { length input.now ≤ 131072 }
+        ensures {
+            specs.table_in input.now highest most ≡ elim result [ Some it ↦ Some ((it.0.log, it.0.states), it.1) | None ↦ None ]
+        }
+    {
         let mut fields = Fields::new(input);
         let log = fields.read(4)? + 5;
-        if log > max_log || log > 9 || max_symbol > 255 { return None; }
+        if log > most || log > 9 || highest > 255 { return None; }
         let mut left = power(log);
-        let mut counts = Vec::new();
+        let mut codes = Vec::new();
         while left > 0 {
-            if counts.len() > max_symbol { return None; }
-            // Normalized values -1 through left use a truncated binary code.
-            let width = log2(left + 1);
-            let half = power(width);
-            let short = 2 * half - (left + 2);
-            let mut code = fields.read(width)?;
-            if code >= short && fields.read(1)? == 1 {
-                code += half - short;
-            }
-            counts.push(code as i16 - 1);
-            if code == 1 {
-                loop {
-                    let repeat = fields.read(2)?;
-                    if counts.len() + repeat > max_symbol { return None; }
-                    let mut zeros = repeat;
-                    while zeros > 0 {
-                        counts.push(0);
-                        zeros -= 1;
-                    }
-                    if repeat != 3 { break; }
-                }
-            } else {
-                left = left.checked_sub(if code == 0 { 1 } else { code - 1 })?;
-            }
+            if codes.len() > highest { return None; }
+            let code = code(&mut fields, left)?;
+            codes.push(code as u16);
+            if code == 1 { zeros(&mut fields, highest, &mut codes)?; }
+            left -= slots(code as u16);
         }
-        Some((Self::new(&counts, log)?, fields.used()))
+        Some((Self::new(&codes, log)?, fields.used()))
     }
 
-    pub(crate) fn start(&self, bits: &mut Bits<'_>) -> Option<usize> {
+    pub(crate) fn start(&self, bits: &mut Bits<'_>) -> Option<usize>
+        ensures input { bits.new.input ≡ bits.old.input }
+        ensures exact { specs.back_field bits.old.input.now bits.old.end self.now.log ≡ elim result [ Some it ↦ Some (it, bits.new.end) | None ↦ None ] }
+    {
         bits.read(self.log)
     }
 
     #[inline]
-    pub(crate) fn state(&self, state: usize) -> Option<&State> {
+    pub(crate) fn state(&self, state: usize) -> Option<&State>
+        ensures { get_elem? self.now.states state ≡ elim result [ Some it ↦ Some it.now | None ↦ None ] }
+    {
         self.states.get(state)
     }
 
     #[inline]
-    pub(crate) fn symbol(&self, state: usize) -> Option<usize> {
+    pub(crate) fn symbol(&self, state: usize) -> Option<usize>
+        ensures { result ≡ specs.symbol_at self.now.states state }
+        ensures small { (it : _) → result ≡ Some it → it < 256 }
+    {
         Some(self.states.get(state)?.symbol as usize)
     }
 
     #[inline]
-    pub(crate) fn next(&self, state: usize, bits: &mut Bits<'_>) -> Option<usize> {
+    pub(crate) fn next(&self, state: usize, bits: &mut Bits<'_>) -> Option<usize>
+        ensures input { bits.new.input ≡ bits.old.input }
+        ensures exact { specs.next_state self.now.states state bits.old.input.now bits.old.end ≡ elim result [ Some it ↦ Some (it, bits.new.end) | None ↦ None ] }
+    {
         let current = self.states.get(state)?;
         Some(current.base as usize + bits.read(current.width as usize)?)
     }

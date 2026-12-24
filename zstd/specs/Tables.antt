@@ -1,0 +1,114 @@
+-- Finite state entropy tables, RFC 8878 section 4.1.
+mod Tables where
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.zstd.specs.Reading use back_field, front_field, on_some
+from Rattle.zstd.types use fse-State
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, replicate, set
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A symbol's code is one more than its count. Zero stands for a probability below one, which still takes one state.
+abbrev pub slots_of : (code : ℕ) → ℕ
+slots_of code = cond (eqb code 0) 1 (code - 1)
+
+abbrev pub total_of : (codes : List ℕ) → ℕ
+total_of [] = 0
+total_of (code ∷ rest) = slots_of code + total_of rest
+
+abbrev pub present_of : (codes : List ℕ) → ℕ
+present_of [] = 0
+present_of (code ∷ rest) = cond (eqb (slots_of code) 0) 0 1 + present_of rest
+
+-- The counts fill the table, and at least two symbols have states.
+abbrev pub ranks_of : (codes : List ℕ) → (size : ℕ) → Option (List ℕ)
+ranks_of codes size = cond (eqb (total_of codes) size && ltb 1 (present_of codes)) (some (map slots_of codes)) none
+
+abbrev pub lows_in : (codes : List ℕ) → ℕ
+lows_in [] = 0
+lows_in (code ∷ rest) = cond (eqb code 0) 1 0 + lows_in rest
+
+-- Symbols with a probability below one take the last states, from the end. The result starts with where they begin.
+abbrev pub lows_set : (codes : List ℕ) → (symbol limit : ℕ) → (table : List ℕ) → ℕ × List ℕ
+lows_set [] _ limit table = (limit, table)
+lows_set (code ∷ rest) symbol limit table =
+  cond (eqb code 0) (lows_set rest (suc symbol) (limit - 1) (set table (limit - 1) symbol)) (lows_set rest (suc symbol) limit table)
+
+-- The other symbols, each as often as it has states.
+abbrev pub order_of : (codes : List ℕ) → (symbol : ℕ) → List ℕ
+order_of [] _ = []
+order_of (code ∷ rest) symbol = replicate (code - 1) symbol ++ order_of rest (suc symbol)
+
+-- They take the places below `limit` in the order in which steps of a fixed size meet them.
+abbrev pub walked : (tries size limit place : ℕ) → (order table : List ℕ) → List ℕ
+walked zero _ _ _ _ table = table
+walked (suc tries) size limit place [] table = walked tries size limit ((place + (size / 2 + size / 8 + 3)) % size) [] table
+walked (suc tries) size limit place (first ∷ rest) table = cond (ltb place limit)
+  (walked tries size limit ((place + (size / 2 + size / 8 + 3)) % size) rest (set table place first))
+  (walked tries size limit ((place + (size / 2 + size / 8 + 3)) % size) (first ∷ rest) table)
+
+abbrev pub state_with : (log symbol rank : ℕ) → fse-State
+state_with log symbol rank = record { symbol = symbol; width = log - log2 rank; base = rank * 2 ^ (log - log2 rank) - 2 ^ log; }
+
+-- Each state of a symbol has the next higher rank.
+abbrev pub states_of : (log : ℕ) → (table ranks : List ℕ) → Option (List fse-State)
+states_of _ [] _ = some []
+states_of log (symbol ∷ rest) ranks =
+  cond (eqb (get_or ranks symbol 0) 0 || ltb (2 * 2 ^ log - 1) (get_or ranks symbol 0)) none
+    (on_some (states_of log rest (set ranks symbol (get_or ranks symbol 0 + 1))) (λ more. some (state_with log symbol (get_or ranks symbol 0) ∷ more)))
+
+abbrev pub Table : Type 0
+Table = ℕ × List fse-State
+
+abbrev pub spread : (codes : List ℕ) → (size : ℕ) → List ℕ
+spread codes size =
+  walked size size (lows_set codes 0 size (replicate size 0)).0 0 (order_of codes 0) (lows_set codes 0 size (replicate size 0)).1
+
+abbrev pub table_of : (codes : List ℕ) → (log : ℕ) → Option Table
+table_of codes log = cond (ltb log 5 || (ltb 9 log || ltb 256 (length codes))) none
+  (on_some (ranks_of codes (2 ^ log)) (λ ranks. on_some (states_of log (spread codes (2 ^ log)) ranks) (λ states. some (log, states))))
+
+-- ---- Tables in the input, RFC 8878 section 4.1.1
+
+-- With `left` states to give, a code is at most `left + 1`. The lowest codes save a bit.
+abbrev pub code_at : List ℕ → (pos left : ℕ) → Option (ℕ × ℕ)
+code_at input pos left =
+  let half = 2 ^ log2 (left + 1) in
+  let short = 2 * half - (left + 2) in
+  on_some (front_field input pos (log2 (left + 1))) (λ code. cond (ltb code.0 short) (some code)
+    (on_some (front_field input code.1 1) (λ more. some (cond (eqb more.0 1) (code.0 + half - short) code.0, more.1))))
+
+-- After a count of zero, two bits say how many more follow. Three of them mean that two more bits do.
+abbrev pub zeros_at : (steps : ℕ) → List ℕ → (highest : ℕ) → (codes : List ℕ) → (pos : ℕ) → Option (List ℕ × ℕ)
+zeros_at zero _ _ _ _ = none
+zeros_at (suc steps) input highest codes pos = on_some (front_field input pos 2) (λ more.
+  cond (ltb highest (length codes + more.0)) none
+    (cond (eqb more.0 3) (zeros_at steps input highest (codes ++ replicate more.0 1) more.1) (some (codes ++ replicate more.0 1, more.1))))
+
+abbrev pub codes_at : (steps : ℕ) → List ℕ → (highest left : ℕ) → (codes : List ℕ) → (pos : ℕ) → Option (List ℕ × ℕ)
+codes_at zero _ _ left codes pos = cond (eqb left 0) (some (codes, pos)) none
+codes_at (suc steps) input highest left codes pos = cond (eqb left 0) (some (codes, pos)) (cond (ltb highest (length codes)) none
+  (on_some (code_at input pos left) (λ code.
+    on_some (cond (eqb code.0 1) (zeros_at (suc highest) input highest (codes ++ [ code.0 ]) code.1) (some (codes ++ [ code.0 ], code.1))) (λ more.
+      codes_at steps input highest (left - slots_of code.0) more.0 more.1))))
+
+-- The table, and how many bytes it takes up.
+abbrev pub table_in : List ℕ → (highest most : ℕ) → Option (Table × ℕ)
+table_in input highest most = on_some (front_field input 0 4) (λ log.
+  cond (ltb most (log.0 + 5) || (ltb 9 (log.0 + 5) || ltb 255 highest)) none
+    (on_some (codes_at (suc highest) input highest (2 ^ (log.0 + 5)) [] log.1) (λ codes.
+      on_some (table_of codes.0 (log.0 + 5)) (λ table. some (table, (codes.1 + 7) / 8)))))
+
+-- The state after this one.
+abbrev pub next_state : List fse-State → (state : ℕ) → List ℕ → (end : ℕ) → Option (ℕ × ℕ)
+next_state states state input end = on_some (get_elem? states state) (λ current.
+  on_some (back_field input end current.width) (λ low. some (current.base + low.0, low.1)))
+
+abbrev pub symbol_at : List fse-State → (state : ℕ) → Option ℕ
+symbol_at states state = on_some (get_elem? states state) (λ current. some current.symbol)
+
+-- One symbol alone takes no bits.
+abbrev pub rle_states : (symbol : ℕ) → List fse-State
+rle_states symbol = [ record { symbol = symbol; width = 0; base = 0; } ]
