@@ -122,13 +122,17 @@ fn histories_for(time: &str, aggs: &[Agg], span: Span, inputs: &[&Column]) -> Re
               × specs.TimeRecall span.closed span.width [] [] aggs.now (specs.cells_all time.now aggs.now (map (λ it. specs.type_of it.now) inputs.now) []) histories ]
     }
 {
-    let Some((agg, aggs)) = aggs.split_first() else { return Ok(Vec::new()); };
-    let Some((input, inputs)) = inputs.split_first() else { return Ok(Vec::new()); };
-    let Some(history) = TimeHistory::new(agg.op, span, input.data_type()) else {
-        return Err(ReportError::TypeMismatch(source_of(time, agg).to_string()));
-    };
-    let mut histories = vec![history];
-    histories.append(&mut histories_for(time, aggs, span, inputs)?);
+    let mut histories = Vec::with_capacity(aggs.len());
+    let mut aggs = aggs;
+    let mut inputs = inputs;
+    while !aggs.is_empty() && !inputs.is_empty() {
+        let Some(history) = TimeHistory::new(aggs[0].op, span, inputs[0].data_type()) else {
+            return Err(ReportError::TypeMismatch(source_of(time, &aggs[0]).to_string()));
+        };
+        histories.push(history);
+        aggs = &aggs[1..];
+        inputs = &inputs[1..];
+    }
     Ok(histories)
 }
 
@@ -150,11 +154,16 @@ fn changed(bound: &Bound, names: &[String], time: &str, aggs: &[Agg], clock: &Co
 fn other_input(histories: &[TimeHistory], time: &str, aggs: &[Agg], inputs: &[&Column]) -> Option<ReportError>
     ensures { result ≡ specs.other_input time.now aggs.now (map (λ it. it.kind) histories.now) (map (λ it. it.now) inputs.now) }
 {
-    let Some((agg, aggs)) = aggs.split_first() else { return None; };
-    let Some((history, histories)) = histories.split_first() else { return None; };
-    let Some((input, inputs)) = inputs.split_first() else { return None; };
-    if !history.takes(input) { return Some(ReportError::SchemaMismatch(source_of(time, agg).to_string())); }
-    other_input(histories, time, aggs, inputs)
+    let mut aggs = aggs;
+    let mut histories = histories;
+    let mut inputs = inputs;
+    while !aggs.is_empty() && !histories.is_empty() && !inputs.is_empty() {
+        if !histories[0].takes(inputs[0]) { return Some(ReportError::SchemaMismatch(source_of(time, &aggs[0]).to_string())); }
+        aggs = &aggs[1..];
+        histories = &histories[1..];
+        inputs = &inputs[1..];
+    }
+    None
 }
 
 impl Bound {
@@ -199,14 +208,20 @@ fn push_all(histories: &mut [TimeHistory], times: &[Option<i64>], inputs: &[&Col
               × (elim result [ Some _ ↦ ⊤ | None ↦ specs.TimeRecall closed width (past ++ ids.now) (clock ++ times.now) aggs (specs.cells_joined aggs befores (map (λ it. it.now) inputs.now)) histories.new ])
     }
 {
-    let Some((history, histories)) = histories.split_first_mut() else { return None; };
-    let Some((input, inputs)) = inputs.split_first() else { return None; };
-    let mine = match history.push(times, input, count, ids) {
-        Ok(column) => { columns.push(column); None }
-        Err(fault) => Some((at, fault)),
-    };
-    let other = push_all(histories, times, inputs, at + 1, count, ids, columns);
-    sooner(mine, other)
+    let mut histories = histories;
+    let mut inputs = inputs;
+    let mut at = at;
+    let mut first = None;
+    while let Some((history, after)) = histories.split_first_mut() && let Some((input, rest)) = inputs.split_first() {
+        first = sooner(first, match history.push(times, input, count, ids) {
+            Ok(column) => { columns.push(column); None }
+            Err(fault) => Some((at, fault)),
+        });
+        histories = after;
+        inputs = rest;
+        at += 1;
+    }
+    first
 }
 
 fn row_fault(aggs: &[Agg], rows: usize, place: Place) -> TimeWindowError

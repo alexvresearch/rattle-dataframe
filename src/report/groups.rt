@@ -108,33 +108,45 @@ fn tallies_for(other: &str, aggs: &[Agg], inputs: &[&Column]) -> Result<Vec<Tall
               × specs.TallyRecall [] aggs.now (specs.blank_cells aggs.now (map (λ it. specs.type_of it.now) inputs.now)) tallies ]
     }
 {
-    let Some((agg, aggs)) = aggs.split_first() else { return Ok(Vec::new()); };
-    let Some((input, inputs)) = inputs.split_first() else { return Ok(Vec::new()); };
-    let Some(tally) = Tally::new(agg.op, input.data_type()) else {
-        return Err(ReportError::TypeMismatch(source_of(other, agg).to_string()));
-    };
-    let mut tallies = vec![tally];
-    tallies.append(&mut tallies_for(other, aggs, inputs)?);
+    let mut tallies = Vec::with_capacity(aggs.len());
+    let mut aggs = aggs;
+    let mut inputs = inputs;
+    while !aggs.is_empty() && !inputs.is_empty() {
+        let Some(tally) = Tally::new(aggs[0].op, inputs[0].data_type()) else {
+            return Err(ReportError::TypeMismatch(source_of(other, &aggs[0]).to_string()));
+        };
+        tallies.push(tally);
+        aggs = &aggs[1..];
+        inputs = &inputs[1..];
+    }
     Ok(tallies)
 }
 
 fn blank_labels(keys: &[&Column]) -> Vec<Column>
     ensures { result ≡ specs.blank_labels (map (λ it. it.now) keys.now) }
 {
-    let Some((key, keys)) = keys.split_first() else { return Vec::new(); };
-    let mut labels = vec![gather(key, &[])];
-    labels.append(&mut blank_labels(keys));
+    let mut labels = Vec::with_capacity(keys.len());
+    let mut rest = keys;
+    while !rest.is_empty() {
+        labels.push(gather(rest[0], &[]));
+        rest = &rest[1..];
+    }
     labels
 }
 
 fn other_input(tallies: &[Tally], other: &str, aggs: &[Agg], inputs: &[&Column]) -> Option<ReportError>
     ensures { result ≡ specs.other_input other.now aggs.now (map (λ it. it.kind) tallies.now) (map (λ it. it.now) inputs.now) }
 {
-    let Some((agg, aggs)) = aggs.split_first() else { return None; };
-    let Some((tally, tallies)) = tallies.split_first() else { return None; };
-    let Some((input, inputs)) = inputs.split_first() else { return None; };
-    if !same_type(input.data_type(), tally.kind) { return Some(ReportError::SchemaMismatch(source_of(other, agg).to_string())); }
-    other_input(tallies, other, aggs, inputs)
+    let mut aggs = aggs;
+    let mut tallies = tallies;
+    let mut inputs = inputs;
+    while !aggs.is_empty() && !tallies.is_empty() && !inputs.is_empty() {
+        if !same_type(inputs[0].data_type(), tallies[0].kind) { return Some(ReportError::SchemaMismatch(source_of(other, &aggs[0]).to_string())); }
+        aggs = &aggs[1..];
+        tallies = &tallies[1..];
+        inputs = &inputs[1..];
+    }
+    None
 }
 
 /// Give every tally its rows. Of two that fail in one row the first counts.
@@ -150,11 +162,17 @@ fn push_all(tallies: &mut [Tally], inputs: &[&Column], at: usize, count: usize, 
               × (elim result [ Some _ ↦ ⊤ | None ↦ specs.TallyRecall (past ++ ids.now) aggs (specs.report_joined aggs befores (map (λ it. it.now) inputs.now)) tallies.new ])
     }
 {
-    let Some((tally, tallies)) = tallies.split_first_mut() else { return None; };
-    let Some((input, inputs)) = inputs.split_first() else { return None; };
-    let mine = match tally.push(input, count, ids) { Some(fault) => Some((at, fault)), None => None };
-    let other = push_all(tallies, inputs, at + 1, count, ids);
-    sooner(mine, other)
+    let mut tallies = tallies;
+    let mut inputs = inputs;
+    let mut at = at;
+    let mut first = None;
+    while let Some((tally, after)) = tallies.split_first_mut() && let Some((input, rest)) = inputs.split_first() {
+        first = sooner(first, match tally.push(input, count, ids) { Some(fault) => Some((at, fault)), None => None });
+        tallies = after;
+        inputs = rest;
+        at += 1;
+    }
+    first
 }
 
 /// The rows that bring a new number. The numbers count up from `next`.
@@ -175,10 +193,14 @@ fn fresh_rows(ids: &[usize], next: usize) -> Vec<usize>
 fn add_labels(labels: &mut [Column], keys: &[&Column], rows: &[usize]) -> Result<(), BatchError>
     ensures { elim result [ Ok _ ↦ Ok labels.new | Err error ↦ Err error ] ≡ specs.labels_joined labels.old (map (λ it. specs.rows_at rows.now it.now) keys.now) }
 {
-    let Some((label, labels)) = labels.split_first_mut() else { return Ok(()); };
-    let Some((key, keys)) = keys.split_first() else { return Ok(()); };
-    label.append(gather(key, rows))?;
-    add_labels(labels, keys, rows)
+    let mut labels = labels;
+    let mut keys = keys;
+    while let Some((label, after)) = labels.split_first_mut() && let Some((key, rest)) = keys.split_first() {
+        label.append(gather(key, rows))?;
+        labels = after;
+        keys = rest;
+    }
+    Ok(())
 }
 
 fn finish_all(tallies: &[Tally], count: usize, columns: &mut Vec<Column>)
@@ -187,9 +209,11 @@ fn finish_all(tallies: &[Tally], count: usize, columns: &mut Vec<Column>)
           → columns.new ≡ columns.old ++ specs.numbered_columns past aggs befores (specs.counted_from 0 count)
     }
 {
-    let Some((tally, tallies)) = tallies.split_first() else { return; };
-    columns.push(tally.finish(count));
-    finish_all(tallies, count, columns);
+    let mut rest = tallies;
+    while !rest.is_empty() {
+        columns.push(rest[0].finish(count));
+        rest = &rest[1..];
+    }
 }
 
 /// The groups after another batch. `rows` came before it.
