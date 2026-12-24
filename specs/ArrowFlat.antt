@@ -1,0 +1,141 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.dataframe.types use arrow-Error, arrow-flat-Table
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- The part of FlatBuffers that Arrow uses, read from bytes. Every function gives
+-- what is stored there, or why it can't be read.
+
+abbrev pub on_ok : {A B : Type 0} → Result A arrow-Error → (A → Result B arrow-Error) → Result B arrow-Error
+on_ok (Ok value) next = next value
+on_ok (Err error) _ = Err error
+
+-- `size` bytes from `start` on.
+abbrev pub span_at : (bytes : List ℕ) (start size : ℕ) → Result (List ℕ) arrow-Error
+span_at bytes start size = cond (leb (start + size) (length bytes)) (Ok (take size (drop start bytes))) (Err arrow-Error.Truncated)
+
+abbrev pub half_at : List ℕ → ℕ → Result ℕ arrow-Error
+half_at bytes at = on_ok (span_at bytes at 2) (λ part. Ok (of_little_endian part))
+
+abbrev pub word_at : List ℕ → ℕ → Result ℤ arrow-Error
+word_at bytes at = on_ok (span_at bytes at 4) (λ part. Ok (signed 32 (of_little_endian part)))
+
+abbrev pub wide_at : List ℕ → ℕ → Result ℤ arrow-Error
+wide_at bytes at = on_ok (span_at bytes at 8) (λ part. Ok (signed 64 (of_little_endian part)))
+
+abbrev pub size_of : ℤ → Result ℕ arrow-Error
+size_of (pos n) = Ok n
+size_of (negsuc _) = Err arrow-Error.InvalidMetadata
+
+-- A reference is the distance from where it stands. It only goes forward.
+abbrev pub target_at : List ℕ → ℕ → Result ℕ arrow-Error
+target_at bytes slot =
+  on_ok (word_at bytes slot) (λ stored. on_ok (size_of stored) (λ distance.
+    cond (ltb distance 4 || not (eqb (distance % 4) 0)) (Err arrow-Error.InvalidMetadata)
+      (cond (leb (slot + distance) (length bytes)) (Ok (slot + distance)) (Err arrow-Error.Truncated))))
+
+-- All the bytes, where the table starts, its list of fields and its size.
+abbrev pub FlatTable : Type 0
+FlatTable = List ℕ × (ℕ × (List ℕ × ℕ))
+
+abbrev pub flat_of : arrow-flat-Table → FlatTable
+flat_of it = (it.bytes.now, (it.pos, (it.fields.now, it.size)))
+
+-- Where the list of fields starts. It can stand on either side of the table.
+abbrev pub fields_from : (total at : ℕ) → ℤ → Result ℕ arrow-Error
+fields_from _ at (pos back) = cond (ltb at back) (Err arrow-Error.InvalidMetadata) (Ok (at - back))
+fields_from total at (negsuc ahead) = cond (leb (at + suc ahead) total) (Ok (at + suc ahead)) (Err arrow-Error.Truncated)
+
+abbrev pub table_with : (bytes : List ℕ) (at list len size : ℕ) → Result FlatTable arrow-Error
+table_with bytes at list len size =
+  cond (ltb list 4 || (not (eqb (list % 2) 0) || (ltb len 4 || (not (eqb (len % 2) 0) || ltb size 4)))) (Err arrow-Error.InvalidMetadata)
+    (on_ok (span_at bytes list len) (λ fields. on_ok (span_at bytes at size) (λ _.
+      cond (ltb list (at + size) && ltb at (list + len)) (Err arrow-Error.InvalidMetadata) (Ok (bytes, (at, (fields, size)))))))
+
+abbrev pub flat_at : List ℕ → ℕ → Result FlatTable arrow-Error
+flat_at bytes at =
+  on_ok (word_at bytes at) (λ stored. on_ok (fields_from (length bytes) at stored) (λ list.
+    on_ok (half_at bytes list) (λ len. on_ok (half_at bytes (list + 2)) (λ size. table_with bytes at list len size))))
+
+abbrev pub root_of : List ℕ → Result FlatTable arrow-Error
+root_of bytes = on_ok (target_at bytes 0) (λ at. flat_at bytes at)
+
+-- Where a field is stored, or none if it was left out.
+abbrev pub slot_at : FlatTable → (index width : ℕ) → Result (Option ℕ) arrow-Error
+slot_at (bytes, (at, (fields, size))) index width =
+  cond (leb (length fields) (2 * index + 4)) (Ok None) (on_ok (half_at fields (2 * index + 4)) (λ offset.
+    cond (eqb offset 0) (Ok None)
+      (cond (ltb offset 4 || (ltb size (offset + width) || (ltb (length bytes) (at + offset + width) || not (eqb ((at + offset) % width) 0))))
+        (Err arrow-Error.InvalidMetadata) (Ok (Some (at + offset))))))
+
+abbrev pub stored_or : {A : Type 0} → Result (Option ℕ) arrow-Error → A → (ℕ → Result A arrow-Error) → Result A arrow-Error
+stored_or slot missing read = on_ok slot (λ it. elim it as (λ _. Result _ arrow-Error) [ None ↦ Ok missing | Some at ↦ read at ])
+
+abbrev pub byte_field : FlatTable → ℕ → Result ℕ arrow-Error
+byte_field table index = stored_or (slot_at table index 1) 0 (λ at. Ok (get_or table.0 at 0))
+
+abbrev pub short_field : FlatTable → (index missing : ℕ) → Result ℕ arrow-Error
+short_field table index missing = stored_or (slot_at table index 2) missing (λ at. half_at table.0 at)
+
+abbrev pub int_field : FlatTable → ℕ → Result ℤ arrow-Error
+int_field table index = stored_or (slot_at table index 4) (pos 0) (λ at. word_at table.0 at)
+
+abbrev pub long_field : FlatTable → ℕ → Result ℤ arrow-Error
+long_field table index = stored_or (slot_at table index 8) (pos 0) (λ at. wide_at table.0 at)
+
+abbrev pub count_field : FlatTable → ℕ → Result ℕ arrow-Error
+count_field table index = on_ok (long_field table index) (λ it. size_of it)
+
+abbrev pub has_field : FlatTable → ℕ → Result Bool arrow-Error
+has_field table index = stored_or (slot_at table index 4) false (λ _. Ok true)
+
+-- What a field refers to. It stands after the table itself.
+abbrev pub pointer_of : FlatTable → ℕ → Result ℕ arrow-Error
+pointer_of table index = on_ok (slot_at table index 4) (λ it. elim it as (λ _. Result ℕ arrow-Error) [
+    None ↦ Err arrow-Error.InvalidMetadata
+  | Some slot ↦ on_ok (target_at table.0 slot) (λ at. cond (ltb at (table.1.0 + table.1.1.1)) (Err arrow-Error.InvalidMetadata) (Ok at))
+  ])
+
+abbrev pub child_of : FlatTable → ℕ → Result FlatTable arrow-Error
+child_of table index = on_ok (pointer_of table index) (λ at. flat_at table.0 at)
+
+-- Where a list starts and how many bytes it takes, for items of `stride` bytes.
+abbrev pub list_at : FlatTable → (index stride : ℕ) → Result (ℕ × ℕ) arrow-Error
+list_at table index stride =
+  on_ok (pointer_of table index) (λ at. on_ok (word_at table.0 at) (λ stored. on_ok (size_of stored) (λ count.
+    on_ok (span_at table.0 (at + 4) (count * stride)) (λ _. Ok (at + 4, count * stride)))))
+
+abbrev pub list_field : FlatTable → (index stride : ℕ) → Result (List ℕ) arrow-Error
+list_field table index stride = on_ok (list_at table index stride) (λ it. span_at table.0 it.0 it.1)
+
+abbrev pub nothing_in : FlatTable → ℕ → Result (⊤) arrow-Error
+nothing_in table index = on_ok (has_field table index) (λ there. cond there
+  (on_ok (list_field table index 1) (λ it. elim it as (λ _. Result (⊤) arrow-Error) [ [] ↦ Ok tt | _ ∷ _ ↦ Err arrow-Error.UnsupportedMetadata ]))
+  (Ok tt))
+
+-- Texts end with a zero byte.
+abbrev pub text_field : FlatTable → ℕ → Result (List ℕ) arrow-Error
+text_field table index = on_ok (list_at table index 1) (λ it.
+  cond (eqb (get_or table.0 (it.0 + it.1) 1) 0)
+    (on_ok (span_at table.0 it.0 it.1) (λ text. cond (is_utf8 text) (Ok text) (Err arrow-Error.InvalidUtf8)))
+    (Err arrow-Error.InvalidMetadata))
+
+abbrev pub tables_from : (bytes : List ℕ) (bound slot count : ℕ) → Result (List FlatTable) arrow-Error
+tables_from _ _ _ zero = Ok []
+tables_from bytes bound slot (suc count) =
+  on_ok (target_at bytes slot) (λ at. cond (ltb at bound) (Err arrow-Error.InvalidMetadata)
+    (on_ok (flat_at bytes at) (λ first. on_ok (tables_from bytes bound (slot + 4) count) (λ rest. Ok (first ∷ rest)))))
+
+abbrev pub most_columns : ℕ
+most_columns = 65536
+
+abbrev pub tables_in : FlatTable → Result (List FlatTable) arrow-Error
+tables_in table = on_ok (list_at table 1 4) (λ it.
+  cond (eqb it.1 0) (Err arrow-Error.MissingSchema) (cond (ltb most_columns (it.1 / 4)) (Err arrow-Error.LimitExceeded)
+    (tables_from table.0 (it.0 + it.1) it.0 (it.1 / 4))))

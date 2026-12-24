@@ -1,51 +1,54 @@
 // Checked, little-endian access to the subset of FlatBuffers used by Arrow IPC.
 use super::{Error, MAX_COLUMNS};
+ghost { from std.List use map };
 
 pub(super) fn span(bytes: &[u8], start: usize, size: usize) -> Result<&[u8], Error>
-    ensures read {
-        elim result [
-          Ok part ↦ (start + size ≤ length bytes.now) × (length part.now ≡ size) ×
-            (part.now ≡ drop start (take (start + size) bytes.now))
-        | Err error ↦ (length bytes.now < start + size) ×
-            (start + size < 2 ^ usize_bits → error ≡ types.Truncated) ×
-            (2 ^ usize_bits ≤ start + size → error ≡ types.InvalidMetadata)
-        ]
-    }
-    total_if { ⊤ }
-    panics_only_if { ⊥ }
+    ensures { elim result [ Ok part ↦ Ok part.now | Err error ↦ Err error ] ≡ specs.span_at bytes.now start size }
 {
-    let end = start.checked_add(size).ok_or(Error::InvalidMetadata)?;
-    bytes.get(start..end).ok_or(Error::Truncated)
+    if start > bytes.len() || size > bytes.len() - start { return Err(Error::Truncated); }
+    Ok(&bytes[start..start + size])
 }
 
-fn half(bytes: &[u8], pos: usize) -> Result<usize, Error> {
+fn half(bytes: &[u8], pos: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.half_at bytes.now pos }
+{
     let s = span(bytes, pos, 2)?;
     Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
 }
 
-pub(super) fn word(bytes: &[u8], pos: usize) -> Result<i32, Error> {
+pub(super) fn word(bytes: &[u8], pos: usize) -> Result<i32, Error>
+    ensures { result ≡ specs.word_at bytes.now pos }
+{
     let s = span(bytes, pos, 4)?;
     Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-pub(super) fn wide(bytes: &[u8], pos: usize) -> Result<i64, Error> {
+pub(super) fn wide(bytes: &[u8], pos: usize) -> Result<i64, Error>
+    ensures { result ≡ specs.wide_at bytes.now pos }
+{
     let s = span(bytes, pos, 8)?;
     Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
-pub(super) fn size(n: i64) -> Result<usize, Error> {
+pub(super) fn size(n: i64) -> Result<usize, Error>
+    ensures { result ≡ specs.size_of n }
+{
     if n < 0 {
         return Err(Error::InvalidMetadata);
     }
     Ok(n as usize)
 }
 
-fn target(bytes: &[u8], slot: usize) -> Result<usize, Error> {
-    let distance = word(bytes, slot)?;
+fn target(bytes: &[u8], slot: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.target_at bytes.now slot }
+    ensures inside { elim result [ Ok at ↦ at ≤ length bytes.now | Err _ ↦ ⊤ ] }
+{
+    let distance = size(word(bytes, slot)? as i64)?;
     if distance < 4 || distance % 4 != 0 {
         return Err(Error::InvalidMetadata);
     }
-    slot.checked_add(distance as usize).ok_or(Error::InvalidMetadata)
+    if slot > bytes.len() || distance > bytes.len() - slot { return Err(Error::Truncated); }
+    Ok(slot + distance)
 }
 
 #[derive(Drop)]
@@ -53,35 +56,52 @@ pub(super) struct Table<'a> {
     bytes: &'a [u8],
     pos: usize,
     fields: &'a [u8],
-    object: &'a [u8],
+    size: usize,
+}
+
+// A shared list of fields can stand on either side of the table.
+fn fields_start(total: usize, pos: usize, delta: i32) -> Result<usize, Error>
+    ensures { result ≡ specs.fields_from total pos delta }
+{
+    let distance = delta.unsigned_abs() as usize;
+    if delta >= 0 {
+        if pos < distance { return Err(Error::InvalidMetadata); }
+        return Ok(pos - distance);
+    }
+    if pos > total || distance > total - pos { return Err(Error::Truncated); }
+    Ok(pos + distance)
 }
 
 impl<'a> Table<'a> {
-    pub(super) fn root(bytes: &'a [u8]) -> Result<Self, Error> {
+    pub(super) fn root(bytes: &'a [u8]) -> Result<Self, Error>
+        ensures { elim result [ Ok it ↦ Ok (specs.flat_of it) | Err error ↦ Err error ] ≡ specs.root_of bytes.now }
+    {
         Self::at(bytes, target(bytes, 0)?)
     }
 
-    fn at(bytes: &'a [u8], pos: usize) -> Result<Self, Error> {
-        // A shared vtable can occur on either side of the object.
-        let delta = word(bytes, pos)?;
-        let distance = delta.unsigned_abs() as usize;
-        let vtable = if delta >= 0 { pos.checked_sub(distance) } else { pos.checked_add(distance) }
-            .ok_or(Error::InvalidMetadata)?;
-        let len = half(bytes, vtable)?;
-        let object_len = half(bytes, vtable.saturating_add(2))?;
-        if vtable < 4 || vtable % 2 != 0 || len < 4 || len % 2 != 0 || object_len < 4 {
+    fn at(bytes: &'a [u8], pos: usize) -> Result<Self, Error>
+        ensures { elim result [ Ok it ↦ Ok (specs.flat_of it) | Err error ↦ Err error ] ≡ specs.flat_at bytes.now pos }
+    {
+        let list = fields_start(bytes.len(), pos, word(bytes, pos)?)?;
+        let len = half(bytes, list)?;
+        let size = half(bytes, list + 2)?;
+        if list < 4 || list % 2 != 0 || len < 4 || len % 2 != 0 || size < 4 {
             return Err(Error::InvalidMetadata);
         }
-        let fields = span(bytes, vtable, len)?;
-        let object = span(bytes, pos, object_len)?;
-        if vtable < pos.saturating_add(object_len) && pos < vtable.saturating_add(len) {
+        let fields = span(bytes, list, len)?;
+        span(bytes, pos, size)?;
+        if list < pos + size && pos < list + len {
             return Err(Error::InvalidMetadata);
         }
-        Ok(Self { bytes, pos, fields, object })
+        Ok(Self { bytes, pos, fields, size })
     }
 
-    fn slot(&self, index: usize, width: usize) -> Result<Option<usize>, Error> {
-        let entry = index.saturating_mul(2).saturating_add(4);
+    fn slot(&self, index: usize, width: usize) -> Result<Option<usize>, Error>
+        requires { index < 16 × 0 < width × width ≤ 8 }
+        ensures { result ≡ specs.slot_at (specs.flat_of self.now) index width }
+        ensures inside { (at : ℕ) → result ≡ Ok (Some at) → at + width ≤ length self.now.bytes.now }
+    {
+        let entry = 2 * index + 4;
         if entry >= self.fields.len() {
             return Ok(None);
         }
@@ -89,97 +109,148 @@ impl<'a> Table<'a> {
         if offset == 0 {
             return Ok(None);
         }
-        let slot = self.pos.saturating_add(offset);
-        if offset < 4 || offset.saturating_add(width) > self.object.len() || slot.checked_rem(width) != Some(0) {
+        let total = self.bytes.len();
+        if offset < 4 || self.size < width || self.size - width < offset
+            || total < width || total - width < offset || total - width - offset < self.pos
+            || (self.pos + offset) % width != 0
+        {
             return Err(Error::InvalidMetadata);
         }
-        Ok(Some(slot))
+        Ok(Some(self.pos + offset))
     }
 
-    pub(super) fn byte(&self, index: usize) -> Result<u8, Error> {
+    pub(super) fn byte(&self, index: usize) -> Result<u8, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.byte_field (specs.flat_of self.now) index }
+    {
         match self.slot(index, 1)? {
-            Some(slot) => self.bytes.get(slot).copied().ok_or(Error::InvalidMetadata),
+            Some(slot) => Ok(self.bytes[slot]),
             None => Ok(0),
         }
     }
 
-    pub(super) fn short(&self, index: usize) -> Result<usize, Error> {
+    pub(super) fn short(&self, index: usize) -> Result<usize, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.short_field (specs.flat_of self.now) index 0 }
+    {
         self.short_or(index, 0)
     }
 
-    pub(super) fn short_or(&self, index: usize, default: usize) -> Result<usize, Error> {
+    pub(super) fn short_or(&self, index: usize, default: usize) -> Result<usize, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.short_field (specs.flat_of self.now) index default }
+    {
         match self.slot(index, 2)? {
             Some(slot) => half(self.bytes, slot),
             None => Ok(default),
         }
     }
 
-    pub(super) fn int(&self, index: usize) -> Result<i32, Error> {
+    pub(super) fn int(&self, index: usize) -> Result<i32, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.int_field (specs.flat_of self.now) index }
+    {
         match self.slot(index, 4)? {
             Some(slot) => word(self.bytes, slot),
             None => Ok(0),
         }
     }
 
-    pub(super) fn long(&self, index: usize) -> Result<i64, Error> {
+    pub(super) fn long(&self, index: usize) -> Result<i64, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.long_field (specs.flat_of self.now) index }
+    {
         match self.slot(index, 8)? {
             Some(slot) => wide(self.bytes, slot),
             None => Ok(0),
         }
     }
 
-    pub(super) fn count(&self, index: usize) -> Result<usize, Error> {
+    pub(super) fn count(&self, index: usize) -> Result<usize, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.count_field (specs.flat_of self.now) index }
+    {
         size(self.long(index)?)
     }
 
-    pub(super) fn present(&self, index: usize) -> Result<bool, Error> {
-        Ok(self.slot(index, 4)?.is_some())
+    pub(super) fn present(&self, index: usize) -> Result<bool, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.has_field (specs.flat_of self.now) index }
+    {
+        match self.slot(index, 4)? {
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
     }
 
-    fn pointer(&self, index: usize) -> Result<usize, Error> {
-        let slot = self.slot(index, 4)?.ok_or(Error::InvalidMetadata)?;
+    fn pointer(&self, index: usize) -> Result<usize, Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.pointer_of (specs.flat_of self.now) index }
+    {
+        let Some(slot) = self.slot(index, 4)? else { return Err(Error::InvalidMetadata); };
         let value = target(self.bytes, slot)?;
-        if value < self.pos.saturating_add(self.object.len()) {
+        if value < self.pos || value - self.pos < self.size {
             return Err(Error::InvalidMetadata);
         }
         Ok(value)
     }
 
-    pub(super) fn child(&self, index: usize) -> Result<Self, Error> {
+    pub(super) fn child(&self, index: usize) -> Result<Self, Error>
+        requires { index < 16 }
+        ensures { elim result [ Ok it ↦ Ok (specs.flat_of it) | Err error ↦ Err error ] ≡ specs.child_of (specs.flat_of self.now) index }
+    {
         Self::at(self.bytes, self.pointer(index)?)
     }
 
-    fn vector_at(&self, index: usize, stride: usize) -> Result<(usize, usize), Error> {
-        let ptr = self.pointer(index)?;
-        let count = size(word(self.bytes, ptr)? as i64)?;
-        let length = count.checked_mul(stride).ok_or(Error::InvalidMetadata)?;
-        let start = ptr.saturating_add(4);
-        span(self.bytes, start, length)?;
-        Ok((start, length))
+    fn list(&self, index: usize, stride: usize) -> Result<(usize, usize), Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.list_at (specs.flat_of self.now) index stride }
+        ensures inside { elim result [ Ok it ↦ it.0 + it.1 ≤ length self.now.bytes.now | Err _ ↦ ⊤ ] }
+    {
+        let at = self.pointer(index)?;
+        let count = size(word(self.bytes, at)? as i64)?;
+        let Some(length) = count.checked_mul(stride) else { return Err(Error::Truncated); };
+        span(self.bytes, at + 4, length)?;
+        Ok((at + 4, length))
     }
 
-    pub(super) fn vector(&self, index: usize, stride: usize) -> Result<&'a [u8], Error> {
-        let (start, length) = self.vector_at(index, stride)?;
+    pub(super) fn vector(&self, index: usize, stride: usize) -> Result<&'a [u8], Error>
+        requires { index < 16 }
+        ensures { elim result [ Ok part ↦ Ok part.now | Err error ↦ Err error ] ≡ specs.list_field (specs.flat_of self.now) index stride }
+    {
+        let (start, length) = self.list(index, stride)?;
         span(self.bytes, start, length)
     }
 
-    pub(super) fn require_empty(&self, index: usize) -> Result<(), Error> {
+    pub(super) fn require_empty(&self, index: usize) -> Result<(), Error>
+        requires { index < 16 }
+        ensures { result ≡ specs.nothing_in (specs.flat_of self.now) index }
+    {
         if self.present(index)? && !self.vector(index, 1)?.is_empty() {
             return Err(Error::UnsupportedMetadata);
         }
         Ok(())
     }
 
-    pub(super) fn string(&self, index: usize) -> Result<&'a str, Error> {
-        let (start, length) = self.vector_at(index, 1)?;
-        if self.bytes.get(start.saturating_add(length)) != Some(&0) {
+    pub(super) fn string(&self, index: usize) -> Result<&'a str, Error>
+        requires { index < 16 }
+        ensures { elim result [ Ok text ↦ Ok text.now | Err error ↦ Err error ] ≡ specs.text_field (specs.flat_of self.now) index }
+    {
+        let (start, length) = self.list(index, 1)?;
+        let end = start + length;
+        if end >= self.bytes.len() || self.bytes[end] != 0 {
             return Err(Error::InvalidMetadata);
         }
-        std::str::from_utf8(span(self.bytes, start, length)?).map_err(|_| Error::InvalidUtf8)
+        match std::str::from_utf8(span(self.bytes, start, length)?) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(Error::InvalidUtf8),
+        }
     }
 
-    pub(super) fn fields(&self) -> Result<Vec<Self>, Error> {
-        let (start, length) = self.vector_at(1, 4)?;
+    pub(super) fn fields(&self) -> Result<Vec<Self>, Error>
+        ensures { elim result [ Ok list ↦ Ok (map specs.flat_of list) | Err error ↦ Err error ] ≡ specs.tables_in (specs.flat_of self.now) }
+    {
+        let (start, length) = self.list(1, 4)?;
         if length == 0 {
             return Err(Error::MissingSchema);
         }
@@ -187,12 +258,14 @@ impl<'a> Table<'a> {
             return Err(Error::LimitExceeded);
         }
         let mut result = Vec::new();
-        for i in 0..length / 4 {
-            let pos = target(self.bytes, start.saturating_add(i.saturating_mul(4)))?;
-            if pos < start.saturating_add(length) {
+        let mut i = 0usize;
+        while i < length / 4 {
+            let pos = target(self.bytes, start + 4 * i)?;
+            if pos < start + length {
                 return Err(Error::InvalidMetadata);
             }
             result.push(Self::at(self.bytes, pos)?);
+            i += 1;
         }
         Ok(result)
     }
