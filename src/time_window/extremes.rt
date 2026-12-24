@@ -1,0 +1,100 @@
+use super::frame::{Frame, Span, Tally, TimeFault};
+use super::rules::Row;
+use crate::grouped_window::Rule;
+use floats::{Float, finite};
+use std::collections::VecDeque;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, Bool, true, false, ⊤ };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Values with an order, and those that a window can't take.
+pub(super) trait Ranked: Copy + Drop {
+    ghost less: { Self → Self → Bool };
+    ghost usable: { Self → Bool };
+
+    ghost apart: { (a : Self) → less a a ≡ false };
+    ghost chain: { (a b c : Self) → less a b ≡ true → less b c ≡ true → less a c ≡ true };
+
+    fn less(self, other: Self) -> bool
+        ensures { result ≡ less self other };
+
+    fn usable(self) -> bool
+        ensures { result ≡ usable self };
+}
+
+impl Ranked for i64 {
+    ghost less = { specs.less_long };
+    ghost usable = { λ _. true };
+
+    fn less(self, other: i64) -> bool { self < other }
+
+    fn usable(self) -> bool { true }
+}
+
+impl Ranked for Float {
+    ghost less = { specs.less_real };
+    ghost usable = { specs.is_finite };
+
+    fn less(self, other: Float) -> bool { self < other }
+
+    fn usable(self) -> bool { finite(self) }
+}
+
+/// The values that can still become the best one: each is at least as good as all
+/// that came after it.
+#[derive(Drop)]
+struct Best<T> { least: bool, line: VecDeque<T> }
+
+impl<T: Ranked> Best<T> {
+    fn better(&self, a: T, b: T) -> bool
+        ensures { result ≡ specs.better (T-Ranked.less) self.now.least a b }
+    {
+        if self.least { a.less(b) } else { b.less(a) }
+    }
+}
+
+impl<T: Ranked> Tally<T> for Best<T> {
+    ghost added = { specs.join_line (T-Ranked.less) };
+    ghost removed = { specs.leave_line (T-Ranked.less) };
+
+    fn add(&mut self, value: T) {
+        while let Some(&last) = self.line.back() {
+            if !self.better(value, last) { break; }
+            self.line.pop_back();
+        }
+        self.line.push_back(value);
+    }
+
+    fn remove(&mut self, value: T) {
+        if let Some(&first) = self.line.front() {
+            if !self.better(first, value) { self.line.pop_front(); }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(super) struct Bests<T> { frame: Frame<T>, best: Best<T> }
+
+/// The least or the greatest value of a window, the first of those that are equal.
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeExtreme { pub(super) span: Span, pub(super) least: bool }
+
+impl<T: Ranked> Rule<Row<T>> for TimeExtreme {
+    type State = Bests<T>;
+    type Out = Option<T>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.extreme (T-Ranked.less) (T-Ranked.usable) rule.least rule.span.closed rule.span.width };
+    ghost Keeps = { λ rule past state. specs.OnSpan rule.span (λ _. ⊤) (specs.InLine (T-Ranked.less) rule.least) past state.frame state.best };
+
+    fn start(&self) -> Bests<T> { Bests { frame: Frame::new(), best: Best { least: self.least, line: VecDeque::new() } } }
+
+    fn step(&self, state: &mut Bests<T>, row: Row<T>) -> Result<Option<T>, TimeFault> {
+        if let Err(fault) = state.frame.advance(&mut state.best, self.span, row.0, row.1) { return Err(fault); }
+        if let Some(value) = row.1 {
+            if !value.usable() { return Err(TimeFault::NonFinite); }
+        }
+        Ok(state.best.line.front().copied())
+    }
+}

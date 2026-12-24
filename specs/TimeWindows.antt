@@ -1,14 +1,18 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
 from Rattle.core.specs.Numbers.Int use wrapped
-from Rattle.dataframe.types use time_window-Closed, time_window-frame-Frame, time_window-frame-Span, time_window-frame-TimeFault, time_window-rules-Total
+from Rattle.dataframe.types use time_window-Closed, time_window-frame-Frame, time_window-frame-Span, time_window-frame-TimeFault, time_window-rules-Total, time_window-reals-Reals, time_window-extremes-Best
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤
 from Rattle.dataframe.specs.Expressions use in_range
 from Rattle.dataframe.specs.Reductions use mean_of
-from RattleIeee.Float use Float
+from Rattle.dataframe.specs.Windows use parts_total, with_part
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.frame.specs use over, whole
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, neg
 from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
 from native.List use drop, length
 from std.Bool use Bool, cond, not
-from std.List use map, ◌++◌
+from std.List use map, reverse, ◌++◌
 
 -- Windows over the last `width` ticks before a row.
 
@@ -157,3 +161,134 @@ IsShort value = in_range 64 value ≡ true
 
 abbrev pub SumsUp : time_window-rules-Total → List ℤ → Type 0
 SumsUp total values = total.sum ≡ all_sum values
+
+-- ---- Rows that can't be taken
+
+abbrev pub all_usable : {A : Type 0} → (usable : A → Bool) → Option A → Bool
+all_usable _ None = true
+all_usable usable (Some value) = usable value
+
+-- The time is looked at first, then the value.
+abbrev pub row_checked : {A B : Type 0} → (usable : A → Bool) → (last : Option ℤ) → TimeRow A → Result B time_window-frame-TimeFault → Result B time_window-frame-TimeFault
+row_checked usable last (None, _) _ = Err time_window-frame-TimeFault.NullTime
+row_checked usable last (Some now, value) out =
+  cond (in_order last now) (cond (all_usable usable value) out (Err time_window-frame-TimeFault.NonFinite)) (Err time_window-frame-TimeFault.Unsorted)
+
+-- The values in the window of a row, which is the last one of `rows`.
+abbrev pub window_at : {A : Type 0} → time_window-Closed → (width : ℤ) → (time : Option ℤ) → (rows : List (TimeRow A)) → List A
+window_at _ _ None _ = []
+window_at closed width (Some now) rows = in_window closed width now rows
+
+-- ---- Sums of floats
+
+-- Changes that wait get their turn after each one that went through, the newest
+-- first, until one still doesn't fit.
+abbrev pub retried : (parts waiting : List Float) → List Float × List Float
+retried parts [] = (parts, [])
+retried parts (late ∷ rest) = elim (with_part parts late) [ None ↦ (parts, late ∷ rest) | Some more ↦ retried more rest ]
+
+abbrev pub reals_of : (parts waiting : List Float) → time_window-reals-Reals
+reals_of parts waiting = record { total = record { parts = parts }; waiting = waiting }
+
+abbrev pub no_reals : time_window-reals-Reals
+no_reals = reals_of [] []
+
+abbrev pub with_change : time_window-reals-Reals → Float → time_window-reals-Reals
+with_change sum value = elim (with_part sum.total.parts value) [
+    None ↦ reals_of sum.total.parts (sum.waiting ++ [ value ])
+  | Some parts ↦ let (more, late) = retried parts (reverse sum.waiting) in reals_of more (reverse late)
+  ]
+
+abbrev pub without_change : time_window-reals-Reals → Float → time_window-reals-Reals
+without_change sum value = with_change sum (neg value)
+
+abbrev pub slide_row : {A S : Type 0} → (added removed : S → A → S) → time_window-Closed → (width : ℤ) → List (ℤ × A) × ℕ × S → TimeRow A → List (ℤ × A) × ℕ × S
+slide_row added removed closed width frame (None, _) = frame
+slide_row added removed closed width frame (Some now, value) = slide_frame added removed closed width now value frame
+
+abbrev pub slide_rows : {A S : Type 0} → (added removed : S → A → S) → time_window-Closed → (width : ℤ) → List (ℤ × A) × ℕ × S → List (TimeRow A) → List (ℤ × A) × ℕ × S
+slide_rows added removed closed width frame [] = frame
+slide_rows added removed closed width frame (row ∷ rest) = slide_rows added removed closed width (slide_row added removed closed width frame row) rest
+
+-- The frame and the sum after the rows came one by one.
+abbrev pub reals_after : time_window-Closed → (width : ℤ) → List (TimeRow Float) → List (ℤ × Float) × ℕ × time_window-reals-Reals
+reals_after closed width rows = slide_rows with_change without_change closed width ([], 0, no_reals) rows
+
+-- Nothing waits, and the sum is finite.
+abbrev pub sum_ready : time_window-reals-Reals → Result Float time_window-frame-TimeFault
+sum_ready sum = elim sum.waiting [
+    [] ↦ cond (is_finite (parts_total sum.total.parts)) (Ok (parts_total sum.total.parts)) (Err time_window-frame-TimeFault.Overflow)
+  | _ ∷ _ ↦ Err time_window-frame-TimeFault.Overflow
+  ]
+
+abbrev pub real_total : time_window-Closed → (width : ℤ) → List (TimeRow Float) → TimeRow Float → Result Float time_window-frame-TimeFault
+real_total closed width past row = row_checked is_finite (last_time past) row (sum_ready (reals_after closed width (past ++ [ row ])).2)
+
+abbrev pub if_any : {A B : Type 0} → (values : List A) → B → Option B
+if_any [] _ = None
+if_any (_ ∷ _) it = Some it
+
+abbrev pub real_sum : time_window-Closed → (width : ℤ) → List (TimeRow Float) → TimeRow Float → Result (Option Float) time_window-frame-TimeFault
+real_sum closed width past row = elim (real_total closed width past row) [
+    Err fault ↦ Err fault
+  | Ok total ↦ Ok (if_any (window_at closed width row.0 (past ++ [ row ])) total)
+  ]
+
+abbrev pub real_mean : time_window-Closed → (width : ℤ) → List (TimeRow Float) → TimeRow Float → Result (Option Float) time_window-frame-TimeFault
+real_mean closed width past row = elim (real_total closed width past row) [
+    Err fault ↦ Err fault
+  | Ok total ↦ let values = window_at closed width row.0 (past ++ [ row ]) in Ok (if_any values (over total (whole (length values))))
+  ]
+
+abbrev pub SlidReals : time_window-frame-Span → List (TimeRow Float) → time_window-frame-Frame Float → time_window-reals-Reals → Type 0
+SlidReals span past frame sum = OnSpan span (λ _. ⊤) (λ _ _. ⊤) past frame sum × ((frame.rows, frame.inside, sum) ≡ reals_after span.closed span.width past)
+
+-- ---- The least and the greatest value
+
+abbrev pub less_long : ℤ → ℤ → Bool
+less_long a b = ltb_ℤ a b
+
+abbrev pub less_real : Float → Float → Bool
+less_real a b = lt a b
+
+abbrev pub better : {A : Type 0} → (less : A → A → Bool) → (least : Bool) → A → A → Bool
+better less true a b = less a b
+better less false a b = less b a
+
+-- The first of the best values.
+abbrev pub best_of : {A : Type 0} → (better : A → A → Bool) → List A → Option A
+best_of better [] = None
+best_of better (value ∷ rest) = elim (best_of better rest) [ None ↦ Some value | Some later ↦ Some (cond (better later value) later value) ]
+
+abbrev pub extreme : {A : Type 0} → (less : A → A → Bool) → (usable : A → Bool) → (least : Bool) → time_window-Closed → (width : ℤ) → List (TimeRow A) → TimeRow A → Result (Option A) time_window-frame-TimeFault
+extreme less usable least closed width past row =
+  row_checked usable (last_time past) row (Ok (best_of (better less least) (window_at closed width row.0 (past ++ [ row ]))))
+
+-- The values that no later one beats.
+abbrev pub line_of : {A : Type 0} → (better : A → A → Bool) → List A → List A
+line_of better [] = []
+line_of better (value ∷ rest) = elim (line_of better rest) [
+    [] ↦ [ value ]
+  | first ∷ more ↦ cond (better first value) (first ∷ more) (value ∷ first ∷ more)
+  ]
+
+-- Those at the end that a new value beats are gone.
+abbrev pub shed : {A : Type 0} → (better : A → A → Bool) → (value : A) → List A → List A
+shed better value [] = []
+shed better value (first ∷ rest) = elim (shed better value rest) [
+    [] ↦ cond (better value first) [] [ first ]
+  | next ∷ more ↦ first ∷ next ∷ more
+  ]
+
+abbrev pub join_line : {A : Type 0} → (less : A → A → Bool) → time_window-extremes-Best A → A → time_window-extremes-Best A
+join_line less best value = record { least = best.least; line = shed (better less best.least) value best.line ++ [ value ] }
+
+abbrev pub without_first : {A : Type 0} → (better : A → A → Bool) → (value : A) → List A → List A
+without_first better value [] = []
+without_first better value (first ∷ rest) = cond (better first value) (first ∷ rest) rest
+
+abbrev pub leave_line : {A : Type 0} → (less : A → A → Bool) → time_window-extremes-Best A → A → time_window-extremes-Best A
+leave_line less best value = record { least = best.least; line = without_first (better less best.least) value best.line }
+
+abbrev pub InLine : {A : Type 0} → (less : A → A → Bool) → (least : Bool) → time_window-extremes-Best A → List A → Type 0
+InLine less least best values = (best.least ≡ least) × (best.line ≡ line_of (better less least) values)

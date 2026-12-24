@@ -1,0 +1,113 @@
+use super::frame::{Frame, Span, Tally, TimeFault};
+use super::rules::Row;
+use crate::grouped_window::{FloatTotal, Rule};
+use floats::{Float, count, finite};
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, true, ⊤ };
+ghost { from std.List use ◌++◌, reverse };
+ghost { from std.Path use ◌≡◌ };
+
+/// A sum of floats. Several rows can leave at once, so a change that would make the
+/// sum too large waits until others have made room for it.
+#[derive(Drop)]
+struct Reals { total: FloatTotal, waiting: Vec<Float> }
+
+impl Reals {
+    fn change(&mut self, value: Float)
+        ensures { self.new ≡ specs.with_change self.old value }
+    {
+        if !self.total.try_add(value) {
+            self.waiting.push(value);
+            return;
+        }
+        while let Some(late) = self.waiting.pop() {
+            if !self.total.try_add(late) {
+                self.waiting.push(late);
+                break;
+            }
+        }
+    }
+}
+
+impl Tally<Float> for Reals {
+    ghost added = { specs.with_change };
+    ghost removed = { specs.without_change };
+
+    fn add(&mut self, value: Float) { self.change(value); }
+
+    fn remove(&mut self, value: Float) { self.change(-value); }
+}
+
+#[derive(Drop)]
+pub(super) struct RealSums { frame: Frame<Float>, sum: Reals }
+
+impl RealSums {
+    fn new() -> Self
+        ensures { (result.frame ≡ specs.no_rows) × (result.sum ≡ specs.no_reals) }
+    {
+        RealSums { frame: Frame::new(), sum: Reals { total: FloatTotal::new(), waiting: Vec::new() } }
+    }
+
+    /// Take one more row, and give the sum of the window.
+    fn step(&mut self, span: Span, row: Row<Float>) -> Result<Float, TimeFault>
+        ensures {
+            (past : _) → specs.SlidReals span past self.old.frame self.old.sum
+              → (result ≡ specs.real_total span.closed span.width past row)
+              × elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.SlidReals span (past ++ [ row ]) self.new.frame self.new.sum ]
+        }
+    {
+        if let Err(fault) = self.frame.advance(&mut self.sum, span, row.0, row.1) { return Err(fault); }
+        if let Some(value) = row.1 {
+            if !finite(value) { return Err(TimeFault::NonFinite); }
+        }
+        let total = self.sum.total.total();
+        if !self.sum.waiting.is_empty() || !finite(total) { return Err(TimeFault::Overflow); }
+        Ok(total)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeFloatSum { pub(super) span: Span }
+
+impl Rule<Row<Float>> for TimeFloatSum {
+    type State = RealSums;
+    type Out = Option<Float>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.real_sum rule.span.closed rule.span.width };
+    ghost Keeps = { λ rule past state. specs.SlidReals rule.span past state.frame state.sum };
+
+    fn start(&self) -> RealSums { RealSums::new() }
+
+    fn step(&self, state: &mut RealSums, row: Row<Float>) -> Result<Option<Float>, TimeFault> {
+        match state.step(self.span, row) {
+            Ok(total) => Ok(if state.frame.inside == 0 { None } else { Some(total) }),
+            Err(fault) => Err(fault),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Drop)]
+pub(super) struct TimeFloatMean { pub(super) span: Span }
+
+impl Rule<Row<Float>> for TimeFloatMean {
+    type State = RealSums;
+    type Out = Option<Float>;
+    type Fault = TimeFault;
+
+    ghost after = { λ rule. specs.real_mean rule.span.closed rule.span.width };
+    ghost Keeps = { λ rule past state. specs.SlidReals rule.span past state.frame state.sum };
+
+    fn start(&self) -> RealSums { RealSums::new() }
+
+    fn step(&self, state: &mut RealSums, row: Row<Float>) -> Result<Option<Float>, TimeFault> {
+        match state.step(self.span, row) {
+            Ok(total) => {
+                let n = state.frame.inside;
+                Ok(if n == 0 { None } else { Some(total / count(n)) })
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+}
