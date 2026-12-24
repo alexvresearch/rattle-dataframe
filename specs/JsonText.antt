@@ -1,0 +1,126 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsScalar
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from native.List use drop
+
+-- The parts of a JSON text, in bytes. A reader gives what comes after the part,
+-- or the text from the byte that is wrong.
+
+abbrev pub is_json_space : ℕ → Bool
+is_json_space byte = eqb byte 32 || eqb byte 13 || eqb byte 9
+
+abbrev pub after_space : List ℕ → List ℕ
+after_space [] = []
+after_space (byte ∷ rest) = cond (is_json_space byte) (after_space rest) (byte ∷ rest)
+
+-- Whether the text goes on with this byte.
+abbrev pub comes : ℕ → List ℕ → Bool
+comes _ [] = false
+comes byte (first ∷ _) = eqb first byte
+
+abbrev pub tail_of : List ℕ → List ℕ
+tail_of [] = []
+tail_of (_ ∷ rest) = rest
+
+abbrev pub expected : ℕ → List ℕ → Result (List ℕ) (List ℕ)
+expected byte text = cond (comes byte text) (Ok (tail_of text)) (Err text)
+
+abbrev pub optional : ℕ → List ℕ → List ℕ
+optional byte text = cond (comes byte text) (tail_of text) text
+
+abbrev pub literal_in : (word : List ℕ) → List ℕ → Result (List ℕ) (List ℕ)
+literal_in [] text = Ok text
+literal_in (byte ∷ word) text = cond (comes byte text) (literal_in word (tail_of text)) (Err text)
+
+abbrev pub is_json_digit : ℕ → Bool
+is_json_digit byte = leb 48 byte && leb byte 57
+
+abbrev pub after_digits : List ℕ → List ℕ
+after_digits [] = []
+after_digits (byte ∷ rest) = cond (is_json_digit byte) (after_digits rest) (byte ∷ rest)
+
+-- One or more digits.
+abbrev pub digits_in : List ℕ → Result (List ℕ) (List ℕ)
+digits_in [] = Err []
+digits_in (byte ∷ rest) = cond (is_json_digit byte) (Ok (after_digits rest)) (Err (byte ∷ rest))
+
+abbrev pub and_then : Result (List ℕ) (List ℕ) → (List ℕ → Result (List ℕ) (List ℕ)) → Result (List ℕ) (List ℕ)
+and_then (Ok rest) more = more rest
+and_then (Err wrong) _ = Err wrong
+
+-- A leading zero stands alone.
+abbrev pub json_whole : List ℕ → Result (List ℕ) (List ℕ)
+json_whole text = cond (comes 48 text) (Ok (tail_of text)) (digits_in text)
+
+abbrev pub fraction_in : List ℕ → Result (List ℕ) (List ℕ)
+fraction_in text = cond (comes 46 text) (digits_in (tail_of text)) (Ok text)
+
+abbrev pub unsigned_part : List ℕ → List ℕ
+unsigned_part text = cond (comes 43 text) (tail_of text) (optional 45 text)
+
+abbrev pub exponent_in : List ℕ → Result (List ℕ) (List ℕ)
+exponent_in text = cond (comes 101 text || comes 69 text) (digits_in (unsigned_part (tail_of text))) (Ok text)
+
+-- What comes after a number.
+abbrev pub number_in_json : List ℕ → Result (List ℕ) (List ℕ)
+number_in_json text = and_then (and_then (json_whole (optional 45 text)) fraction_in) exponent_in
+
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value byte = cond (is_json_digit byte) (Some (byte - 48))
+  (cond (leb 97 byte && leb byte 102) (Some (byte - 87)) (cond (leb 65 byte && leb byte 70) (Some (byte - 55)) None))
+
+-- `count` hex digits, added to the value so far.
+abbrev pub hex_in : (count value : ℕ) → List ℕ → Result (ℕ × List ℕ) (List ℕ)
+hex_in zero value text = Ok (value, text)
+hex_in (suc _) _ [] = Err []
+hex_in (suc count) value (byte ∷ rest) = elim (hex_value byte) [ Some digit ↦ hex_in count (value * 16 + digit) rest | None ↦ Err (byte ∷ rest) ]
+
+-- The characters that a backslash and one letter stand for.
+abbrev pub short_escape : ℕ → Option ℕ
+short_escape byte = cond (eqb byte 34) (Some 34) (cond (eqb byte 92) (Some 92) (cond (eqb byte 47) (Some 47)
+  (cond (eqb byte 98) (Some 8) (cond (eqb byte 102) (Some 12) (cond (eqb byte 110) (Some 10) (cond (eqb byte 114) (Some 13) (cond (eqb byte 116) (Some 9) None)))))))
+
+-- The second half of a pair of \u escapes.
+abbrev pub low_half : (high : ℕ) → List ℕ → Result (ℕ × List ℕ) (List ℕ)
+low_half high text = elim (literal_in [ 92, 117 ] text) [
+    Err wrong ↦ Err wrong
+  | Ok digits ↦ elim (hex_in 4 0 digits) [
+      Err wrong ↦ Err wrong
+    | Ok found ↦ cond (leb 56320 found.0 && leb found.0 57343) (Ok (65536 + (high - 55296) * 1024 + (found.0 - 56320), found.1)) (Err found.1)
+    ]
+  ]
+
+-- The four digits of a \u escape. A high half needs a low one, and a low half cannot stand alone.
+abbrev pub unicode_in : List ℕ → Result (ℕ × List ℕ) (List ℕ)
+unicode_in text = elim (hex_in 4 0 text) [
+    Err wrong ↦ Err wrong
+  | Ok found ↦ cond (leb 55296 found.0 && leb found.0 56319) (low_half found.0 found.1)
+      (cond (leb 56320 found.0 && leb found.0 57343) (Err found.1) (Ok found))
+  ]
+
+-- What stands after a backslash: the code of its character and the text after it.
+abbrev pub escape_in : List ℕ → Result (ℕ × List ℕ) (List ℕ)
+escape_in [] = Err []
+escape_in (byte ∷ rest) = cond (eqb byte 117) (unicode_in rest)
+  (elim (short_escape byte) [ Some code ↦ Ok (code, rest) | None ↦ Err (byte ∷ rest) ])
+
+-- ---- Positions in a line instead of the text that is left
+
+abbrev pub At : (bytes : List ℕ) (pos : ℕ) (rest : List ℕ) → Type 0
+At bytes pos rest = (pos ≤ length bytes) × (drop pos bytes ≡ rest)
+
+abbrev pub Ends : (bytes : List ℕ) → Result ℕ ℕ → Result (List ℕ) (List ℕ) → Type 0
+Ends bytes (Ok pos) (Ok rest) = At bytes pos rest
+Ends bytes (Err pos) (Err rest) = At bytes pos rest
+Ends _ _ _ = ⊥
+
+abbrev pub Yields : {A : Type 0} (bytes : List ℕ) → Result (A × ℕ) ℕ → Result (A × List ℕ) (List ℕ) → Type 0
+Yields bytes (Ok found) (Ok read) = (found.0 ≡ read.0) × At bytes found.1 read.1
+Yields bytes (Err pos) (Err rest) = At bytes pos rest
+Yields _ _ _ = ⊥
+
+-- A code point that is no surrogate.
+abbrev pub IsCharacter : ℕ → Type 0
+IsCharacter = IsScalar

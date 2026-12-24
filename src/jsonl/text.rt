@@ -1,0 +1,199 @@
+// The parts of a JSON text. Each function starts at a byte position and gives the
+// position after its part, or the position of the byte that is wrong.
+
+fn is_space(byte: u8) -> bool
+    ensures { result ≡ specs.is_json_space byte }
+{
+    byte == b' ' || byte == b'\r' || byte == b'\t'
+}
+
+fn is_digit(byte: u8) -> bool
+    ensures { result ≡ specs.is_json_digit byte }
+{
+    byte >= b'0' && byte <= b'9'
+}
+
+pub(super) fn space(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures inside { from ≤ result × result ≤ length bytes.now }
+    ensures after { drop result bytes.now ≡ specs.after_space (drop from bytes.now) }
+{
+    let mut pos = from;
+    while pos < bytes.len() && is_space(bytes[pos]) { pos += 1; }
+    pos
+}
+
+pub(super) fn comes(bytes: &[u8], pos: usize, byte: u8) -> bool
+    ensures { result ≡ specs.comes byte (drop pos bytes.now) }
+    ensures next { result ≡ true → (pos < length bytes.now) × (drop (pos + 1) bytes.now ≡ specs.tail_of (drop pos bytes.now)) }
+{
+    pos < bytes.len() && bytes[pos] == byte
+}
+
+pub(super) fn expect(bytes: &[u8], pos: usize, byte: u8) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.expected byte (drop pos bytes.now)) }
+{
+    if comes(bytes, pos, byte) { Ok(pos + 1) } else { Err(pos) }
+}
+
+pub(super) fn literal(bytes: &[u8], from: usize, word: &[u8]) -> Result<usize, usize>
+    requires { from ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.literal_in word.now (drop from bytes.now)) }
+{
+    let mut pos = from;
+    let mut i = 0usize;
+    while i < word.len() {
+        if !comes(bytes, pos, word[i]) { return Err(pos); }
+        pos += 1;
+        i += 1;
+    }
+    Ok(pos)
+}
+
+fn after_digits(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures inside { result ≤ length bytes.now }
+    ensures after { drop result bytes.now ≡ specs.after_digits (drop from bytes.now) }
+{
+    let mut pos = from;
+    while pos < bytes.len() && is_digit(bytes[pos]) { pos += 1; }
+    pos
+}
+
+fn digits(bytes: &[u8], from: usize) -> Result<usize, usize>
+    requires { from ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.digits_in (drop from bytes.now)) }
+{
+    if from >= bytes.len() || !is_digit(bytes[from]) { return Err(from); }
+    Ok(after_digits(bytes, from + 1))
+}
+
+fn whole(bytes: &[u8], pos: usize) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.json_whole (drop pos bytes.now)) }
+{
+    if comes(bytes, pos, b'0') { Ok(pos + 1) } else { digits(bytes, pos) }
+}
+
+fn fraction(bytes: &[u8], pos: usize) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.fraction_in (drop pos bytes.now)) }
+{
+    if comes(bytes, pos, b'.') { digits(bytes, pos + 1) } else { Ok(pos) }
+}
+
+fn optional(bytes: &[u8], pos: usize, byte: u8) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures inside { result ≤ length bytes.now }
+    ensures after { drop result bytes.now ≡ specs.optional byte (drop pos bytes.now) }
+{
+    if comes(bytes, pos, byte) { pos + 1 } else { pos }
+}
+
+fn exponent(bytes: &[u8], pos: usize) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.exponent_in (drop pos bytes.now)) }
+{
+    if !comes(bytes, pos, b'e') && !comes(bytes, pos, b'E') { return Ok(pos); }
+    let next = pos + 1;
+    if comes(bytes, next, b'+') { digits(bytes, next + 1) } else { digits(bytes, optional(bytes, next, b'-')) }
+}
+
+/// Check JSON grammar before converting. The numeric parsers also accept
+/// spellings that aren't JSON, such as a leading plus sign.
+pub(super) fn number(bytes: &[u8], pos: usize) -> Result<usize, usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Ends bytes.now result (specs.number_in_json (drop pos bytes.now)) }
+{
+    let pos = whole(bytes, optional(bytes, pos, b'-'))?;
+    let pos = fraction(bytes, pos)?;
+    exponent(bytes, pos)
+}
+
+fn hex_digit(byte: u8) -> Option<u32>
+    ensures { result ≡ specs.hex_value byte }
+    ensures small { (digit : _) → result ≡ Some digit → digit < 16 }
+{
+    if byte >= b'0' && byte <= b'9' { return Some((byte - b'0') as u32); }
+    if byte >= b'a' && byte <= b'f' { return Some((byte - 87) as u32); }
+    if byte >= b'A' && byte <= b'F' { return Some((byte - 55) as u32); }
+    None
+}
+
+// Four hex digits.
+fn hex(bytes: &[u8], from: usize) -> Result<(u32, usize), usize>
+    requires { from ≤ length bytes.now }
+    ensures { specs.Yields bytes.now result (specs.hex_in 4 0 (drop from bytes.now)) }
+    ensures small { (found : _) → result ≡ Ok found → found.0 < 65536 }
+{
+    let mut value = 0u32;
+    let mut pos = from;
+    let mut i = 0u32;
+    while i < 4 {
+        if pos >= bytes.len() { return Err(pos); }
+        let digit = match hex_digit(bytes[pos]) {
+            Some(digit) => digit,
+            None => return Err(pos),
+        };
+        value = value * 16 + digit;
+        pos += 1;
+        i += 1;
+    }
+    Ok((value, pos))
+}
+
+// The digits of a \u escape, with those of its second half if it needs one.
+fn unicode(bytes: &[u8], pos: usize) -> Result<(u32, usize), usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Yields bytes.now result (specs.unicode_in (drop pos bytes.now)) }
+    ensures scalar { (found : _) → result ≡ Ok found → specs.IsCharacter found.0 }
+{
+    let (high, pos) = hex(bytes, pos)?;
+    if high >= 0xdc00 && high <= 0xdfff { return Err(pos); }
+    if high < 0xd800 || high > 0xdfff { return Ok((high, pos)); }
+    let pos = literal(bytes, pos, b"\\u")?;
+    let (low, pos) = hex(bytes, pos)?;
+    if low < 0xdc00 || low > 0xdfff { return Err(pos); }
+    Ok((0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00), pos))
+}
+
+fn short(byte: u8) -> Option<u32>
+    ensures { result ≡ specs.short_escape byte }
+    ensures small { (code : _) → result ≡ Some code → code < 128 }
+{
+    match byte {
+        b'"' | b'\\' | b'/' => Some(byte as u32),
+        b'b' => Some(8),
+        b'f' => Some(12),
+        b'n' => Some(10),
+        b'r' => Some(13),
+        b't' => Some(9),
+        _ => None,
+    }
+}
+
+// The code of what stands after a backslash.
+fn escaped(bytes: &[u8], pos: usize) -> Result<(u32, usize), usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Yields bytes.now result (specs.escape_in (drop pos bytes.now)) }
+    ensures scalar { (found : _) → result ≡ Ok found → specs.IsCharacter found.0 }
+{
+    if pos >= bytes.len() { return Err(pos); }
+    if bytes[pos] == b'u' { return unicode(bytes, pos + 1); }
+    match short(bytes[pos]) {
+        Some(code) => Ok((code, pos + 1)),
+        None => Err(pos),
+    }
+}
+
+pub(super) fn escape(bytes: &[u8], pos: usize) -> Result<(char, usize), usize>
+    requires { pos ≤ length bytes.now }
+    ensures { specs.Yields bytes.now result (specs.escape_in (drop pos bytes.now)) }
+{
+    let (code, next) = escaped(bytes, pos)?;
+    match char::from_u32(code) {
+        Some(character) => Ok((character, next)),
+        None => Err(next),
+    }
+}
