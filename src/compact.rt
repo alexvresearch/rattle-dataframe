@@ -297,6 +297,18 @@ impl CompactColumn {
     }
 
     #[inline(always)]
+    /// An integer of either width.
+    pub(crate) fn integer(&self, row: usize) -> Option<i64>
+        requires inside { row < self.now.len }
+        ensures { result ≡ specs.integer_in self.now row }
+    {
+        match self.cell(row) {
+            Some(Value::Int32(value)) => Some(value as i64),
+            Some(Value::Int64(value)) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn int64(&self, row: usize) -> Result<Option<i64>, CompactError>
         ensures { result ≡ specs.read_as 1 specs.int64_at self.now row }
     {
@@ -384,6 +396,17 @@ impl CompactBatch {
     {
         let mut bytes = 0usize;
         for (_, column) in &self.columns { bytes = bytes.saturating_add(column.buffer_bytes()); }
+        bytes
+    }
+
+    /// `sum` and how many bytes the buffers have room for.
+    pub(crate) fn capacity(&self, sum: usize) -> usize
+        ensures { specs.packed_bytes sum self.now.columns ≤ result }
+    {
+        let mut bytes = sum;
+        for (_, column) in &self.columns {
+            bytes = bytes.saturating_add(column.validity.capacity().saturating_add(column.values.capacity()));
+        }
         bytes
     }
 }
@@ -635,46 +658,59 @@ impl CompactBatch {
 }
 
 impl CompactColumn {
-    fn sum<const W: usize, F: Drop + Fn([u8; W]) -> i64>(&self, read: F) -> Result<Option<i64>, CompactError>
+    /// Add the present values to `start`, which already has some if `had`. The first row is `row`.
+    fn sum<const W: usize, F: Drop + Fn([u8; W]) -> i64>(&self, read: F, row: usize, start: i64, had: bool) -> Result<(i64, bool), CompactError>
         requires read_fits { (arguments : _) → F-Fn.pre read arguments }
         requires width { (0 < W) × (length self.now.values ≡ self.now.len * W) }
+        requires counted { row + self.now.len < 2 ^ usize_bits }
         ensures {
             (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
-              result ≡ specs.summed 0 (specs.readings (λ row. value (specs.word W self.now.values row)) self.now.validity 0 self.now.len) (pos 0) false
+              result ≡ specs.adding row (specs.readings (λ row. value (specs.word W self.now.values row)) self.now.validity 0 self.now.len) start had
         }
     {
-        let mut total = 0i64;
-        let mut any = false;
+        let mut total = start;
         let words = self.values.as_chunks::<W>().0;
         if self.validity.is_empty() {
             for (i, word) in words.iter().enumerate() {
                 match total.checked_add(read(*word)) {
                     Some(next) => total = next,
-                    None => return Err(CompactError::SumOverflow(i)),
+                    None => return Err(CompactError::SumOverflow(row + i)),
                 }
             }
-            return Ok(if words.is_empty() { None } else { Some(total) });
+            return Ok((total, had || !words.is_empty()));
         }
+        let mut any = had;
         for i in 0..words.len() {
             if self.present(i) {
                 match total.checked_add(read(words[i])) {
                     Some(next) => total = next,
-                    None => return Err(CompactError::SumOverflow(i)),
+                    None => return Err(CompactError::SumOverflow(row + i)),
                 }
                 any = true;
             }
         }
-        Ok(if any { Some(total) } else { None })
+        Ok((total, any))
+    }
+
+    /// Add this column's integers to the sum of the rows before it. Also tell if there is any value.
+    pub(crate) fn add_to(&self, row: usize, start: i64, had: bool) -> Result<(i64, bool), CompactError>
+        requires counted { row + self.now.len < 2 ^ usize_bits }
+        ensures { result ≡ specs.adding_column self.now row start had }
+    {
+        match self.ty {
+            DataType::Int32 => self.sum(|word| i32::from_le_bytes(word) as i64, row, start, had),
+            DataType::Int64 => self.sum(i64::from_le_bytes, row, start, had),
+            _ => Err(CompactError::TypeMismatch),
+        }
     }
 
     /// Sum present integer values in row order, reporting the first overflowing row.
     pub fn sum_i64(&self) -> Result<Option<i64>, CompactError>
         ensures { result ≡ specs.packed_sum self.now }
     {
-        match self.ty {
-            DataType::Int32 => self.sum(|word| i32::from_le_bytes(word) as i64),
-            DataType::Int64 => self.sum(i64::from_le_bytes),
-            _ => Err(CompactError::TypeMismatch),
+        match self.add_to(0, 0, false) {
+            Ok((total, any)) => Ok(if any { Some(total) } else { None }),
+            Err(error) => Err(error),
         }
     }
 

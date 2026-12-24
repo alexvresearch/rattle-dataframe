@@ -221,18 +221,34 @@ unpacked (batch-Column.Float64 _) it = batch-Column.Float64 (readings (float64_a
 unpacked (batch-Column.Boolean _) it = batch-Column.Boolean (readings (flag it.values) it.validity 0 it.len)
 unpacked other _ = other
 
--- The exact sum in row order. The first row where it no longer fits is the error.
-abbrev pub summed : (row : ℕ) → List (Option ℤ) → (total : ℤ) → (any : Bool) → Result (Option ℤ) compact-CompactError
-summed _ [] total any = Ok (cond any (some total) none)
-summed row (none ∷ rest) total any = summed (row + 1) rest total any
-summed row (some x ∷ rest) total any =
-  cond (in_range 64 (total +ℤ x)) (summed (row + 1) rest (total +ℤ x) true) (Err (compact-CompactError.SumOverflow row))
+-- An integer of either width, if it's there.
+abbrev pub integer_in : compact-CompactColumn → ℕ → Option ℤ
+integer_in column row = elim (cell_at column.ty column.validity column.values row) as (λ _. Option ℤ) [
+    some it ↦ elim it as (λ _. Option ℤ) [ compact-Value.Int32 value ↦ some value | compact-Value.Int64 value ↦ some value | _ ↦ none ]
+  | none ↦ none
+  ]
+
+-- The exact sum in row order, added to a sum so far, and whether there is any value.
+-- The first row where it no longer fits is the error.
+abbrev pub adding : (row : ℕ) → List (Option ℤ) → (total : ℤ) → (any : Bool) → Result (ℤ × Bool) compact-CompactError
+adding _ [] total any = Ok (total, any)
+adding row (none ∷ rest) total any = adding (row + 1) rest total any
+adding row (some x ∷ rest) total any =
+  cond (in_range 64 (total +ℤ x)) (adding (row + 1) rest (total +ℤ x) true) (Err (compact-CompactError.SumOverflow row))
+
+-- No values have no sum.
+abbrev pub sum_shown : Result (ℤ × Bool) compact-CompactError → Result (Option ℤ) compact-CompactError
+sum_shown (Ok it) = Ok (cond it.1 (some it.0) none)
+sum_shown (Err error) = Err error
+
+abbrev pub adding_column : compact-CompactColumn → (row : ℕ) → (total : ℤ) → (any : Bool) → Result (ℤ × Bool) compact-CompactError
+adding_column column row total any =
+  cond (eqb (type_code column.ty) 0) (adding row (readings (int32_at column.values) column.validity 0 column.len) total any)
+    (cond (eqb (type_code column.ty) 1) (adding row (readings (int64_at column.values) column.validity 0 column.len) total any)
+      (Err compact-CompactError.TypeMismatch))
 
 abbrev pub packed_sum : compact-CompactColumn → Result (Option ℤ) compact-CompactError
-packed_sum column =
-  cond (eqb (type_code column.ty) 0) (summed 0 (readings (int32_at column.values) column.validity 0 column.len) (pos 0) false)
-    (cond (eqb (type_code column.ty) 1) (summed 0 (readings (int64_at column.values) column.validity 0 column.len) (pos 0) false)
-      (Err compact-CompactError.TypeMismatch))
+packed_sum column = sum_shown (adding_column column 0 (pos 0) false)
 
 -- ---- Batches of them
 

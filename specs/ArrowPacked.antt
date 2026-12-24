@@ -1,0 +1,271 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use min, suc, zero, ◌+◌, ◌-◌, ◌/◌
+from Rattle.dataframe.specs.ArrowColumns use bad_buffer, field_nulls, layout_from, next_place, plain_codec, unpacked_buffer
+from Rattle.dataframe.specs.ArrowMessages use block_in, invalid
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.ArrowReading use full_budget
+from Rattle.dataframe.specs.ArrowSchemas use ArrowField
+from Rattle.dataframe.specs.ArrowVisits use Asking, FileOpened, file_schema_talk, going_then, header_expected, metadata_talk, schema_talk, whole_talk
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow
+from Rattle.dataframe.specs.Columns use is_blank, same_name
+from Rattle.dataframe.specs.Compact use Packed, adding, int32_at, int64_at, packed_bytes, packed_rows, readings, sum_shown, type_code, bitmap_len, bytes_for, from_buffers, missing_rows, packed_checked
+from Rattle.dataframe.specs.Packing use is_there
+from Rattle.dataframe.specs.Talks use Talk, ask, done, followed, trying, with_ok
+from Rattle.dataframe.types use arrow-Block, arrow-Compression, arrow-Error, arrow-decode-integer-IntegerTable, arrow-decode-packed-Body, batch-BatchError, batch-DataType, compact-CompactBatch, compact-CompactColumn, compact-CompactError
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- Arrow streams and files that are read into packed columns, a buffer at a time.
+
+abbrev pub fixed_type : batch-DataType → Result ⊤ arrow-Error
+fixed_type type = elim (bytes_for type 0) as (λ _. Result ⊤ arrow-Error) [ Ok _ ↦ Ok tt | Err _ ↦ Err arrow-Error.UnsupportedType ]
+
+-- Only plain columns of a fixed width. This is how long their names are together.
+abbrev pub packed_schema : List ArrowField → Result ℕ arrow-Error
+packed_schema [] = Ok 0
+packed_schema (field ∷ rest) = cond (is_there field.1.1.1) (Err arrow-Error.UnsupportedEncoding)
+  (on_ok (fixed_type field.1.0) (λ _. on_ok (packed_schema rest) (λ more. Ok (length field.0 + more))))
+
+abbrev pub padding_talk : {X : Type 0} → (size : ℕ) → Asking X ⊤
+padding_talk size = trying (whole_talk size) (λ _. done (Ok tt))
+
+abbrev pub kept_len : arrow-Compression → (len expected : ℕ) → ℕ
+kept_len codec len expected = cond (plain_codec codec) (min len expected) len
+
+abbrev pub stored_talk : {X : Type 0} → (len kept : ℕ) → Asking X (List ℕ)
+stored_talk len kept = trying (whole_talk kept) (λ content. trying (padding_talk (len - kept)) (λ _. done (Ok content)))
+
+abbrev pub content_of : arrow-Compression → (stored : List ℕ) (expected : ℕ) → BudgetNow → Result (List ℕ × BudgetNow) arrow-Error
+content_of codec stored expected budget = cond (plain_codec codec || is_blank stored) (Ok (stored, budget))
+  (on_ok (unpacked_buffer stored codec budget) (λ it. Ok (take expected it.0, it.1)))
+
+-- The places not used yet, and where the last buffer ended.
+abbrev pub PlacesLeft : Type 0
+PlacesLeft = List ℕ × ℕ
+
+abbrev pub places_now : arrow-decode-packed-Body → PlacesLeft
+places_now it = (it.descriptors.now, it.end)
+
+abbrev pub next_span : (total : ℕ) → PlacesLeft → Result ((ℕ × ℕ) × PlacesLeft) arrow-Error
+next_span total (places, end) = on_ok (next_place places end) (λ it. cond (ltb total it.1.1) (Err arrow-Error.Truncated) (Ok it))
+
+abbrev pub Reading_on : Type 0
+Reading_on = PlacesLeft × BudgetNow
+
+abbrev pub span_talk : {X : Type 0} → arrow-Compression → (expected end : ℕ) → BudgetNow → (ℕ × ℕ) × PlacesLeft → Asking X (List ℕ × Reading_on)
+span_talk codec expected end budget ((start, len), left) = trying (padding_talk (start - end)) (λ _. trying (stored_talk len (kept_len codec len expected)) (λ stored.
+  done (on_ok (content_of codec stored expected budget) (λ it. Ok (it.0, (left, it.1))))))
+
+abbrev pub buffer_talk : {X : Type 0} → arrow-Compression → (total expected : ℕ) → Reading_on → Asking X (List ℕ × Reading_on)
+buffer_talk codec total expected (places, budget) = with_ok (span_talk codec expected places.1 budget) (next_span total places)
+
+abbrev pub packed_width : batch-DataType → (rows : ℕ) → Result ℕ arrow-Error
+packed_width type rows = elim (bytes_for type rows) as (λ _. Result ℕ arrow-Error) [ Ok len ↦ Ok len | Err _ ↦ Err arrow-Error.LimitExceeded ]
+
+abbrev pub packed_assembled : batch-DataType → (rows nulls : ℕ) (validity values : List ℕ) → Result compact-CompactColumn arrow-Error
+packed_assembled type rows nulls validity values = elim (from_buffers type rows validity values) as (λ _. Result compact-CompactColumn arrow-Error) [
+    Ok column ↦ cond (eqb (missing_rows column.validity column.len) nulls) (Ok column) bad_buffer
+  | Err _ ↦ bad_buffer
+  ]
+
+abbrev pub values_talk : {X : Type 0} → arrow-Compression → (total : ℕ) → batch-DataType → (rows nulls : ℕ) → List ℕ × Reading_on → (len : ℕ) → Asking X (compact-CompactColumn × Reading_on)
+values_talk codec total type rows nulls (validity, left) len = trying (buffer_talk codec total len left) (λ values. done (on_ok (packed_assembled type rows nulls validity values.0) (λ it. Ok (it, values.1))))
+
+abbrev pub packed_column_talk : {X : Type 0} → arrow-Compression → (total : ℕ) → batch-DataType → (rows nulls : ℕ) → Reading_on → Asking X (compact-CompactColumn × Reading_on)
+packed_column_talk codec total type rows nulls left = trying (buffer_talk codec total (bitmap_len rows) left) (λ bits. with_ok (values_talk codec total type rows nulls bits) (packed_width type rows))
+
+abbrev pub packed_columns_talk : {X : Type 0} → arrow-Compression → (total : ℕ) (nodes : List ℕ) (rows i : ℕ) → List ArrowField → Reading_on → Asking X (Packed × Reading_on)
+packed_columns_talk _ _ _ _ _ [] left = done (Ok ([], left))
+packed_columns_talk codec total nodes rows i (field ∷ rest) left = with_ok (λ nulls. trying (packed_column_talk codec total field.1.0 rows nulls left) (λ made.
+  trying (packed_columns_talk codec total nodes rows (suc i) rest made.1) (λ more. done (Ok ((field.0, made.0) ∷ more.0, more.1))))) (field_nulls field.1.1.0 nodes i rows)
+
+abbrev pub packed_finished : (places : List ℕ) → Packed → Result Packed arrow-Error
+packed_finished places columns = cond (is_blank places) (elim (packed_checked columns) as (λ _. Result Packed arrow-Error) [ Ok it ↦ Ok it | Err _ ↦ invalid ]) bad_buffer
+
+abbrev pub Laid : Type 0
+Laid = ℕ × (List ℕ × (List ℕ × arrow-Compression))
+
+abbrev pub laid_talk : {X : Type 0} → List ArrowField → (total : ℕ) → Laid × BudgetNow → Asking X (Packed × BudgetNow)
+laid_talk fields total ((rows, (nodes, (places, codec))), budget) = trying (packed_columns_talk codec total nodes rows 0 fields ((places, 0), budget)) (λ made.
+  trying (padding_talk (total - made.1.0.1)) (λ _. done (on_ok (packed_finished made.1.0.0 made.0) (λ it. Ok (it, made.1.1)))))
+
+-- A batch, after its metadata.
+abbrev pub batch_layout : Option arrow-Block → (fields : List ArrowField) (names : ℕ) (metadata : List ℕ) → BudgetNow → Result (ℕ × (Laid × BudgetNow)) arrow-Error
+batch_layout block fields names metadata budget = on_ok (header_expected block metadata) (λ head. cond (eqb head.0 3)
+  (on_ok (layout_from head.1.0 (length fields) names budget) (λ it. Ok (head.1.1, it))) (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub batch_body : {X : Type 0} → List ArrowField → ℕ × (Laid × BudgetNow) → Asking X (Packed × BudgetNow)
+batch_body fields (total, laid) = laid_talk fields total laid
+
+abbrev pub packed_batch_talk : {X : Type 0} → Option arrow-Block → (fields : List ArrowField) (names : ℕ) (metadata : List ℕ) → BudgetNow → Asking X (Packed × BudgetNow)
+packed_batch_talk block fields names metadata budget = with_ok (batch_body fields) (batch_layout block fields names metadata budget)
+
+abbrev pub packed_tables : List compact-CompactBatch → List Packed
+packed_tables [] = []
+packed_tables (first ∷ rest) = first.columns ∷ packed_tables rest
+
+-- ---- Streams
+
+-- The limits that are left, and the batches so far.
+abbrev pub PackedStage : Type 0
+PackedStage = BudgetNow × List Packed
+
+abbrev pub packed_added : List Packed → Result (Packed × BudgetNow) arrow-Error → PackedStage ⊎ Result (List Packed) arrow-Error
+packed_added made (Ok (batch, budget)) = inl (budget, made ++ (batch ∷ []))
+packed_added _ (Err error) = inr (Err error)
+
+abbrev pub packed_after : {X : Type 0} → List ArrowField → (names : ℕ) → PackedStage → Result (Option (List ℕ)) arrow-Error → Talk X (PackedStage ⊎ Result (List Packed) arrow-Error)
+packed_after _ _ _ (Err error) = done (inr (Err error))
+packed_after _ _ (_, made) (Ok None) = done (inr (Ok made))
+packed_after fields names (budget, made) (Ok (Some metadata)) = followed (packed_batch_talk None fields names metadata budget) (λ it. done (packed_added made it))
+
+abbrev pub packed_turn : {X : Type 0} → List ArrowField → (names : ℕ) → PackedStage → Talk X (PackedStage ⊎ Result (List Packed) arrow-Error)
+packed_turn fields names stage = followed metadata_talk (packed_after fields names stage)
+
+mod _ {A : Type 0} (check : List ArrowField → Result ℕ arrow-Error) (finish : List ArrowField → List Packed → Result A arrow-Error) where
+  abbrev pub PackedOpened : Type 0
+  PackedOpened = Option (List ArrowField × (ℕ × PackedStage))
+
+  abbrev pub packed_opened : Result (List ArrowField) arrow-Error → PackedOpened ⊎ Result A arrow-Error
+  packed_opened (Err error) = inr (Err error)
+  packed_opened (Ok fields) = elim (check fields) as (λ _. PackedOpened ⊎ Result A arrow-Error) [
+    Ok names ↦ inl (Some (fields, (names, (full_budget, [])))) | Err error ↦ inr (Err error) ]
+
+  abbrev pub packed_on : List ArrowField → (names : ℕ) → PackedStage ⊎ Result (List Packed) arrow-Error → PackedOpened ⊎ Result A arrow-Error
+  packed_on fields names (inl stage) = inl (Some (fields, (names, stage)))
+  packed_on fields _ (inr made) = inr (on_ok made (finish fields))
+
+  -- First the schema, then a batch every turn.
+  abbrev pub packed_stream : {X : Type 0} → PackedOpened → Talk X (PackedOpened ⊎ Result A arrow-Error)
+  packed_stream None = followed schema_talk (λ it. done (packed_opened it))
+  packed_stream (Some (fields, (names, stage))) = followed (packed_turn fields names stage) (λ it. done (packed_on fields names it))
+
+abbrev pub packed_made : List ArrowField → List Packed → Result (List Packed) arrow-Error
+packed_made _ made = Ok made
+
+-- Streams of signed integers only.
+abbrev pub integer_type : batch-DataType → Bool
+integer_type batch-DataType.Int32 = true
+integer_type batch-DataType.Int64 = true
+integer_type _ = false
+
+abbrev pub integer_fields : List ArrowField → Result (List (List ℕ × batch-DataType)) arrow-Error
+integer_fields [] = Ok []
+integer_fields (field ∷ rest) = cond (is_there field.1.1.1) (Err arrow-Error.UnsupportedEncoding) (cond (integer_type field.1.0)
+  (on_ok (integer_fields rest) (λ more. Ok ((field.0, field.1.0) ∷ more))) (Err arrow-Error.UnsupportedType))
+
+abbrev pub integer_schema : List ArrowField → Result ℕ arrow-Error
+integer_schema fields = on_ok (integer_fields fields) (λ _. packed_schema fields)
+
+-- ---- Integer tables
+
+abbrev pub Shape : Type 0
+Shape = List (List ℕ × batch-DataType)
+
+abbrev pub field_shown : ArrowField → List ℕ × batch-DataType
+field_shown field = (field.0, field.1.0)
+
+abbrev pub packed_shape : Packed → Shape
+packed_shape [] = []
+packed_shape (first ∷ rest) = (first.0, first.1.ty) ∷ packed_shape rest
+
+-- Every batch has these columns.
+abbrev pub Follow : Shape → List Packed → Type 0
+Follow _ [] = ⊤
+Follow shape (first ∷ rest) = (packed_shape first ≡ shape) × Follow shape rest
+
+-- The fields, and the batches in order.
+abbrev pub Integers : Type 0
+Integers = Shape × List Packed
+
+abbrev pub integers_now : arrow-decode-integer-IntegerTable → Integers
+integers_now it = (it.fields, packed_tables it.batches)
+
+abbrev pub rows_together : List Packed → ℕ
+rows_together [] = 0
+rows_together (first ∷ rest) = packed_rows first + rows_together rest
+
+abbrev pub starts_from : (at : ℕ) → List Packed → List ℕ
+starts_from _ [] = []
+starts_from at (first ∷ rest) = at ∷ starts_from (at + packed_rows first) rest
+
+abbrev pub batch_start : (i : ℕ) → List Packed → ℕ
+batch_start i batches = rows_together (take i batches)
+
+abbrev pub bytes_together : (so_far : ℕ) → List Packed → ℕ
+bytes_together so_far [] = so_far
+bytes_together so_far (first ∷ rest) = bytes_together (packed_bytes so_far first) rest
+
+-- More rows than this machine can count are too many.
+abbrev pub counted_table : (limit : ℕ) → Shape → List Packed → Result Integers arrow-Error
+counted_table limit shape batches = cond (ltb (rows_together batches) limit) (Ok (shape, batches)) (Err arrow-Error.LimitExceeded)
+
+abbrev pub integers_made : (limit : ℕ) → List ArrowField → List Packed → Result Integers arrow-Error
+integers_made limit fields made = on_ok (integer_fields fields) (λ shown. counted_table limit shown made)
+
+-- The place of the first field with this name.
+abbrev pub named_place : List ℕ → (at : ℕ) → Shape → Result ℕ batch-BatchError
+named_place name _ [] = Err (batch-BatchError.UnknownColumn name)
+named_place name at (first ∷ rest) = cond (same_name first.0 name) (Ok at) (named_place name (suc at) rest)
+
+abbrev pub integers_in : compact-CompactColumn → List (Option ℤ)
+integers_in column = readings (cond (eqb (type_code column.ty) 0) (int32_at column.values) (int64_at column.values)) column.validity 0 column.len
+
+-- A column's rows in all batches, one after the other.
+abbrev pub column_rows : (place : ℕ) → List Packed → List (Option ℤ)
+column_rows _ [] = []
+column_rows place (first ∷ rest) = elim (get_elem? first place) as (λ _. List (Option ℤ)) [ Some it ↦ integers_in it.1 | None ↦ [] ] ++ column_rows place rest
+
+abbrev pub on_named : {A : Type 0} → List ℕ → Integers → (List (Option ℤ) → Result A batch-BatchError) → Result A batch-BatchError
+on_named {A} name (shape, batches) next = elim (named_place name 0 shape) as (λ _. Result A batch-BatchError) [ Ok place ↦ next (column_rows place batches) | Err error ↦ Err error ]
+
+abbrev pub gaps : List (Option ℤ) → ℕ
+gaps [] = 0
+gaps (None ∷ rest) = suc (gaps rest)
+gaps (Some _ ∷ rest) = gaps rest
+
+abbrev pub integer_nulls : List ℕ → Integers → Result ℕ batch-BatchError
+integer_nulls name table = on_named name table (λ rows. Ok (gaps rows))
+
+abbrev pub sum_named : List ℕ → Result (Option ℤ) compact-CompactError → Result (Option ℤ) batch-BatchError
+sum_named _ (Ok it) = Ok it
+sum_named name (Err (compact-CompactError.SumOverflow row)) = Err (batch-BatchError.SumOverflow name row)
+sum_named name (Err _) = Err (batch-BatchError.UnknownColumn name)
+
+abbrev pub integer_sum : List ℕ → Integers → Result (Option ℤ) batch-BatchError
+integer_sum name table = on_named name table (λ rows. sum_named name (sum_shown (adding 0 rows (pos 0) false)))
+
+abbrev pub integer_at : List ℕ → (row : ℕ) → Integers → Result (Option ℤ) batch-BatchError
+integer_at name row table = on_named name table (λ rows. cond (ltb row (rows_together table.1)) (Ok (get_or rows row None))
+  (Err (batch-BatchError.IndexOutOfBounds row (rows_together table.1))))
+
+-- ---- Files
+
+abbrev pub packed_entry_with : {X : Type 0} → arrow-Block → (fields : List ArrowField) (names : ℕ) → BudgetNow → Option (List ℕ) → Asking X (Packed × BudgetNow)
+packed_entry_with _ _ _ _ None = done invalid
+packed_entry_with block fields names budget (Some metadata) = packed_batch_talk (Some block) fields names metadata budget
+
+abbrev pub packed_entry_at : {X : Type 0} → (fields : List ArrowField) (names : ℕ) → BudgetNow → arrow-Block → Asking X (Packed × BudgetNow)
+packed_entry_at fields names budget block = going_then block.offset (trying metadata_talk (packed_entry_with block fields names budget))
+
+abbrev pub packed_entry : {X : Type 0} → (fields : List ArrowField) (names : ℕ) (entry : List ℕ) → BudgetNow → Asking X (Packed × BudgetNow)
+packed_entry fields names entry budget = with_ok (packed_entry_at fields names budget) (block_in entry)
+
+abbrev pub packed_entries : {X : Type 0} → (left : ℕ) (fields : List ArrowField) (names : ℕ) (records : List ℕ) → BudgetNow → List Packed → Asking X (List Packed)
+packed_entries zero _ _ _ _ made = done (Ok made)
+packed_entries (suc left) fields names records budget made = trying (packed_entry fields names records budget) (λ it.
+  packed_entries left fields names (drop 24 records) it.1 (made ++ (it.0 ∷ [])))
+
+abbrev pub packed_records : {X : Type 0} → FileOpened → (names : ℕ) → Asking X (List Packed)
+packed_records (fields, (_, records)) names = packed_entries (length records / 24) fields names records full_budget []
+
+-- Files with dictionaries are refused.
+abbrev pub packed_names : FileOpened → Result ℕ arrow-Error
+packed_names (fields, (definitions, _)) = cond (is_blank definitions) (packed_schema fields) (Err arrow-Error.UnsupportedEncoding)
+
+abbrev pub packed_file : {X : Type 0} → Asking X (List Packed)
+packed_file = trying file_schema_talk (λ opened. with_ok (packed_records opened) (packed_names opened))

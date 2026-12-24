@@ -1,27 +1,52 @@
+//! Fixed-width columns, read straight into their own buffers.
+
 use super::buffers::{descriptor, field_nulls, layout, unpack, Buffer};
 use super::indexed::file_schema;
-use super::message::{block_at, header};
-use super::{visit, Budget, Error, Field, BATCH};
-use crate::arrow::Block;
-use crate::arrow::Compression;
+use super::message::block_at;
+use super::schema::Field;
+use super::visit::{self, expected, next_metadata, whole};
+use crate::arrow::{Block, Budget, Compression, Error, BATCH};
+use crate::batch::DataType;
 use crate::compact::{bitmap_len, size};
-use crate::{CompactBatch, CompactColumn};
 use crate::reading::{go_to, skip};
+use crate::{CompactBatch, CompactColumn};
 use std::io::{Read, Seek};
 
-fn schema_size(fields: &[Field<'_>]) -> Result<usize, Error> {
+ghost { from Prim.Native.Nat use min };
+ghost { from std.List use map };
+
+fn plain(codec: Compression) -> bool
+    ensures { result ≡ specs.plain_codec codec }
+{
+    match codec { Compression::None => true, _ => false }
+}
+
+fn fixed(ty: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.fixed_type ty }
+{
+    match size(ty, 0) { Ok(_) => Ok(()), Err(_) => Err(Error::UnsupportedType) }
+}
+
+/// Check that all fields have a fixed width, and tell how long the names are together.
+pub(super) fn schema_size(fields: &[Field<'_>]) -> Result<usize, Error>
+    requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures { result ≡ specs.packed_schema (map specs.field_now fields.now) }
+{
     let mut names = 0usize;
-    for field in fields {
-        if field.encoding.is_some() { return Err(Error::UnsupportedEncoding); }
-        size(field.ty, 0).map_err(|_| Error::UnsupportedType)?;
-        names = names.saturating_add(field.name.len());
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].encoding.is_some() { return Err(Error::UnsupportedEncoding); }
+        fixed(fields[i].ty)?;
+        names += fields[i].name.len();
+        i += 1;
     }
     Ok(names)
 }
 
-// Gaps and alignment bytes need not be retained, even when the input declares
-// large amounts of padding. Never read past the current message.
-fn discard<R: Drop + Read>(reader: &mut R, len: usize) -> Result<(), Error> {
+/// Read past gaps and padding, however long they claim to be.
+fn discard<R: Drop + Read>(reader: &mut R, len: usize) -> Result<(), Error>
+    ensures { specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.padding_talk len) reader.old result reader.new }
+{
     match skip(reader, len) {
         Some(true) => Ok(()),
         Some(false) => Err(Error::Truncated),
@@ -29,6 +54,41 @@ fn discard<R: Drop + Read>(reader: &mut R, len: usize) -> Result<(), Error> {
     }
 }
 
+/// How much of a buffer has to be read. Plain ones can end in padding.
+fn needed(codec: Compression, len: usize, expected: usize) -> usize
+    ensures { result ≡ specs.kept_len codec len expected }
+{
+    if plain(codec) && expected < len { expected } else { len }
+}
+
+/// Read a buffer of `len` bytes, but keep only the first `kept` ones.
+fn stored<R: Drop + Read>(reader: &mut R, len: usize, kept: usize, spare: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures {
+        specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.stored_talk len kept) reader.old result reader.new
+    }
+{
+    // Don't keep storage that is far too large.
+    let mut data = if spare.capacity() >= kept && spare.capacity() / 2 <= kept { spare }
+    else { Vec::zeroed(kept.min(1024 * 1024)) };
+    whole(reader, &mut data, kept)?;
+    discard(reader, len.saturating_sub(kept))?;
+    Ok(data)
+}
+
+fn unpacked(data: Vec<u8>, expected: usize, budget: &mut Budget, codec: Compression) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.content_of codec «data» expected (specs.budget_now budget.old)
+    }
+{
+    if plain(codec) || data.is_empty() { return Ok(data); }
+    match unpack(&data, budget, codec)?.cut(expected) {
+        Buffer::Raw(raw) => Ok(raw.to_vec()),
+        Buffer::Decoded(bytes) => Ok(bytes),
+    }
+}
+
+/// The places not used yet, where the last buffer ended, and the body's size and compression.
 #[derive(Drop)]
 struct Body<'a> {
     descriptors: &'a [u8],
@@ -37,117 +97,225 @@ struct Body<'a> {
     codec: Compression,
 }
 
+/// The place of the next buffer, after checking that it's in the body.
+fn next_span(body: &mut Body<'_>) -> Result<(usize, usize), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, specs.places_now body.new) | Err error ↦ Err error ] ≡ specs.next_span body.old.len (specs.places_now body.old)
+    }
+    ensures same { (body.new.len ≡ body.old.len) × (body.new.codec ≡ body.old.codec) }
+{
+    let it = descriptor(&mut body.descriptors, &mut body.end)?;
+    if body.end > body.len { return Err(Error::Truncated); }
+    Ok(it)
+}
+
 impl<'a> Body<'a> {
-    fn take<R: Drop + Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget, spare: Vec<u8>)
-        -> Result<Vec<u8>, Error> {
-        let prev = self.end;
-        let (offset, len) = descriptor(&mut self.descriptors, &mut self.end)?;
-        if self.end > self.len { return Err(Error::Truncated); }
-        discard(reader, offset.saturating_sub(prev))?;
-        // Plain data goes straight into its final vector. A compressed buffer
-        // needs the entire frame, including the eight-byte Arrow prefix.
-        let compressed = self.codec != Compression::None;
-        let read = if compressed { len } else { len.min(expected) };
-        // Bound retained slack on shrinking or unrelated batches. read_bytes
-        // overwrites every byte before it becomes visible to the caller.
-        let mut data = if !compressed && spare.capacity() >= read &&
-            spare.capacity() <= read.saturating_mul(2) { spare }
-        else { Vec::zeroed(read.min(1024 * 1024)) };
-        visit::whole(reader, &mut data, read)?;
-        discard(reader, len.saturating_sub(read))?;
-        if compressed && len != 0 {
-            data = match unpack(&data, budget, self.codec)? {
-                Buffer::Raw(raw) => raw.get(..expected).unwrap_or(raw).to_vec(),
-                Buffer::Decoded(mut bytes) => {
-                    bytes.truncate(expected);
-                    bytes
-                }
-            };
+    fn take<R: Drop + Read>(&mut self, reader: &mut R, expected: usize, budget: &mut Budget, spare: Vec<u8>) -> Result<Vec<u8>, Error>
+        ensures read {
+            specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives)
+              (specs.buffer_talk self.old.codec self.old.len expected (specs.places_now self.old, specs.budget_now budget.old)) reader.old
+              (elim result [ Ok it ↦ Ok (it, (specs.places_now self.new, specs.budget_now budget.new)) | Err error ↦ Err error ]) reader.new
         }
-        Ok(data)
+        ensures same { (self.new.len ≡ self.old.len) × (self.new.codec ≡ self.old.codec) }
+    {
+        let before = self.end;
+        let (start, len) = next_span(self)?;
+        discard(reader, start.saturating_sub(before))?;
+        let data = stored(reader, len, needed(self.codec, len, expected), spare)?;
+        unpacked(data, expected, budget, self.codec)
     }
 }
 
-fn batch<R: Drop + Read>(reader: &mut R, metadata: &[u8], indexed: Option<Block>,
-    fields: &[Field<'_>], names: usize, budget: &mut Budget, spare: Option<CompactBatch>,
-) -> Result<CompactBatch, Error> {
-    let (tag, table, len) = header(metadata)?;
-    if tag != BATCH { return Err(Error::UnsupportedEncoding); }
-    if len > 256 * 1024 * 1024 { return Err(Error::LimitExceeded); }
-    if let Some(block) = indexed {
-        if block.metadata != metadata.len().saturating_add(8) || block.body != len {
-            return Err(Error::InvalidMetadata);
-        }
+fn width(ty: DataType, rows: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.packed_width ty rows }
+{
+    match size(ty, rows) { Ok(len) => Ok(len), Err(_) => Err(Error::LimitExceeded) }
+}
+
+fn assembled(ty: DataType, rows: usize, nulls: usize, validity: Vec<u8>, values: Vec<u8>) -> Result<CompactColumn, Error>
+    ensures { result ≡ specs.packed_assembled ty rows nulls validity values }
+{
+    match CompactColumn::from_buffers(ty, rows, validity, values) {
+        Ok(column) => if column.null_count() != nulls { Err(Error::InvalidBuffer) } else { Ok(column) },
+        Err(_) => Err(Error::InvalidBuffer),
     }
-    let (n, nodes, descriptors, codec) = layout(&table, fields.len(), names, budget)?;
-    let mut body = Body { descriptors, end: 0, len, codec };
+}
+
+/// The storage of an earlier column, for the next one.
+fn storage(spare: &mut Vec<(String, CompactColumn)>) -> (Vec<u8>, Vec<u8>) {
+    match spare.pop() {
+        Some((_, column)) => column.into_buffers(),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+fn column<R: Drop + Read>(
+    reader: &mut R, body: &mut Body<'_>, ty: DataType, rows: usize, nulls: usize, budget: &mut Budget, spare: &mut Vec<(String, CompactColumn)>,
+) -> Result<CompactColumn, Error>
+    ensures read {
+        specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives)
+          (specs.packed_column_talk body.old.codec body.old.len ty rows nulls (specs.places_now body.old, specs.budget_now budget.old)) reader.old
+          (elim result [ Ok it ↦ Ok (it, (specs.places_now body.new, specs.budget_now budget.new)) | Err error ↦ Err error ]) reader.new
+    }
+    ensures same { (body.new.len ≡ body.old.len) × (body.new.codec ≡ body.old.codec) }
+{
+    let (bits, data) = storage(spare);
+    let validity = body.take(reader, bitmap_len(rows), budget, bits)?;
+    let len = width(ty, rows)?;
+    let values = body.take(reader, len, budget, data)?;
+    assembled(ty, rows, nulls, validity, values)
+}
+
+fn columns<R: Drop + Read>(
+    reader: &mut R, body: &mut Body<'_>, fields: &[Field<'_>], nodes: &[u8], rows: usize, budget: &mut Budget, spare: &mut Vec<(String, CompactColumn)>,
+) -> Result<Vec<(String, CompactColumn)>, Error>
+    requires entries { length nodes.now / 16 ≡ length fields.now }
+    ensures read {
+        specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives)
+          (specs.packed_columns_talk body.old.codec body.old.len nodes.now rows 0 (map specs.field_now fields.now) (specs.places_now body.old, specs.budget_now budget.old)) reader.old
+          (elim result [ Ok it ↦ Ok (it, (specs.places_now body.new, specs.budget_now budget.new)) | Err error ↦ Err error ]) reader.new
+    }
+    ensures same { (body.new.len ≡ body.old.len) × (body.new.codec ≡ body.old.codec) }
+    ensures fits { elim result [ Ok it ↦ specs.packed_shape it ≡ map specs.field_shown (map specs.field_now fields.now) | Err _ ↦ ⊤ ] }
+{
     let mut columns = Vec::with_capacity(fields.len());
-    let mut buffers = spare.map(CompactBatch::into_columns).unwrap_or_default().into_iter();
-    for (i, field) in fields.iter().enumerate() {
-        if i >= nodes.len() / 16 { return Err(Error::InvalidMetadata); }
-        let nulls = field_nulls(field.nullable, nodes, i, n)?;
-        let (bits, data) = buffers.next().map(|(_, c)| c.into_buffers()).unwrap_or_default();
-        let validity = body.take(reader, bitmap_len(n), budget, bits)?;
-        let width = size(field.ty, n).map_err(|_| Error::LimitExceeded)?;
-        let values = body.take(reader, width, budget, data)?;
-        let column = CompactColumn::from_buffers(field.ty, n, validity, values)
-            .map_err(|_| Error::InvalidBuffer)?;
-        if column.null_count() != nulls { return Err(Error::InvalidBuffer); }
-        columns.push((field.name.to_string(), column));
+    let mut i = 0;
+    while i < fields.len() {
+        let nulls = field_nulls(fields[i].nullable, nodes, i, rows)?;
+        let made = column(reader, body, fields[i].ty, rows, nulls, budget, spare)?;
+        columns.push((String::from(fields[i].name), made));
+        i += 1;
     }
-    if !body.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+    Ok(columns)
+}
+
+/// A batch of these columns, if every buffer has been used.
+fn finished(descriptors: &[u8], columns: Vec<(String, CompactColumn)>) -> Result<CompactBatch, Error>
+    ensures { elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ] ≡ specs.packed_finished descriptors.now columns }
+{
+    if !descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+    match CompactBatch::new(columns) { Ok(batch) => Ok(batch), Err(_) => Err(Error::InvalidMetadata) }
+}
+
+/// The batch that this metadata announces.
+fn batch<R: Drop + Read>(
+    reader: &mut R, metadata: &[u8], block: Option<Block>, fields: &[Field<'_>], names: usize, budget: &mut Budget, mut spare: Vec<(String, CompactColumn)>,
+) -> Result<CompactBatch, Error>
+    ensures {
+        specs.Happens (specs.Streams {X = specs.Table} R-Read.read_gives)
+          (specs.packed_batch_talk block (map specs.field_now fields.now) names metadata.now (specs.budget_now budget.old)) reader.old
+          (elim result [ Ok it ↦ Ok (it.columns, specs.budget_now budget.new) | Err error ↦ Err error ]) reader.new
+    }
+    ensures fits { elim result [ Ok it ↦ specs.packed_shape it.columns ≡ map specs.field_shown (map specs.field_now fields.now) | Err _ ↦ ⊤ ] }
+{
+    let (tag, table, len) = expected(metadata, block)?;
+    if tag != BATCH { return Err(Error::UnsupportedEncoding); }
+    let (rows, nodes, descriptors, codec) = layout(&table, fields.len(), names, budget)?;
+    let mut body = Body { descriptors, end: 0, len, codec };
+    spare.reverse();
+    let columns = columns(reader, &mut body, fields, nodes, rows, budget, &mut spare)?;
     discard(reader, len.saturating_sub(body.end))?;
-    CompactBatch::new(columns).map_err(|_| Error::InvalidMetadata)
+    finished(body.descriptors, columns)
+}
+
+fn spare_columns(spare: &mut Vec<CompactBatch>) -> Vec<(String, CompactColumn)> {
+    match spare.pop() { Some(batch) => batch.into_columns(), None => Vec::new() }
+}
+
+/// All batches after the schema.
+pub(super) fn batches<R: Drop + Read>(reader: &mut R, fields: &[Field<'_>], names: usize, mut spare: Vec<CompactBatch>) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Turns (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.packed_turn (map specs.field_now fields.now) names) (specs.full_budget, []) reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+    ensures fits { elim result [ Ok it ↦ specs.Follow (map specs.field_shown (map specs.field_now fields.now)) (specs.packed_tables it) | Err _ ↦ ⊤ ] }
+{
+    spare.reverse();
+    let mut made = Vec::new();
+    let mut metadata = Vec::new();
+    let mut budget = Budget::new();
+    while next_metadata(reader, &mut metadata)? {
+        made.push(batch(reader, &metadata, None, fields, names, &mut budget, spare_columns(&mut spare))?);
+    }
+    Ok(made)
 }
 
 /// Read one stream into packed fixed-width columns. Stop at EOS or clean EOF.
-/// Plain and LZ4 batches are supported. Dictionary encoding is unsupported.
-pub fn read_compact_stream<R: Drop + Read>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+/// Plain and compressed batches are supported. Dictionary encoding is unsupported.
+pub fn read_compact_stream<R: Drop + Read>(reader: &mut R) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Turns (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.packed_stream specs.packed_schema specs.packed_made) None reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     read_compact_stream_reusing(reader, Vec::new())
 }
 
 /// Read a new stream using allocations from a previous result when possible.
 pub fn read_compact_stream_reusing<R: Drop + Read>(
     reader: &mut R, previous: Vec<CompactBatch>,
-) -> Result<Vec<CompactBatch>, Error> {
-    let mut spare = previous.into_iter();
+) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Turns (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.packed_stream specs.packed_schema specs.packed_made) None reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     let mut schema = Vec::new();
     let fields = visit::fields(reader, &mut schema)?;
     let names = schema_size(&fields)?;
-    let mut result = Vec::new();
-    let mut metadata = Vec::new();
-    let mut budget = Budget::new();
-    while visit::next_metadata(reader, &mut metadata)? {
-        result.push(batch(reader, &metadata, None, &fields, names, &mut budget, spare.next())?);
-    }
-    Ok(result)
+    batches(reader, &fields, names, previous)
 }
 
 /// Validate the footer and load fixed-width record batches in file order.
 /// Uses the same cumulative limits and encodings as read_compact_stream.
-pub fn read_compact_file<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact_file<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) specs.packed_file reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     read_compact_file_reusing(reader, Vec::new())
+}
+
+/// The batch of an entry.
+fn batch_at<R: Drop + Read + Seek>(
+    reader: &mut R, entry: &[u8], metadata: &mut Vec<u8>, fields: &[Field<'_>], names: usize, budget: &mut Budget, spare: Vec<(String, CompactColumn)>,
+) -> Result<CompactBatch, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+          (specs.packed_entry (map specs.field_now fields.now) names entry.now (specs.budget_now budget.old)) reader.old
+          (elim result [ Ok it ↦ Ok (it.columns, specs.budget_now budget.new) | Err error ↦ Err error ]) reader.new
+    }
+{
+    let block = block_at(entry)?;
+    if !go_to(reader, block.offset) { return Err(Error::Io); }
+    if !next_metadata(reader, metadata)? { return Err(Error::InvalidMetadata); }
+    batch(reader, metadata, Some(block), fields, names, budget, spare)
 }
 
 /// Reuse only storage, even when rereading the same file. Revalidate its
 /// footer, schema, descriptors, null counts and buffers on every call.
 pub fn read_compact_file_reusing<R: Drop + Read + Seek>(
-    reader: &mut R, previous: Vec<CompactBatch>,
-) -> Result<Vec<CompactBatch>, Error> {
-    let mut spare = previous.into_iter();
+    reader: &mut R, mut previous: Vec<CompactBatch>,
+) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) specs.packed_file reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     let mut schema = Vec::new();
     let mut footer = Vec::new();
-    let (fields, defs, records) = file_schema(reader, &mut schema, &mut footer)?;
-    if !defs.is_empty() { return Err(Error::UnsupportedEncoding); }
+    let (fields, definitions, records) = file_schema(reader, &mut schema, &mut footer)?;
+    if !definitions.is_empty() { return Err(Error::UnsupportedEncoding); }
     let names = schema_size(&fields)?;
-    let mut result = Vec::new();
+    previous.reverse();
+    let mut made = Vec::new();
     let mut metadata = Vec::new();
     let mut budget = Budget::new();
-    for item in records.chunks_exact(24) {
-        let block = block_at(item)?;
-        if !go_to(reader, block.offset) { return Err(Error::Io); }
-        if !visit::next_metadata(reader, &mut metadata)? { return Err(Error::InvalidMetadata); }
-        result.push(batch(reader, &metadata, Some(block), &fields, names, &mut budget, spare.next())?);
+    let mut rest = records;
+    while rest.len() >= 24 {
+        made.push(batch_at(reader, rest, &mut metadata, &fields, names, &mut budget, spare_columns(&mut previous))?);
+        rest = &rest[24..];
     }
-    Ok(result)
+    Ok(made)
 }

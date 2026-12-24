@@ -1,201 +1,167 @@
-use super::buffers::{field_nulls, layout, Buffer, Buffers};
-use super::{visit, Budget, Error, BATCH};
-use crate::batch::DataType;
-use crate::arrow::flat::{size as number, wide};
-use crate::arrow::Compression;
-use crate::BatchError;
-use crate::compact::{bitmap_len, is_present};
-use std::io::Read;
-use std::marker::Unconditional;
+//! Streams of signed integers that stay in their packed buffers.
 
-/// All rows of a signed Int32/Int64 IPC stream, stored as little-endian values
-/// and validity bitmaps. No input lifetime or per-cell Option storage is needed.
+use super::packed::{batches, schema_size};
+use super::schema::Field;
+use super::{visit, Error};
+use crate::batch::{same_name, DataType};
+use crate::{BatchError, CompactBatch, CompactError};
+use std::io::Read;
+
+ghost { from std.List use map };
+
+/// All rows of a signed Int32/Int64 IPC stream, in packed columns. No input
+/// lifetime or per-cell Option storage is needed.
 #[derive(Drop)]
 pub struct IntegerTable {
     fields: Vec<(String, DataType)>,
-    nulls: Vec<usize>,
     rows: usize,
-    blocks: Vec<Block>,
+    starts: Vec<usize>,
+    batches: Vec<CompactBatch>,
+    ghost same: { specs.Follow fields (specs.packed_tables batches) },
+    ghost placed: { (starts ≡ specs.starts_from 0 (specs.packed_tables batches)) × (rows ≡ specs.rows_together (specs.packed_tables batches)) },
 }
 
-#[derive(Drop)]
-struct Block {
-    start: usize,
-    len: usize,
-    body: Vec<u8>,
-    columns: Vec<(Storage, Storage)>,
-}
-
-#[derive(Drop)]
-enum Storage {
-    Range(usize, usize),
-    Owned(Vec<u8>),
-}
-
-impl Storage {
-    fn retain(buffer: Buffer<'_>, start: usize, keep_body: bool, size: usize) -> Self {
-        match buffer {
-            Buffer::Decoded(bytes) => Self::Owned(bytes),
-            Buffer::Raw(bytes) if keep_body => Self::Range(start, start.saturating_add(bytes.len())),
-            Buffer::Raw(bytes) => Self::Owned(bytes.get(..size).unwrap_or(bytes).to_vec()),
-        }
+fn only_integers(fields: &[Field<'_>]) -> Result<Vec<(String, DataType)>, Error>
+    ensures { result ≡ specs.integer_fields (map specs.field_now fields.now) }
+{
+    let mut shown = Vec::with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].encoding.is_some() { return Err(Error::UnsupportedEncoding); }
+        match fields[i].ty { DataType::Int32 => {}, DataType::Int64 => {}, _ => return Err(Error::UnsupportedType) }
+        shown.push((String::from(fields[i].name), fields[i].ty));
+        i += 1;
     }
-
-    fn bytes<'a>(&'a self, body: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Range(start, end) => body.get(*start..*end).unwrap_or(&[]),
-            Self::Owned(bytes) => bytes,
-        }
-    }
-}
-
-impl Block {
-    fn add<const N: usize, F: Drop + Fn([u8; N]) -> i64 + Unconditional>(
-        &self, name: &str, column: usize, mut sum: i64, decode: F,
-    ) -> Result<i64, BatchError> {
-        let missing = || BatchError::UnknownColumn(name.to_string());
-        let (validity, data) = self.buffers(column).ok_or_else(missing)?;
-        let (chunks, _) = data.as_chunks::<N>();
-        let rows = chunks.get(..self.len).ok_or_else(missing)?;
-        for (i, row) in rows.iter().enumerate() {
-            if !is_present(validity, i) { continue; }
-            sum = sum.checked_add(decode(*row)).ok_or_else(|| BatchError::SumOverflow {
-                name: name.to_string(), row: self.start.saturating_add(i),
-            })?;
-        }
-        Ok(sum)
-    }
-
-    fn buffers(&self, column: usize) -> Option<(&[u8], &[u8])> {
-        let (bitmap, data) = self.columns.get(column)?;
-        Some((bitmap.bytes(&self.body), data.bytes(&self.body)))
-    }
+    Ok(shown)
 }
 
 impl IntegerTable {
-    pub fn len(&self) -> usize { self.rows }
-
-    pub fn is_empty(&self) -> bool { self.rows == 0 }
-
-    /// Retained value, validity and body buffer capacities in bytes, excluding metadata.
-    pub fn buffer_capacity(&self) -> usize {
-        let mut bytes = 0usize;
-        for block in &self.blocks {
-            bytes = bytes.saturating_add(block.body.capacity());
-            for (validity, values) in &block.columns {
-                if let Storage::Owned(v) = validity { bytes = bytes.saturating_add(v.capacity()); }
-                if let Storage::Owned(v) = values { bytes = bytes.saturating_add(v.capacity()); }
+    fn new(fields: Vec<(String, DataType)>, batches: Vec<CompactBatch>) -> Result<Self, Error>
+        requires same { specs.Follow fields (specs.packed_tables batches) }
+        ensures { elim result [ Ok it ↦ Ok (specs.integers_now it) | Err error ↦ Err error ] ≡ specs.counted_table (2 ^ usize_bits) fields (specs.packed_tables batches) }
+    {
+        let mut starts = Vec::with_capacity(batches.len());
+        let mut rows = 0usize;
+        let mut i = 0;
+        while i < batches.len() {
+            starts.push(rows);
+            match rows.checked_add(batches[i].len()) {
+                Some(more) => rows = more,
+                None => return Err(Error::LimitExceeded),
             }
+            i += 1;
         }
+        Ok(Self { fields, rows, starts, batches })
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.rows_together (specs.integers_now self.now).1 }
+    { self.rows }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.rows_together (specs.integers_now self.now).1) 0 }
+    { self.rows == 0 }
+
+    /// Capacity of all value and validity buffers in bytes.
+    pub fn buffer_capacity(&self) -> usize
+        ensures { specs.bytes_together 0 (specs.integers_now self.now).1 ≤ result }
+    {
+        let mut bytes = 0usize;
+        for batch in &self.batches { bytes = batch.capacity(bytes); }
         bytes
     }
 
-    pub fn fields(&self) -> &[(String, DataType)] { &self.fields }
+    pub fn fields(&self) -> &[(String, DataType)]
+        ensures { result.now ≡ (specs.integers_now self.now).0 }
+    { &self.fields }
 
-    // The column's position, type and null count.
-    fn find(&self, name: &str) -> Result<(usize, DataType, usize), BatchError> {
-        for (i, ((field, ty), nulls)) in self.fields.iter().zip(&self.nulls).enumerate() {
-            if field == name { return Ok((i, *ty, *nulls)); }
+    fn find(&self, name: &str) -> Result<usize, BatchError>
+        ensures { result ≡ specs.named_place name.now 0 self.now.fields }
+    {
+        let mut i = 0;
+        while i < self.fields.len() {
+            if same_name(&self.fields[i].0, name) { return Ok(i); }
+            i += 1;
         }
-        Err(BatchError::UnknownColumn(name.to_string()))
+        Err(BatchError::UnknownColumn(String::from(name)))
     }
 
-    pub fn null_count(&self, name: &str) -> Result<usize, BatchError> {
-        Ok(self.find(name)?.2)
+    pub fn null_count(&self, name: &str) -> Result<usize, BatchError>
+        ensures { result ≡ specs.integer_nulls name.now (specs.integers_now self.now) }
+    {
+        let column = self.find(name)?;
+        let mut nulls = 0usize;
+        let mut i = 0;
+        while i < self.batches.len() {
+            nulls += self.batches[i].columns()[column].1.null_count();
+            i += 1;
+        }
+        Ok(nulls)
     }
 
     /// Sum present values in row order, reporting the first i64 overflow.
     /// Empty and entirely null columns return Ok(None).
-    pub fn sum(&self, name: &str) -> Result<Option<i64>, BatchError> {
-        let (column, ty, nulls) = self.find(name)?;
-        if nulls == self.rows { return Ok(None); }
+    pub fn sum(&self, name: &str) -> Result<Option<i64>, BatchError>
+        ensures { result ≡ specs.integer_sum name.now (specs.integers_now self.now) }
+    {
+        let column = self.find(name)?;
         let mut sum = 0i64;
-        for block in &self.blocks {
-            sum = if ty == DataType::Int32 {
-                block.add(name, column, sum, |b| i32::from_le_bytes(b) as i64)?
-            } else {
-                block.add(name, column, sum, i64::from_le_bytes)?
-            };
+        let mut any = false;
+        let mut i = 0;
+        while i < self.batches.len() {
+            match self.batches[i].columns()[column].1.add_to(self.starts[i], sum, any) {
+                Ok((total, some)) => {
+                    sum = total;
+                    any = some;
+                }
+                Err(CompactError::SumOverflow(row)) => return Err(BatchError::SumOverflow { name: String::from(name), row }),
+                Err(_) => return Err(BatchError::UnknownColumn(String::from(name))),
+            }
+            i += 1;
         }
-        Ok(Some(sum))
+        Ok(if any { Some(sum) } else { None })
+    }
+
+    /// The batch that has this row.
+    fn batch_of(&self, row: usize) -> usize
+        requires inside { row < self.now.rows }
+        ensures {
+            (result < length self.now.batches) × (specs.batch_start result (specs.packed_tables self.now.batches) ≤ row)
+              × (row < specs.batch_start (result + 1) (specs.packed_tables self.now.batches))
+        }
+    {
+        let mut low = 0;
+        let mut high = self.starts.len();
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if self.starts[middle] <= row { low = middle; } else { high = middle; }
+        }
+        low
     }
 
     /// Get a zero-based row, widening Int32 to i64. Only a null cell returns Ok(None).
-    pub fn get(&self, name: &str, row: usize) -> Result<Option<i64>, BatchError> {
-        let (column, ty, _) = self.find(name)?;
-        if row >= self.rows {
-            return Err(BatchError::IndexOutOfBounds { index: row, len: self.rows });
-        }
-        let index = self.blocks.partition_point(|b| b.start.saturating_add(b.len) <= row);
-        let missing = || BatchError::IndexOutOfBounds { index: row, len: self.rows };
-        let block = self.blocks.get(index).ok_or_else(missing)?;
-        let i = row.saturating_sub(block.start);
-        let (validity, data) = block.buffers(column).ok_or_else(missing)?;
-        if !is_present(validity, i) {
-            return Ok(None);
-        }
-        Ok(Some(if ty == DataType::Int32 {
-            i32::from_le_bytes(*data.as_chunks::<4>().0.get(i).ok_or_else(missing)?) as i64
-        } else {
-            i64::from_le_bytes(*data.as_chunks::<8>().0.get(i).ok_or_else(missing)?)
-        }))
+    pub fn get(&self, name: &str, row: usize) -> Result<Option<i64>, BatchError>
+        ensures { result ≡ specs.integer_at name.now row (specs.integers_now self.now) }
+    {
+        let column = self.find(name)?;
+        if row >= self.rows { return Err(BatchError::IndexOutOfBounds { index: row, len: self.rows }); }
+        let batch = self.batch_of(row);
+        Ok(self.batches[batch].columns()[column].1.integer(row - self.starts[batch]))
     }
 }
 
 /// Collect one complete Arrow stream up to EOS or a clean EOF. Supports plain
 /// and compressed Int32/Int64 batches. Reject dictionary encoding and other types.
-pub fn read_integer_stream<R: Drop + Read>(reader: &mut R) -> Result<IntegerTable, Error> {
-    let mut metadata = Vec::new();
-    let schema = visit::fields(reader, &mut metadata)?;
-    let mut fields = Vec::with_capacity(schema.len());
-    let mut names = 0usize;
-    for field in &schema {
-        if field.encoding.is_some() { return Err(Error::UnsupportedEncoding); }
-        if !matches!(field.ty, DataType::Int32 | DataType::Int64) { return Err(Error::UnsupportedType); }
-        names = names.saturating_add(field.name.len());
-        fields.push((field.name.to_string(), field.ty));
+pub fn read_integer_stream<R: Drop + Read>(reader: &mut R) -> Result<IntegerTable, Error>
+    ensures {
+        specs.Turns (specs.Streams {X = specs.Table} R-Read.read_gives) (specs.packed_stream specs.integer_schema (specs.integers_made (2 ^ usize_bits))) None reader.old
+          (elim result [ Ok it ↦ Ok (specs.integers_now it) | Err error ↦ Err error ]) reader.new
     }
-    let mut nulls = vec![0usize; fields.len()];
-    let mut blocks = Vec::new();
-    let mut rows = 0usize;
-    let mut budget = Budget::new();
-    let mut scratch = visit::Scratch::new();
-    while let Some((tag, header, body)) = scratch.next(reader, None)? {
-        if tag != BATCH { return Err(Error::UnsupportedEncoding); }
-        let (n, nodes, descriptors, codec) = layout(&header, fields.len(), names, &mut budget)?;
-        let mut buffers = Buffers { codec, descriptors, body, end: 0 };
-        // Preserve ordinary bodies in place. Discard compressed payloads and
-        // excessive padding so retained raw storage is bounded by the cell cap.
-        let keep_body = buffers.codec == Compression::None && body.len() <= n.saturating_mul(fields.len()).saturating_mul(16);
-        let mut columns = Vec::with_capacity(fields.len());
-        for (i, (field, total)) in schema.iter().zip(&mut nulls).enumerate() {
-            if i >= nodes.len() / 16 { return Err(Error::InvalidMetadata); }
-            let missing = field_nulls(field.nullable, nodes, i, n)?;
-            *total = total.saturating_add(missing);
-            let start = number(wide(buffers.descriptors, 0)?)?;
-            let bitmap = buffers.validity(n, missing, &mut budget)?;
-            let size = if missing == 0 { 0 } else { bitmap_len(n) };
-            let validity = Storage::retain(bitmap, start, keep_body, size);
-            let start = number(wide(buffers.descriptors, 0)?)?;
-            let values = buffers.take(&mut budget)?;
-            let len = n.saturating_mul(if field.ty == DataType::Int32 { 4 } else { 8 });
-            if values.bytes().len() < len { return Err(Error::InvalidBuffer); }
-            columns.push((validity, Storage::retain(values, start, keep_body, len)));
-        }
-        if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
-        if n != 0 {
-            let body = if !keep_body {
-                Vec::new()
-            } else if scratch.body.capacity() > n.saturating_mul(fields.len()).saturating_mul(16) {
-                // A preceding compressed or padded batch can leave a much larger
-                // allocation in scratch even after the next read truncates it.
-                scratch.body.to_vec()
-            } else {
-                std::mem::take(&mut scratch.body)
-            };
-            blocks.push(Block { start: rows, len: n, body, columns });
-            rows = rows.saturating_add(n);
-        }
-    }
-    Ok(IntegerTable { fields, nulls, rows, blocks })
+{
+    let mut schema = Vec::new();
+    let fields = visit::fields(reader, &mut schema)?;
+    let shown = only_integers(&fields)?;
+    let names = schema_size(&fields)?;
+    let made = batches(reader, &fields, names, Vec::new())?;
+    IntegerTable::new(shown, made)
 }
