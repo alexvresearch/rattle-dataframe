@@ -2,7 +2,7 @@
 
 use super::{Agg, ReportError, source_of};
 use super::tally::Tally;
-use crate::{BatchError, Column};
+use crate::{BatchError, Column, RecordBatch};
 use crate::batch::same_type;
 use crate::grouped_window::{Fault, sooner};
 use crate::keys::KeyIndex;
@@ -190,4 +190,86 @@ fn finish_all(tallies: &[Tally], count: usize, columns: &mut Vec<Column>)
     let Some((tally, tallies)) = tallies.split_first() else { return; };
     columns.push(tally.finish(count));
     finish_all(tallies, count, columns);
+}
+
+/// The groups after another batch. `rows` came before it.
+pub(crate) fn take_batch(names: &[String], other: &str, aggs: &[Agg], rows: usize, bound: Option<Groups>, keys: &[&Column], inputs: &[&Column], count: usize) -> Result<Groups, ReportError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length aggs.now }
+    requires level { specs.AllLong count (map (λ it. it.now) inputs.now) }
+    requires fits { rows + count ≤ specs.missing }
+    requires open { (past : _) × (rows ≡ specs.batch_rows past) × specs.GroupsKept names.now aggs.now past bound }
+    ensures {
+        (past : _) → rows ≡ specs.batch_rows past → specs.GroupsKept names.now aggs.now past bound
+          → elim result [
+              Err error ↦ specs.batch_fault names.now other.now aggs.now past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) ≡ Some error
+            | Ok groups ↦ (specs.batch_fault names.now other.now aggs.now past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) ≡ None)
+                × specs.GroupsKept names.now aggs.now (past ++ [ (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) ]) (Some groups) ]
+    }
+{
+    let mut groups = settled(names, other, aggs, bound, keys, inputs)?;
+    match groups.push(keys, inputs, count) { Some(fault) => Err(group_fault(aggs, rows, fault)), None => Ok(groups) }
+}
+
+fn settled(names: &[String], other: &str, aggs: &[Agg], bound: Option<Groups>, keys: &[&Column], inputs: &[&Column]) -> Result<Groups, ReportError>
+    requires keys { length keys.now ≡ length names.now }
+    requires inputs { length inputs.now ≡ length aggs.now }
+    ensures {
+        (past : _) (count : _) → specs.GroupsKept names.now aggs.now past bound
+          → elim result [
+              Err error ↦ specs.batch_type_fault names.now other.now aggs.now past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) ≡ Some error
+            | Ok groups ↦ (specs.batch_type_fault names.now other.now aggs.now past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count) ≡ None)
+                × (groups.index.types ≡ map specs.type_of (map (λ it. it.now) keys.now)) × (map (λ it. it.kind) groups.tallies ≡ map specs.type_of (map (λ it. it.now) inputs.now))
+                × specs.GroupsFollow aggs.now (specs.first_batch past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count)) past groups
+                × specs.Shaped names.now aggs.now (specs.first_batch past (map (λ it. it.now) keys.now, map (λ it. it.now) inputs.now, count)) ]
+    }
+{
+    match bound {
+        None => Groups::new(names, other, aggs, keys, inputs),
+        Some(groups) => match groups.changed(names, other, aggs, keys, inputs) { Some(error) => Err(error), None => Ok(groups) },
+    }
+}
+
+fn group_fault(aggs: &[Agg], rows: usize, fault: GroupFault) -> ReportError
+    requires { (count : _) × specs.RowIn count fault × (rows + count ≤ specs.missing) }
+    ensures { result ≡ specs.group_fault aggs.now rows fault }
+{
+    let (at, (row, fault)) = match fault { GroupFault::Row(place) => place, GroupFault::Labels(error) => return ReportError::Batch(error) };
+    let Some(agg) = aggs.get(at) else { return ReportError::Failed; };
+    let row = rows + row;
+    match fault {
+        Fault::Overflow => ReportError::Overflow { name: agg.output.clone(), row },
+        Fault::NonFinite => ReportError::NonFinite { name: agg.output.clone(), row },
+    }
+}
+
+/// The table of the groups: the keys, then a column for each calculation.
+pub(crate) fn finish_table(names: &[String], aggs: &[Agg], groups: Groups) -> Result<RecordBatch, ReportError>
+    ensures {
+        (first : _) (past : _) → specs.GroupsFollow aggs.now first past groups
+          → elim result [ Err error ↦ Err error | Ok table ↦ Ok table.columns ] ≡ specs.report_table names.now aggs.now (specs.grouped_columns aggs.now first past)
+    }
+{
+    match RecordBatch::new(headed(&headers(names, aggs), groups.finish())) { Ok(table) => Ok(table), Err(error) => Err(ReportError::Batch(error)) }
+}
+
+fn headers(names: &[String], aggs: &[Agg]) -> Vec<String>
+    ensures { result ≡ names.now ++ map (λ it. it.output) aggs.now }
+{
+    let mut all = names.to_vec();
+    for agg in aggs { all.push(agg.output.clone()); }
+    all
+}
+
+fn headed(names: &[String], columns: Vec<Column>) -> Vec<(String, Column)>
+    ensures { result ≡ specs.paired names.now columns }
+{
+    let mut table = Vec::with_capacity(columns.len());
+    let mut left = names;
+    for column in columns {
+        let Some((name, rest)) = left.split_first() else { break; };
+        table.push((name.clone(), column));
+        left = rest;
+    }
+    table
 }

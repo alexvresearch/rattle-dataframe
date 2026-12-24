@@ -1,18 +1,19 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.dataframe.specs.Assembly use rows_at
 from Rattle.dataframe.specs.Changes use joined_columns
-from Rattle.dataframe.specs.Columns use cells, type_of
+from Rattle.dataframe.specs.Columns use Table, cells, checked, type_of
 from Rattle.dataframe.specs.Joins use same_parts
 from Rattle.dataframe.specs.Numbering use Knows, Part, Ready, mismatch_at, place_among, row_keys, with_all
 from Rattle.dataframe.specs.Requests use Aggs
 from Rattle.dataframe.specs.Tallies use Tallied, report_cells, tally_column, tally_fault
-from Rattle.dataframe.specs.TimeCalls use other_input
+from Rattle.dataframe.specs.TimeCalls use first_time_fault, other_input
 from Rattle.dataframe.specs.TimeTables use SameCells, joined_cells, no_cells
 from Rattle.dataframe.specs.WindowTables use sooner
 from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, grouped_window-step-Fault, report-ReportError, report-groups-GroupFault, report-groups-Groups, report-tally-Tally, time_window-history-Cells
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, ◌≡◌, ◌+◌, ◌≤◌, ℕ, ⊤
+from Rattle.dataframe.specs.Reductions use paired
 from native.Bool use eqb
-from native.List use get_or
+from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond
 from std.List use map, ◌++◌
 
@@ -171,3 +172,56 @@ later_report_fault names other aggs key_kinds input_kinds keys inputs = elim (mi
     Some at ↦ Some (report-ReportError.SchemaMismatch (get_or names at []))
   | None ↦ other_input other aggs input_kinds inputs
   ]
+
+-- ---- A batch after others
+
+-- What the first batch may not have, and what a later one may not change.
+abbrev pub batch_type_fault : List (List ℕ) → (other : List ℕ) → Aggs → (past : List Batch) → Batch → Option report-ReportError
+batch_type_fault names other aggs [] batch = first_time_fault names other aggs batch.0 batch.1
+batch_type_fault names other aggs (first ∷ _) batch = later_report_fault names other aggs (map type_of first.0) (map type_of first.1) batch.0 batch.1
+
+abbrev pub first_batch : List Batch → Batch → Batch
+first_batch [] batch = batch
+first_batch (first ∷ _) _ = first
+
+abbrev pub group_fault : Aggs → (rows : ℕ) → report-groups-GroupFault → report-ReportError
+group_fault _ _ (report-groups-GroupFault.Labels error) = report-ReportError.Batch error
+group_fault aggs rows (report-groups-GroupFault.Row place) = elim (get_elem? aggs place.0) [
+    None ↦ report-ReportError.Failed
+  | Some agg ↦ elim place.1.1 [
+      grouped_window-step-Fault.Overflow ↦ report-ReportError.Overflow agg.output (rows + place.1.0)
+    | grouped_window-step-Fault.NonFinite ↦ report-ReportError.NonFinite agg.output (rows + place.1.0)
+    ]
+  ]
+
+-- What is wrong with a batch that comes after `past`.
+abbrev pub batch_fault : List (List ℕ) → (other : List ℕ) → Aggs → (past : List Batch) → Batch → Option report-ReportError
+batch_fault names other aggs past batch = elim (batch_type_fault names other aggs past batch) [
+    Some error ↦ Some error
+  | None ↦ elim (push_fault aggs (first_batch past batch) past batch) [ Some fault ↦ Some (group_fault aggs (batch_rows past) fault) | None ↦ None ]
+  ]
+
+-- One column for each name, and one for each calculation.
+abbrev pub Shaped : List (List ℕ) → Aggs → Batch → Type 0
+Shaped names aggs batch = (length batch.0 ≡ length names) × (length batch.1 ≡ length aggs)
+
+abbrev pub GroupsKept : List (List ℕ) → Aggs → List Batch → Option report-groups-Groups → Type 0
+GroupsKept names aggs past bound = elim bound [
+    None ↦ past ≡ []
+  | Some groups ↦ elim past [ [] ↦ ⊥ | first ∷ rest ↦ GroupsFollow aggs first (first ∷ rest) groups × Shaped names aggs first ]
+  ]
+
+abbrev pub AllLong : (rows : ℕ) → List batch-Column → Type 0
+AllLong _ [] = ⊤
+AllLong rows (column ∷ rest) = (cells column ≡ rows) × AllLong rows rest
+
+abbrev pub report_table : List (List ℕ) → Aggs → GroupLabels → Result Table report-ReportError
+report_table names aggs columns = elim columns [
+    Err error ↦ Err (report-ReportError.Batch error)
+  | Ok columns ↦ elim (checked (paired (names ++ map (λ agg. agg.output) aggs) columns)) [ Err error ↦ Err (report-ReportError.Batch error) | Ok table ↦ Ok table ]
+  ]
+
+-- The table that the batches of `past` give.
+abbrev pub batches_reported : List (List ℕ) → Aggs → List Batch → Result Table report-ReportError
+batches_reported _ _ [] = Err report-ReportError.NoBatches
+batches_reported names aggs (first ∷ rest) = report_table names aggs (grouped_columns aggs first (first ∷ rest))
