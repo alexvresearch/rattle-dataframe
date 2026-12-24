@@ -1,4 +1,6 @@
-use super::{CsvError, VisitError, check_width, visit::records};
+use super::typed::borrowed;
+use super::visit::Input;
+use super::{CsvError, VisitError, check_width, next_fields};
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, temporal};
 use std::io::Read;
 use std::marker::Unconditional;
@@ -89,32 +91,82 @@ pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool +
         return Err(BatchReadError::ZeroBatchSize);
     }
     let mut columns = empty_batch(schema)?.into_columns();
+    let mut input = Input::new();
+    let names = match input.header(reader) {
+        Ok(names) => names,
+        Err(error) => return Err(source_error(error)),
+    };
+    check_header(schema, &names)?;
+    if schema_only { return Ok(0); }
     let mut delivered = 0usize;
     let mut count = 0usize;
-    records(reader, |header| {
-        check_width(1, schema.len(), header.len()).map_err(BatchReadError::Csv)?;
-        for (i, (&(name, _), actual)) in schema.iter().zip(header).enumerate() {
-            if name != actual.as_str() {
-                return Err(BatchReadError::Header {
-                    field: i.saturating_add(1), expected: String::from(name), actual: actual.clone(),
-                });
+    let mut record = 2usize;
+    loop {
+        let body = match input.records(reader, record) {
+            Ok(Some(body)) => body,
+            Ok(None) => break,
+            Err(error) => return Err(source_error(error)),
+        };
+        let mut fields = Vec::with_capacity(schema.len());
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let (next, decoded) = match next_fields(body, pos, &mut fields) {
+                Ok(found) => found,
+                Err(field) => return Err(BatchReadError::Csv(CsvError::InvalidQuote { record, field })),
+            };
+            match &decoded {
+                Some(row) => append_row(&mut columns, record, &borrowed(row))?,
+                None => append_row(&mut columns, record, &fields)?,
+            }
+            record = record.saturating_add(1);
+            pos = next;
+            count += 1;
+            if count == batch_rows {
+                count = 0;
+                delivered = delivered.saturating_add(1);
+                if !visit(batch_of(std::mem::replace(&mut columns, new_columns(schema)))?) { return Ok(delivered); }
             }
         }
-        Ok(!schema_only)
-    }, |record, fields| {
-        if columns.is_empty() { columns = new_columns(schema); }
-        for (i, ((_, column), text)) in columns.iter_mut().zip(fields).enumerate() {
-            append(column, text).ok_or(BatchReadError::Conversion { record, field: i.saturating_add(1) })?;
-        }
-        count = count.saturating_add(1);
-        if count < batch_rows { return Ok(true); }
-        count = 0;
-        delivered = delivered.saturating_add(1);
-        Ok(visit(RecordBatch::new(std::mem::take(&mut columns)).map_err(BatchReadError::Schema)?))
-    }).map_err(source_error)?;
+    }
     if count > 0 {
         delivered = delivered.saturating_add(1);
-        visit(RecordBatch::new(columns).map_err(BatchReadError::Schema)?);
+        visit(batch_of(columns)?);
     }
     Ok(delivered)
+}
+
+fn batch_of(columns: Vec<(String, Column)>) -> Result<RecordBatch, BatchReadError> {
+    match RecordBatch::new(columns) {
+        Ok(batch) => return Ok(batch),
+        Err(error) => return Err(BatchReadError::Schema(error)),
+    }
+}
+
+fn check_header(schema: &[(&str, CsvType)], names: &[String]) -> Result<(), BatchReadError> {
+    match check_width(1, schema.len(), names.len()) {
+        Ok(_) => {}
+        Err(error) => return Err(BatchReadError::Csv(error)),
+    }
+    let mut i = 0usize;
+    while i < schema.len() {
+        if schema[i].0 != names[i].as_str() {
+            return Err(BatchReadError::Header { field: i + 1, expected: String::from(schema[i].0), actual: names[i].clone() });
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// One cell more for each column.
+fn append_row(columns: &mut Vec<(String, Column)>, record: usize, row: &[&str]) -> Result<(), BatchReadError> {
+    match check_width(record, columns.len(), row.len()) {
+        Ok(_) => {}
+        Err(error) => return Err(BatchReadError::Csv(error)),
+    }
+    let mut i = 0usize;
+    while i < columns.len() {
+        if append(&mut columns[i].1, row[i]).is_none() { return Err(BatchReadError::Conversion { record, field: i + 1 }); }
+        i += 1;
+    }
+    Ok(())
 }

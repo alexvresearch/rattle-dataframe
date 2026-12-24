@@ -1,7 +1,7 @@
-use super::{CsvError, State, check_width, read_record, validate_header};
+use super::typed::{borrowed, convert_row};
+use super::{CsvError, ReadError, State, next_fields, read_record, validate_header};
 use crate::DataFrame;
 use std::io::{ErrorKind, Read};
-use std::marker::Unconditional;
 
 /// Maximum encoded size of a logical record, excluding the terminating CR, LF or CRLF.
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -19,21 +19,46 @@ pub enum VisitError<E> {
 /// Convert checked CSV records into batches. Return false to stop after a batch.
 /// The count includes the stopping batch. The reader can advance up to 8 KiB
 /// beyond it. An error discards the unfinished batch but leaves prior visits intact.
-pub fn visit_with<R: Drop + Read, T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E> + Unconditional,
-    V: Drop + FnMut(DataFrame<T>) -> bool + Unconditional>(
+pub fn visit_with<R: Drop + Read, T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E>,
+    V: Drop + FnMut(DataFrame<T>) -> bool>(
     reader: &mut R, batch_rows: usize, mut convert: F, mut visit: V,
 ) -> Result<usize, VisitError<E>> {
     if batch_rows == 0 {
         return Err(VisitError::ZeroBatchSize);
     }
+    let mut input = Input::new();
+    let columns = input.header(reader)?;
     let mut delivered = 0usize;
+    let mut record = 2usize;
     let mut rows = Vec::new();
-    records(reader, |_| Ok(true), |_, fields| {
-        rows.push(convert(fields)?);
-        if rows.len() < batch_rows { return Ok(true); }
-        delivered = delivered.saturating_add(1);
-        Ok(visit(DataFrame::new(std::mem::take(&mut rows))))
-    })?;
+    loop {
+        let body = match input.records(reader, record)? {
+            Some(body) => body,
+            None => break,
+        };
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let (next, decoded) = match next_fields(body, pos, &mut fields) {
+                Ok(found) => found,
+                Err(field) => return Err(VisitError::Csv(CsvError::InvalidQuote { record, field })),
+            };
+            let made = match &decoded {
+                Some(row) => convert_row(&mut convert, record, columns.len(), &borrowed(row)),
+                None => convert_row(&mut convert, record, columns.len(), &fields),
+            };
+            match made {
+                Ok(row) => rows.push(row),
+                Err(error) => return Err(row_error(error)),
+            }
+            record = record.saturating_add(1);
+            pos = next;
+            if rows.len() == batch_rows {
+                delivered = delivered.saturating_add(1);
+                if !visit(DataFrame::new(std::mem::take(&mut rows))) { return Ok(delivered); }
+            }
+        }
+    }
     if !rows.is_empty() {
         delivered = delivered.saturating_add(1);
         visit(DataFrame::new(rows));
@@ -41,186 +66,183 @@ pub fn visit_with<R: Drop + Read, T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> 
     Ok(delivered)
 }
 
-// Both row and column visitors see the same checked, borrowed fields.
-// Returning false from the header check skips the body entirely.
-pub(super) fn records<R: Drop + Read, E: Drop, H: Drop + FnOnce(&[String]) -> Result<bool, E> + Unconditional,
-    F: Drop + FnMut(usize, &[&str]) -> Result<bool, E> + Unconditional>(
-    reader: &mut R, header_check: H, mut push: F,
-) -> Result<(), VisitError<E>> {
-    let mut input = Input { bytes: [0; 8192], pos: 0, end: 0, skip_lf: false, done: false };
-    input.skip_mark(reader)?;
-    let mut raw = Vec::new();
-    let header = input.next(reader, 1, &mut raw)?.ok_or(VisitError::Csv(CsvError::MissingHeader))?;
-    let (columns, _) = read_record(header).map_err(|field| VisitError::Csv(CsvError::InvalidQuote { record: 1, field }))?;
-    validate_header(&columns).map_err(VisitError::Csv)?;
-    if !header_check(&columns).map_err(|error| VisitError::Conversion { record: 1, error })? {
-        return Ok(());
+fn row_error<E>(error: ReadError<E>) -> VisitError<E> {
+    match error {
+        ReadError::Csv(error) => VisitError::Csv(error),
+        ReadError::Conversion { record, error } => VisitError::Conversion { record, error },
     }
-    let width = columns.len();
-    let mut record = 2usize;
-    loop {
-        let current = record;
-        let mut emit = |index: usize, fields: &[&str]| {
-            check_width(index, width, fields.len()).map_err(VisitError::Csv)?;
-            record = index.saturating_add(1);
-            push(index, fields).map_err(|error| VisitError::Conversion { record: index, error })
-        };
-        if let Some(body) = input.plain_records() {
-            // A complete unquoted run needs one field buffer and one UTF-8 check.
-            let mut fields = Vec::with_capacity(width.min(body.len()));
-            let mut index = current;
-            let mut start = 0;
-            let bytes = body.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if i < start || !matches!(b, b',' | b'\r' | b'\n') { continue; }
-                let Some(field) = body.get(start..i) else {
-                    return Err(VisitError::InvalidUtf8 { record: index });
-                };
-                fields.push(field);
-                start = i.saturating_add(1);
-                if b == b',' { continue; }
-                if !emit(index, &fields)? { return Ok(()); }
-                index = index.saturating_add(1);
-                fields.clear();
-                if b == b'\r' && bytes.get(start) == Some(&b'\n') { start += 1; }
+}
+
+/// What a scan for the end of a record found.
+#[derive(Drop)]
+enum Framed {
+    // The place of the line break.
+    End(usize),
+    // No end yet: go on from here with more bytes.
+    Open(State, usize),
+    Misquoted(usize),
+    TooLarge,
+}
+
+// Scan the record that starts the bytes, from a place within it.
+fn frame(bytes: &[u8], from: usize, state: State, field: usize) -> Framed {
+    let mut state = state;
+    let mut field = field;
+    let mut pos = from;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if byte == b'"' {
+            state = match state {
+                State::Start | State::Closed => State::Quoted,
+                State::Quoted => State::Closed,
+                State::Plain => return Framed::Misquoted(field),
+            };
+        } else if !matches!(state, State::Quoted) {
+            if byte == b'\r' || byte == b'\n' { return Framed::End(pos); }
+            if byte == b',' {
+                state = State::Start;
+                field += 1;
+            } else {
+                if matches!(state, State::Closed) { return Framed::Misquoted(field); }
+                state = State::Plain;
             }
-            continue;
         }
-        let Some(text) = input.next(reader, current, &mut raw)? else { break; };
-        let decoded;
-        let fields: Vec<&str> = if text.as_bytes().contains(&b'"') {
-            let (values, _) = read_record(text).map_err(|field| VisitError::Csv(CsvError::InvalidQuote { record: current, field }))?;
-            decoded = values;
-            decoded.iter().map(|s| s.as_str()).collect()
-        } else {
-            text.split(',').collect()
-        };
-        if !emit(current, &fields)? { return Ok(()); }
+        if pos >= MAX_RECORD_BYTES { return Framed::TooLarge; }
+        pos += 1;
     }
-    Ok(())
+    Framed::Open(state, field)
+}
+
+// Where the last record without quotes ends, before the first quote.
+fn plain_records(bytes: &[u8]) -> usize {
+    if bytes.len() > MAX_RECORD_BYTES { return 0; }
+    let mut limit = 0usize;
+    while limit < bytes.len() && bytes[limit] != b'"' { limit += 1; }
+    while limit > 0 && bytes[limit - 1] != b'\n' && bytes[limit - 1] != b'\r' { limit -= 1; }
+    limit
 }
 
 #[derive(Drop)]
-struct Input {
-    bytes: [u8; 8192],
+pub(super) struct Input {
+    // Everything up to `pos` was handed out.
+    bytes: Vec<u8>,
     pos: usize,
-    end: usize,
+    // The last record ended with CR, so an LF that comes next belongs to it.
     skip_lf: bool,
     done: bool,
+    space: [u8; 8192],
 }
 
 impl Input {
-    // Read into the buffer after the first kept bytes. Zero bytes mark the end.
-    fn fill<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, kept: usize) -> Result<(), VisitError<E>> {
+    pub(super) fn new() -> Self {
+        Input { bytes: Vec::new(), pos: 0, skip_lf: false, done: false, space: [0; 8192] }
+    }
+
+    // Drop what was handed out and add one read. Zero bytes mark the end.
+    fn fill<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>> {
         loop {
-            let Some(space) = self.bytes.get_mut(kept..) else { return Err(VisitError::Io); };
-            let room = space.len();
-            match reader.read(space) {
-                Ok(n) if n <= room => {
+            match reader.read(&mut self.space) {
+                Ok(n) => {
+                    self.bytes.drain(..self.pos);
+                    self.pos = 0;
+                    self.bytes.extend_from_slice(&self.space[..n]);
                     self.done = n == 0;
-                    self.end = kept.saturating_add(n);
                     return Ok(());
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
-                _ => return Err(VisitError::Io),
+                Err(error) => {
+                    if !matches!(error.kind(), ErrorKind::Interrupted) { return Err(VisitError::Io); }
+                }
             }
         }
     }
 
-    // Skip one leading UTF-8 byte order mark, even if reads split its bytes.
-    fn skip_mark<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<(), VisitError<E>> {
-        let mark = [0xefu8, 0xbb, 0xbf];
-        while !self.done && self.end < mark.len() && self.bytes.get(..self.end).is_some_and(|read| mark.starts_with(read)) {
-            self.fill(reader, self.end)?;
-        }
-        if self.bytes.get(..self.end).is_some_and(|read| read.starts_with(&mark)) { self.pos = mark.len(); }
-        Ok(())
-    }
-
-    // Borrow the longest complete run before the first quoted field.
-    // Leave quotes, invalid UTF-8 and records spanning buffers to next(),
-    // which reports errors only when the caller reaches that record.
-    fn plain_records(&mut self) -> Option<&str> {
-        if self.pos == self.end { return None; }
-        if self.skip_lf {
+    // Skip the rest of a CRLF.
+    fn settle(&mut self) {
+        if self.skip_lf && self.pos < self.bytes.len() {
             self.skip_lf = false;
-            if self.bytes.get(self.pos) == Some(&b'\n') { self.pos = self.pos.saturating_add(1); }
+            if self.bytes[self.pos] == b'\n' { self.pos += 1; }
         }
-        let bytes = self.bytes.get(self.pos..self.end)?;
-        let limit = bytes.iter().position(|b| *b == b'"').unwrap_or(bytes.len());
-        let n = bytes[..limit].iter().rposition(|b| *b == b'\n' || *b == b'\r')? + 1;
-        let text = std::str::from_utf8(&bytes[..n]).ok()?;
-        self.skip_lf = bytes[n - 1] == b'\r';
-        self.pos = self.pos.saturating_add(n);
-        Some(text)
     }
 
-    // Frame one logical record before validating UTF-8. A CR ends it immediately,
-    // so even a CR at a buffer boundary never forces a read after a stopping visit.
-    fn next<'a, R: Drop + Read, E: Drop>(
-        &'a mut self, reader: &mut R, record: usize, raw: &'a mut Vec<u8>,
-    ) -> Result<Option<&'a str>, VisitError<E>> {
-        raw.clear();
+    // The checked names. They may stand behind one byte order mark, even if reads split it.
+    pub(super) fn header<R: Drop + Read, E: Drop>(&mut self, reader: &mut R) -> Result<Vec<String>, VisitError<E>> {
+        while !self.done && self.bytes.len() < 3 && b"\xef\xbb\xbf".starts_with(&self.bytes) { self.fill(reader)?; }
+        if self.bytes.starts_with(b"\xef\xbb\xbf") { self.pos = 3; }
+        let text = match self.record(reader, 1)? {
+            Some(text) => text,
+            None => return Err(VisitError::Csv(CsvError::MissingHeader)),
+        };
+        let columns = match read_record(text) {
+            Ok((columns, _)) => columns,
+            Err(field) => return Err(VisitError::Csv(CsvError::InvalidQuote { record: 1, field })),
+        };
+        match validate_header(&columns) {
+            Ok(_) => return Ok(columns),
+            Err(error) => return Err(VisitError::Csv(error)),
+        }
+    }
+
+    // One or more whole records, or nothing at the end. A fault shows only when
+    // its record is the next one, so the records before it come first.
+    pub(super) fn records<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, record: usize) -> Result<Option<&str>, VisitError<E>> {
+        self.settle();
+        let start = self.pos;
+        let len = plain_records(&self.bytes[start..]);
+        if len > 0 {
+            if let Ok(text) = std::str::from_utf8(&self.bytes[start..start + len]) {
+                self.pos = start + len;
+                self.skip_lf = self.bytes[self.pos - 1] == b'\r';
+                return Ok(Some(text));
+            }
+            // Some record isn't text. The first one is whole, so it needs no read.
+            if let Framed::End(at) = frame(&self.bytes[start..], 0, State::Start, 1) {
+                self.pos = start + at + 1;
+                self.skip_lf = self.bytes[start + at] == b'\r';
+                return match std::str::from_utf8(&self.bytes[start..self.pos]) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(_) => Err(VisitError::InvalidUtf8 { record }),
+                };
+            }
+        }
+        self.record(reader, record)
+    }
+
+    // The next record alone, with its line break. A CR ends it at once, so it
+    // never takes another read to see whether an LF follows.
+    fn record<R: Drop + Read, E: Drop>(&mut self, reader: &mut R, record: usize) -> Result<Option<&str>, VisitError<E>> {
         let mut state = State::Start;
         let mut field = 1usize;
-        let bytes = loop {
-            if self.pos == self.end {
-                if !self.done {
-                    self.fill(reader, 0)?;
-                    self.pos = 0;
+        let mut seen = 0usize;
+        loop {
+            self.settle();
+            match frame(&self.bytes[self.pos..], seen, state, field) {
+                Framed::End(at) => {
+                    let start = self.pos;
+                    self.pos = start + at + 1;
+                    self.skip_lf = self.bytes[start + at] == b'\r';
+                    return match std::str::from_utf8(&self.bytes[start..self.pos]) {
+                        Ok(text) => Ok(Some(text)),
+                        Err(_) => Err(VisitError::InvalidUtf8 { record }),
+                    };
                 }
-                if self.done {
-                    if raw.is_empty() {
-                        return Ok(None);
-                    }
-                    break raw.as_slice();
+                Framed::Misquoted(field) => return Err(VisitError::Csv(CsvError::InvalidQuote { record, field })),
+                Framed::TooLarge => return Err(VisitError::RecordTooLarge { record }),
+                Framed::Open(now, at) => {
+                    state = now;
+                    field = at;
                 }
             }
-            if self.skip_lf {
-                self.skip_lf = false;
-                if self.bytes.get(self.pos) == Some(&b'\n') {
-                    self.pos = self.pos.saturating_add(1);
-                    continue;
-                }
-            }
-            let start = self.pos;
-            let chunk = self.bytes.get(start..self.end).unwrap_or(&[]);
-            let room = MAX_RECORD_BYTES.saturating_sub(raw.len());
-            let mut stop = None;
-            for (i, &b) in chunk.iter().enumerate() {
-                state = match (state, b) {
-                    (State::Start | State::Closed, b'"') => State::Quoted,
-                    (State::Quoted, b'"') => State::Closed,
-                    (State::Quoted, _) => State::Quoted,
-                    (_, b'\r' | b'\n') => {
-                        stop = Some((i, b == b'\r'));
-                        break;
-                    }
-                    (_, b',') => {
-                        field = field.saturating_add(1);
-                        State::Start
-                    }
-                    (State::Closed, _) | (State::Plain, b'"') => {
-                        return Err(VisitError::Csv(CsvError::InvalidQuote { record, field }));
-                    }
-                    _ => State::Plain,
+            seen = self.bytes.len() - self.pos;
+            if self.done {
+                if seen == 0 { return Ok(None); }
+                let start = self.pos;
+                self.pos = self.bytes.len();
+                return match std::str::from_utf8(&self.bytes[start..]) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(_) => Err(VisitError::InvalidUtf8 { record }),
                 };
-                if i >= room { return Err(VisitError::RecordTooLarge { record }); }
             }
-            let Some((len, cr)) = stop else {
-                raw.extend_from_slice(chunk);
-                self.pos = self.end;
-                continue;
-            };
-            // Only records crossing a read boundary need a separate byte buffer.
-            let end = start.saturating_add(len);
-            self.skip_lf = cr;
-            self.pos = end.saturating_add(1);
-            let part = self.bytes.get(start..end).unwrap_or(&[]);
-            if raw.is_empty() { break part; }
-            raw.extend_from_slice(part);
-            break raw.as_slice();
-        };
-        std::str::from_utf8(bytes).map(Some).map_err(|_| VisitError::InvalidUtf8 { record })
+            self.fill(reader)?;
+        }
     }
 }
