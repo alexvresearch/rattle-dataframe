@@ -1,8 +1,256 @@
-from Prim.Native.Nat use ℕ, ◌+◌
-from Rattle.zstd.types use encode-Sequence
-from std.List use List, [], ◌∷◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.zstd.types use encode-Bits, encode-Codes, encode-Sequence, symbols-Symbol
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
 
 -- How many bytes the sequences describe.
 unfoldable pub reach : List encode-Sequence → ℕ
 reach [] = 0
 reach (first ∷ rest) = first.literals + first.matched + reach rest
+
+-- ---- Bit streams, RFC 8878 section 4.1
+
+-- A width and a value below two to that width.
+abbrev pub Field : Type 0
+Field = ℕ × ℕ
+
+-- The fields as one number, the first lowest, and `rest` above them.
+abbrev pub number_with : List Field → (rest : ℕ) → ℕ
+number_with [] rest = rest
+number_with (field ∷ fields) rest = field.1 + 2 ^ field.0 * number_with fields rest
+
+abbrev pub Fit : List Field → Type 0
+Fit [] = ⊤
+Fit (field ∷ fields) = (field.1 < 2 ^ field.0) × Fit fields
+
+-- A set bit follows the last field, and the last byte holds it. The reader starts there and goes back.
+abbrev pub IsStream : List ℕ → List Field → Type 0
+IsStream bytes fields = Fit fields × (of_little_endian bytes ≡ number_with fields 1)
+  × ((front : List ℕ) × (last : ℕ) × (bytes ≡ front ++ [ last ]) × (1 ≤ last))
+
+-- What bits stand for that are written already: whole bytes, and `used` more in `word`.
+abbrev pub written : (bytes : List ℕ) → (word used rest : ℕ) → ℕ
+written bytes word used rest = of_little_endian bytes + 256 ^ length bytes * (word + 2 ^ used * rest)
+
+abbrev pub low_bytes : (count n : ℕ) → List ℕ
+low_bytes = little_endian
+
+-- The writer added these fields.
+abbrev pub Wrote : (old new : encode-Bits) → (before after : List ℕ) → List Field → Type 0
+Wrote old new before after fields = Fit fields × ((more : List ℕ) × (after ≡ before ++ more)
+  × ((rest : ℕ) → written more new.word new.used rest ≡ old.word + 2 ^ old.used * number_with fields rest))
+
+-- ---- Predefined tables, RFC 8878 appendix A
+
+-- The symbol of each state.
+unfoldable pub literal_states : List ℕ
+literal_states = [ 0, 0, 1, 3, 4, 6, 7, 9, 10, 12, 14, 16, 18, 19, 21, 22, 24, 25, 26, 27, 29, 31, 0, 1, 2, 4, 5, 7, 8, 10, 11, 13, 16, 17, 19, 20, 22, 23, 25, 25, 26, 28, 30, 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 15, 17, 18, 20, 21, 23, 24, 35, 34, 33, 32 ]
+
+unfoldable pub match_states : List ℕ
+match_states = [ 0, 1, 2, 3, 5, 6, 8, 10, 13, 16, 19, 22, 25, 28, 31, 33, 35, 37, 39, 41, 43, 45, 1, 2, 3, 4, 6, 7, 9, 12, 15, 18, 21, 24, 27, 30, 32, 34, 36, 38, 40, 42, 44, 1, 1, 2, 4, 5, 7, 8, 11, 14, 17, 20, 23, 26, 29, 52, 51, 50, 49, 48, 47, 46 ]
+
+unfoldable pub offset_states : List ℕ
+offset_states = [ 0, 6, 9, 15, 21, 3, 7, 12, 18, 23, 5, 8, 14, 20, 2, 7, 11, 17, 22, 4, 8, 13, 19, 1, 6, 10, 16, 28, 27, 26, 25, 24 ]
+
+abbrev pub many : (it : ℕ) → List ℕ → ℕ
+many _ [] = 0
+many it (first ∷ rest) = cond (eqb first it) 1 0 + many it rest
+
+-- States of one symbol share the next states out in order.
+abbrev pub share : List ℕ → (state : ℕ) → ℕ
+share table state = many (get_or table state 0) table + many (get_or table state 0) (take state table)
+
+-- The state in one row of a symbol.
+abbrev pub state_of : symbols-Symbol → (row : ℕ) → ℕ
+state_of symbol row = get_or symbol.states row 0
+
+-- Reading this field takes one state to the next.
+abbrev pub IsStep : (table : List ℕ) → (old next : ℕ) → Field → Type 0
+IsStep table old next field = (next < length table) × (next + length table ≡ share table old * 2 ^ field.0 + field.1)
+
+-- ---- Lengths and distances, RFC 8878 section 3.1.1.3.2.1.1
+
+abbrev pub literal_width : (code : ℕ) → ℕ
+literal_width code = cond (ltb code 16) 0 (cond (ltb code 20) 1 (cond (ltb code 22) 2 (cond (ltb code 24) 3 (cond (ltb code 25) 4 (code - 19)))))
+
+abbrev pub literal_base : (code : ℕ) → ℕ
+literal_base code = cond (ltb code 16) code (cond (ltb code 20) (16 + 2 * (code - 16)) (cond (ltb code 22) (24 + 4 * (code - 20))
+  (cond (ltb code 24) (32 + 8 * (code - 22)) (cond (ltb code 25) 48 (2 ^ (code - 19))))))
+
+abbrev pub match_width : (code : ℕ) → ℕ
+match_width code = cond (ltb code 32) 0 (cond (ltb code 36) 1 (cond (ltb code 38) 2 (cond (ltb code 40) 3 (cond (ltb code 42) 4 (cond (ltb code 43) 5 (code - 36))))))
+
+-- Three less than the length.
+abbrev pub match_base : (code : ℕ) → ℕ
+match_base code = cond (ltb code 32) code (cond (ltb code 36) (32 + 2 * (code - 32)) (cond (ltb code 38) (40 + 4 * (code - 36))
+  (cond (ltb code 40) (48 + 8 * (code - 38)) (cond (ltb code 42) (64 + 16 * (code - 40)) (cond (ltb code 43) 96 (2 ^ (code - 36)))))))
+
+abbrev pub States : Type 0
+States = ℕ × ℕ × ℕ
+
+abbrev pub CodesOf : encode-Sequence → encode-Codes → Type 0
+CodesOf sequence codes =
+    ((codes.literal < 36) × (codes.matched < 53) × (codes.offset < 18))
+  × (codes.literal_bits ≤ 17) × (codes.literal_bits ≡ literal_width codes.literal) × (sequence.literals ≡ literal_base codes.literal + sequence.literals % 2 ^ codes.literal_bits)
+  × (codes.matched_bits ≤ 17) × (codes.matched_bits ≡ match_width codes.matched) × (sequence.matched ≡ match_base codes.matched + (sequence.matched - 3) % 2 ^ codes.matched_bits + 3)
+  × (sequence.distance + 3 ≡ 2 ^ codes.offset + (sequence.distance + 3) % 2 ^ codes.offset)
+
+abbrev pub InStates : States → encode-Codes → Type 0
+InStates (l, m, o) codes = (l < 64) × (m < 64) × (o < 32)
+  × (get_or literal_states l 0 ≡ codes.literal) × (get_or match_states m 0 ≡ codes.matched) × (get_or offset_states o 0 ≡ codes.offset)
+
+abbrev pub Away : List encode-Sequence → Type 0
+Away sequences = (i : ℕ) (it : encode-Sequence) → get_elem? sequences i ≡ some it → 1 ≤ it.distance
+
+-- In these states, the fields give this sequence.
+abbrev pub Extras : States → encode-Sequence → (literal matched offset : Field) → Type 0
+Extras (l, m, o) sequence literal matched offset =
+    (l < 64) × (m < 64) × (o < 32)
+  × (literal.0 ≡ literal_width (get_or literal_states l 0)) × (sequence.literals ≡ literal_base (get_or literal_states l 0) + literal.1)
+  × (matched.0 ≡ match_width (get_or match_states m 0)) × (sequence.matched ≡ match_base (get_or match_states m 0) + matched.1 + 3)
+  × (offset.0 ≡ get_or offset_states o 0) × (sequence.distance + 3 ≡ 2 ^ offset.0 + offset.1)
+
+-- From these states, the fields give the sequences. The reader takes the last field first.
+abbrev pub Reads : States → List encode-Sequence → List Field → Type 0
+Reads _ [] _ = ⊥
+Reads states (last ∷ []) fields = (literal : Field) × (matched : Field) × (offset : Field) × Extras states last literal matched offset
+  × (fields ≡ literal ∷ (matched ∷ (offset ∷ [])))
+Reads states (first ∷ (second ∷ rest)) fields =
+    (literal : Field) × (matched : Field) × (offset : Field) × Extras states first literal matched offset
+  × ((next : States) × (l : Field) × (m : Field) × (o : Field) × (after : List Field)
+    × IsStep literal_states states.0 next.0 l × IsStep match_states states.1 next.1 m × IsStep offset_states states.2 next.2 o
+    × Reads next (second ∷ rest) after
+    × (fields ≡ after ++ (o ∷ (m ∷ (l ∷ (literal ∷ (matched ∷ (offset ∷ []))))))))
+
+-- ---- Blocks
+
+abbrev pub count_bytes : ℕ → List ℕ
+count_bytes n = cond (ltb n 128) [ n ] (cond (ltb n 32512) ((128 + n / 256) ∷ (n % 256 ∷ [])) (255 ∷ little_endian 2 (n - 32512)))
+
+-- One byte says that all three streams use the predefined tables.
+abbrev pub IsSequences : List ℕ → List encode-Sequence → Type 0
+IsSequences bytes sequences = (stream : List ℕ) × (fields : List Field) × (states : States)
+  × (bytes ≡ count_bytes (length sequences) ++ (0 ∷ stream)) × Reads states sequences fields
+  × IsStream stream (fields ++ ((6, states.1) ∷ ((5, states.2) ∷ ((6, states.0) ∷ []))))
+
+-- Literals that are stored as they are.
+abbrev pub literals_header : ℕ → List ℕ
+literals_header n = cond (ltb n 32) [ n * 8 ] (cond (ltb n 4096) (little_endian 2 (n * 16 + 4)) (little_endian 3 (n * 16 + 12)))
+
+abbrev pub literal_bytes : List ℕ → List ℕ
+literal_bytes literals = literals_header (length literals) ++ literals
+
+-- Add `count` bytes, each the one that is `distance` before it.
+abbrev pub copied : (distance count : ℕ) → List ℕ → List ℕ
+copied _ zero out = out
+copied distance (suc count) out = copied distance count (out ++ [ get_or out (length out - distance) 0 ])
+
+abbrev pub after_sequence : (out literals : List ℕ) → encode-Sequence → List ℕ
+after_sequence out literals sequence = copied sequence.distance sequence.matched (out ++ take sequence.literals literals)
+
+abbrev pub replayed : (out literals : List ℕ) → List encode-Sequence → List ℕ
+replayed out literals [] = out ++ literals
+replayed out literals (first ∷ rest) = replayed (after_sequence out literals first) (drop first.literals literals) rest
+
+-- Copies stay within the window and the output, and literals suffice.
+abbrev pub Reaches : (window : ℕ) → (out literals : List ℕ) → List encode-Sequence → Type 0
+Reaches _ _ _ [] = ⊤
+Reaches window out literals (first ∷ rest) =
+    ((1 ≤ first.distance) × (first.distance ≤ window) × (first.distance ≤ length out + first.literals) × (first.literals ≤ length literals))
+  × Reaches window (after_sequence out literals first) (drop first.literals literals) rest
+
+-- What a block holds, by its kind.
+abbrev pub Stands : (kind window : ℕ) → (before body after : List ℕ) → (size : ℕ) → Type 0
+Stands zero _ before body after size = (after ≡ before ++ body) × (size ≡ length body)
+Stands (suc zero) _ before body after size = (byte : ℕ) × (body ≡ [ byte ]) × (after ≡ before ++ replicate size byte)
+Stands (suc (suc zero)) window before body after size = (size ≡ length body)
+  × ((literals : List ℕ) × (sequences : List encode-Sequence) × (packed : List ℕ)
+    × (body ≡ literal_bytes literals ++ packed) × IsSequences packed sequences
+    × Reaches window before literals sequences × (after ≡ replayed before literals sequences))
+Stands (suc (suc (suc _))) _ _ _ _ _ = ⊥
+
+abbrev pub Block : Type 0
+Block = ℕ × ℕ × List ℕ × List ℕ
+
+abbrev pub block_bytes : (last : ℕ) → Block → List ℕ
+block_bytes last (kind, size, body, _) = little_endian 3 (size * 8 + kind * 2 + last) ++ body
+
+abbrev pub GoodBlock : (window : ℕ) → List ℕ → Block → Type 0
+GoodBlock window before (kind, size, body, after) = (size ≤ min window 131072) × (length after ≤ length before + min window 131072)
+  × Stands kind window before body after size
+
+-- Only the last block has the mark.
+abbrev pub blocks_bytes : List Block → List ℕ
+blocks_bytes [] = []
+blocks_bytes (block ∷ []) = block_bytes 1 block
+blocks_bytes (block ∷ (next ∷ rest)) = block_bytes 0 block ++ blocks_bytes (next ∷ rest)
+
+-- With more to come, no block has it.
+abbrev pub open_bytes : List Block → List ℕ
+open_bytes [] = []
+open_bytes (block ∷ rest) = block_bytes 0 block ++ open_bytes rest
+
+abbrev pub GoodBlocks : (window : ℕ) → List ℕ → List Block → Type 0
+GoodBlocks _ _ [] = ⊤
+GoodBlocks window before (block ∷ rest) = GoodBlock window before block × GoodBlocks window block.3 rest
+
+abbrev pub end_of : List ℕ → List Block → List ℕ
+end_of before [] = before
+end_of _ (block ∷ rest) = end_of block.3 rest
+
+-- ---- Frames, RFC 8878 section 3.1.1, without a dictionary or checksum
+
+-- A single segment has its content as its window. Otherwise a byte gives the window.
+abbrev pub window_of : (single : Bool) → (code size : ℕ) → ℕ
+window_of single code size = cond single size (2 ^ (7 + code / 8) * (8 + code % 8))
+
+abbrev pub size_bytes : (form size : ℕ) → List ℕ
+size_bytes zero size = [ size ]
+size_bytes (suc zero) size = little_endian 2 (size - 256)
+size_bytes (suc (suc zero)) size = little_endian 4 size
+size_bytes (suc (suc (suc _))) size = little_endian 8 size
+
+-- Which sizes a form can say. The shortest form always goes with a single segment.
+abbrev pub Says : (form : ℕ) → (single : Bool) → (size : ℕ) → Type 0
+Says zero single size = (single ≡ true) × (size < 256)
+Says (suc zero) _ size = (256 ≤ size) × (size < 65792)
+Says (suc (suc zero)) _ size = size < 2 ^ 32
+Says (suc (suc (suc _))) _ size = size < 2 ^ 64
+
+abbrev pub header_bytes : (form : ℕ) → (single : Bool) → (code size : ℕ) → List ℕ
+header_bytes form single code size = little_endian 4 4247762216 ++ ((form * 64 + cond single 32 0) ∷ (cond single [] [ code ] ++ size_bytes form size))
+
+-- Reading this frame gives `out`.
+abbrev pub IsFrame : (frame out : List ℕ) → Type 0
+IsFrame frame out = (form : ℕ) × (single : Bool) × (code : ℕ) × (blocks : List Block) × (form ≤ 3) × Says form single (length out)
+  × (frame ≡ header_bytes form single code (length out) ++ blocks_bytes blocks) × (1 ≤ length blocks)
+  × GoodBlocks (window_of single code (length out)) [] blocks × (out ≡ end_of [] blocks)
+
+-- ---- What the search finds
+
+-- These many bytes are the same from both places on.
+abbrev pub SameRun : List ℕ → (a b count : ℕ) → Type 0
+SameRun bytes a b count = (i : ℕ) → i < count → get_or bytes (a + i) 0 ≡ get_or bytes (b + i) 0
+
+-- From `start`, each match repeats bytes of `data` that come before it.
+abbrev pub Found : (bytes : List ℕ) → (start : ℕ) → List encode-Sequence → Type 0
+Found _ _ [] = ⊤
+Found bytes start (first ∷ rest) =
+    ((1 ≤ first.distance) × (first.distance ≤ start + first.literals) × (start + first.literals + first.matched ≤ length bytes)
+      × SameRun bytes (start + first.literals - first.distance) (start + first.literals) first.matched)
+  × Found bytes (start + first.literals + first.matched) rest
+
+-- The bytes that no match covers.
+abbrev pub between : (bytes : List ℕ) → (start : ℕ) → List encode-Sequence → List ℕ
+between bytes start [] = drop start bytes
+between bytes start (first ∷ rest) = take first.literals (drop start bytes) ++ between bytes (start + first.literals + first.matched) rest
+
+abbrev pub loose : List encode-Sequence → ℕ
+loose [] = 0
+loose (first ∷ rest) = first.literals + loose rest
