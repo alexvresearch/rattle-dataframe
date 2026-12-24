@@ -1,35 +1,171 @@
-use super::{Error, reader, pages};
-use crate::{RecordBatch, CompactBatch};
+//! Reading Parquet files a chunk at a time.
+
+use super::reader::{footer, parse, Budget, Group, Metadata, Plan};
+use super::{Error, MAX_TEXT};
 use crate::batch::DataType;
-use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom, ErrorKind};
+use crate::reading::{fetch, go_to, go_to_end};
+use crate::{CompactBatch, CompactColumn, RecordBatch};
+use std::io::{Read, Seek};
 use std::marker::Unconditional;
 
+/// Read these bytes, reusing the storage.
+fn content<R: Drop + Read + Seek>(reader: &mut R, bytes: &mut Vec<u8>, start: usize, end: usize) -> Result<(), Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.content_talk start end) reader.old
+          (elim result [ Ok _ ↦ Ok bytes.new | Err error ↦ Err error ]) reader.new
+    }
+{
+    if !go_to(reader, start) { return Err(Error::Io); }
+    let len = end.saturating_sub(start);
+    let Some(_) = fetch(reader, bytes, len) else { return Err(Error::Io) };
+    if bytes.len() < len { return Err(Error::Truncated); }
+    Ok(())
+}
+
+/// The bytes of a footer, and where it starts.
+#[derive(Drop)]
+pub(crate) struct Footer {
+    bytes: Vec<u8>,
+    start: usize,
+    scope: Budget,
+}
+
+impl Footer {
+    pub(crate) fn parse(&self) -> Result<Metadata<'_>, Error>
+        ensures read { elim result [ Ok it ↦ Ok (it.file, specs.columns_now it.columns) | Err error ↦ Err error ] ≡ specs.metadata_in self.now.bytes }
+        ensures kept { elim result [ Ok it ↦ (it.start ≡ self.now.start) × (it.scope ≡ self.now.scope) | Err _ ↦ ⊤ ] }
+    {
+        parse(&self.bytes, self.start, self.scope)
+    }
+}
+
+pub(crate) fn open<R: Drop + Read + Seek>(reader: &mut R) -> Result<Footer, Error>
+    ensures heard {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.opening_talk types.parquet-reader-Budget.Group) reader.old
+          (elim result [ Ok it ↦ Ok (it.start, it.bytes) | Err error ↦ Err error ]) reader.new
+    }
+    ensures kept { elim result [ Ok it ↦ it.scope ≡ types.parquet-reader-Budget.Group | Err _ ↦ ⊤ ] }
+{
+    open_with(reader, Budget::Group)
+}
+
+fn open_with<R: Drop + Read + Seek>(reader: &mut R, scope: Budget) -> Result<Footer, Error>
+    ensures heard {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.opening_talk scope) reader.old
+          (elim result [ Ok it ↦ Ok (it.start, it.bytes) | Err error ↦ Err error ]) reader.new
+    }
+    ensures kept { elim result [ Ok it ↦ it.scope ≡ scope | Err _ ↦ ⊤ ] }
+{
+    let Some(len) = go_to_end(reader) else { return Err(Error::Io) };
+    if len < 12 { return Err(Error::Truncated); }
+    let mut head = Vec::new();
+    content(reader, &mut head, 0, 4)?;
+    let mut bytes = Vec::new();
+    content(reader, &mut bytes, len - 8, len)?;
+    let start = footer(len, &head, &bytes, scope)?;
+    content(reader, &mut bytes, start, len - 8)?;
+    Ok(Footer { bytes, start, scope })
+}
+
+impl Plan {
+    /// The selected columns of one group.
+    fn table_at<R: Drop + Read + Seek>(&self, reader: &mut R, group: &Group, bytes: &mut Vec<u8>, budget: &mut usize) -> Result<RecordBatch, Error>
+        ensures {
+            specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+              (specs.table_talk (specs.plan_now self.now) group.now budget.old) reader.old
+              (elim result [ Ok it ↦ Ok (it.columns, budget.new) | Err error ↦ Err error ]) reader.new
+        }
+    {
+        let mut columns = Vec::with_capacity(self.selected.len());
+        let mut i = 0;
+        while i < self.selected.len() {
+            let place = self.selected[i];
+            let name = self.name(place, budget)?;
+            let (start, end) = self.span(group, place)?;
+            content(reader, bytes, start, end)?;
+            columns.push((name, self.column(group, place, bytes, budget)?));
+            i += 1;
+        }
+        match RecordBatch::new(columns) { Ok(batch) => Ok(batch), Err(_) => Err(Error::InvalidSchema) }
+    }
+
+    fn packed_at<R: Drop + Read + Seek>(&self, reader: &mut R, group: &Group, bytes: &mut Vec<u8>, budget: &mut usize) -> Result<CompactBatch, Error>
+        ensures {
+            specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+              (specs.packed_group_talk (specs.plan_now self.now) group.now budget.old) reader.old
+              (elim result [ Ok it ↦ Ok (it.columns, budget.new) | Err error ↦ Err error ]) reader.new
+        }
+    {
+        let mut columns: Vec<(String, CompactColumn)> = Vec::with_capacity(self.selected.len());
+        let mut i = 0;
+        while i < self.selected.len() {
+            let place = self.selected[i];
+            let name = self.name(place, budget)?;
+            let (start, end) = self.span(group, place)?;
+            content(reader, bytes, start, end)?;
+            columns.push((name, self.packed(group, place, bytes, budget)?));
+            i += 1;
+        }
+        match CompactBatch::new(columns) { Ok(batch) => Ok(batch), Err(_) => Err(Error::InvalidSchema) }
+    }
+
+    /// Show each group to the visitor, until it returns false. Tell how many it saw.
+    pub(crate) fn visit<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(self, reader: &mut R, visit: &mut F) -> Result<usize, Error>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+              (specs.groups_talk (specs.plan_now self) self.groups 0) (reader.old, visit.old) result (reader.new, visit.new)
+        }
+    {
+        let mut bytes = Vec::new();
+        let mut i = 0;
+        while i < self.groups.len() {
+            let mut budget = MAX_TEXT;
+            let batch = self.table_at(reader, &self.groups[i], &mut bytes, &mut budget)?;
+            i += 1;
+            if !visit(batch) { return Ok(i); }
+        }
+        Ok(i)
+    }
+}
+
 /// Read all fixed-width columns into one compact batch per row group.
-pub fn read_compact<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact<R: Drop + Read + Seek>(reader: &mut R) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.packed_groups None) reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     compact(reader, None)
 }
 
 /// Decode only selected fixed-width columns, in projection order.
-pub fn read_compact_columns<R: Drop + Read + Seek>(
-    reader: &mut R, names: &[&str],
-) -> Result<Vec<CompactBatch>, Error> {
+pub fn read_compact_columns<R: Drop + Read + Seek>(reader: &mut R, names: &[&str]) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives)
+          (specs.packed_groups (Some (specs.contents_of names.now))) reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
     compact(reader, Some(names))
 }
 
-fn compact<R: Drop + Read + Seek>(
-    reader: &mut R, names: Option<&[&str]>,
-) -> Result<Vec<CompactBatch>, Error> {
-    let footer = open_with(reader, reader::Budget::Compact)?;
+fn compact<R: Drop + Read + Seek>(reader: &mut R, names: Option<&[&str]>) -> Result<Vec<CompactBatch>, Error>
+    ensures {
+        specs.Happens (specs.Seekers {X = specs.Table} usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.packed_groups (specs.asked names)) reader.old
+          (elim result [ Ok it ↦ Ok (specs.packed_tables it) | Err error ↦ Err error ]) reader.new
+    }
+{
+    let footer = open_with(reader, Budget::Compact)?;
     let plan = footer.parse()?.plan(names, None)?;
-    let mut output = Vec::new();
-    plan.decode_columns(
-        |start, end, scratch| fetch(reader, start, end, scratch),
-        pages::decode_compact, |columns| {
-            output.push(CompactBatch::new(columns).map_err(|_| Error::InvalidSchema)?);
-            Ok(true)
-        },
-    )?;
+    let mut output = Vec::with_capacity(plan.groups.len());
+    let mut bytes = Vec::new();
+    let mut budget = MAX_TEXT;
+    let mut i = 0;
+    while i < plan.groups.len() {
+        output.push(plan.packed_at(reader, &plan.groups[i], &mut bytes, &mut budget)?);
+        i += 1;
+    }
     Ok(output)
 }
 
@@ -40,72 +176,68 @@ fn compact<R: Drop + Read + Seek>(
 /// The visitor allows 64 MiB of footer data, 512 MiB per compressed chunk,
 /// and 8,388,608 cells, 512 MiB uncompressed and 256 MiB of expanded binary
 /// and text (including column names) per row group.
-pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-    reader: &mut R, visit: F,
-) -> Result<usize, Error> {
+pub fn visit_file<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(reader: &mut R, visit: F) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.parquet_visit None None) (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
     stream(reader, None, None, visit)
 }
 
 /// Read only the requested column chunks, preserving projection order.
-pub fn visit_columns<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-    reader: &mut R, names: &[&str], visit: F,
-) -> Result<usize, Error> {
+pub fn visit_columns<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(reader: &mut R, names: &[&str], visit: F) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.parquet_visit (Some (specs.contents_of names.now)) None) (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
     stream(reader, Some(names), None, visit)
 }
 
 /// Visit projected groups whose Int32 statistics may overlap the inclusive range.
-pub fn visit_columns_i32_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+pub fn visit_columns_i32_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
     reader: &mut R, names: &[&str], column: &str, low: i32, high: i32, visit: F,
-) -> Result<usize, Error> {
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.parquet_visit (Some (specs.contents_of names.now)) (Some (column.now, (types.batch-DataType.Int32, (low, high))))) (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
     stream(reader, Some(names), Some((column, DataType::Int32, low as i64, high as i64)), visit)
 }
 
 /// Visit projected groups whose Int64 statistics may overlap the inclusive range.
-pub fn visit_columns_i64_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+pub fn visit_columns_i64_range<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
     reader: &mut R, names: &[&str], column: &str, low: i64, high: i64, visit: F,
-) -> Result<usize, Error> {
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.parquet_visit (Some (specs.contents_of names.now)) (Some (column.now, (types.batch-DataType.Int64, (low, high))))) (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
     stream(reader, Some(names), Some((column, DataType::Int64, low, high)), visit)
 }
 
-fn stream<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-    reader: &mut R, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>, visit: F,
-) -> Result<usize, Error> {
+fn stream<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool>(
+    reader: &mut R, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>, mut visit: F,
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (end : F) × specs.Happens (specs.Meets (specs.Seekers usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives) (specs.SeesTable F-FnMut.post))
+          (specs.parquet_visit (specs.asked names) (specs.range_now range)) (reader.old, visit) result (reader.new, end)
+          × F-Drop.dropped end
+    }
+{
     let footer = open(reader)?;
     let plan = footer.parse()?.plan(names, range)?;
-    plan.visit(reader, visit)
-}
-
-fn fetch<R: Drop + Read + Seek>(
-    reader: &mut R, start: usize, end: usize, mut buffer: Vec<u8>,
-) -> Result<Cow<'static, [u8]>, Error> {
-    reader.seek(SeekFrom::Start(start as u64)).map_err(|_| Error::Io)?;
-    let len = end.saturating_sub(start);
-    // Avoid copying stale bytes on growth or retaining a large outlier.
-    if buffer.capacity() < len || buffer.capacity() / 2 > len {
-        buffer = vec![0u8; len];
-    } else {
-        buffer.resize(len, 0);
-    }
-    reader.read_exact(&mut buffer).map_err(|e| {
-        if e.kind() == ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io }
-    })?;
-    Ok(Cow::Owned(buffer))
-}
-
-pub(crate) fn open<R: Drop + Read + Seek>(reader: &mut R) -> Result<reader::Footer<'static>, Error> {
-    open_with(reader, reader::Budget::Group)
-}
-
-fn open_with<R: Drop + Read + Seek>(reader: &mut R, scope: reader::Budget) -> Result<reader::Footer<'static>, Error> {
-    let len = reader.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
-    let len = usize::try_from(len).map_err(|_| Error::Limit)?;
-    reader::footer(len, scope, &mut |start, end| fetch(reader, start, end, Vec::new()))
-}
-
-impl<'a> reader::Plan<'a> {
-    pub(crate) fn visit<R: Drop + Read + Seek, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
-        self, reader: &mut R, visit: F,
-    ) -> Result<usize, Error> {
-        self.decode(|start, end, scratch| fetch(reader, start, end, scratch), visit)
-    }
+    plan.visit(reader, &mut visit)
 }

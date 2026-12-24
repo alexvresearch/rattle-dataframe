@@ -1,0 +1,285 @@
+//! The columns that a Parquet file says it has.
+
+use super::embedded;
+use crate::Schema;
+use crate::batch::DataType;
+use crate::parquet::compact::Value;
+use crate::parquet::Error::{self, InvalidSchema, InvalidUtf8, UnsupportedNesting, UnsupportedType};
+use crate::parquet::{BOOLEAN, BYTE_ARRAY, DATE, DOUBLE, FLOAT, INT32, INT64, TIMESTAMP_MICROS, TIMESTAMP_MILLIS};
+use crate::{RecordBatch, TimeUnit, TimeZone};
+
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// The one field of a struct that has no other.
+fn only<'v, 'a>(value: &'v Value<'a>) -> Option<(i64, &'v Value<'a>)>
+    ensures { specs.tag_now result ≡ specs.only_member value.now }
+{
+    let Value::Struct(fields) = value else { return None };
+    if fields.len() != 1 { return None; }
+    Some((fields[0].0, &fields[0].1))
+}
+
+fn is_unit(value: &Value<'_>) -> bool
+    ensures { result ≡ specs.is_unit value.now }
+{
+    match value { Value::Struct(fields) => fields.is_empty(), _ => false }
+}
+
+/// The older way to say what stored values mean.
+fn converted(node: &Value<'_>) -> Result<Option<usize>, Error>
+    ensures { result ≡ specs.converted_in node.now }
+{
+    match node.get(6) { Some(it) => Ok(Some(it.number(5)?)), None => Ok(None) }
+}
+
+/// The newer way: an id, and the details of that meaning.
+fn logical<'v, 'a>(node: &'v Value<'a>) -> Result<Option<(i64, &'v Value<'a>)>, Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.tag_now it) | Err error ↦ Err error ] ≡ specs.logical_in node.now }
+{
+    let Some(it) = node.get(10) else { return Ok(None) };
+    match only(it) { Some(tag) => Ok(Some(tag)), None => Err(InvalidSchema) }
+}
+
+/// Whether the older way says nothing else than this.
+fn fits(converted: Option<usize>, legacy: Option<usize>) -> bool
+    ensures { result ≡ specs.fits_code converted legacy }
+{
+    let Some(it) = converted else { return true };
+    match legacy { Some(code) => it == code, None => false }
+}
+
+fn says(converted: Option<usize>, code: usize) -> bool
+    ensures { result ≡ specs.says_code converted code }
+{
+    match converted { Some(it) => it == code, None => false }
+}
+
+fn tagged(logical: Option<(i64, &Value<'_>)>, id: i64) -> bool
+    ensures { result ≡ specs.tagged (specs.tag_now logical) id }
+{
+    match logical { Some((it, _)) => it == id, None => false }
+}
+
+fn date(converted: Option<usize>, logical: Option<(i64, &Value<'_>)>) -> Result<DataType, Error>
+    ensures { result ≡ specs.date_as converted (specs.tag_now logical) }
+{
+    if !fits(converted, Some(DATE)) { return Err(UnsupportedType); }
+    let Some((id, detail)) = logical else { return Ok(DataType::Date32) };
+    if id != 6 || !is_unit(detail) { return Err(UnsupportedType); }
+    Ok(DataType::Date32)
+}
+
+fn is_signed(flag: Option<&Value<'_>>) -> bool
+    ensures { result ≡ specs.is_signed (specs.shown_value flag) }
+{
+    match flag { Some(Value::Num(kind, n)) => *kind == 1 && *n == 1, _ => false }
+}
+
+/// Whole numbers have a sign, and as many bits as are stored.
+fn integer(
+    converted: Option<usize>, logical: Option<(i64, &Value<'_>)>, kind: DataType, bits: usize, legacy: usize,
+) -> Result<DataType, Error>
+    ensures { result ≡ specs.integer_as converted (specs.tag_now logical) kind bits legacy }
+{
+    if !fits(converted, Some(legacy)) { return Err(UnsupportedType); }
+    let Some((id, detail)) = logical else { return Ok(kind) };
+    if id != 10 { return Err(UnsupportedType); }
+    let size = detail.field(1)?.number(3)?;
+    if size != bits || !is_signed(detail.get(2)) { return Err(UnsupportedType); }
+    Ok(kind)
+}
+
+fn bytes(converted: Option<usize>, logical: Option<(i64, &Value<'_>)>) -> Result<DataType, Error>
+    ensures { result ≡ specs.bytes_as converted (specs.tag_now logical) }
+{
+    if !fits(converted, Some(0)) { return Err(UnsupportedType); }
+    let Some((id, detail)) = logical else {
+        return Ok(if converted.is_none() { DataType::Binary } else { DataType::Utf8 });
+    };
+    if id != 1 { return Err(UnsupportedType); }
+    match detail { Value::Struct(_) => Ok(DataType::Utf8), _ => Err(UnsupportedType) }
+}
+
+/// The older way has no zone. Its times are in UTC.
+fn legacy_timestamp(converted: Option<usize>) -> Result<DataType, Error>
+    ensures { result ≡ specs.legacy_timestamp converted }
+{
+    if says(converted, TIMESTAMP_MILLIS) { return Ok(DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Utc)); }
+    if says(converted, TIMESTAMP_MICROS) { return Ok(DataType::Timestamp(TimeUnit::Microsecond, TimeZone::Utc)); }
+    Err(UnsupportedType)
+}
+
+fn zone(flag: &Value<'_>) -> Result<TimeZone, Error>
+    ensures { result ≡ specs.zone_as flag.now }
+{
+    let Value::Num(kind, n) = flag else { return Err(InvalidSchema) };
+    if *kind == 1 && *n == 1 { return Ok(TimeZone::Utc); }
+    if *kind == 2 && *n == 0 { return Ok(TimeZone::Naive); }
+    Err(InvalidSchema)
+}
+
+/// A unit, and what the older way calls it.
+fn unit(id: i64) -> Result<(TimeUnit, Option<usize>), Error>
+    ensures { result ≡ specs.unit_as id }
+{
+    if id == 1 { return Ok((TimeUnit::Millisecond, Some(TIMESTAMP_MILLIS))); }
+    if id == 2 { return Ok((TimeUnit::Microsecond, Some(TIMESTAMP_MICROS))); }
+    if id == 3 { return Ok((TimeUnit::Nanosecond, None)); }
+    Err(UnsupportedType)
+}
+
+fn timestamp(converted: Option<usize>, logical: Option<(i64, &Value<'_>)>) -> Result<DataType, Error>
+    ensures { result ≡ specs.timestamp_as converted (specs.tag_now logical) }
+{
+    let Some((id, detail)) = logical else { return legacy_timestamp(converted) };
+    if id != 8 { return Err(UnsupportedType); }
+    let zone = zone(detail.field(1)?)?;
+    let Some((id, marker)) = only(detail.field(2)?) else { return Err(InvalidSchema) };
+    if !is_unit(marker) { return Err(InvalidSchema); }
+    let (unit, legacy) = unit(id)?;
+    if !fits(converted, legacy) { return Err(UnsupportedType); }
+    Ok(DataType::Timestamp(unit, zone))
+}
+
+/// Types without another meaning than how they are stored.
+fn stored(physical: usize) -> Result<DataType, Error>
+    ensures { result ≡ specs.stored_as physical }
+{
+    if physical == BOOLEAN { return Ok(DataType::Boolean); }
+    if physical == FLOAT { return Ok(DataType::Float32); }
+    if physical == DOUBLE { return Ok(DataType::Float64); }
+    Err(UnsupportedType)
+}
+
+fn kind(physical: usize, converted: Option<usize>, logical: Option<(i64, &Value<'_>)>) -> Result<DataType, Error>
+    ensures { result ≡ specs.type_as physical converted (specs.tag_now logical) }
+{
+    if physical == INT32 {
+        if says(converted, DATE) || tagged(logical, 6) { return date(converted, logical); }
+        return integer(converted, logical, DataType::Int32, 32, 17);
+    }
+    if physical == INT64 {
+        if says(converted, TIMESTAMP_MILLIS) || says(converted, TIMESTAMP_MICROS) || tagged(logical, 8) {
+            return timestamp(converted, logical);
+        }
+        return integer(converted, logical, DataType::Int64, 64, 18);
+    }
+    if physical == BYTE_ARRAY { return bytes(converted, logical); }
+    if converted.is_some() || logical.is_some() { return Err(UnsupportedType); }
+    stored(physical)
+}
+
+fn text<'a>(bytes: &'a [u8]) -> Result<&'a str, Error>
+    ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.text_as bytes.now }
+{
+    match std::str::from_utf8(bytes) { Ok(it) => Ok(it), Err(_) => Err(InvalidUtf8) }
+}
+
+/// A column's name and type, and whether rows can be null.
+fn leaf<'a>(node: &Value<'a>) -> Result<((&'a str, DataType), bool), Error>
+    ensures { elim result [ Ok it ↦ Ok ((it.0.0.now, it.0.1), it.1) | Err error ↦ Err error ] ≡ specs.leaf_in node.now }
+{
+    if node.get(5).is_some() { return Err(UnsupportedNesting); }
+    let repetition = node.small(3)?;
+    if repetition > 1 { return Err(UnsupportedNesting); }
+    let physical = node.small(1)?;
+    let name = text(node.field(4)?.bytes()?)?;
+    let kind = kind(physical, converted(node)?, logical(node)?)?;
+    Ok(((name, kind), repetition == 1))
+}
+
+fn leaves<'a>(nodes: &[Value<'a>]) -> Result<(Vec<(&'a str, DataType)>, Vec<bool>), Error>
+    ensures level { elim result [ Ok it ↦ length it.1 ≡ length it.0 | Err _ ↦ ⊤ ] }
+    ensures read { elim result [ Ok it ↦ Ok (specs.read it.0, it.1) | Err error ↦ Err error ] ≡ specs.leaves_in [] [] nodes.now }
+{
+    let mut fields = Vec::with_capacity(nodes.len());
+    let mut optional = Vec::with_capacity(nodes.len());
+    let mut i = 0;
+    while i < nodes.len() {
+        let (field, nulls) = leaf(&nodes[i])?;
+        fields.push(field);
+        optional.push(nulls);
+        i += 1;
+    }
+    Ok((fields, optional))
+}
+
+/// The nodes after the root, which must all be columns.
+fn below<'v, 'a>(nodes: &'v [Value<'a>]) -> Result<&'v [Value<'a>], Error>
+    ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.below_root nodes.now }
+{
+    let Some((root, leaves)) = nodes.split_first() else { return Err(InvalidSchema) };
+    if leaves.is_empty() || leaves.len() > 4096 { return Err(InvalidSchema); }
+    if root.get(1).is_some() { return Err(UnsupportedNesting); }
+    let children = root.small(5)?;
+    if children != leaves.len() { return Err(UnsupportedNesting); }
+    root.field(4)?.bytes()?;
+    Ok(leaves)
+}
+
+#[derive(Drop)]
+pub(crate) struct Columns {
+    pub names: Schema,
+    /// Whether rows can be null.
+    pub optional: Vec<bool>,
+}
+
+fn mark(seen: &mut Vec<bool>, i: usize) -> bool
+    ensures { (result ≡ specs.is_unmarked seen.old i) × (seen.new ≡ specs.marked_at seen.old i) }
+{
+    if i >= seen.len() || seen[i] { return false; }
+    seen[i] = true;
+    true
+}
+
+impl Columns {
+    pub(super) fn all(file: &Value<'_>) -> Result<Self, Error>
+        ensures { elim result [ Ok it ↦ Ok (specs.columns_now it) | Err error ↦ Err error ] ≡ specs.file_columns file.now }
+    {
+        let (fields, optional) = leaves(below(file.field(2)?.items(12)?)?)?;
+        let Ok(names) = Schema::new(&fields) else { return Err(InvalidSchema) };
+        embedded::check(file, &fields)?;
+        Ok(Self { names, optional })
+    }
+
+    pub fn width(&self) -> usize
+        ensures { result ≡ length self.now.names.fields }
+    { self.names.fields().len() }
+
+    /// The places of the columns with these names, or of all. No column may be named twice.
+    pub fn selected(&self, names: Option<&[&str]>) -> Result<Vec<usize>, Error>
+        ensures { result ≡ specs.selected_in (specs.asked names) self.now.names.fields }
+    {
+        let Some(names) = names else { return Ok(every(self.width())) };
+        if names.is_empty() || names.len() > self.width() { return Err(InvalidSchema); }
+        self.chosen(names)
+    }
+
+    fn chosen(&self, names: &[&str]) -> Result<Vec<usize>, Error>
+        ensures { result ≡ specs.chosen_in self.now.names.fields [] (specs.contents_of names.now) }
+    {
+        let mut places = Vec::with_capacity(names.len());
+        let mut seen = vec![false; self.width()];
+        let mut i = 0;
+        while i < names.len() {
+            let Some((place, _)) = self.names.position(names[i]) else { return Err(InvalidSchema) };
+            if !mark(&mut seen, place) { return Err(InvalidSchema); }
+            places.push(place);
+            i += 1;
+        }
+        Ok(places)
+    }
+}
+
+fn every(count: usize) -> Vec<usize>
+    ensures { result ≡ specs.upto count }
+{
+    let mut places = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        places.push(i);
+        i += 1;
+    }
+    places
+}

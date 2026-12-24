@@ -1,436 +1,217 @@
-use super::compact::{Cursor, Value};
-use crate::batch::DataType;
-use super::{physical, BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, PLAIN, RLE, MAX_CELLS, MAX_TEXT, Error, pages};
-use super::Error::{InvalidMetadata, InvalidSchema, Limit, UnsupportedType, UnsupportedFeature};
-mod temporal;
-use crate::RecordBatch;
-use super::{DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS};
-use super::Compression;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::marker::Unconditional;
+//! Reading Parquet files that are in memory, and what readers of other files share with that.
 
-#[derive(Drop)]
-struct Field<'a> {
-    name: &'a str,
-    ty: DataType,
-    optional: bool,
+use super::compact::Cursor;
+use super::pages;
+use super::Error::{self, InvalidMagic, InvalidMetadata, InvalidSchema, Limit, Truncated, UnsupportedFeature};
+use super::MAX_TEXT;
+use crate::batch::{Column, DataType};
+use crate::{CompactColumn, RecordBatch};
+mod embedded;
+mod plan;
+mod schema;
+pub(super) use plan::Group;
+pub(crate) use plan::{Metadata, Plan};
+use schema::Columns;
+
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// How many bytes and cells may be read. For a file in memory and for packed batches the limits
+/// are for the whole file, because all of it is kept. A visitor gets a group at a time, and the
+/// limits are for each group. For files that are not in memory each chunk is limited too.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Budget { File, Group, Compact }
+
+const MAX_FOOTER: usize = 64 * 1024 * 1024;
+
+/// Where the footer starts, from the first four and last eight bytes of a file of this length.
+pub(super) fn footer(len: usize, head: &[u8], tail: &[u8], scope: Budget) -> Result<usize, Error>
+    requires { 12 ≤ len }
+    ensures read { result ≡ specs.footer_begins len head.now tail.now scope }
+    ensures inside { elim result as (λ _. Type 0) [ Ok it ↦ it ≤ len - 8 | Err _ ↦ ⊤ ] }
+{
+    if !head.starts_with(b"PAR1") || !tail.ends_with(b"PAR1") { return Err(InvalidMagic); }
+    let mut trailer = Cursor { rest: tail };
+    let size = trailer.length()?;
+    if size > len - 12 { return Err(InvalidMetadata); }
+    if plan::bounded(scope) && size > MAX_FOOTER { return Err(Limit); }
+    Ok(len - 8 - size)
 }
 
-#[derive(Drop)]
-struct Schema<'a> {
-    fields: Vec<Field<'a>>,
-    indices: BTreeMap<&'a str, usize>,
+/// What the footer's bytes say.
+pub(super) fn parse(bytes: &[u8], start: usize, scope: Budget) -> Result<Metadata<'_>, Error>
+    ensures read { elim result [ Ok it ↦ Ok (it.file, specs.columns_now it.columns) | Err error ↦ Err error ] ≡ specs.metadata_in bytes.now }
+    ensures kept { elim result [ Ok it ↦ (it.start ≡ start) × (it.scope ≡ scope) | Err _ ↦ ⊤ ] }
+{
+    let mut footer = Cursor { rest: bytes };
+    let file = footer.object(1_000_000)?;
+    if !footer.rest.is_empty() { return Err(InvalidMetadata); }
+    if file.get(8).is_some() || file.get(9).is_some() { return Err(UnsupportedFeature); }
+    let version = file.small(1)?;
+    if version != 1 && version != 2 { return Err(UnsupportedFeature); }
+    let columns = Columns::all(&file)?;
+    Ok(Metadata { file, columns, start, scope })
 }
 
-impl<'a> Schema<'a> {
-    fn index(&self, name: &str) -> Result<usize, Error> {
-        self.indices.get(&name).copied().ok_or(InvalidSchema)
-    }
-
-    fn projection(&self, names: Option<&[&str]>) -> Result<Vec<usize>, Error> {
-        let width = self.fields.len();
-        let Some(names) = names else { return Ok((0..width).collect()); };
-        if names.is_empty() || names.len() > width { return Err(InvalidSchema); }
-        let mut selected = Vec::with_capacity(names.len());
-        let mut seen = vec![false; width];
-        for &name in names {
-            let i = self.index(name)?;
-            match seen.get_mut(i) {
-                Some(used) if !*used => *used = true,
-                _ => return Err(InvalidSchema),
-            }
-            selected.push(i);
+impl Plan {
+    /// The name of a column, which takes its length from the budget.
+    pub(super) fn name(&self, place: usize, budget: &mut usize) -> Result<String, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, budget.new) | Err error ↦ Err error ] ≡ specs.name_out self.now.columns.names.fields place budget.old
         }
-        Ok(selected)
+    {
+        let Some(field) = self.columns.names.fields().get(place) else { return Err(InvalidSchema) };
+        if field.0.len() > *budget { return Err(Limit); }
+        *budget -= field.0.len();
+        Ok(field.0.clone())
     }
-}
 
-fn schema<'a>(file: &Value<'a>) -> Result<Schema<'a>, Error> {
-    let nodes = file.field(2)?.items(12)?;
-    let (root, leaves) = nodes.split_first().ok_or(InvalidSchema)?;
-    if leaves.is_empty() || leaves.len() > 4096 { return Err(InvalidSchema); }
-    if root.get(1).is_some() || root.small(5)? != leaves.len() {
-        return Err(Error::UnsupportedNesting);
+    /// Where a column's pages are.
+    pub(super) fn span(&self, group: &Group, place: usize) -> Result<(usize, usize), Error>
+        ensures { result ≡ specs.span_of group.now.chunks place }
+    {
+        let Some(chunk) = group.chunks.get(place) else { return Err(InvalidSchema) };
+        Ok((chunk.start, chunk.end))
     }
-    root.field(4)?.bytes()?;
-    let mut fields = Vec::new();
-    let mut indices = BTreeMap::new();
-    for node in leaves {
-        if node.get(5).is_some() || node.small(3)? > 1 { return Err(Error::UnsupportedNesting); }
-        let ty = node.small(1)?;
-        let name = std::str::from_utf8(node.field(4)?.bytes()?).map_err(|_| Error::InvalidUtf8)?;
-        if name.is_empty() || indices.insert(name, fields.len()).is_some() { return Err(InvalidSchema); }
-        let converted = match node.get(6) { Some(v) => Some(v.number(5)?), None => None };
-        let logical = node.get(10);
-        if let Some(value) = logical {
-            match value {
-                Value::Struct(tags) if tags.len() == 1 => {}
-                _ => return Err(InvalidSchema),
-            }
+
+    pub(super) fn column(&self, group: &Group, place: usize, bytes: &[u8], budget: &mut usize) -> Result<Column, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, budget.new) | Err error ↦ Err error ]
+              ≡ specs.column_out (specs.plan_now self.now) group.now place bytes.now budget.old
         }
-        let ty = match ty {
-            INT32 if converted == Some(DATE) || logical.and_then(|tag| tag.get(6)).is_some() => {
-                if converted.is_some() && converted != Some(DATE) { return Err(UnsupportedType); }
-                if let Some(tag) = logical {
-                    if !matches!(tag.get(6), Some(Value::Struct(v)) if v.is_empty()) {
-                        return Err(UnsupportedType);
-                    }
-                }
-                DataType::Date32
-            }
-            INT64 if matches!(converted, Some(TIMESTAMP_MILLIS) | Some(TIMESTAMP_MICROS))
-                || logical.and_then(|tag| tag.get(8)).is_some() => temporal::timestamp(converted, logical)?,
-            INT32 | INT64 => {
-                let (kind, bits, signed) = if ty == INT32 {
-                    (DataType::Int32, 32, 17)
-                } else {
-                    (DataType::Int64, 64, 18)
-                };
-                if converted.is_some() && converted != Some(signed) { return Err(UnsupportedType); }
-                if let Some(tag) = logical {
-                    let attr = tag.get(10).ok_or(UnsupportedType)?;
-                    if attr.field(1)?.number(3)? != bits || !matches!(attr.get(2), Some(Value::Num(1, 1))) {
-                        return Err(UnsupportedType);
-                    }
-                }
-                kind
-            }
-            BYTE_ARRAY if logical.is_none() && converted.is_none() => DataType::Binary,
-            BYTE_ARRAY => {
-                if converted.is_some() && converted != Some(0) { return Err(UnsupportedType); }
-                if let Some(tag) = logical {
-                    if !matches!(tag.get(1), Some(Value::Struct(_))) { return Err(UnsupportedType); }
-                }
-                DataType::Utf8
-            }
-            BOOLEAN if logical.is_none() && converted.is_none() => DataType::Boolean,
-            FLOAT if logical.is_none() && converted.is_none() => DataType::Float32,
-            DOUBLE if logical.is_none() && converted.is_none() => DataType::Float64,
-            _ => return Err(UnsupportedType),
-        };
-        fields.push(Field { name, ty, optional: node.small(3)? == 1 });
+    {
+        let Some(&(_, ty)) = self.columns.names.fields().get(place) else { return Err(InvalidSchema) };
+        let Some(&optional) = self.columns.optional.get(place) else { return Err(InvalidSchema) };
+        let Some(chunk) = group.chunks.get(place) else { return Err(InvalidSchema) };
+        pages::decode(bytes, ty, optional, group.rows, chunk.dictionary_bytes, chunk.compression, chunk.uncompressed, budget)
     }
-    temporal::check_embedded(file, &fields)?;
-    Ok(Schema { fields, indices })
-}
 
-#[derive(Drop)]
-struct Chunk {
-    compression: Compression,
-    uncompressed: usize,
-    start: usize,
-    end: usize,
-    dictionary_bytes: usize,
-}
-
-fn chunk(item: &Value<'_>, field: &Field<'_>, rows: usize, footer: usize) -> Result<Chunk, Error> {
-    if item.get(1).is_some() || item.get(8).is_some() || item.get(9).is_some() {
-        return Err(UnsupportedFeature);
-    }
-    item.large(2)?;
-    let meta = item.field(3)?;
-    let path = meta.field(3)?.items(8)?;
-    if meta.small(1)? != physical(field.ty) || path.len() != 1 || path[0].bytes()? != field.name.as_bytes() {
-        return Err(InvalidSchema);
-    }
-    let compression = Compression::from_id(meta.small(4)?)?;
-    for enc in meta.field(2)?.items(5)? {
-        if !matches!(enc.number(5)?, PLAIN | RLE | 2 | 8) { return Err(Error::UnsupportedEncoding); }
-    }
-    let size = meta.large(7)?;
-    let uncompressed = meta.large(6)?;
-    if meta.large(5)? != rows || (compression == Compression::Uncompressed && uncompressed != size) { return Err(InvalidMetadata); }
-    let data = meta.large(9)?;
-    let start = match meta.get(11) { Some(v) => v.number(6)?, None => data };
-    let end = start.checked_add(size).ok_or(InvalidMetadata)?;
-    if end > footer || (start < 4 && (rows > 0 || size > 0)) { return Err(InvalidMetadata); }
-    let dictionary_bytes = if rows == 0 && data == 0 {
-        size
-    } else {
-        if data < start || data > end { return Err(InvalidMetadata); }
-        data - start
-    };
-    Ok(Chunk { start, end, dictionary_bytes, compression, uncompressed })
-}
-
-fn bound(value: &Value<'_>, ty: DataType) -> Result<i64, Error> {
-    let raw = value.bytes()?;
-    let mut source = Cursor { rest: raw };
-    match ty {
-        DataType::Int32 if raw.len() == 4 => Ok(i32::from_le_bytes(source.word32()?) as i64),
-        DataType::Int64 if raw.len() == 8 => Ok(i64::from_le_bytes(source.word()?)),
-        _ => Err(InvalidMetadata),
-    }
-}
-
-fn overlaps(
-    meta: &Value<'_>, ty: DataType, ordered: bool, count: usize, low: i64, high: i64,
-) -> Result<bool, Error> {
-    let Some(stats) = meta.get(12) else { return Ok(true); };
-    if let Some(nulls) = stats.get(3) {
-        let n = nulls.number(6)?;
-        if n > count { return Err(InvalidMetadata); }
-        if n == count { return Ok(false); }
-    }
-    if ordered {
-        if let (Some(min), Some(max)) = (stats.get(6), stats.get(5)) {
-            let lo = bound(min, ty)?;
-            let hi = bound(max, ty)?;
-            if hi < lo { return Err(InvalidMetadata); }
-            return Ok(lo <= high && hi >= low);
+    pub(super) fn packed(&self, group: &Group, place: usize, bytes: &[u8], budget: &mut usize) -> Result<CompactColumn, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, budget.new) | Err error ↦ Err error ]
+              ≡ specs.packed_out (specs.plan_now self.now) group.now place bytes.now budget.old
         }
+    {
+        let Some(&(_, ty)) = self.columns.names.fields().get(place) else { return Err(InvalidSchema) };
+        let Some(&optional) = self.columns.optional.get(place) else { return Err(InvalidSchema) };
+        let Some(chunk) = group.chunks.get(place) else { return Err(InvalidSchema) };
+        pages::decode_compact(bytes, ty, optional, group.rows, chunk.dictionary_bytes, chunk.compression, chunk.uncompressed, budget)
     }
-    Ok(true)
+
+    /// One group of a file in memory.
+    fn table(&self, group: &Group, bytes: &[u8], budget: &mut usize) -> Result<RecordBatch, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.columns, budget.new) | Err error ↦ Err error ]
+              ≡ specs.table_out bytes.now (specs.plan_now self.now) group.now budget.old
+        }
+    {
+        let mut columns = Vec::with_capacity(self.selected.len());
+        let mut i = 0;
+        while i < self.selected.len() {
+            let place = self.selected[i];
+            let name = self.name(place, budget)?;
+            let (start, end) = self.span(group, place)?;
+            let Some(content) = bytes.get(start..end) else { return Err(Truncated) };
+            columns.push((name, self.column(group, place, content, budget)?));
+            i += 1;
+        }
+        match RecordBatch::new(columns) { Ok(batch) => Ok(batch), Err(_) => Err(InvalidSchema) }
+    }
 }
 
 /// Return one batch per row group. Flat V1 and V2 pages are supported.
-pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error> {
+pub fn read_file(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error>
+    ensures { elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ] ≡ specs.parquet_tables bytes.now None None }
+{
     read(bytes, None, None)
 }
 
 /// Decode selected columns in requested order. Every name must exist and occur once.
 /// The reader checks all chunk metadata but does not read skipped pages.
-pub fn read_columns(bytes: &[u8], names: &[&str]) -> Result<Vec<RecordBatch>, Error> {
+pub fn read_columns(bytes: &[u8], names: &[&str]) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now (Some (specs.contents_of names.now)) None
+    }
+{
     read(bytes, Some(names), None)
 }
 
 /// Keep complete groups whose Int32 statistics overlap the inclusive range.
-pub fn read_i32_range(
-    bytes: &[u8], column: &str, low: i32, high: i32,
-) -> Result<Vec<RecordBatch>, Error> {
+pub fn read_i32_range(bytes: &[u8], column: &str, low: i32, high: i32) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now None (Some (column.now, (types.batch-DataType.Int32, (low, high))))
+    }
+{
     read(bytes, None, Some((column, DataType::Int32, low as i64, high as i64)))
 }
 
 /// Skip groups whose Int64 statistics rule out the inclusive range. Returned
 /// groups are complete and can contain nonmatching rows. Missing bounds keep a group.
-pub fn read_i64_range(
-    bytes: &[u8], column: &str, low: i64, high: i64,
-) -> Result<Vec<RecordBatch>, Error> {
+pub fn read_i64_range(bytes: &[u8], column: &str, low: i64, high: i64) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now None (Some (column.now, (types.batch-DataType.Int64, (low, high))))
+    }
+{
     read(bytes, None, Some((column, DataType::Int64, low, high)))
 }
 
 /// Project complete groups using Int32 statistics. The filter column can be omitted.
 pub fn read_columns_i32_range(
     bytes: &[u8], names: &[&str], column: &str, low: i32, high: i32,
-) -> Result<Vec<RecordBatch>, Error> {
+) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now (Some (specs.contents_of names.now)) (Some (column.now, (types.batch-DataType.Int32, (low, high))))
+    }
+{
     read(bytes, Some(names), Some((column, DataType::Int32, low as i64, high as i64)))
 }
 
 /// Project complete groups using Int64 statistics. The filter column can be omitted.
 pub fn read_columns_i64_range(
     bytes: &[u8], names: &[&str], column: &str, low: i64, high: i64,
-) -> Result<Vec<RecordBatch>, Error> {
+) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now (Some (specs.contents_of names.now)) (Some (column.now, (types.batch-DataType.Int64, (low, high))))
+    }
+{
     read(bytes, Some(names), Some((column, DataType::Int64, low, high)))
+}
+
+fn planned(
+    bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
+) -> Result<Plan, Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (specs.plan_now it) | Err error ↦ Err error ]
+          ≡ specs.planned bytes.now (specs.asked names) (specs.range_now range)
+    }
+{
+    let len = bytes.len();
+    if len < 12 { return Err(Truncated); }
+    let end = len - 8;
+    let start = footer(len, &bytes[..4], &bytes[end..], Budget::File)?;
+    parse(&bytes[start..end], start, Budget::File)?.plan(names, range)
 }
 
 fn read(
     bytes: &[u8], names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
-) -> Result<Vec<RecordBatch>, Error> {
-    let mut fetch = |start: usize, end: usize| bytes.get(start..end).map(Cow::Borrowed).ok_or(Error::Truncated);
-    let footer = footer(bytes.len(), Budget::File, &mut fetch)?;
-    let plan = footer.parse()?.plan(names, range)?;
-    let mut batches = Vec::with_capacity(plan.groups.len());
-    plan.decode(|start, end, _| fetch(start, end), |batch| { batches.push(batch); true })?;
-    Ok(batches)
-}
-
-// Slice and compact reads retain the whole result. Seek readers also bound
-// encoded buffers before allocating. Only visitors reset limits per group.
-#[derive(Clone, Copy, PartialEq, Drop)]
-pub(super) enum Budget { File, Group, Compact }
-
-const MAX_BYTES: usize = 512 * 1024 * 1024;
-const MAX_FOOTER: usize = 64 * 1024 * 1024;
-
-// Fields in a parsed footer borrow its bytes for the lifetime of the plan.
-#[derive(Drop)]
-pub(crate) struct Footer<'a> {
-    metadata: Cow<'a, [u8]>,
-    start: usize,
-    scope: Budget,
-}
-
-pub(super) fn footer<'a, Fetch: Drop>(
-    len: usize, scope: Budget, fetch: &mut Fetch,
-) -> Result<Footer<'a>, Error>
-where Fetch: FnMut(usize, usize) -> Result<Cow<'a, [u8]>, Error> + Unconditional,
+) -> Result<Vec<RecordBatch>, Error>
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.parquet_tables bytes.now (specs.asked names) (specs.range_now range)
+    }
 {
-    if len < 12 { return Err(Error::Truncated); }
-    let end = len - 8;
-    let head = fetch(0, 4)?;
-    let tail = fetch(end, len)?;
-    if !head.starts_with(b"PAR1") || !tail.ends_with(b"PAR1") { return Err(Error::InvalidMagic); }
-    let mut trailer = Cursor { rest: &tail };
-    let size = trailer.length()?;
-    let start = end.checked_sub(size).ok_or(InvalidMetadata)?;
-    if start < 4 { return Err(InvalidMetadata); }
-    if scope != Budget::File && size > MAX_FOOTER { return Err(Limit); }
-    let metadata = fetch(start, end)?;
-    Ok(Footer { metadata, start, scope })
-}
-
-#[derive(Drop)]
-pub(crate) struct Metadata<'a> {
-    file: Value<'a>,
-    schema: Schema<'a>,
-    start: usize,
-    scope: Budget,
-}
-
-impl<'a> Footer<'a> {
-    pub(crate) fn parse(&self) -> Result<Metadata<'_>, Error> {
-        let mut footer = Cursor { rest: &self.metadata };
-        let file = footer.object(1_000_000)?;
-        if !footer.rest.is_empty() { return Err(InvalidMetadata); }
-        if file.get(8).is_some() || file.get(9).is_some() || !matches!(file.small(1)?, 1 | 2) {
-            return Err(UnsupportedFeature);
-        }
-        let schema = schema(&file)?;
-        Ok(Metadata { file, schema, start: self.start, scope: self.scope })
+    let plan = planned(bytes, names, range)?;
+    let mut batches = Vec::with_capacity(plan.groups.len());
+    let mut budget = MAX_TEXT;
+    let mut i = 0;
+    while i < plan.groups.len() {
+        batches.push(plan.table(&plan.groups[i], bytes, &mut budget)?);
+        i += 1;
     }
-}
-
-impl<'a> Metadata<'a> {
-    pub(crate) fn empty_batch(&self) -> Result<RecordBatch, Error> {
-        let columns = self.schema.fields.iter()
-            .map(|field| (field.name.to_string(), field.ty.empty())).collect();
-        RecordBatch::new(columns).map_err(|_| InvalidSchema)
-    }
-
-    pub(crate) fn plan(
-        self, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
-    ) -> Result<Plan<'a>, Error> {
-        let Metadata { file, schema, start, scope } = self;
-        let fields = &schema.fields;
-        let selected = schema.projection(names)?;
-        if scope == Budget::Compact {
-            for &i in &selected {
-                crate::compact::size(fields.get(i).ok_or(InvalidSchema)?.ty, 1).map_err(|_| UnsupportedType)?;
-            }
-        }
-        let groups = file.field(4)?.items(12)?;
-        if groups.len() > 16384usize.checked_div(fields.len()).unwrap_or(0) { return Err(Limit); }
-        let rows = file.large(3)?;
-        let max_rows = MAX_CELLS.checked_div(fields.len()).unwrap_or(0);
-        if scope != Budget::Group && rows > max_rows { return Err(Limit); }
-        let mut filter = None;
-        if let Some((name, ty, low, high)) = range {
-            let index = schema.index(name)?;
-            if fields.get(index).ok_or(InvalidSchema)?.ty != ty { return Err(UnsupportedType); }
-            if high < low { return Err(InvalidMetadata); }
-            let ordered = if let Some(order) = file.get(7) {
-                let orders = order.items(12)?;
-                if orders.len() != fields.len() { return Err(InvalidMetadata); }
-                orders.get(index).is_some_and(|order| matches!(order.get(1), Some(Value::Struct(_))))
-            } else { false };
-            filter = Some((index, ty, ordered, low, high));
-        }
-
-        // Check all sizes and disjoint byte ranges before expanding any pages.
-        let mut spans = Vec::with_capacity(groups.len() * fields.len());
-        let mut plan = Vec::new();
-        let mut total = 0usize;
-        let mut remaining = MAX_BYTES;
-        for (index, group) in groups.iter().enumerate() {
-            let cols = group.field(1)?.items(12)?;
-            if cols.len() != fields.len() { return Err(InvalidSchema); }
-            let count = group.large(3)?;
-            if count > rows.saturating_sub(total) { return Err(InvalidMetadata); }
-            if count > max_rows { return Err(Limit); }
-            if scope == Budget::Group { remaining = MAX_BYTES; }
-            total = total.saturating_add(count);
-            let mut chunks = Vec::with_capacity(fields.len());
-            let mut bytes_in_group = 0usize;
-            for (field, item) in fields.iter().zip(cols.iter()) {
-                let c = chunk(item, field, count, start)?;
-                if scope != Budget::File && c.end.saturating_sub(c.start) > MAX_BYTES { return Err(Limit); }
-                if c.end > c.start { spans.push((c.start, c.end)); }
-                remaining = remaining.checked_sub(c.uncompressed).ok_or(Limit)?;
-                bytes_in_group = bytes_in_group.checked_add(c.uncompressed).ok_or(Limit)?;
-                chunks.push(c);
-            }
-            if bytes_in_group != group.large(2)? { return Err(InvalidMetadata); }
-            if let Some((index, ty, ordered, low, high)) = filter {
-                let col = cols.get(index).ok_or(InvalidSchema)?;
-                if count == 0 || !overlaps(col.field(3)?, ty, ordered, count, low, high)? {
-                    continue;
-                }
-            }
-            plan.push((index, count, chunks));
-        }
-        if total != rows { return Err(InvalidMetadata); }
-        spans.sort_by_key(|p| p.0);
-        let mut previous = 4;
-        for (from, to) in spans {
-            if from < previous { return Err(InvalidMetadata); }
-            previous = to;
-        }
-
-        Ok(Plan { fields: schema.fields, selected, groups: plan, scope })
-    }
-}
-
-#[derive(Drop)]
-pub(crate) struct Plan<'a> {
-    fields: Vec<Field<'a>>,
-    selected: Vec<usize>,
-    groups: Vec<(usize, usize, Vec<Chunk>)>,
-    scope: Budget,
-}
-
-impl<'a> Plan<'a> {
-    pub(crate) fn group_sizes(&self) -> Vec<usize> {
-        self.groups.iter().map(|group| group.1).collect()
-    }
-
-    pub(crate) fn group_indices(&self) -> Vec<usize> {
-        self.groups.iter().map(|group| group.0).collect()
-    }
-
-    pub(super) fn decode<'b, Fetch: Drop, F>(self, fetch: Fetch, mut visit: F) -> Result<usize, Error>
-    where
-        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error> + Unconditional,
-        F: Drop + FnMut(RecordBatch) -> bool + Unconditional,
-    {
-        self.decode_columns(fetch, pages::decode, |columns| {
-            let batch = RecordBatch::new(columns).map_err(|_| InvalidSchema)?;
-            Ok(visit(batch))
-        })
-    }
-
-    pub(super) fn decode_columns<'b, Fetch: Drop, C: Drop, Decode: Drop, F>(
-        self, mut fetch: Fetch, decode: Decode, mut visit: F,
-    ) -> Result<usize, Error>
-    where
-        Fetch: FnMut(usize, usize, Vec<u8>) -> Result<Cow<'b, [u8]>, Error> + Unconditional,
-        Decode: Fn(&[u8], DataType, bool, usize, usize, Compression, usize, &mut usize) -> Result<C, Error> + Unconditional,
-        F: Drop + FnMut(Vec<(String, C)>) -> Result<bool, Error> + Unconditional,
-    {
-        let Plan { fields, selected, groups, scope } = self;
-        let mut delivered = 0usize;
-        let mut budget = MAX_TEXT;
-        // The decoded column owns its values. A seek reader may reuse the
-        // previous chunk allocation, while a slice reader borrows throughout.
-        let mut scratch = Vec::new();
-        for (_, count, chunks) in groups {
-            if scope == Budget::Group { budget = MAX_TEXT; }
-            let mut columns = Vec::with_capacity(selected.len());
-            for &i in &selected {
-                let (Some(field), Some(c)) = (fields.get(i), chunks.get(i)) else { return Err(InvalidSchema); };
-                budget = budget.checked_sub(field.name.len()).ok_or(Limit)?;
-                let bytes = fetch(c.start, c.end, scratch)?;
-                let col = decode(&bytes, field.ty, field.optional, count,
-                                 c.dictionary_bytes, c.compression, c.uncompressed, &mut budget)?;
-                scratch = match bytes {
-                    Cow::Owned(buffer) => buffer,
-                    Cow::Borrowed(_) => Vec::new(),
-                };
-                columns.push((String::from(field.name), col));
-            }
-            delivered = delivered.saturating_add(1);
-            if !visit(columns)? { break; }
-        }
-        Ok(delivered)
-    }
+    Ok(batches)
 }

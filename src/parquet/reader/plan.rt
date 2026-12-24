@@ -1,0 +1,390 @@
+//! Which bytes of a Parquet file to read for each column of each row group.
+
+use super::schema::Columns;
+use super::Budget;
+use crate::batch::{same_type, DataType};
+use crate::compact::size;
+use crate::parquet::compact::{Cursor, Value};
+use crate::parquet::Error::{self, InvalidMetadata, InvalidSchema, Limit, UnsupportedEncoding, UnsupportedFeature, UnsupportedType};
+use crate::parquet::{physical, Compression, MAX_CELLS};
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// Row groups can be this large when they are written out in full.
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// The pages of one column in one row group.
+#[derive(Drop)]
+pub(crate) struct Chunk {
+    pub compression: Compression,
+    pub uncompressed: usize,
+    pub start: usize,
+    pub end: usize,
+    pub dictionary_bytes: usize,
+}
+
+/// The chunk is of this column.
+fn described(meta: &Value<'_>, name: &str, ty: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.described meta.now name.now ty }
+{
+    let path = meta.field(3)?.items(8)?;
+    let kind = meta.small(1)?;
+    if kind != physical(ty) || path.len() != 1 { return Err(InvalidSchema); }
+    let last = path[0].bytes()?;
+    if last != name.as_bytes() { return Err(InvalidSchema); }
+    Ok(())
+}
+
+fn encodings(list: &[Value<'_>]) -> Result<(), Error>
+    ensures { result ≡ specs.encodings_known list.now }
+{
+    let mut i = 0;
+    while i < list.len() {
+        let encoding = list[i].number(5)?;
+        if encoding != 0 && encoding != 2 && encoding != 3 && encoding != 8 { return Err(UnsupportedEncoding); }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Where a chunk with this many bytes starts, and how many bytes its dictionary has. All chunks
+/// are between the first four bytes and the footer.
+fn placed(meta: &Value<'_>, rows: usize, size: usize, footer: usize) -> Result<(usize, usize), Error>
+    ensures read { result ≡ specs.placed_chunk meta.now rows size footer }
+    ensures inside { elim result as (λ _. Type 0) [ Ok it ↦ it.0 + size ≤ footer | Err _ ↦ ⊤ ] }
+{
+    let data = meta.large(9)?;
+    let start = match meta.get(11) { Some(it) => it.number(6)?, None => data };
+    if size > footer || start > footer - size { return Err(InvalidMetadata); }
+    if start < 4 && (rows > 0 || size > 0) { return Err(InvalidMetadata); }
+    if rows == 0 && data == 0 { return Ok((start, size)); }
+    if data < start || data - start > size { return Err(InvalidMetadata); }
+    Ok((start, data - start))
+}
+
+fn chunk(item: &Value<'_>, name: &str, ty: DataType, rows: usize, footer: usize) -> Result<Chunk, Error>
+    ensures { result ≡ specs.chunk_in item.now name.now ty rows footer }
+{
+    if item.get(1).is_some() || item.get(8).is_some() || item.get(9).is_some() { return Err(UnsupportedFeature); }
+    item.large(2)?;
+    let meta = item.field(3)?;
+    described(meta, name, ty)?;
+    let compression = Compression::from_id(meta.small(4)?)?;
+    encodings(meta.field(2)?.items(5)?)?;
+    let size = meta.large(7)?;
+    let uncompressed = meta.large(6)?;
+    let count = meta.large(5)?;
+    if count != rows { return Err(InvalidMetadata); }
+    if matches!(compression, Compression::Uncompressed) && uncompressed != size { return Err(InvalidMetadata); }
+    let (start, dictionary_bytes) = placed(meta, rows, size, footer)?;
+    Ok(Chunk { compression, uncompressed, start, end: start + size, dictionary_bytes })
+}
+
+/// The groups to keep: those that can have a value from `low` to `high` in this column.
+#[derive(Clone, Copy, Drop)]
+struct Filter {
+    place: usize,
+    ty: DataType,
+    /// Whether the file has the usual order for this column. Without it bounds mean nothing.
+    ordered: bool,
+    low: i64,
+    high: i64,
+}
+
+fn bound(value: &Value<'_>, ty: DataType) -> Result<i64, Error>
+    ensures { result ≡ specs.bound_in value.now ty }
+{
+    let raw = value.bytes()?;
+    let mut source = Cursor { rest: raw };
+    match ty {
+        DataType::Int32 => {
+            if raw.len() != 4 { return Err(InvalidMetadata); }
+            Ok(i32::from_le_bytes(source.word32()?) as i64)
+        }
+        DataType::Int64 => {
+            if raw.len() != 8 { return Err(InvalidMetadata); }
+            Ok(i64::from_le_bytes(source.word()?))
+        }
+        _ => Err(InvalidMetadata),
+    }
+}
+
+/// Whether the least and greatest value leave room for one from `low` to `high`.
+fn between(stats: &Value<'_>, filter: Filter) -> Result<bool, Error>
+    ensures { result ≡ specs.between stats.now filter }
+{
+    if !filter.ordered { return Ok(true); }
+    let Some(min) = stats.get(6) else { return Ok(true) };
+    let Some(max) = stats.get(5) else { return Ok(true) };
+    let least = bound(min, filter.ty)?;
+    let most = bound(max, filter.ty)?;
+    if most < least { return Err(InvalidMetadata); }
+    Ok(least <= filter.high && filter.low <= most)
+}
+
+fn overlaps(meta: &Value<'_>, count: usize, filter: Filter) -> Result<bool, Error>
+    ensures { result ≡ specs.overlapping meta.now count filter }
+{
+    let Some(stats) = meta.get(12) else { return Ok(true) };
+    if let Some(nulls) = stats.get(3) {
+        let n = nulls.number(6)?;
+        if n > count { return Err(InvalidMetadata); }
+        if n == count { return Ok(false); }
+    }
+    between(stats, filter)
+}
+
+fn wanted(chunks: &[Value<'_>], count: usize, filter: Option<Filter>) -> Result<bool, Error>
+    ensures { result ≡ specs.group_wanted chunks.now count filter }
+{
+    let Some(filter) = filter else { return Ok(true) };
+    let Some(chunk) = chunks.get(filter.place) else { return Err(InvalidSchema) };
+    if count == 0 { return Ok(false); }
+    overlaps(chunk.field(3)?, count, filter)
+}
+
+#[derive(Drop)]
+pub(crate) struct Group {
+    /// Its place in the file.
+    pub index: usize,
+    pub rows: usize,
+    pub chunks: Vec<Chunk>,
+}
+
+/// What holds for every group.
+#[derive(Clone, Copy, Drop)]
+struct Limits {
+    rows: usize,
+    most: usize,
+    footer: usize,
+    scope: Budget,
+}
+
+/// What the groups up to here have.
+#[derive(Drop)]
+struct Tally {
+    rows: usize,
+    room: usize,
+    spans: Vec<(usize, usize)>,
+    groups: Vec<Group>,
+}
+
+pub(super) fn bounded(scope: Budget) -> bool
+    ensures { result ≡ specs.is_bounded scope }
+{
+    match scope { Budget::File => false, Budget::Group => true, Budget::Compact => true }
+}
+
+fn by_group(scope: Budget) -> bool
+    ensures { result ≡ specs.is_by_group scope }
+{
+    match scope { Budget::File => false, Budget::Group => true, Budget::Compact => false }
+}
+
+fn is_compact(scope: Budget) -> bool
+    ensures { result ≡ specs.is_compact scope }
+{
+    match scope { Budget::File => false, Budget::Group => false, Budget::Compact => true }
+}
+
+/// The chunks of one group, which take their full size from `room`.
+fn chunks(
+    items: &[Value<'_>], columns: &Columns, rows: usize, limits: Limits, room: &mut usize, spans: &mut Vec<(usize, usize)>,
+) -> Result<Vec<Chunk>, Error>
+    requires { length items.now ≡ length columns.now.names.fields }
+    ensures less { room.new ≤ room.old }
+    ensures read {
+        elim result [ Ok it ↦ Ok (it, (room.new, spans.new)) | Err error ↦ Err error ]
+          ≡ specs.chunks_in rows limits items.now columns.now.names.fields [] (room.old, spans.old)
+    }
+{
+    let mut list = Vec::with_capacity(items.len());
+    let fields = columns.names.fields();
+    let mut i = 0;
+    while i < items.len() {
+        let it = chunk(&items[i], &fields[i].0, fields[i].1, rows, limits.footer)?;
+        if bounded(limits.scope) && it.end - it.start > MAX_BYTES { return Err(Limit); }
+        if it.uncompressed > *room { return Err(Limit); }
+        *room -= it.uncompressed;
+        spans.push((it.start, it.end));
+        list.push(it);
+        i += 1;
+    }
+    Ok(list)
+}
+
+fn group(
+    value: &Value<'_>, index: usize, columns: &Columns, limits: Limits, filter: Option<Filter>, tally: &mut Tally,
+) -> Result<(), Error>
+    requires { tally.old.rows ≤ limits.rows }
+    ensures inside { elim result as (λ _. Type 0) [ Ok _ ↦ tally.new.rows ≤ limits.rows | Err _ ↦ ⊤ ] }
+    ensures read {
+        elim result [ Ok _ ↦ Ok tally.new | Err error ↦ Err error ]
+          ≡ specs.group_in columns.now.names.fields limits filter value.now index tally.old
+    }
+{
+    let items = value.field(1)?.items(12)?;
+    if items.len() != columns.width() { return Err(InvalidSchema); }
+    let rows = value.large(3)?;
+    if rows > limits.rows - tally.rows { return Err(InvalidMetadata); }
+    if rows > limits.most { return Err(Limit); }
+    if by_group(limits.scope) { tally.room = MAX_BYTES; }
+    let room = tally.room;
+    let chunks = chunks(items, columns, rows, limits, &mut tally.room, &mut tally.spans)?;
+    let total = value.large(2)?;
+    if room - tally.room != total { return Err(InvalidMetadata); }
+    tally.rows += rows;
+    if wanted(items, rows, filter)? { tally.groups.push(Group { index, rows, chunks }); }
+    Ok(())
+}
+
+fn groups(list: &[Value<'_>], columns: &Columns, limits: Limits, filter: Option<Filter>) -> Result<Tally, Error>
+    ensures { result ≡ specs.groups_in columns.now.names.fields limits filter list.now 0 specs.no_groups }
+{
+    let mut tally = Tally { rows: 0, room: MAX_BYTES, spans: Vec::new(), groups: Vec::new() };
+    let mut i = 0;
+    while i < list.len() {
+        group(&list[i], i, columns, limits, filter, &mut tally)?;
+        i += 1;
+    }
+    Ok(tally)
+}
+
+/// No byte is in two chunks. Empty chunks don't count.
+fn disjoint(mut spans: Vec<(usize, usize)>) -> bool
+    ensures { result ≡ specs.disjoint spans }
+{
+    spans.sort();
+    let mut past = 0;
+    let mut i = 0;
+    while i < spans.len() {
+        let (from, to) = spans[i];
+        if from < to {
+            if from < past { return false; }
+            past = to;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn share(total: usize, parts: usize) -> usize
+    ensures { result ≡ specs.share total parts }
+{
+    if parts == 0 { 0 } else { total / parts }
+}
+
+/// Only columns of a fixed width can be packed.
+fn fixed(places: &[usize], columns: &Columns) -> Result<(), Error>
+    ensures { result ≡ specs.all_fixed_at columns.now.names.fields places.now }
+{
+    let fields = columns.names.fields();
+    let mut i = 0;
+    while i < places.len() {
+        let Some(field) = fields.get(places[i]) else { return Err(InvalidSchema) };
+        if size(field.1, 1).is_err() { return Err(UnsupportedType); }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Whether the file says that this column has the usual order.
+fn ordered(file: &Value<'_>, place: usize, width: usize) -> Result<bool, Error>
+    ensures { result ≡ specs.ordered_in file.now place width }
+{
+    let Some(order) = file.get(7) else { return Ok(false) };
+    let orders = order.items(12)?;
+    if orders.len() != width { return Err(InvalidMetadata); }
+    let Some(order) = orders.get(place) else { return Ok(false) };
+    Ok(matches!(order.get(1), Some(Value::Struct(_))))
+}
+
+fn filter(
+    file: &Value<'_>, columns: &Columns, range: Option<(&str, DataType, i64, i64)>,
+) -> Result<Option<Filter>, Error>
+    ensures { result ≡ specs.filter_in file.now columns.now.names.fields (specs.range_now range) }
+{
+    let Some((name, ty, low, high)) = range else { return Ok(None) };
+    let Some((place, kind)) = columns.names.position(name) else { return Err(InvalidSchema) };
+    if !same_type(kind, ty) { return Err(UnsupportedType); }
+    if high < low { return Err(InvalidMetadata); }
+    let ordered = ordered(file, place, columns.width())?;
+    Ok(Some(Filter { place, ty, ordered, low, high }))
+}
+
+/// What the footer says, and where it starts.
+#[derive(Drop)]
+pub(crate) struct Metadata<'a> {
+    pub(super) file: Value<'a>,
+    pub(crate) columns: Columns,
+    pub(crate) start: usize,
+    pub(crate) scope: Budget,
+}
+
+#[derive(Drop)]
+pub(crate) struct Plan {
+    pub(crate) columns: Columns,
+    pub(crate) selected: Vec<usize>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) scope: Budget,
+}
+
+impl<'a> Metadata<'a> {
+    pub(crate) fn empty_batch(&self) -> crate::RecordBatch
+        ensures { result.columns ≡ specs.blank_table 0 self.now.columns.names.fields }
+    {
+        self.columns.names.empty_batch()
+    }
+
+    /// Check all sizes and places before any page is read.
+    pub(crate) fn plan(
+        self, names: Option<&[&str]>, range: Option<(&str, DataType, i64, i64)>,
+    ) -> Result<Plan, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (specs.plan_now it) | Err error ↦ Err error ]
+              ≡ specs.plan_in self.scope self.start (self.file, specs.columns_now self.columns) (specs.asked names) (specs.range_now range)
+        }
+    {
+        let Metadata { file, columns, start, scope } = self;
+        let selected = columns.selected(names)?;
+        if is_compact(scope) { fixed(&selected, &columns)?; }
+        let list = file.field(4)?.items(12)?;
+        if list.len() > share(16384, columns.width()) { return Err(Limit); }
+        let rows = file.large(3)?;
+        let most = share(MAX_CELLS, columns.width());
+        if !by_group(scope) && rows > most { return Err(Limit); }
+        let filter = filter(&file, &columns, range)?;
+        let tally = groups(list, &columns, Limits { rows, most, footer: start, scope }, filter)?;
+        if tally.rows != rows || !disjoint(tally.spans) { return Err(InvalidMetadata); }
+        Ok(Plan { columns, selected, groups: tally.groups, scope })
+    }
+}
+
+impl Plan {
+    /// How many rows each group has.
+    pub(crate) fn group_sizes(&self) -> Vec<usize>
+        ensures { result ≡ specs.group_sizes self.now.groups }
+    {
+        let mut out = Vec::with_capacity(self.groups.len());
+        let mut i = 0;
+        while i < self.groups.len() {
+            out.push(self.groups[i].rows);
+            i += 1;
+        }
+        out
+    }
+
+    pub(crate) fn group_indices(&self) -> Vec<usize>
+        ensures { result ≡ specs.group_indices self.now.groups }
+    {
+        let mut out = Vec::with_capacity(self.groups.len());
+        let mut i = 0;
+        while i < self.groups.len() {
+            out.push(self.groups[i].index);
+            i += 1;
+        }
+        out
+    }
+}

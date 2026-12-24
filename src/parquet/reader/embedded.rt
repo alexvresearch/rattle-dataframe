@@ -1,0 +1,178 @@
+//! The Arrow schema that some writers keep in a Parquet file.
+//!
+//! A Parquet timestamp only tells whether it is in UTC. The Arrow schema can also name a zone, or
+//! say that seconds or milliseconds of a date were stored. Those can't be read.
+
+use crate::arrow;
+use crate::batch::{same_type, DataType};
+use crate::parquet::compact::Value;
+use crate::parquet::Error::{self, InvalidSchema, Limit, UnsupportedType};
+use crate::{TimeUnit, TimeZone};
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from std.List use map };
+ghost { from std.Path use ◌≡◌ };
+
+/// A digit of base 64.
+fn digit(byte: u8) -> Option<u32>
+    ensures value { result ≡ specs.digit64 byte }
+    ensures small { elim result [ Some it ↦ it < 64 | None ↦ ⊤ ] }
+{
+    if byte >= b'A' && byte <= b'Z' { return Some((byte - b'A') as u32); }
+    if byte >= b'a' && byte <= b'z' { return Some((byte - b'a') as u32 + 26); }
+    if byte >= b'0' && byte <= b'9' { return Some((byte - b'0') as u32 + 52); }
+    if byte == b'+' { return Some(62); }
+    if byte == b'/' { return Some(63); }
+    None
+}
+
+/// Four digits are three bytes.
+fn three(a: u8, b: u8, c: u8, d: u8) -> Option<(u8, u8, u8)>
+    ensures { result ≡ specs.three_bytes a b c d }
+{
+    let a = digit(a)?;
+    let b = digit(b)?;
+    let c = digit(c)?;
+    let d = digit(d)?;
+    let all = a * 262144 + b * 4096 + c * 64 + d;
+    Some(((all / 65536) as u8, (all / 256 % 256) as u8, (all % 256) as u8))
+}
+
+/// The last four digits. One or two of them may be left out, if they would be zeros.
+fn last(out: &mut Vec<u8>, a: u8, b: u8, c: u8, d: u8) -> bool
+    ensures { elim result [ true ↦ Ok out.new | false ↦ Err types.InvalidSchema ] ≡ specs.last_bytes out.old a b c d }
+{
+    let short = d == b'=';
+    let shorter = short && c == b'=';
+    let Some((x, y, z)) = three(a, b, if shorter { b'A' } else { c }, if short { b'A' } else { d }) else { return false };
+    if short && z != 0 || shorter && y != 0 { return false; }
+    out.push(x);
+    if !shorter { out.push(y); }
+    if !short { out.push(z); }
+    true
+}
+
+fn base64(encoded: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.base64_in encoded.now }
+{
+    let len = encoded.len();
+    if len > 8_388_608 { return Err(Limit); }
+    if len == 0 || len % 4 != 0 { return Err(InvalidSchema); }
+    let mut out = Vec::with_capacity(len / 4 * 3);
+    let mut at = 0;
+    while at + 4 < len {
+        let Some((x, y, z)) = three(encoded[at], encoded[at + 1], encoded[at + 2], encoded[at + 3]) else { return Err(InvalidSchema) };
+        out.push(x);
+        out.push(y);
+        out.push(z);
+        at += 4;
+    }
+    if !last(&mut out, encoded[at], encoded[at + 1], encoded[at + 2], encoded[at + 3]) { return Err(InvalidSchema); }
+    Ok(out)
+}
+
+/// The value with this key among a file's notes. It can be there once.
+fn note<'a>(notes: &[Value<'a>], key: &[u8]) -> Result<Option<&'a [u8]>, Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.shown_bytes it) | Err error ↦ Err error ] ≡ specs.note_in key.now None notes.now }
+{
+    let mut found = None;
+    let mut i = 0;
+    while i < notes.len() {
+        let name = notes[i].field(1)?.bytes()?;
+        if name == key {
+            if found.is_some() { return Err(InvalidSchema); }
+            found = Some(notes[i].field(2)?.bytes()?);
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn is_temporal(kind: DataType) -> bool
+    ensures { result ≡ specs.is_temporal kind }
+{
+    matches!(kind, DataType::Date32 | DataType::Timestamp(_, _))
+}
+
+fn any_temporal(fields: &[(&str, DataType)]) -> bool
+    ensures { result ≡ specs.any_temporal (specs.read fields.now) }
+{
+    let mut i = 0;
+    while i < fields.len() {
+        if is_temporal(fields[i].1) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn finer(from: TimeUnit, to: TimeUnit) -> bool
+    ensures { result ≡ specs.finer from to }
+{
+    match from {
+        TimeUnit::Nanosecond => matches!(to, TimeUnit::Microsecond | TimeUnit::Millisecond),
+        TimeUnit::Microsecond => matches!(to, TimeUnit::Millisecond),
+        _ => false,
+    }
+}
+
+fn same_zone(one: TimeZone, other: TimeZone) -> bool
+    ensures { result ≡ specs.same_zone one other }
+{
+    match one {
+        TimeZone::Naive => matches!(other, TimeZone::Naive),
+        TimeZone::Utc => matches!(other, TimeZone::Utc),
+    }
+}
+
+/// Writers may store coarser ticks than the Arrow schema has. The stored ones count.
+fn coarsened(from: DataType, to: DataType) -> bool
+    ensures { result ≡ specs.coarsened from to }
+{
+    let DataType::Timestamp(from, one) = from else { return false };
+    let DataType::Timestamp(to, other) = to else { return false };
+    same_zone(one, other) && finer(from, to)
+}
+
+fn agrees(original: Option<DataType>, kind: DataType) -> bool
+    ensures { result ≡ specs.agrees original kind }
+{
+    if !is_temporal(kind) { return original.is_none(); }
+    let Some(it) = original else { return false };
+    same_type(it, kind) || coarsened(it, kind)
+}
+
+fn compare(original: &[(&str, Option<DataType>)], fields: &[(&str, DataType)]) -> Result<(), Error>
+    ensures { result ≡ specs.as_embedded (map specs.temporal_shown original.now) (specs.read fields.now) }
+{
+    if original.len() != fields.len() { return Err(InvalidSchema); }
+    let mut i = 0;
+    while i < fields.len() {
+        if original[i].0 != fields[i].0 { return Err(InvalidSchema); }
+        if !agrees(original[i].1, fields[i].1) { return Err(UnsupportedType); }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn reason(error: arrow::Error) -> Error
+    ensures { result ≡ specs.embedded_error error }
+{
+    match error {
+        arrow::Error::UnsupportedType => UnsupportedType,
+        arrow::Error::LimitExceeded => Limit,
+        _ => InvalidSchema,
+    }
+}
+
+pub(super) fn check(file: &Value<'_>, fields: &[(&str, DataType)]) -> Result<(), Error>
+    ensures { result ≡ specs.embedded_fits file.now (specs.read fields.now) }
+{
+    let Some(notes) = file.get(5) else { return Ok(()) };
+    if !any_temporal(fields) { return Ok(()); }
+    let Some(encoded) = note(notes.items(12)?, b"ARROW:schema")? else { return Ok(()) };
+    let bytes = base64(encoded)?;
+    match arrow::embedded_temporal(&bytes) {
+        Ok(original) => compare(&original, fields),
+        Err(error) => Err(reason(error)),
+    }
+}

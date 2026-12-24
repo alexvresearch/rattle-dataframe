@@ -1,0 +1,346 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.dataframe.specs.ArrowMessages use TemporalField, temporal_fields
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.specs.Packing use is_there
+from Rattle.dataframe.specs.Schemas use Fields, and_some, merged, same_type, seat
+from Rattle.dataframe.specs.ThriftBytes use Thrift, ThriftFields, is_found, items_of, member, member_needed, on_thrift, small_at, thrift_bytes, thrift_number
+from Rattle.dataframe.types use arrow-Error, batch-DataType, batch-schema-SchemaError, parquet-Error, parquet-compact-Value, parquet-compact-Value-Struct-pair-list-view, parquet-reader-schema-Columns
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, replicate, set
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use map, ◌++◌
+
+-- The columns that a Parquet file says it has. Field numbers are those of parquet.thrift.
+-- https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift
+
+abbrev pub bad_schema : {A : Type 0} → Result A parquet-Error
+bad_schema = Err parquet-Error.InvalidSchema
+
+abbrev pub bad_metadata : {A : Type 0} → Result A parquet-Error
+bad_metadata = Err parquet-Error.InvalidMetadata
+
+abbrev pub bad_type : {A : Type 0} → Result A parquet-Error
+bad_type = Err parquet-Error.UnsupportedType
+
+abbrev pub is_nil : {A : Type 0} → List A → Bool
+is_nil [] = true
+is_nil (_ ∷ _) = false
+
+abbrev pub shown_value : Option (RefValue Thrift) → Option Thrift
+shown_value None = None
+shown_value (Some it) = Some it.now
+
+-- An id, and what comes with it.
+abbrev pub Tag : Type 0
+Tag = ℤ × Thrift
+
+abbrev pub tag_now : Option (ℤ × RefValue Thrift) → Option Tag
+tag_now None = None
+tag_now (Some it) = Some (it.0, it.1.now)
+
+abbrev pub only_field : ThriftFields → Option Tag
+only_field [] = None
+only_field (it ∷ rest) = cond (is_nil rest) (Some it) None
+
+abbrev pub only_member : Thrift → Option Tag
+only_member (parquet-compact-Value.Struct fields) = only_field (parquet-compact-Value-Struct-pair-list-view fields)
+only_member _ = None
+
+abbrev pub is_unit : Thrift → Bool
+is_unit (parquet-compact-Value.Struct fields) = is_nil (parquet-compact-Value-Struct-pair-list-view fields)
+is_unit _ = false
+
+abbrev pub is_struct : Thrift → Bool
+is_struct (parquet-compact-Value.Struct _) = true
+is_struct _ = false
+
+-- ---- Types
+
+-- The older way to say what stored values mean.
+abbrev pub converted_in : Thrift → Result (Option ℕ) parquet-Error
+converted_in node = elim (member (pos 6) node) as (λ _. Result (Option ℕ) parquet-Error) [ None ↦ Ok None | Some it ↦ on_thrift (thrift_number 5 it) (λ code. Ok (Some code)) ]
+
+abbrev pub tag_or_bad : Option Tag → Result (Option Tag) parquet-Error
+tag_or_bad None = bad_schema
+tag_or_bad (Some it) = Ok (Some it)
+
+-- The newer way.
+abbrev pub logical_in : Thrift → Result (Option Tag) parquet-Error
+logical_in node = elim (member (pos 10) node) as (λ _. Result (Option Tag) parquet-Error) [ None ↦ Ok None | Some it ↦ tag_or_bad (only_member it) ]
+
+abbrev pub says_code : Option ℕ → ℕ → Bool
+says_code None _ = false
+says_code (Some it) code = eqb it code
+
+-- The older way says nothing, or this.
+abbrev pub fits_code : (converted legacy : Option ℕ) → Bool
+fits_code None _ = true
+fits_code (Some it) None = false
+fits_code (Some it) (Some code) = eqb it code
+
+abbrev pub tagged : Option Tag → ℤ → Bool
+tagged None _ = false
+tagged (Some it) id = eqb_ℤ it.0 id
+
+abbrev pub TypeRead : Type 0
+TypeRead = Result batch-DataType parquet-Error
+
+abbrev pub date_as : Option ℕ → Option Tag → TypeRead
+date_as converted logical = cond (fits_code converted (Some 6))
+  (elim logical as (λ _. TypeRead) [ None ↦ Ok batch-DataType.Date32 | Some it ↦ cond (eqb_ℤ it.0 (pos 6) && is_unit it.1) (Ok batch-DataType.Date32) bad_type ]) bad_type
+
+abbrev pub is_signed : Option Thrift → Bool
+is_signed (Some (parquet-compact-Value.Num kind n)) = eqb kind 1 && eqb_ℤ n (pos 1)
+is_signed _ = false
+
+abbrev pub sized_integer : Tag → batch-DataType → (bits : ℕ) → TypeRead
+sized_integer (id, detail) type bits = cond (eqb_ℤ id (pos 10))
+  (on_thrift (on_thrift (member_needed (pos 1) detail) (thrift_number 3)) (λ size. cond (eqb size bits && is_signed (member (pos 2) detail)) (Ok type) bad_type)) bad_type
+
+abbrev pub integer_as : Option ℕ → Option Tag → batch-DataType → (bits legacy : ℕ) → TypeRead
+integer_as converted logical type bits legacy = cond (fits_code converted (Some legacy))
+  (elim logical as (λ _. TypeRead) [ None ↦ Ok type | Some it ↦ sized_integer it type bits ]) bad_type
+
+abbrev pub bytes_as : Option ℕ → Option Tag → TypeRead
+bytes_as converted logical = cond (fits_code converted (Some 0))
+  (elim logical as (λ _. TypeRead) [
+    None ↦ Ok (cond (is_there converted) batch-DataType.Utf8 batch-DataType.Binary)
+  | Some it ↦ cond (eqb_ℤ it.0 (pos 1) && is_struct it.1) (Ok batch-DataType.Utf8) bad_type
+  ]) bad_type
+
+abbrev pub legacy_timestamp : Option ℕ → TypeRead
+legacy_timestamp converted = cond (says_code converted 9) (Ok (batch-DataType.Timestamp TimeUnit.Millisecond TimeZone.Utc))
+  (cond (says_code converted 10) (Ok (batch-DataType.Timestamp TimeUnit.Microsecond TimeZone.Utc)) bad_type)
+
+abbrev pub zone_as : Thrift → Result TimeZone parquet-Error
+zone_as (parquet-compact-Value.Num kind n) = cond (eqb kind 1 && eqb_ℤ n (pos 1)) (Ok TimeZone.Utc) (cond (eqb kind 2 && eqb_ℤ n (pos 0)) (Ok TimeZone.Naive) bad_schema)
+zone_as _ = bad_schema
+
+-- A unit, and what the older way calls it.
+abbrev pub unit_as : ℤ → Result (TimeUnit × Option ℕ) parquet-Error
+unit_as id = cond (eqb_ℤ id (pos 1)) (Ok (TimeUnit.Millisecond, Some 9)) (cond (eqb_ℤ id (pos 2)) (Ok (TimeUnit.Microsecond, Some 10))
+  (cond (eqb_ℤ id (pos 3)) (Ok (TimeUnit.Nanosecond, None)) bad_type))
+
+abbrev pub unit_with : Option ℕ → TimeZone → Option Tag → TypeRead
+unit_with _ _ None = bad_schema
+unit_with converted zone (Some (id, marker)) = cond (is_unit marker) (on_thrift (unit_as id) (λ unit. cond (fits_code converted unit.1) (Ok (batch-DataType.Timestamp unit.0 zone)) bad_type)) bad_schema
+
+abbrev pub timestamp_as : Option ℕ → Option Tag → TypeRead
+timestamp_as converted None = legacy_timestamp converted
+timestamp_as converted (Some (id, detail)) = cond (eqb_ℤ id (pos 8))
+  (on_thrift (on_thrift (member_needed (pos 1) detail) zone_as) (λ zone. on_thrift (member_needed (pos 2) detail) (λ units. unit_with converted zone (only_member units)))) bad_type
+
+abbrev pub stored_as : ℕ → TypeRead
+stored_as physical = cond (eqb physical 0) (Ok batch-DataType.Boolean) (cond (eqb physical 4) (Ok batch-DataType.Float32) (cond (eqb physical 5) (Ok batch-DataType.Float64) bad_type))
+
+abbrev pub type_as : ℕ → Option ℕ → Option Tag → TypeRead
+type_as physical converted logical =
+  cond (eqb physical 1) (cond (says_code converted 6 || tagged logical (pos 6)) (date_as converted logical) (integer_as converted logical batch-DataType.Int32 32 17))
+  (cond (eqb physical 2) (cond (says_code converted 9 || (says_code converted 10 || tagged logical (pos 8))) (timestamp_as converted logical) (integer_as converted logical batch-DataType.Int64 64 18))
+  (cond (eqb physical 6) (bytes_as converted logical) (cond (is_there converted || is_there logical) bad_type (stored_as physical))))
+
+-- ---- Columns
+
+abbrev pub text_as : List ℕ → Result (List ℕ) parquet-Error
+text_as bytes = cond (is_utf8 bytes) (Ok bytes) (Err parquet-Error.InvalidUtf8)
+
+abbrev pub Leaf : Type 0
+Leaf = (List ℕ × batch-DataType) × Bool
+
+abbrev pub leaf_as : Thrift → (repetition : ℕ) → Result Leaf parquet-Error
+leaf_as node repetition = on_thrift (small_at (pos 1) node) (λ physical.
+  on_thrift (on_thrift (on_thrift (member_needed (pos 4) node) thrift_bytes) text_as) (λ name.
+    on_thrift (converted_in node) (λ converted. on_thrift (logical_in node) (λ logical. on_thrift (type_as physical converted logical) (λ type.
+      Ok ((name, type), eqb repetition 1))))))
+
+-- Repetition 0 is for columns whose rows all have a value, 1 for those that can have nulls. 2 is
+-- for lists.
+abbrev pub leaf_in : Thrift → Result Leaf parquet-Error
+leaf_in node = cond (is_found (member (pos 5) node)) (Err parquet-Error.UnsupportedNesting)
+  (on_thrift (small_at (pos 3) node) (λ repetition. cond (ltb 1 repetition) (Err parquet-Error.UnsupportedNesting) (leaf_as node repetition)))
+
+-- Names and types, and whether rows can be null.
+abbrev pub ColumnsNow : Type 0
+ColumnsNow = Fields × List Bool
+
+abbrev pub columns_now : parquet-reader-schema-Columns → ColumnsNow
+columns_now it = (it.names.fields, it.optional)
+
+abbrev pub leaves_in : Fields → List Bool → List Thrift → Result ColumnsNow parquet-Error
+leaves_in fields optional [] = Ok (fields, optional)
+leaves_in fields optional (node ∷ rest) = on_thrift (leaf_in node) (λ it. leaves_in (fields ++ (it.0 ∷ [])) (optional ++ (it.1 ∷ [])) rest)
+
+abbrev pub below_as : Thrift → List Thrift → Result (List Thrift) parquet-Error
+below_as root leaves = cond (is_nil leaves || ltb 4096 (length leaves)) bad_schema (cond (is_found (member (pos 1) root)) (Err parquet-Error.UnsupportedNesting)
+  (on_thrift (small_at (pos 5) root) (λ children. cond (eqb children (length leaves)) (on_thrift (on_thrift (member_needed (pos 4) root) thrift_bytes) (λ _. Ok leaves)) (Err parquet-Error.UnsupportedNesting))))
+
+abbrev pub below_root : List Thrift → Result (List Thrift) parquet-Error
+below_root [] = bad_schema
+below_root (root ∷ leaves) = below_as root leaves
+
+abbrev pub or_bad_schema : {A E : Type 0} → Result A E → Result A parquet-Error
+or_bad_schema (Ok it) = Ok it
+or_bad_schema (Err _) = bad_schema
+
+-- ---- The Arrow schema that some writers add
+
+abbrev pub digit64 : ℕ → Option ℕ
+digit64 byte = cond (leb 65 byte && leb byte 90) (Some (byte - 65)) (cond (leb 97 byte && leb byte 122) (Some (byte - 97 + 26))
+  (cond (leb 48 byte && leb byte 57) (Some (byte - 48 + 52)) (cond (eqb byte 43) (Some 62) (cond (eqb byte 47) (Some 63) None))))
+
+abbrev pub on_some : {A B : Type 0} → Option A → (A → Option B) → Option B
+on_some None _ = None
+on_some (Some it) next = next it
+
+abbrev pub bytes_three : ℕ → ℕ × ℕ × ℕ
+bytes_three n = (n / 65536, n / 256 % 256, n % 256)
+
+abbrev pub three_bytes : (a b c d : ℕ) → Option (ℕ × ℕ × ℕ)
+three_bytes a b c d = on_some (digit64 a) (λ a. on_some (digit64 b) (λ b. on_some (digit64 c) (λ c. on_some (digit64 d) (λ d. Some (bytes_three (a * 262144 + b * 4096 + c * 64 + d))))))
+
+abbrev pub BytesRead : Type 0
+BytesRead = Result (List ℕ) parquet-Error
+
+abbrev pub first_two : List ℕ → Option (ℕ × ℕ × ℕ) → BytesRead
+first_two _ None = bad_schema
+first_two out (Some (x, y, z)) = cond (eqb z 0) (Ok ((out ++ (x ∷ [])) ++ (y ∷ []))) bad_schema
+
+abbrev pub first_one : List ℕ → Option (ℕ × ℕ × ℕ) → BytesRead
+first_one _ None = bad_schema
+first_one out (Some (x, y, z)) = cond (eqb z 0 && eqb y 0) (Ok (out ++ (x ∷ []))) bad_schema
+
+abbrev pub all_three : List ℕ → Option (ℕ × ℕ × ℕ) → BytesRead
+all_three _ None = bad_schema
+all_three out (Some (x, y, z)) = Ok (((out ++ (x ∷ [])) ++ (y ∷ [])) ++ (z ∷ []))
+
+-- 61 is the sign for a digit that isn't there. It stands for a zero, whose digit is 65.
+abbrev pub last_bytes : List ℕ → (a b c d : ℕ) → BytesRead
+last_bytes out a b c d = cond (eqb d 61) (cond (eqb c 61) (first_one out (three_bytes a b 65 65)) (first_two out (three_bytes a b c 65))) (all_three out (three_bytes a b c d))
+
+-- Four digits at a time.
+abbrev pub base64_from : (steps : ℕ) → (out rest : List ℕ) → BytesRead
+base64_from zero _ _ = bad_schema
+base64_from (suc steps) out rest = cond (leb (length rest) 4) (last_bytes out (get_or rest 0 0) (get_or rest 1 0) (get_or rest 2 0) (get_or rest 3 0))
+  (on_thrift (all_three out (three_bytes (get_or rest 0 0) (get_or rest 1 0) (get_or rest 2 0) (get_or rest 3 0))) (λ out. base64_from steps out (drop 4 rest)))
+
+abbrev pub base64_in : List ℕ → BytesRead
+base64_in bytes = cond (ltb 8388608 (length bytes)) (Err parquet-Error.Limit) (cond (eqb (length bytes) 0 || not (eqb (length bytes % 4) 0)) bad_schema (base64_from (length bytes) [] bytes))
+
+abbrev pub shown_bytes : Option (RefValue (List ℕ)) → Option (List ℕ)
+shown_bytes None = None
+shown_bytes (Some it) = Some it.now
+
+abbrev pub one_note : Option (List ℕ) → List ℕ → Result (Option (List ℕ)) parquet-Error
+one_note None it = Ok (Some it)
+one_note (Some _) _ = bad_schema
+
+-- The text with this key. It can be there once.
+abbrev pub note_in : (key : List ℕ) → Option (List ℕ) → List Thrift → Result (Option (List ℕ)) parquet-Error
+note_in _ found [] = Ok found
+note_in key found (note ∷ rest) = on_thrift (on_thrift (member_needed (pos 1) note) thrift_bytes) (λ name.
+  cond (same_name name key) (cond (is_there found) bad_schema (on_thrift (on_thrift (member_needed (pos 2) note) thrift_bytes) (λ it. note_in key (Some it) rest)))
+    (note_in key found rest))
+
+abbrev pub is_temporal : batch-DataType → Bool
+is_temporal batch-DataType.Date32 = true
+is_temporal (batch-DataType.Timestamp _ _) = true
+is_temporal _ = false
+
+abbrev pub any_temporal : Fields → Bool
+any_temporal [] = false
+any_temporal (field ∷ rest) = is_temporal field.1 || any_temporal rest
+
+abbrev pub finer : (from to : TimeUnit) → Bool
+finer TimeUnit.Nanosecond TimeUnit.Microsecond = true
+finer TimeUnit.Nanosecond TimeUnit.Millisecond = true
+finer TimeUnit.Microsecond TimeUnit.Millisecond = true
+finer _ _ = false
+
+abbrev pub same_zone : TimeZone → TimeZone → Bool
+same_zone TimeZone.Naive TimeZone.Naive = true
+same_zone TimeZone.Utc TimeZone.Utc = true
+same_zone _ _ = false
+
+-- Writers may store coarser ticks than the Arrow schema has. The stored ones count.
+abbrev pub coarsened : (from to : batch-DataType) → Bool
+coarsened (batch-DataType.Timestamp from one) (batch-DataType.Timestamp to other) = same_zone one other && finer from to
+coarsened _ _ = false
+
+-- The Arrow schema was only read for dates and timestamps.
+abbrev pub agrees : Option batch-DataType → batch-DataType → Bool
+agrees None type = not (is_temporal type)
+agrees (Some it) type = is_temporal type && (same_type it type || coarsened it type)
+
+abbrev pub compared_from : List TemporalField → Fields → Result ⊤ parquet-Error
+compared_from (one ∷ rest) (field ∷ more) = cond (same_name one.0 field.0) (cond (agrees one.1 field.1) (compared_from rest more) bad_type) bad_schema
+compared_from _ _ = Ok tt
+
+abbrev pub as_embedded : List TemporalField → Fields → Result ⊤ parquet-Error
+as_embedded original fields = cond (eqb (length original) (length fields)) (compared_from original fields) bad_schema
+
+abbrev pub embedded_error : arrow-Error → parquet-Error
+embedded_error arrow-Error.UnsupportedType = parquet-Error.UnsupportedType
+embedded_error arrow-Error.LimitExceeded = parquet-Error.Limit
+embedded_error _ = parquet-Error.InvalidSchema
+
+abbrev pub compared_to : Fields → Result (List TemporalField) arrow-Error → Result ⊤ parquet-Error
+compared_to fields (Ok original) = as_embedded original fields
+compared_to _ (Err error) = Err (embedded_error error)
+
+-- "ARROW:schema"
+abbrev pub schema_key : List ℕ
+schema_key = 65 ∷ (82 ∷ (82 ∷ (79 ∷ (87 ∷ (58 ∷ (115 ∷ (99 ∷ (104 ∷ (101 ∷ (109 ∷ (97 ∷ [])))))))))))
+
+abbrev pub embedded_in : Fields → Option (List ℕ) → Result ⊤ parquet-Error
+embedded_in _ None = Ok tt
+embedded_in fields (Some encoded) = on_thrift (base64_in encoded) (λ bytes. compared_to fields (temporal_fields bytes))
+
+abbrev pub embedded_fits : Thrift → Fields → Result ⊤ parquet-Error
+embedded_fits file fields = elim (member (pos 5) file) as (λ _. Result ⊤ parquet-Error) [
+    None ↦ Ok tt
+  | Some notes ↦ cond (any_temporal fields) (on_thrift (items_of 12 notes) (λ notes. on_thrift (note_in schema_key None notes) (embedded_in fields))) (Ok tt)
+  ]
+
+abbrev pub file_columns : Thrift → Result ColumnsNow parquet-Error
+file_columns file = on_thrift (on_thrift (on_thrift (member_needed (pos 2) file) (items_of 12)) below_root) (λ nodes.
+  on_thrift (leaves_in [] [] nodes) (λ it. on_thrift (or_bad_schema (and_some (merged false it.0 []))) (λ fields. on_thrift (embedded_fits file it.0) (λ _. Ok (fields, it.1)))))
+
+-- ---- Choosing columns
+
+abbrev pub upto : ℕ → List ℕ
+upto zero = []
+upto (suc n) = upto n ++ (n ∷ [])
+
+abbrev pub contents_of : List (RefValue (List ℕ)) → List (List ℕ)
+contents_of names = map (λ (it : RefValue (List ℕ)). it.now) names
+
+abbrev pub asked : Option (RefValue (List (RefValue (List ℕ)))) → Option (List (List ℕ))
+asked None = None
+asked (Some names) = Some (contents_of names.now)
+
+abbrev pub among : ℕ → List ℕ → Bool
+among _ [] = false
+among place (first ∷ rest) = eqb first place || among place rest
+
+abbrev pub chosen_in : Fields → (made : List ℕ) → List (List ℕ) → Result (List ℕ) parquet-Error
+chosen_in _ made [] = Ok made
+chosen_in fields made (name ∷ rest) = elim (seat 0 name fields) as (λ _. Result (List ℕ) parquet-Error) [
+    None ↦ bad_schema
+  | Some it ↦ cond (among it.0 made) bad_schema (chosen_in fields (made ++ (it.0 ∷ [])) rest)
+  ]
+
+-- The places of the columns with these names, or of all. No column may be named twice.
+abbrev pub selected_in : Option (List (List ℕ)) → Fields → Result (List ℕ) parquet-Error
+selected_in None fields = Ok (upto (length fields))
+selected_in (Some names) fields = cond (is_nil names || ltb (length fields) (length names)) bad_schema (chosen_in fields [] names)
+
+abbrev pub is_unmarked : List Bool → ℕ → Bool
+is_unmarked seen place = ltb place (length seen) && not (get_or seen place false)
+
+abbrev pub marked_at : List Bool → ℕ → List Bool
+marked_at seen place = cond (is_unmarked seen place) (set seen place true) seen

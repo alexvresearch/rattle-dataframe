@@ -1,0 +1,407 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Sequences.Search use ends_with, starts_with
+from Rattle.dataframe.specs.Columns use Table, checked, same_name
+from Rattle.dataframe.specs.Compact use Packed, bytes_for, packed_checked
+from Rattle.dataframe.specs.ParquetChunks use decoded_chunk, packed_chunk, shape_of
+from Rattle.dataframe.specs.ParquetPages use codec_of, physical_type
+from Rattle.dataframe.specs.ParquetSchemas use ColumnsNow, bad_metadata, bad_schema, bad_type, is_nil, is_struct, or_bad_schema, file_columns, selected_in
+from Rattle.dataframe.specs.Schemas use Fields, same_type, seat
+from Rattle.dataframe.specs.Talks use Talk, ask, done, ending, going, piece, showing, trying, with_ok
+from Rattle.dataframe.specs.ThriftBytes use Thrift, bytes_first, is_found, items_of, large_at, length_first, member, member_needed, object_first, on_first, on_thrift, small_at, thrift_bytes, thrift_number
+from Rattle.dataframe.types use batch-Column, batch-DataType, compact-CompactColumn, parquet-Compression, parquet-Error, parquet-reader-Budget, parquet-reader-plan-Chunk, parquet-reader-plan-Filter, parquet-reader-plan-Group, parquet-reader-plan-Limits, parquet-reader-plan-Plan, parquet-reader-plan-Tally
+from RattleIntegers.Integer use leb_ℤ, pos, ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Which bytes of a Parquet file belong to each column of each row group.
+
+-- The chunk is of this column.
+abbrev pub described : Thrift → List ℕ → batch-DataType → Result ⊤ parquet-Error
+described meta name type = on_thrift (on_thrift (member_needed (pos 3) meta) (items_of 8)) (λ path. on_thrift (small_at (pos 1) meta) (λ kind.
+  cond (eqb kind (physical_type type)) (elim path as (λ _. Result ⊤ parquet-Error) [
+    [] ↦ bad_schema
+  | last ∷ more ↦ cond (is_nil more) (on_thrift (thrift_bytes last) (λ it. cond (same_name it name) (Ok tt) bad_schema)) bad_schema
+  ]) bad_schema))
+
+-- Plain values, both names of dictionary places, and run lengths.
+abbrev pub is_encoding : ℕ → Bool
+is_encoding it = eqb it 0 || (eqb it 2 || (eqb it 3 || eqb it 8))
+
+abbrev pub encodings_known : List Thrift → Result ⊤ parquet-Error
+encodings_known [] = Ok tt
+encodings_known (first ∷ rest) = on_thrift (thrift_number 5 first) (λ it. cond (is_encoding it) (encodings_known rest) (Err parquet-Error.UnsupportedEncoding))
+
+abbrev pub first_page : Thrift → (page : ℕ) → Result ℕ parquet-Error
+first_page meta page = elim (member (pos 11) meta) as (λ _. Result ℕ parquet-Error) [ None ↦ Ok page | Some it ↦ thrift_number 6 it ]
+
+-- A chunk with no rows needs no place. All others are between the first four bytes and the
+-- footer. The dictionary comes before the data.
+abbrev pub placed_at : (page start rows size footer : ℕ) → Result (ℕ × ℕ) parquet-Error
+placed_at page start rows size footer = cond (ltb footer (start + size)) bad_metadata (cond (ltb start 4 && (ltb 0 rows || ltb 0 size)) bad_metadata
+  (cond (eqb rows 0 && eqb page 0) (Ok (start, size)) (cond (ltb page start || ltb size (page - start)) bad_metadata (Ok (start, page - start)))))
+
+abbrev pub placed_chunk : Thrift → (rows size footer : ℕ) → Result (ℕ × ℕ) parquet-Error
+placed_chunk meta rows size footer = on_thrift (large_at (pos 9) meta) (λ page. on_thrift (first_page meta page) (λ start. placed_at page start rows size footer))
+
+abbrev pub is_stored : parquet-Compression → Bool
+is_stored parquet-Compression.Uncompressed = true
+is_stored _ = false
+
+abbrev pub chunk_with : parquet-Compression → (uncompressed start size dictionary : ℕ) → parquet-reader-plan-Chunk
+chunk_with codec uncompressed start size dictionary = record { compression = codec; uncompressed = uncompressed; start = start; end = start + size; dictionary_bytes = dictionary }
+
+abbrev pub chunk_of : Thrift → parquet-Compression → (rows footer : ℕ) → Result parquet-reader-plan-Chunk parquet-Error
+chunk_of meta codec rows footer = on_thrift (large_at (pos 7) meta) (λ size. on_thrift (large_at (pos 6) meta) (λ uncompressed. on_thrift (large_at (pos 5) meta) (λ count.
+  cond (not (eqb count rows) || (is_stored codec && not (eqb uncompressed size))) bad_metadata
+    (on_thrift (placed_chunk meta rows size footer) (λ it. Ok (chunk_with codec uncompressed it.0 size it.1))))))
+
+abbrev pub chunk_as : List ℕ → batch-DataType → (rows footer : ℕ) → Thrift → Result parquet-reader-plan-Chunk parquet-Error
+chunk_as name type rows footer meta = on_thrift (described meta name type) (λ _. on_thrift (on_thrift (small_at (pos 4) meta) codec_of) (λ codec.
+  on_thrift (on_thrift (on_thrift (member_needed (pos 2) meta) (items_of 5)) encodings_known) (λ _. chunk_of meta codec rows footer)))
+
+-- Chunks in other files and encrypted ones aren't supported.
+abbrev pub chunk_in : Thrift → List ℕ → batch-DataType → (rows footer : ℕ) → Result parquet-reader-plan-Chunk parquet-Error
+chunk_in item name type rows footer = cond (is_found (member (pos 1) item) || (is_found (member (pos 8) item) || is_found (member (pos 9) item))) (Err parquet-Error.UnsupportedFeature)
+  (on_thrift (large_at (pos 2) item) (λ _. on_thrift (member_needed (pos 3) item) (chunk_as name type rows footer)))
+
+-- ---- Groups that can be left out
+
+abbrev pub bound_as : batch-DataType → List ℕ → Result ℤ parquet-Error
+bound_as batch-DataType.Int32 raw = cond (eqb (length raw) 4) (on_first (bytes_first 4 raw) (λ word _. Ok (signed 32 (of_little_endian word)))) bad_metadata
+bound_as batch-DataType.Int64 raw = cond (eqb (length raw) 8) (on_first (bytes_first 8 raw) (λ word _. Ok (signed 64 (of_little_endian word)))) bad_metadata
+bound_as _ _ = bad_metadata
+
+abbrev pub bound_in : Thrift → batch-DataType → Result ℤ parquet-Error
+bound_in value type = on_thrift (thrift_bytes value) (bound_as type)
+
+abbrev pub within_bounds : parquet-reader-plan-Filter → (least most : ℤ) → Result Bool parquet-Error
+within_bounds filter least most = cond (leb_ℤ least most) (Ok (leb_ℤ least filter.high && leb_ℤ filter.low most)) bad_metadata
+
+abbrev pub bounds_between : parquet-reader-plan-Filter → Option Thrift → Option Thrift → Result Bool parquet-Error
+bounds_between filter (Some min) (Some max) = on_thrift (bound_in min filter.ty) (λ least. on_thrift (bound_in max filter.ty) (within_bounds filter least))
+bounds_between _ _ _ = Ok true
+
+abbrev pub between : Thrift → parquet-reader-plan-Filter → Result Bool parquet-Error
+between stats filter = cond filter.ordered (bounds_between filter (member (pos 6) stats) (member (pos 5) stats)) (Ok true)
+
+abbrev pub overlapping_with : (count : ℕ) → parquet-reader-plan-Filter → Thrift → Result Bool parquet-Error
+overlapping_with count filter stats = elim (member (pos 3) stats) as (λ _. Result Bool parquet-Error) [
+    None ↦ between stats filter
+  | Some nulls ↦ on_thrift (thrift_number 6 nulls) (λ n. cond (ltb count n) bad_metadata (cond (eqb n count) (Ok false) (between stats filter)))
+  ]
+
+-- Whether the statistics leave room for a value that the filter keeps.
+abbrev pub overlapping : Thrift → (count : ℕ) → parquet-reader-plan-Filter → Result Bool parquet-Error
+overlapping meta count filter = elim (member (pos 12) meta) as (λ _. Result Bool parquet-Error) [ None ↦ Ok true | Some stats ↦ overlapping_with count filter stats ]
+
+abbrev pub group_wanted : List Thrift → (count : ℕ) → Option parquet-reader-plan-Filter → Result Bool parquet-Error
+group_wanted _ _ None = Ok true
+group_wanted chunks count (Some filter) = elim (get_elem? chunks filter.place) as (λ _. Result Bool parquet-Error) [
+    None ↦ bad_schema
+  | Some chunk ↦ cond (eqb count 0) (Ok false) (on_thrift (member_needed (pos 3) chunk) (λ meta. overlapping meta count filter))
+  ]
+
+-- ---- All groups
+
+abbrev pub is_bounded : parquet-reader-Budget → Bool
+is_bounded parquet-reader-Budget.File = false
+is_bounded _ = true
+
+abbrev pub is_by_group : parquet-reader-Budget → Bool
+is_by_group parquet-reader-Budget.Group = true
+is_by_group _ = false
+
+abbrev pub is_compact : parquet-reader-Budget → Bool
+is_compact parquet-reader-Budget.Compact = true
+is_compact _ = false
+
+-- How many uncompressed bytes there is room for, and the bytes that chunks have taken.
+abbrev pub RoomNow : Type 0
+RoomNow = ℕ × List (ℕ × ℕ)
+
+abbrev pub ChunksRead : Type 0
+ChunksRead = Result (List parquet-reader-plan-Chunk × RoomNow) parquet-Error
+
+abbrev pub taking_room : parquet-reader-plan-Limits → parquet-reader-plan-Chunk → RoomNow → Result RoomNow parquet-Error
+taking_room limits it (room, spans) = cond (is_bounded limits.scope && ltb 536870912 (it.end - it.start) || ltb room it.uncompressed) (Err parquet-Error.Limit)
+  (Ok (room - it.uncompressed, spans ++ ((it.start, it.end) ∷ [])))
+
+abbrev pub chunks_in : (rows : ℕ) → parquet-reader-plan-Limits → List Thrift → Fields → List parquet-reader-plan-Chunk → RoomNow → ChunksRead
+chunks_in rows limits (item ∷ items) (field ∷ fields) made now = on_thrift (chunk_in item field.0 field.1 rows limits.footer) (λ it.
+  on_thrift (taking_room limits it now) (chunks_in rows limits items fields (made ++ (it ∷ []))))
+chunks_in _ _ _ _ made now = Ok (made, now)
+
+abbrev pub group_with : (index rows : ℕ) → List parquet-reader-plan-Chunk → parquet-reader-plan-Group
+group_with index rows chunks = record { index = index; rows = rows; chunks = chunks }
+
+abbrev pub tally_with : (rows : ℕ) → RoomNow → List parquet-reader-plan-Group → parquet-reader-plan-Tally
+tally_with rows (room, spans) groups = record { rows = rows; room = room; spans = spans; groups = groups }
+
+abbrev pub TallyRead : Type 0
+TallyRead = Result parquet-reader-plan-Tally parquet-Error
+
+abbrev pub room_for : parquet-reader-plan-Limits → parquet-reader-plan-Tally → ℕ
+room_for limits tally = cond (is_by_group limits.scope) 536870912 tally.room
+
+abbrev pub group_after : Option parquet-reader-plan-Filter → Thrift → (items : List Thrift) → (index rows room : ℕ) → parquet-reader-plan-Tally → List parquet-reader-plan-Chunk × RoomNow → TallyRead
+group_after filter value items index rows room tally (chunks, now) = on_thrift (large_at (pos 2) value) (λ total. cond (eqb (room - now.0) total)
+  (on_thrift (group_wanted items rows filter) (λ wanted. Ok (tally_with (tally.rows + rows) now (tally.groups ++ cond wanted (group_with index rows chunks ∷ []) [])))) bad_metadata)
+
+abbrev pub group_items : Fields → parquet-reader-plan-Limits → Option parquet-reader-plan-Filter → Thrift → (index : ℕ) → parquet-reader-plan-Tally → List Thrift → TallyRead
+group_items fields limits filter value index tally items = cond (eqb (length items) (length fields)) (on_thrift (large_at (pos 3) value) (λ rows.
+  cond (ltb (limits.rows - tally.rows) rows) bad_metadata (cond (ltb limits.most rows) (Err parquet-Error.Limit)
+    (on_thrift (chunks_in rows limits items fields [] (room_for limits tally, tally.spans)) (group_after filter value items index rows (room_for limits tally) tally))))) bad_schema
+
+abbrev pub group_in : Fields → parquet-reader-plan-Limits → Option parquet-reader-plan-Filter → Thrift → (index : ℕ) → parquet-reader-plan-Tally → TallyRead
+group_in fields limits filter value index tally = on_thrift (on_thrift (member_needed (pos 1) value) (items_of 12)) (group_items fields limits filter value index tally)
+
+abbrev pub no_groups : parquet-reader-plan-Tally
+no_groups = record { rows = 0; room = 536870912; spans = []; groups = [] }
+
+abbrev pub groups_in : Fields → parquet-reader-plan-Limits → Option parquet-reader-plan-Filter → List Thrift → (index : ℕ) → parquet-reader-plan-Tally → TallyRead
+groups_in _ _ _ [] _ tally = Ok tally
+groups_in fields limits filter (first ∷ rest) index tally = on_thrift (group_in fields limits filter first index tally) (groups_in fields limits filter rest (suc index))
+
+abbrev pub no_overlap : (one other : ℕ × ℕ) → Bool
+no_overlap one other = leb one.1 one.0 || (leb other.1 other.0 || (leb one.1 other.0 || leb other.1 one.0))
+
+abbrev pub clear_of : ℕ × ℕ → List (ℕ × ℕ) → Bool
+clear_of _ [] = true
+clear_of one (other ∷ rest) = no_overlap one other && clear_of one rest
+
+-- No byte is in two of them. Empty ones don't count.
+abbrev pub disjoint : List (ℕ × ℕ) → Bool
+disjoint [] = true
+disjoint (one ∷ rest) = clear_of one rest && disjoint rest
+
+-- The same for spans that are in order: each starts where the last one that isn't empty ended.
+abbrev pub rising : (past : ℕ) → List (ℕ × ℕ) → Bool
+rising _ [] = true
+rising past (one ∷ rest) = cond (ltb one.0 one.1) (leb past one.0 && rising one.1 rest) (rising past rest)
+
+-- ---- The plan
+
+abbrev pub share : (total parts : ℕ) → ℕ
+share total parts = cond (eqb parts 0) 0 (total / parts)
+
+abbrev pub is_packable : batch-DataType → Bool
+is_packable type = elim (bytes_for type 1) [ Ok _ ↦ true | Err _ ↦ false ]
+
+abbrev pub all_fixed_at : Fields → List ℕ → Result ⊤ parquet-Error
+all_fixed_at _ [] = Ok tt
+all_fixed_at fields (place ∷ rest) = elim (get_elem? fields place) as (λ _. Result ⊤ parquet-Error) [
+    None ↦ bad_schema
+  | Some field ↦ cond (is_packable field.1) (all_fixed_at fields rest) bad_type
+  ]
+
+abbrev pub usual_order : Option Thrift → Bool
+usual_order None = false
+usual_order (Some order) = elim (member (pos 1) order) [ None ↦ false | Some it ↦ is_struct it ]
+
+abbrev pub ordered_in : Thrift → (place width : ℕ) → Result Bool parquet-Error
+ordered_in file place width = elim (member (pos 7) file) as (λ _. Result Bool parquet-Error) [
+    None ↦ Ok false
+  | Some order ↦ on_thrift (items_of 12 order) (λ orders. cond (eqb (length orders) width) (Ok (usual_order (get_elem? orders place))) bad_metadata)
+  ]
+
+-- A column's name and type, and the least and greatest value to look for.
+abbrev pub Range : Type 0
+Range = List ℕ × (batch-DataType × (ℤ × ℤ))
+
+abbrev pub range_now : Option (RefValue (List ℕ) × batch-DataType × ℤ × ℤ) → Option Range
+range_now None = None
+range_now (Some it) = Some (it.0.now, (it.1, (it.2, it.3)))
+
+abbrev pub filter_with : (place : ℕ) → batch-DataType → (ordered : Bool) → (low high : ℤ) → parquet-reader-plan-Filter
+filter_with place type ordered low high = record { place = place; ty = type; ordered = ordered; low = low; high = high }
+
+abbrev pub filter_at : Thrift → (width : ℕ) → batch-DataType → (low high : ℤ) → Option (ℕ × batch-DataType) → Result (Option parquet-reader-plan-Filter) parquet-Error
+filter_at _ _ _ _ _ None = bad_schema
+filter_at file width type low high (Some (place, kind)) = cond (same_type kind type) (cond (leb_ℤ low high)
+  (on_thrift (ordered_in file place width) (λ ordered. Ok (Some (filter_with place type ordered low high)))) bad_metadata) bad_type
+
+abbrev pub filter_in : Thrift → Fields → Option Range → Result (Option parquet-reader-plan-Filter) parquet-Error
+filter_in _ _ None = Ok None
+filter_in file fields (Some (name, (type, (low, high)))) = filter_at file (length fields) type low high (seat 0 name fields)
+
+-- The columns, the places of the selected ones, and the groups that are kept.
+abbrev pub PlanNow : Type 0
+PlanNow = ColumnsNow × (List ℕ × List parquet-reader-plan-Group)
+
+abbrev pub plan_now : parquet-reader-plan-Plan → PlanNow
+plan_now it = ((it.columns.names.fields, it.columns.optional), (it.selected, it.groups))
+
+abbrev pub limits_with : (rows most footer : ℕ) → parquet-reader-Budget → parquet-reader-plan-Limits
+limits_with rows most footer scope = record { rows = rows; most = most; footer = footer; scope = scope }
+
+abbrev pub plan_groups : parquet-reader-Budget → (start : ℕ) → Thrift → ColumnsNow → Option Range → List ℕ → (rows : ℕ) → List Thrift → Result PlanNow parquet-Error
+plan_groups scope start file columns range selected rows groups = let most = share 8388608 (length columns.0) in
+  cond (not (is_by_group scope) && ltb most rows) (Err parquet-Error.Limit) (on_thrift (filter_in file columns.0 range) (λ filter.
+    on_thrift (groups_in columns.0 (limits_with rows most start scope) filter groups 0 no_groups) (λ tally.
+      cond (eqb tally.rows rows && disjoint tally.spans) (Ok (columns, (selected, tally.groups))) bad_metadata)))
+
+abbrev pub fixed_if : Bool → Fields → List ℕ → Result ⊤ parquet-Error
+fixed_if true fields selected = all_fixed_at fields selected
+fixed_if false _ _ = Ok tt
+
+abbrev pub plan_in : parquet-reader-Budget → (start : ℕ) → Thrift × ColumnsNow → Option (List (List ℕ)) → Option Range → Result PlanNow parquet-Error
+plan_in scope start (file, columns) names range = on_thrift (selected_in names columns.0) (λ selected. on_thrift (fixed_if (is_compact scope) columns.0 selected) (λ _.
+  on_thrift (on_thrift (member_needed (pos 4) file) (items_of 12)) (λ groups. cond (ltb (share 16384 (length columns.0)) (length groups)) (Err parquet-Error.Limit)
+    (on_thrift (large_at (pos 3) file) (λ rows. plan_groups scope start file columns range selected rows groups)))))
+
+abbrev pub group_sizes : List parquet-reader-plan-Group → List ℕ
+group_sizes [] = []
+group_sizes (first ∷ rest) = first.rows ∷ group_sizes rest
+
+abbrev pub group_indices : List parquet-reader-plan-Group → List ℕ
+group_indices [] = []
+group_indices (first ∷ rest) = first.index ∷ group_indices rest
+
+-- ---- The footer
+
+-- "PAR1"
+abbrev pub parquet_mark : List ℕ
+parquet_mark = 80 ∷ (65 ∷ (82 ∷ (49 ∷ [])))
+
+-- The last eight bytes are the footer's length and the mark.
+abbrev pub footer_begins : (len : ℕ) (head tail : List ℕ) → parquet-reader-Budget → Result ℕ parquet-Error
+footer_begins len head tail scope = cond (starts_with eqb head parquet_mark && ends_with eqb tail parquet_mark)
+  (on_thrift (length_first tail) (λ it. cond (ltb (len - 12) it.0) bad_metadata (cond (is_bounded scope && ltb 67108864 it.0) (Err parquet-Error.Limit) (Ok (len - 8 - it.0)))))
+  (Err parquet-Error.InvalidMagic)
+
+abbrev pub metadata_as : Thrift → Result (Thrift × ColumnsNow) parquet-Error
+metadata_as file = cond (is_found (member (pos 8) file) || is_found (member (pos 9) file)) (Err parquet-Error.UnsupportedFeature)
+  (on_thrift (small_at (pos 1) file) (λ version. cond (eqb version 1 || eqb version 2) (on_thrift (file_columns file) (λ columns. Ok (file, columns))) (Err parquet-Error.UnsupportedFeature)))
+
+abbrev pub metadata_in : List ℕ → Result (Thrift × ColumnsNow) parquet-Error
+metadata_in bytes = on_first (object_first 1000000 bytes) (λ file rest. cond (is_nil rest) (metadata_as file) bad_metadata)
+
+abbrev pub plan_from : parquet-reader-Budget → Option (List (List ℕ)) → Option Range → (start : ℕ) (footer : List ℕ) → Result PlanNow parquet-Error
+plan_from scope names range start footer = on_thrift (metadata_in footer) (λ metadata. plan_in scope start metadata names range)
+
+-- ---- Columns of a group
+
+abbrev pub name_out : Fields → (place budget : ℕ) → Result (List ℕ × ℕ) parquet-Error
+name_out fields place budget = elim (get_elem? fields place) as (λ _. Result (List ℕ × ℕ) parquet-Error) [
+    None ↦ bad_schema
+  | Some field ↦ cond (ltb budget (length field.0)) (Err parquet-Error.Limit) (Ok (field.0, budget - length field.0))
+  ]
+
+abbrev pub span_of : List parquet-reader-plan-Chunk → (place : ℕ) → Result (ℕ × ℕ) parquet-Error
+span_of chunks place = elim (get_elem? chunks place) as (λ _. Result (ℕ × ℕ) parquet-Error) [ None ↦ bad_schema | Some it ↦ Ok (it.start, it.end) ]
+
+-- How a column of some kind is made from a chunk's bytes, and what is left of the budget.
+abbrev pub Making : Type 0 → Type 0
+Making A = (place : ℕ) → List ℕ → (budget : ℕ) → Result (A × ℕ) parquet-Error
+
+abbrev pub chunk_out : {A : Type 0} → (batch-DataType → Bool → parquet-reader-plan-Chunk → Result A parquet-Error) → PlanNow → parquet-reader-plan-Group → (place : ℕ) → Result A parquet-Error
+chunk_out {A = A} next plan group place = elim (get_elem? plan.0.0 place) as (λ _. Result A parquet-Error) [
+    None ↦ bad_schema
+  | Some field ↦ elim (get_elem? plan.0.1 place) as (λ _. Result A parquet-Error) [
+      None ↦ bad_schema
+    | Some optional ↦ elim (get_elem? group.chunks place) as (λ _. Result A parquet-Error) [ None ↦ bad_schema | Some it ↦ next field.1 optional it ]
+    ]
+  ]
+
+abbrev pub column_out : PlanNow → parquet-reader-plan-Group → Making batch-Column
+column_out plan group place bytes budget = chunk_out (λ type optional it. decoded_chunk type (shape_of optional group.rows it.dictionary_bytes it.compression (length bytes)) it.uncompressed bytes budget) plan group place
+
+abbrev pub packed_out : PlanNow → parquet-reader-plan-Group → Making compact-CompactColumn
+packed_out plan group place bytes budget = chunk_out (λ type optional it. packed_chunk type (shape_of optional group.rows it.dictionary_bytes it.compression (length bytes)) it.uncompressed bytes budget) plan group place
+
+-- ---- Files in memory
+
+abbrev pub slice_of : List ℕ → ℕ × ℕ → Result (List ℕ) parquet-Error
+slice_of bytes (start, end) = cond (leb start end && leb end (length bytes)) (Ok (take (end - start) (drop start bytes))) (Err parquet-Error.Truncated)
+
+abbrev pub Made : Type 0 → Type 0
+Made A = List (List ℕ × A)
+
+abbrev pub columns_out : {A : Type 0} → (file : List ℕ) → PlanNow → parquet-reader-plan-Group → Making A → (places : List ℕ) → Made A → (budget : ℕ) → Result (Made A × ℕ) parquet-Error
+columns_out _ _ _ _ [] made budget = Ok (made, budget)
+columns_out file plan group make (place ∷ rest) made budget = on_thrift (name_out plan.0.0 place budget) (λ name. on_thrift (on_thrift (span_of group.chunks place) (slice_of file)) (λ bytes.
+  on_thrift (make place bytes name.1) (λ it. columns_out file plan group make rest (made ++ ((name.0, it.0) ∷ [])) it.1)))
+
+abbrev pub TableRead : Type 0
+TableRead = Result (Table × ℕ) parquet-Error
+
+abbrev pub table_made : Table × ℕ → TableRead
+table_made (columns, budget) = on_thrift (or_bad_schema (checked columns)) (λ table. Ok (table, budget))
+
+abbrev pub table_out : (file : List ℕ) → PlanNow → parquet-reader-plan-Group → (budget : ℕ) → TableRead
+table_out file plan group budget = on_thrift (columns_out file plan group (column_out plan group) plan.1.0 [] budget) table_made
+
+abbrev pub tables_out : (file : List ℕ) → PlanNow → List parquet-reader-plan-Group → List Table → (budget : ℕ) → Result (List Table) parquet-Error
+tables_out _ _ [] made _ = Ok made
+tables_out file plan (group ∷ rest) made budget = on_thrift (table_out file plan group budget) (λ it. tables_out file plan rest (made ++ (it.0 ∷ [])) it.1)
+
+abbrev pub planned : (file : List ℕ) → Option (List (List ℕ)) → Option Range → Result PlanNow parquet-Error
+planned file names range = cond (ltb (length file) 12) (Err parquet-Error.Truncated)
+  (on_thrift (footer_begins (length file) (take 4 file) (drop (length file - 8) file) parquet-reader-Budget.File) (λ start.
+    plan_from parquet-reader-Budget.File names range start (drop start (take (length file - 8) file))))
+
+abbrev pub parquet_tables : (file : List ℕ) → Option (List (List ℕ)) → Option Range → Result (List Table) parquet-Error
+parquet_tables file names range = on_thrift (planned file names range) (λ plan. tables_out file plan plan.1.1 [] 268435456)
+
+-- ---- Files that are read a chunk at a time
+
+abbrev pub Parqueting : (X A : Type 0) → Type 0
+Parqueting X A = Talk X (Result A parquet-Error)
+
+abbrev pub broken : {X A : Type 0} → Parqueting X A
+broken = done (Err parquet-Error.Io)
+
+abbrev pub exactly : (size : ℕ) → Option (List ℕ) → Result (List ℕ) parquet-Error
+exactly _ None = Err parquet-Error.Io
+exactly size (Some got) = cond (ltb (length got) size) (Err parquet-Error.Truncated) (Ok got)
+
+abbrev pub content_talk : {X : Type 0} → (start end : ℕ) → Parqueting X (List ℕ)
+content_talk start end = ask (going start) (λ there. cond there (ask (piece (end - start)) (λ got. done (exactly (end - start) got))) broken)
+
+-- Where the footer starts, and its bytes.
+abbrev pub opening_with : {X : Type 0} → (len : ℕ) → parquet-reader-Budget → Parqueting X (ℕ × List ℕ)
+opening_with len scope = cond (ltb len 12) (done (Err parquet-Error.Truncated)) (trying (content_talk 0 4) (λ head. trying (content_talk (len - 8) len) (λ tail.
+  with_ok (λ start. trying (content_talk start (len - 8)) (λ bytes. done (Ok (start, bytes)))) (footer_begins len head tail scope))))
+
+abbrev pub opening_at : {X : Type 0} → parquet-reader-Budget → Option ℕ → Parqueting X (ℕ × List ℕ)
+opening_at _ None = broken
+opening_at scope (Some len) = opening_with len scope
+
+abbrev pub opening_talk : {X : Type 0} → parquet-reader-Budget → Parqueting X (ℕ × List ℕ)
+opening_talk scope = ask ending (opening_at scope)
+
+abbrev pub columns_talk : {X A : Type 0} → PlanNow → parquet-reader-plan-Group → Making A → (places : List ℕ) → Made A → (budget : ℕ) → Parqueting X (Made A × ℕ)
+columns_talk _ _ _ [] made budget = done (Ok (made, budget))
+columns_talk plan group make (place ∷ rest) made budget = with_ok (λ name. with_ok (λ span. trying (content_talk span.0 span.1) (λ bytes.
+  with_ok (λ it. columns_talk plan group make rest (made ++ ((name.0, it.0) ∷ [])) it.1) (make place bytes name.1))) (span_of group.chunks place)) (name_out plan.0.0 place budget)
+
+abbrev pub table_talk : {X : Type 0} → PlanNow → parquet-reader-plan-Group → (budget : ℕ) → Parqueting X (Table × ℕ)
+table_talk plan group budget = trying (columns_talk plan group (column_out plan group) plan.1.0 [] budget) (λ it. done (table_made it))
+
+abbrev pub packed_group_made : Packed × ℕ → Result (Packed × ℕ) parquet-Error
+packed_group_made (columns, budget) = on_thrift (or_bad_schema (packed_checked columns)) (λ table. Ok (table, budget))
+
+abbrev pub packed_group_talk : {X : Type 0} → PlanNow → parquet-reader-plan-Group → (budget : ℕ) → Parqueting X (Packed × ℕ)
+packed_group_talk plan group budget = trying (columns_talk plan group (packed_out plan group) plan.1.0 [] budget) (λ it. done (packed_group_made it))
+
+-- The visitor sees each group until it returns false. This is how many it saw.
+abbrev pub groups_talk : PlanNow → List parquet-reader-plan-Group → (count : ℕ) → Parqueting Table ℕ
+groups_talk _ [] count = done (Ok count)
+groups_talk plan (group ∷ rest) count = trying (table_talk plan group 268435456) (λ it. ask (showing it.0) (λ goes.
+  cond goes (groups_talk plan rest (suc count)) (done (Ok (suc count)))))
+
+abbrev pub parquet_visit : Option (List (List ℕ)) → Option Range → Parqueting Table ℕ
+parquet_visit names range = trying (opening_talk parquet-reader-Budget.Group) (λ it. with_ok (λ plan. groups_talk plan plan.1.1 0) (plan_from parquet-reader-Budget.Group names range it.0 it.1))
+
+abbrev pub packed_groups_talk : {X : Type 0} → PlanNow → List parquet-reader-plan-Group → List Packed → (budget : ℕ) → Parqueting X (List Packed)
+packed_groups_talk _ [] made _ = done (Ok made)
+packed_groups_talk plan (group ∷ rest) made budget = trying (packed_group_talk plan group budget) (λ it. packed_groups_talk plan rest (made ++ (it.0 ∷ [])) it.1)
+
+abbrev pub packed_groups : {X : Type 0} → Option (List (List ℕ)) → Parqueting X (List Packed)
+packed_groups names = trying (opening_talk parquet-reader-Budget.Compact) (λ it. with_ok (λ plan. packed_groups_talk plan plan.1.1 [] 268435456) (plan_from parquet-reader-Budget.Compact names None it.0 it.1))
