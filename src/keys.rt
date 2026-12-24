@@ -15,6 +15,9 @@ ghost { from Prim.Native.Nat use suc, ◌+◌, ◌≤◌ };
 ghost { from std.Bool use Bool, not };
 ghost { from std.List use map };
 
+/// The first links have small tables. A key of very many columns would need too many.
+const TABLES: usize = 9;
+
 /// Numbers for the keys of rows. The numbers count from zero in the order in which
 /// the keys first come, over all batches.
 #[derive(Clone, Debug, Drop)]
@@ -60,14 +63,14 @@ impl KeyIndex {
         let mut types = Vec::new();
         let mut codes = Vec::new();
         let mut links = Vec::new();
-        links.push(Numbers::new(columns.len() < 2));
+        links.push(Numbers::new(columns.len() < 2, true));
         let mut i = 0;
         while i < columns.len() {
             let kind = key_type(columns[i], mixed);
             let Some(one) = start(kind) else { return Err(i); };
             types.push(kind);
             codes.push(one);
-            if i > 1 { links.push(Numbers::new(false)); }
+            if i > 1 { links.push(Numbers::new(false, i < TABLES)); }
             i += 1;
         }
         Ok(Self { types, mixed, codes, links })
@@ -182,12 +185,24 @@ fn find(codes: &[Codes], links: &[Numbers], columns: &[&Column], row: usize) -> 
     let Some((one, codes)) = codes.split_first() else { return link.get((Some(0), Some(0))); };
     let (column, columns) = columns.split_first()?;
     let a = one.get(column, row)?;
-    let b = match codes {
-        [] => Some(0),
-        [other] => other.get(columns[0], row)?,
-        _ => Some((find(codes, links, columns, row)? as u64).cast_signed()),
-    };
+    let b = found(codes, links, columns, row)?;
     link.get((a, b))
+}
+
+/// The code for the columns after the first one, starting with the last of them.
+fn found(codes: &[Codes], links: &[Numbers], columns: &[&Column], row: usize) -> Option<Option<i64>>
+    requires { specs.AllSuit codes.now (map (λ it. it.now) columns.now) }
+    ensures { result ≡ specs.rest_number codes.now links.now (specs.key_at (map (λ it. it.now) columns.now) row) }
+{
+    let Some(mut i) = codes.len().checked_sub(1) else { return Some(Some(0)); };
+    let mut code = codes[i].get(columns[i], row)?;
+    while i > 0 {
+        i -= 1;
+        let a = codes[i].get(columns[i], row)?;
+        let id = links.get(i)?.get((a, code))?;
+        code = Some((id as u64).cast_signed());
+    }
+    Some(code)
 }
 
 /// The number of a row's key. A new key takes the next number. The first link pairs
@@ -209,7 +224,7 @@ fn enter(codes: &mut [Codes], links: &mut [Numbers], columns: &[&Column], row: u
     link.enter((a, b))
 }
 
-/// A code for the columns after the first one.
+/// A code for the columns after the first one, starting with the last of them.
 fn rest(codes: &mut [Codes], links: &mut [Numbers], columns: &[&Column], row: usize) -> Option<Option<i64>>
     requires fits { specs.AllFit codes.old (map (λ it. it.now) columns.now) }
     requires linked { specs.IfLonger codes.old (specs.Linked codes.old links.old) }
@@ -219,8 +234,13 @@ fn rest(codes: &mut [Codes], links: &mut [Numbers], columns: &[&Column], row: us
     ensures settled { elim result [ None ↦ ⊤ | Some _ ↦ specs.AllSettled codes.new links.new ] }
     ensures entered { specs.RestEntered codes.old links.old (specs.key_at (map (λ it. it.now) columns.now) row) result codes.new links.new }
 {
-    if codes.len() > 1 { return Some(Some((enter(codes, links, columns, row)? as u64).cast_signed())); }
-    let Some((one, _)) = codes.split_first_mut() else { return Some(Some(0)); };
-    let (column, _) = columns.split_first()?;
-    one.enter(column, row)
+    let Some(mut i) = codes.len().checked_sub(1) else { return Some(Some(0)); };
+    let mut code = codes[i].enter(columns[i], row)?;
+    while i > 0 {
+        i -= 1;
+        let a = codes[i].enter(columns[i], row)?;
+        let id = links[i].enter((a, code))?;
+        code = Some((id as u64).cast_signed());
+    }
+    Some(code)
 }
