@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use Lift, List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Columns use Table, checked
+from Rattle.dataframe.specs.CsvBatches use Filling
+from Rattle.dataframe.specs.JsonObjects use ObjectRead
+from Rattle.dataframe.specs.Visits use Visits
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-RecordBatch, jsonl-Error, jsonl-JsonType, jsonl-lines-Lines
+from RattleOwnership.References use RefValue
+from Rattle.core.specs.Text.Str use is_utf8
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use ◌++◌
+
+-- ---- Lines
+
+-- The most bytes that a line may have, without its line break.
+abbrev pub line_limit : ℕ
+line_limit = 1048576
+
+-- The place of the first line feed, or the end.
+abbrev pub feed_at : List ℕ → ℕ
+feed_at [] = 0
+feed_at (byte ∷ rest) = cond (eqb byte 10) 0 (suc (feed_at rest))
+
+abbrev pub return_before : List ℕ → ℕ → Bool
+return_before _ zero = false
+return_before text (suc at) = elim (get_elem? text at) [ Some byte ↦ eqb byte 13 | None ↦ false ]
+
+-- The size of the first line. A CR counts only if no LF comes after it.
+abbrev pub line_size : List ℕ → ℕ
+line_size text = cond (ltb (feed_at text) (length text) && return_before text (feed_at text)) (feed_at text - 1) (feed_at text)
+
+abbrev pub line_checked : (number : ℕ) (line rest : List ℕ) → Result (List ℕ × List ℕ) jsonl-Error
+line_checked number line rest = cond (ltb line_limit (length line)) (Err (jsonl-Error.LineTooLarge number))
+  (cond (is_utf8 line) (Ok (line, rest)) (Err (jsonl-Error.InvalidUtf8 number)))
+
+-- The first line, and the text after its line break.
+abbrev pub json_next : (number : ℕ) → List ℕ → Result (List ℕ × List ℕ) jsonl-Error
+json_next number text = line_checked number (take (line_size text) text) (drop (suc (feed_at text)) text)
+
+abbrev pub LineTaken : (number : ℕ) → List ℕ → Result (Option (RefValue (List ℕ))) jsonl-Error → Type 0
+LineTaken _ _ (Ok None) = ⊥
+LineTaken number line (Ok (Some part)) = (part.now ≡ line) × ((rest : List ℕ) → line_checked number line rest ≡ Ok (line, rest))
+LineTaken number line (Err error) = (rest : List ℕ) → line_checked number line rest ≡ Err error
+
+abbrev pub NoLines : jsonl-lines-Lines → Type 0
+NoLines it = (it.bytes ≡ []) × (it.pos ≡ 0) × (it.done ≡ false)
+
+-- The text that is still to come, if `more` is what the reader has left.
+abbrev pub lines_ahead : jsonl-lines-Lines → (more : List ℕ) → List ℕ
+lines_ahead lines more = drop lines.pos lines.bytes ++ more
+
+abbrev pub is_cut_off : {A : Type 0} → Result A jsonl-Error → Bool
+is_cut_off (Err jsonl-Error.Io) = true
+is_cut_off _ = false
+
+-- No line break, and no fault yet.
+abbrev pub OpenLine : List ℕ → Type 0
+OpenLine text = (feed_at text ≡ length text) × (length text ≤ suc line_limit)
+
+abbrev pub InJsonLine : jsonl-lines-Lines → (got : List ℕ) → Type 0
+InJsonLine old got = OpenLine (lines_ahead old got)
+
+abbrev pub LineGiven : (number : ℕ) (text rest : List ℕ) → Result (Option (RefValue (List ℕ))) jsonl-Error → Type 0
+LineGiven _ text _ (Ok None) = text ≡ []
+LineGiven number text rest (Ok (Some part)) = (0 < length text) × (json_next number text ≡ Ok (part.now, rest))
+LineGiven number text _ (Err error) = (0 < length text) × (json_next number text ≡ Err error)
+
+-- Whatever the reader has left. At its end that is nothing.
+abbrev pub LineOf : (number : ℕ) (old new : jsonl-lines-Lines) → Result (Option (RefValue (List ℕ))) jsonl-Error → List ℕ → Type 0
+LineOf number old new result got = (more : List ℕ) → (new.done ≡ true → more ≡ []) → LineGiven number (lines_ahead old (got ++ more)) (lines_ahead new more) result
+
+-- ---- Batches
+
+abbrev pub JsonSchema : Type 0
+JsonSchema = List (RefValue (List ℕ) × jsonl-JsonType)
+
+abbrev pub json_column : jsonl-JsonType → batch-Column
+json_column jsonl-JsonType.Int32 = batch-Column.Int32 []
+json_column jsonl-JsonType.Int64 = batch-Column.Int64 []
+json_column jsonl-JsonType.Float32 = batch-Column.Float32 []
+json_column jsonl-JsonType.Float64 = batch-Column.Float64 []
+json_column jsonl-JsonType.Boolean = batch-Column.Boolean []
+json_column jsonl-JsonType.Utf8 = batch-Column.Utf8 []
+json_column jsonl-JsonType.Date32 = batch-Column.Date32 []
+json_column (jsonl-JsonType.Timestamp unit zone) = batch-Column.Timestamp unit zone []
+
+abbrev pub json_columns : JsonSchema → Table
+json_columns [] = []
+json_columns (field ∷ rest) = (field.0.now, json_column field.1) ∷ json_columns rest
+
+abbrev pub json_checked : Table → Result Table jsonl-Error
+json_checked columns = elim (checked columns) [ Ok it ↦ Ok it | Err error ↦ Err (jsonl-Error.Schema error) ]
+
+abbrev pub no_lines : Result ℕ jsonl-Error
+no_lines = Err jsonl-Error.ZeroBatchSize
+
+-- One line becomes one more row, or an error.
+abbrev pub AddsObject : {V : Type 0} → Filling V → (number : ℕ) → List ℕ → Option jsonl-Error → Filling V → Type 0
+AddsObject (v, (count, columns)) number line None (w, (more, after)) = (w ≡ v) × (more ≡ suc count) × ObjectRead number count columns line (Ok tt) after
+AddsObject (v, (count, columns)) number line (Some error) after = (after ≡ (v, (count, columns))) × ((left : Table) × ObjectRead number count columns line (Err error) left)
+
+mod _ {𝓁} {V : Type 0} (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) (schema : JsonSchema) where
+  -- The caller sees the columns, and the next batch starts without rows.
+  abbrev pub ShowsObjects : Filling V → Bool → Filling V → Type 𝓁
+  ShowsObjects (v, (_, columns)) goes (w, (count, after)) =
+    (count ≡ 0) × (after ≡ json_columns schema) × ((batch : batch-RecordBatch) × (batch.columns ≡ columns) × shows v batch goes w)
+
+  -- Every line in batches of `size` rows. The last batch may be smaller.
+  abbrev pub LineVisits : (size limit : ℕ) (broke : Bool) → Filling V → (number delivered : ℕ) → List ℕ → Result ℕ jsonl-Error → Filling V → Type 𝓁
+  LineVisits size limit broke start number delivered =
+    Visits json_next (λ before number line error after. Lift {0, 𝓁} (AddsObject before number line error after))
+      (λ it. not (eqb it.1.0 0)) (λ it. eqb it.1.0 size) ShowsObjects limit jsonl-Error.Io (λ text. (broke ≡ true) × OpenLine text) start number delivered
+
+  -- All that is made of a text, from its first line on.
+  abbrev pub VisitsLines : (size limit : ℕ) (broke : Bool) → V → List ℕ → Result ℕ jsonl-Error → V → Type 𝓁
+  VisitsLines size limit broke visit text result end = (count : ℕ) × (left : Table) × LineVisits size limit broke (visit, (0, json_columns schema)) 1 0 text result (end, (count, left))

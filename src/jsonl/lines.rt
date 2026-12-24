@@ -1,0 +1,109 @@
+use super::{Error, MAX_LINE_BYTES};
+use crate::csv::visit::pull;
+use std::io::Read;
+
+// The place of the first line feed, or the end. None stands before `from`.
+// Kept out of line, or the loop gets slower.
+#[inline(never)]
+fn feed(bytes: &[u8], from: usize) -> usize
+    requires inside { from ≤ length bytes.now }
+    requires none { from ≤ specs.feed_at bytes.now }
+    ensures { result ≡ specs.feed_at bytes.now }
+{
+    let mut pos = from;
+    while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
+    pos
+}
+
+fn after_return(bytes: &[u8], at: usize) -> bool
+    ensures { result ≡ specs.return_before bytes.now at }
+{
+    at > 0 && at <= bytes.len() && bytes[at - 1] == b'\r'
+}
+
+/// Lines from a reader. Everything up to `pos` was handed out.
+#[derive(Drop)]
+pub(super) struct Lines {
+    bytes: Vec<u8>,
+    pos: usize,
+    done: bool,
+    space: [u8; 8192],
+}
+
+impl Lines {
+    pub(super) fn new() -> Self
+        ensures { specs.NoLines result }
+    {
+        Lines { bytes: Vec::new(), pos: 0, done: false, space: [0; 8192] }
+    }
+
+    // Drop what was handed out and add one read. Zero bytes mark the end.
+    fn fill<R: Drop + Read>(&mut self, reader: &mut R) -> bool
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            elim result as (λ _. Type 0) [
+              true ↦ (got : List ℕ) × specs.Streamed R-Read.read_gives reader.old got reader.new self.new.done
+                × (self.new.bytes ≡ drop self.old.pos self.old.bytes ++ got) × (self.new.pos ≡ 0)
+            | false ↦ specs.Broken R-Read.read_gives specs.IsNothing reader.old reader.new
+            ]
+        }
+    {
+        let n = match pull(reader, &mut self.space) {
+            Some(n) => n,
+            None => return false,
+        };
+        self.bytes.drain(..self.pos);
+        self.pos = 0;
+        self.bytes.extend_from_slice(&self.space[..n]);
+        self.done = n == 0;
+        true
+    }
+
+    // The next `size` bytes as text. The line after them starts at `end`.
+    fn take(&mut self, size: usize, end: usize, number: usize) -> Result<Option<&str>, Error>
+        requires inside { (self.old.pos + size ≤ end) × (end ≤ length self.old.bytes) }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures same { (self.new.done ≡ self.old.done) × (self.new.bytes ≡ self.old.bytes) × (self.new.pos ≡ end) }
+        ensures gives { specs.LineTaken number (take size (drop self.old.pos self.old.bytes)) result }
+    {
+        let start = self.pos;
+        self.pos = end;
+        if size > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line: number }); }
+        match std::str::from_utf8(&self.bytes[start..start + size]) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(Error::InvalidUtf8 { line: number }),
+        }
+    }
+
+    /// The next line without its LF or CRLF, or nothing at the end.
+    pub(super) fn next<R: Drop + Read>(&mut self, reader: &mut R, number: usize) -> Result<Option<&str>, Error>
+        requires inside { self.old.pos ≤ length self.old.bytes }
+        ensures inside { self.new.pos ≤ length self.new.bytes }
+        ensures gives {
+            specs.Fetches R-Read.read_gives (specs.InJsonLine self.old) (specs.is_cut_off result) self.old.done reader.old reader.new self.new.done
+              (specs.LineOf number self.old self.new result)
+        }
+    {
+        let mut seen = 0usize;
+        loop {
+            let start = self.pos;
+            let len = self.bytes.len() - start;
+            let at = feed(&self.bytes[start..], seen);
+            if at < len {
+                let size = if after_return(&self.bytes[start..], at) { at - 1 } else { at };
+                return self.take(size, start + at + 1, number);
+            }
+            // The byte past the limit can still be the CR of a CRLF.
+            if len > MAX_LINE_BYTES && !(len == MAX_LINE_BYTES + 1 && after_return(&self.bytes[start..], len)) {
+                return Err(Error::LineTooLarge { line: number });
+            }
+            if self.done {
+                if len == 0 { return Ok(None); }
+                return self.take(len, start + len, number);
+            }
+            seen = len;
+            if !self.fill(reader) { return Err(Error::Io); }
+        }
+    }
+}

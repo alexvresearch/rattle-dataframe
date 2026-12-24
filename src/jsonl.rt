@@ -1,14 +1,14 @@
-mod decode;
 mod encode;
+mod lines;
 mod object;
 mod text;
 mod value;
 pub use encode::write_batch;
 
 use crate::{BatchError, Column, RecordBatch, TimeUnit, TimeZone};
-use std::io::{ErrorKind, Read};
-use std::collections::BTreeMap;
-use std::marker::Unconditional;
+use lines::Lines;
+use object::object;
+use std::io::Read;
 
 /// Maximum encoded bytes in one JSON object line, excluding LF or CRLF.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -33,99 +33,91 @@ pub enum Error {
     UnsupportedType { field: String },
 }
 
-fn new_columns(schema: &[(&str, JsonType)]) -> Vec<(String, Column)> {
-    schema.iter().map(|&(name, kind)| {
-        let column = match kind {
-            JsonType::Int32 => Column::Int32(Vec::new()),
-            JsonType::Int64 => Column::Int64(Vec::new()),
-            JsonType::Float32 => Column::Float32(Vec::new()),
-            JsonType::Float64 => Column::Float64(Vec::new()),
-            JsonType::Boolean => Column::Boolean(Vec::new()),
-            JsonType::Utf8 => Column::Utf8(Vec::new()),
-            JsonType::Date32 => Column::Date32(Vec::new()),
-            JsonType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
-        };
-        (String::from(name), column)
-    }).collect()
+fn new_column(kind: JsonType) -> Column
+    ensures { result ≡ specs.json_column kind }
+{
+    match kind {
+        JsonType::Int32 => Column::Int32(Vec::new()),
+        JsonType::Int64 => Column::Int64(Vec::new()),
+        JsonType::Float32 => Column::Float32(Vec::new()),
+        JsonType::Float64 => Column::Float64(Vec::new()),
+        JsonType::Boolean => Column::Boolean(Vec::new()),
+        JsonType::Utf8 => Column::Utf8(Vec::new()),
+        JsonType::Date32 => Column::Date32(Vec::new()),
+        JsonType::Timestamp(unit, zone) => Column::Timestamp(unit, zone, Vec::new()),
+    }
 }
 
-pub(crate) fn empty_batch(schema: &[(&str, JsonType)]) -> Result<RecordBatch, Error> {
-    RecordBatch::new(new_columns(schema)).map_err(Error::Schema)
+fn new_columns(schema: &[(&str, JsonType)]) -> Vec<(String, Column)>
+    ensures { result ≡ specs.json_columns schema.now }
+{
+    let mut columns = Vec::with_capacity(schema.len());
+    let mut i = 0usize;
+    while i < schema.len() {
+        columns.push((String::from(schema[i].0), new_column(schema[i].1)));
+        i += 1;
+    }
+    columns
+}
+
+fn batch_of(columns: Vec<(String, Column)>) -> Result<RecordBatch, Error>
+    ensures { elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.json_checked columns }
+{
+    match RecordBatch::new(columns) {
+        Ok(batch) => return Ok(batch),
+        Err(error) => return Err(Error::Schema(error)),
+    }
+}
+
+pub(crate) fn empty_batch(schema: &[(&str, JsonType)]) -> Result<RecordBatch, Error>
+    ensures { elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.json_checked (specs.json_columns schema.now) }
+{
+    batch_of(new_columns(schema))
 }
 
 /// Parse one flat object per line. Missing fields and null become null.
 /// A false visit counts the stopping batch and prevents any further reads.
-/// The reader can already have buffered up to 8 KiB beyond the last line.
-pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool + Unconditional>(
+/// The reader can already have given up to 8 KiB beyond the last line.
+pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
     reader: &mut R, schema: &[(&str, JsonType)], batch_rows: usize, mut visit: F,
-) -> Result<usize, Error> {
+) -> Result<usize, Error>
+    requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures no_rows { batch_rows ≡ 0 → (result ≡ specs.no_lines) × (reader.new ≡ reader.old) }
+    ensures no_schema {
+        (error : _) → 0 < batch_rows → specs.json_checked (specs.json_columns schema.now) ≡ Err error
+          → (result ≡ Err error) × (reader.new ≡ reader.old)
+    }
+    ensures visits {
+        (columns : _) → 0 < batch_rows → specs.json_checked (specs.json_columns schema.now) ≡ Ok columns
+          → (end : F) × specs.Visited R-Read.read_gives
+              (λ broke. specs.VisitsLines F-FnMut.post schema.now batch_rows (2 ^ usize_bits - 1) broke visit)
+              (specs.is_cut_off result) reader.old reader.new result end
+          × F-Drop.dropped end
+    }
+{
     if batch_rows == 0 { return Err(Error::ZeroBatchSize); }
     let mut columns = empty_batch(schema)?.into_columns();
-    let mut names = BTreeMap::new();
-    for (i, &(name, _)) in schema.iter().enumerate() {
-        names.insert(name, i);
-    }
+    let mut lines = Lines::new();
     let mut delivered = 0usize;
     let mut count = 0usize;
-    lines(reader, |line, bytes| {
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8 { line })?;
-        if columns.is_empty() { columns = new_columns(schema); }
-        decode::object(text, line, &names, &mut columns, count)?;
-        count = count.saturating_add(1);
-        if count < batch_rows { return Ok(true); }
-        count = 0;
-        delivered = delivered.saturating_add(1);
-        Ok(visit(RecordBatch::new(std::mem::take(&mut columns)).map_err(Error::Schema)?))
-    })?;
-    if count != 0 {
-        delivered = delivered.saturating_add(1);
-        visit(RecordBatch::new(columns).map_err(Error::Schema)?);
-    }
-    Ok(delivered)
-}
-
-// Borrow lines contained in a read. Only a split line needs a carry buffer.
-fn lines<R: Drop + Read, F: Drop + FnMut(usize, &[u8]) -> Result<bool, Error> + Unconditional>(
-    reader: &mut R, mut push: F,
-) -> Result<(), Error> {
-    let mut buf = [0u8; 8192];
-    let mut carry = Vec::new();
     let mut line = 1usize;
     loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) if n <= buf.len() => n,
-            Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
-            _ => return Err(Error::Io),
+        let text = match lines.next(reader, line)? {
+            Some(text) => text,
+            None => break,
         };
-        let mut start = 0;
-        for (i, &b) in buf[..n].iter().enumerate() {
-            if b != b'\n' { continue; }
-            let Some(part) = buf.get(start..i) else { return Err(Error::Io); };
-            let bytes = if carry.is_empty() {
-                part
-            } else {
-                if carry.len() + part.len() > MAX_LINE_BYTES + 1 {
-                    return Err(Error::LineTooLarge { line });
-                }
-                carry.extend_from_slice(part);
-                carry.as_slice()
-            };
-            let body = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-            if body.len() > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
-            if !push(line, body)? { return Ok(()); }
-            carry.clear();
-            start = i.saturating_add(1);
-            line = line.saturating_add(1);
+        object(text, line, count, &mut columns)?;
+        line = line.saturating_add(1);
+        count += 1;
+        if count == batch_rows {
+            count = 0;
+            delivered = delivered.saturating_add(1);
+            if !visit(batch_of(std::mem::replace(&mut columns, new_columns(schema)))?) { return Ok(delivered); }
         }
-        let Some(tail) = buf.get(start..n) else { return Err(Error::Io); };
-        let len = carry.len() + tail.len();
-        if len > MAX_LINE_BYTES && !(len == MAX_LINE_BYTES + 1 && tail.last() == Some(&b'\r')) {
-            return Err(Error::LineTooLarge { line });
-        }
-        carry.extend_from_slice(tail);
     }
-    if carry.len() > MAX_LINE_BYTES { return Err(Error::LineTooLarge { line }); }
-    if !carry.is_empty() { push(line, &carry)?; }
-    Ok(())
+    if count > 0 {
+        delivered = delivered.saturating_add(1);
+        visit(batch_of(columns)?);
+    }
+    Ok(delivered)
 }
