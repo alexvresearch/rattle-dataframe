@@ -1,0 +1,224 @@
+-- How the bytes of a record pass through the reader of the specification.
+mod CsvRules where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, before_suffix, test_in
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii, encode_length
+from Rattle.core.specs.Text.Utf8 use IsScalar, encode, last_bits
+from Rattle.dataframe.specs use Row, StopsAt, after_break, any_of, any_special, comma, csv_record, doubled, in_quotes, is_break, is_closed, is_quote, is_special, quote, skip_feed
+from Rattle.dataframe.types use csv-State
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub decided : (it : Bool) → (it ≡ true) ⊎ (it ≡ false)
+decided true = inl refl
+decided false = inr refl
+
+pub at-end : (state : csv-State) (field : List ℕ) (row : Row) → csv_record state field row [] ≡ cond (in_quotes state) (Err (suc (length row))) (Ok (row ++ [ field ], []))
+unfolding csv_record
+at-end _ _ _ = refl
+
+pub at-byte : (state : csv-State) (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → csv_record state field row (byte ∷ rest) ≡
+  cond (eqb byte quote)
+    (elim state [
+      csv-State.Start ↦ csv_record csv-State.Quoted field row rest
+    | csv-State.Plain ↦ Err (suc (length row))
+    | csv-State.Quoted ↦ csv_record csv-State.Closed field row rest
+    | csv-State.Closed ↦ csv_record csv-State.Quoted (field ++ [ quote ]) row rest
+    ])
+    (cond (in_quotes state) (csv_record csv-State.Quoted (field ++ [ byte ]) row rest)
+      (cond (eqb byte comma) (csv_record csv-State.Start [] (row ++ [ field ]) rest)
+        (cond (is_break byte) (Ok (row ++ [ field ], after_break byte rest))
+          (cond (is_closed state) (Err (suc (length row)))
+            (csv_record csv-State.Plain (field ++ [ byte ]) row rest)))))
+unfolding csv_record
+at-byte _ _ _ _ _ = refl
+
+-- ---- One byte
+
+pub quote-start : (field : List ℕ) (row : Row) (rest : List ℕ) → csv_record csv-State.Start field row (34 ∷ rest) ≡ csv_record csv-State.Quoted field row rest
+quote-start field row rest = at-byte csv-State.Start field row 34 rest
+
+pub quote-plain : (field : List ℕ) (row : Row) (rest : List ℕ) → csv_record csv-State.Plain field row (34 ∷ rest) ≡ Err (suc (length row))
+quote-plain field row rest = at-byte csv-State.Plain field row 34 rest
+
+pub quote-quoted : (field : List ℕ) (row : Row) (rest : List ℕ) → csv_record csv-State.Quoted field row (34 ∷ rest) ≡ csv_record csv-State.Closed field row rest
+quote-quoted field row rest = at-byte csv-State.Quoted field row 34 rest
+
+pub quote-closed : (field : List ℕ) (row : Row) (rest : List ℕ) → csv_record csv-State.Closed field row (34 ∷ rest) ≡ csv_record csv-State.Quoted (field ++ [ 34 ]) row rest
+quote-closed field row rest = at-byte csv-State.Closed field row 34 rest
+
+pub comma-ends : (state : csv-State) (field : List ℕ) (row : Row) (rest : List ℕ) → in_quotes state ≡ false → csv_record state field row (44 ∷ rest) ≡ csv_record csv-State.Start [] (row ++ [ field ]) rest
+comma-ends state field row rest is = at-byte state field row 44 rest ∙ ap (λ it. cond it (csv_record csv-State.Quoted (field ++ [ 44 ]) row rest) (csv_record csv-State.Start [] (row ++ [ field ]) rest)) is
+
+pub break-ends : (state : csv-State) (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → in_quotes state ≡ false → is_break byte ≡ true → csv_record state field row (byte ∷ rest) ≡ Ok (row ++ [ field ], after_break byte rest)
+break-ends state field row byte rest is ends =
+  let one : eqb byte quote ≡ false = grind only ends in
+  let two : eqb byte comma ≡ false = grind only ends in
+  at-byte state field row byte rest ∙ grind only (one, two, is, ends)
+
+pub special-splits : (byte : ℕ) → is_special byte ≡ false → (eqb byte quote ≡ false) × (eqb byte comma ≡ false) × (is_break byte ≡ false)
+special-splits byte is = (grind only is, grind only is, grind only is)
+
+pub closed-ends : (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → is_special byte ≡ false → csv_record csv-State.Closed field row (byte ∷ rest) ≡ Err (suc (length row))
+closed-ends field row byte rest is =
+  let (one, two, three) = special-splits byte is in at-byte csv-State.Closed field row byte rest ∙ grind only (one, two, three)
+
+plain-byte : (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → is_special byte ≡ false → csv_record csv-State.Plain field row (byte ∷ rest) ≡ csv_record csv-State.Plain (field ++ [ byte ]) row rest
+plain-byte field row byte rest is = let (one, two, three) = special-splits byte is in at-byte csv-State.Plain field row byte rest ∙ grind only (one, two, three)
+
+start-byte : (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → is_special byte ≡ false → csv_record csv-State.Start field row (byte ∷ rest) ≡ csv_record csv-State.Plain (field ++ [ byte ]) row rest
+start-byte field row byte rest is = let (one, two, three) = special-splits byte is in at-byte csv-State.Start field row byte rest ∙ grind only (one, two, three)
+
+quoted-byte : (field : List ℕ) (row : Row) (byte : ℕ) (rest : List ℕ) → eqb byte quote ≡ false → csv_record csv-State.Quoted field row (byte ∷ rest) ≡ csv_record csv-State.Quoted (field ++ [ byte ]) row rest
+quoted-byte field row byte rest is = at-byte csv-State.Quoted field row byte rest ∙ grind only is
+
+-- ---- Runs of bytes
+
+first-of : (test : ℕ → Bool) (byte : ℕ) (rest : List ℕ) → any_of test (byte ∷ rest) ≡ false → (test byte ≡ false) × (any_of test rest ≡ false)
+first-of test byte rest is = split (test byte) (any_of test rest) is
+  where
+    split : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+    split false _ p = (refl, p)
+    split true _ p = absurd (grind only p)
+
+pub plain-run : (front rest field : List ℕ) (row : Row) → any_special front ≡ false → csv_record csv-State.Plain field row (front ++ rest) ≡ csv_record csv-State.Plain (field ++ front) row rest
+plain-run [] rest field row _ = ap (λ it. csv_record csv-State.Plain it row rest) (sym (append-nil field))
+plain-run (byte ∷ front) rest field row is =
+  let (one, more) = first-of is_special byte front is in
+  plain-byte field row byte (front ++ rest) one ∙ plain-run front rest (field ++ [ byte ]) row more ∙ ap (λ it. csv_record csv-State.Plain it row rest) (append_assoc field [ byte ] front)
+
+pub start-run : (front rest : List ℕ) (row : Row) → any_special front ≡ false → 0 < length front → csv_record csv-State.Start [] row (front ++ rest) ≡ csv_record csv-State.Plain front row rest
+start-run [] _ _ _ small = absurd (omega small)
+start-run (byte ∷ front) rest row is _ =
+  let (one, more) = first-of is_special byte front is in
+  start-byte [] row byte (front ++ rest) one ∙ plain-run front rest [ byte ] row more
+
+pub quoted-run : (front rest field : List ℕ) (row : Row) → any_of is_quote front ≡ false → csv_record csv-State.Quoted field row (front ++ rest) ≡ csv_record csv-State.Quoted (field ++ front) row rest
+quoted-run [] rest field row _ = ap (λ it. csv_record csv-State.Quoted it row rest) (sym (append-nil field))
+quoted-run (byte ∷ front) rest field row is =
+  let (one, more) = first-of is_quote byte front is in
+  quoted-byte field row byte (front ++ rest) one ∙ quoted-run front rest (field ++ [ byte ]) row more ∙ ap (λ it. csv_record csv-State.Quoted it row rest) (append_assoc field [ byte ] front)
+
+pub closed-run : (front rest field : List ℕ) (row : Row) → any_special front ≡ false → 0 < length front → csv_record csv-State.Closed field row (front ++ rest) ≡ Err (suc (length row))
+closed-run [] _ _ _ _ small = absurd (omega small)
+closed-run (byte ∷ front) rest field row is _ = let (one, _) = first-of is_special byte front is in closed-ends field row byte (front ++ rest) one
+
+pub run-more : (test : ℕ → Bool) (front : List ℕ) (byte : ℕ) → any_of test front ≡ false → test byte ≡ false → any_of test (front ++ [ byte ]) ≡ false
+run-more test [] byte _ is = ap (λ it. it || false) is
+run-more test (first ∷ front) byte so is =
+  let (one, more) = first-of test first front so in
+  (λ i. one i || any_of test (front ++ [ byte ])) ∙ run-more test front byte more is
+
+-- ---- Characters
+
+high : (test : ℕ → Bool) → ((byte : ℕ) → 128 ≤ byte → test byte ≡ false) → (c : ℕ) → 128 ≤ c → any_of test (encode c) ≡ false
+high test low c large =
+  let one = low (last_bits c) omega in
+  let two = low (last_bits (c / 64)) omega in
+  let three = low (last_bits (c / 4096)) omega in
+  let a = low (192 + c / 64) omega in
+  let b = low (224 + c / 4096) omega in
+  let d = low (240 + c / 262144) omega in
+  let big : ltb c 128 ≡ false = grind only large in
+  grind only (big, one, two, three, a, b, d)
+
+pub spread : (test : ℕ → Bool) → ((byte : ℕ) → 128 ≤ byte → test byte ≡ false) → (c : ℕ) → test c ≡ false → any_of test (encode c) ≡ false
+spread test low c is = split (ltb c 128) refl
+  where
+    split : (it : Bool) → ltb c 128 ≡ it → any_of test (encode c) ≡ false
+    split true p = ap (any_of test) (encode_ascii (let small : c < 128 = grind only p in small)) ∙ ap (λ it. it || false) is
+    split false p = high test low c (let large : 128 ≤ c = grind only p in large)
+
+pub ordinary : (c : ℕ) → is_special c ≡ false → any_special (encode c) ≡ false
+ordinary = spread is_special (λ byte large. grind only large)
+
+pub unquoted : (c : ℕ) → eqb c quote ≡ false → any_of is_quote (encode c) ≡ false
+unquoted = spread is_quote (λ byte large. grind only large)
+
+-- ---- What is left after a record
+
+abbrev Answer : Type 0
+Answer = Result (Row × List ℕ) ℕ
+
+abbrev pub Ends : List ℕ → List ℕ → Type 0
+Ends text rest = (front : List ℕ) × (text ≡ front ++ rest)
+
+-- Something is gone, unless there was nothing.
+abbrev pub Shrinks : List ℕ → List ℕ → Type 0
+Shrinks text rest = (front : List ℕ) × (text ≡ front ++ rest) × (0 < length text → 0 < length front)
+
+ends-more : (byte : ℕ) (text rest : List ℕ) → Ends text rest → Shrinks (byte ∷ text) rest
+ends-more byte text rest (front, is) = (byte ∷ front, ap (λ it. byte ∷ it) is, λ _. omega)
+
+less : (text rest : List ℕ) → Shrinks text rest → Ends text rest
+less _ _ (front, is, _) = (front, is)
+
+ok-inj : {A E : Type 0} {a b : A} → (let one : Result A E = Ok a in let two : Result A E = Ok b in one ≡ two) → a ≡ b
+ok-inj {a = a} is = ap (λ it. elim it [ Ok x ↦ x | Err _ ↦ a ]) is
+
+broken : (byte : ℕ) (rest : List ℕ) → Ends rest (after_break byte rest)
+broken byte rest = split (eqb byte 13) rest
+  where
+    split : (it : Bool) (rest : List ℕ) → Ends rest (cond it (skip_feed rest) rest)
+    split false rest = ([], refl)
+    split true [] = ([], refl)
+    split true (b ∷ rest) = feed (eqb b 10)
+      where
+        feed : (it : Bool) → Ends (b ∷ rest) (cond it rest (b ∷ rest))
+        feed true = ([ b ], refl)
+        feed false = ([], refl)
+
+pub leaves : (state : csv-State) (field : List ℕ) (row found : Row) (text rest : List ℕ) → csv_record state field row text ≡ Ok (found, rest) → Shrinks text rest
+leaves state field row found [] rest is = ([], split (in_quotes state) (sym (at-end state field row) ∙ is), λ small. absurd (omega small))
+  where
+    split : (it : Bool) → cond {A = Answer} it (Err (suc (length row))) (Ok (row ++ [ field ], [])) ≡ Ok (found, rest) → [] ≡ rest
+    split true p = absurd (grind only p)
+    split false p = ap (λ it. it.1) (ok-inj p)
+leaves state field row found (byte ∷ text) rest is = one (eqb byte quote) state (in_quotes state) (eqb byte comma) (is_break byte) (is_closed state) (λ s f r p. less text rest (leaves s f r found text rest p)) (sym (at-byte state field row byte text) ∙ is)
+  where
+    one : (a : Bool) (s : csv-State) (b c d e : Bool) → ((s : csv-State) (f : List ℕ) (r : Row) → csv_record s f r text ≡ Ok (found, rest) → Ends text rest) → cond a
+        (elim s [
+          csv-State.Start ↦ csv_record csv-State.Quoted field row text
+        | csv-State.Plain ↦ Err (suc (length row))
+        | csv-State.Quoted ↦ csv_record csv-State.Closed field row text
+        | csv-State.Closed ↦ csv_record csv-State.Quoted (field ++ [ quote ]) row text
+        ])
+        (cond b (csv_record csv-State.Quoted (field ++ [ byte ]) row text)
+          (cond c (csv_record csv-State.Start [] (row ++ [ field ]) text)
+            (cond d (Ok (row ++ [ field ], after_break byte text))
+              (cond e (Err (suc (length row)))
+                (csv_record csv-State.Plain (field ++ [ byte ]) row text))))) ≡ Ok (found, rest) → Shrinks (byte ∷ text) rest
+    one true csv-State.Start _ _ _ _ more p = ends-more byte text rest (more csv-State.Quoted field row p)
+    one true csv-State.Plain _ _ _ _ more p = absurd (grind only p)
+    one true csv-State.Quoted _ _ _ _ more p = ends-more byte text rest (more csv-State.Closed field row p)
+    one true csv-State.Closed _ _ _ _ more p = ends-more byte text rest (more csv-State.Quoted (field ++ [ quote ]) row p)
+    one false _ true _ _ _ more p = ends-more byte text rest (more csv-State.Quoted (field ++ [ byte ]) row p)
+    one false _ false true _ _ more p = ends-more byte text rest (more csv-State.Start [] (row ++ [ field ]) p)
+    one false _ false false true _ more p = subst (Shrinks (byte ∷ text)) (ap (λ it. it.1) (ok-inj p)) (ends-more byte text (after_break byte text) (broken byte text))
+    one false _ false false false true more p = absurd (grind only p)
+    one false _ false false false false more p = ends-more byte text rest (more csv-State.Plain (field ++ [ byte ]) row p)
+
+-- ---- Where a scan stopped
+
+pub past : (bytes : List ℕ) (test : ℕ → Bool) (at : ℕ) → length bytes ≤ at → StopsAt test bytes at
+past [] _ _ _ = tt
+past (_ ∷ _) _ zero all = absurd (omega all)
+past (_ ∷ rest) test (suc at) all = past rest test at (omega all)
+
+pub here : (bytes : List ℕ) (test : ℕ → Bool) (at byte : ℕ) → get_elem? bytes at ≡ some byte → test byte ≡ true → StopsAt test bytes at
+here bytes test at byte is so = subst (λ it. elim it as (λ _. Type 0) [ none ↦ Unit | some byte ↦ test byte ≡ true ]) (sym is) so
+
+-- ---- Written cells
+
+pub doubled-run : (front rest : List ℕ) → any_of is_quote front ≡ false → doubled (front ++ rest) ≡ front ++ doubled rest
+doubled-run [] _ _ = refl
+doubled-run (byte ∷ front) rest is =
+  let (one, more) = first-of is_quote byte front is in
+  ap (λ it. cond it (quote ∷ (quote ∷ doubled (front ++ rest))) (byte ∷ doubled (front ++ rest))) one ∙ ap (λ it. byte ∷ it) (doubled-run front rest more)

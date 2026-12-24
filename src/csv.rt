@@ -7,6 +7,8 @@ pub use visit::{visit_with, VisitError, MAX_RECORD_BYTES};
 pub use typed::{parse_with, ReadError};
 
 use crate::DataFrame;
+use crate::batch::same_name;
+use crate::expr::without_prefix;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Drop)]
@@ -24,7 +26,9 @@ pub enum CsvError {
     Width { record: usize, expected: usize, actual: usize },
 }
 
-fn validate_header(columns: &[String]) -> Result<(), CsvError> {
+fn validate_header(columns: &[String]) -> Result<(), CsvError>
+    ensures { result ≡ elim (specs.header_fault columns.now) [ None ↦ Ok tt | Some error ↦ Err error ] }
+{
     if columns.is_empty() || (columns.len() == 1 && columns[0].is_empty()) {
         return Err(CsvError::MissingHeader);
     }
@@ -37,9 +41,11 @@ fn validate_header(columns: &[String]) -> Result<(), CsvError> {
     Ok(())
 }
 
-fn check_width(record: usize, expected: usize, actual: usize) -> Result<(), CsvError> {
+fn check_width(number: usize, expected: usize, actual: usize) -> Result<(), CsvError>
+    ensures { result ≡ specs.width_checked number expected actual }
+{
     if actual != expected {
-        return Err(CsvError::Width { record, expected, actual });
+        return Err(CsvError::Width { record: number, expected, actual });
     }
     Ok(())
 }
@@ -48,96 +54,259 @@ fn check_width(record: usize, expected: usize, actual: usize) -> Result<(), CsvE
 enum State { Start, Plain, Quoted, Closed }
 
 /// Read comma-separated UTF-8 text. Preserve whitespace and quoted line breaks.
-pub fn parse(input: &str) -> Result<CsvTable, CsvError> {
-    let (columns, rows) = typed::read(input, |_, fields| {
-        Ok(fields.iter().map(|s| String::from(*s)).collect())
-    }, |error| error)?;
-    Ok(CsvTable { columns, rows })
+pub fn parse(input: &str) -> Result<CsvTable, CsvError>
+    ensures {
+        specs.ReadsTable specs.kept_row tt input.now
+          (specs.unconverted (elim result [ Ok table ↦ Ok (table.columns, table.rows.rows) | Err error ↦ Err error ]))
+    }
+{
+    let (columns, body) = typed::header(input)?;
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let record = rows.len() + 2;
+        let (next, decoded) = match next_fields(body, pos, &mut fields) {
+            Ok(found) => found,
+            Err(field) => return Err(CsvError::InvalidQuote { record, field }),
+        };
+        let row = match decoded {
+            Some(row) => row,
+            None => owned(&fields),
+        };
+        check_width(record, columns.len(), row.len())?;
+        rows.push(row);
+        pos = next;
+    }
+    Ok(CsvTable { columns, rows: DataFrame::new(rows) })
 }
 
-// The header and records with doubled quotes use the full CSV state machine.
-fn read_record(input: &str, record: usize) -> Result<(Vec<String>, &str), CsvError> {
+fn owned(fields: &[&str]) -> Vec<String>
+    ensures { result ≡ specs.text_row fields.now }
+{
+    let mut row = Vec::with_capacity(fields.len());
+    for field in fields { row.push(String::from(*field)); }
+    row
+}
+
+/// The first record, and the text after it. An error is the number of the field.
+/// The header and records with doubled quotes are read here, one character at a time.
+fn read_record(input: &str) -> Result<(Vec<String>, &str), usize>
+    ensures { elim result [ Ok found ↦ Ok (found.0, found.1.now) | Err field ↦ Err field ] ≡ specs.first_record input.now }
+{
     let mut chars = input.chars();
-    let mut row = Vec::new();
+    let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut state = State::Start;
-    loop {
-        match (state, chars.next()) {
-            (State::Start, Some('"')) => state = State::Quoted,
-            (State::Quoted, Some('"')) => state = State::Closed,
-            (State::Closed, Some('"')) => {
-                field.push('"');
-                state = State::Quoted;
-            }
-            (State::Quoted, Some(c)) => {
-                field.push(c);
-                state = State::Quoted;
-            }
-            (State::Quoted, None) | (State::Plain, Some('"')) => {
-                return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
-            }
-            (_, Some(',')) => {
-                row.push(field);
-                field = String::new();
-                state = State::Start;
-            }
-            (_, end @ (None | Some('\n') | Some('\r'))) => {
-                if end == Some('\r') && chars.as_str().starts_with('\n') {
-                    chars.next();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            match state {
+                State::Start => state = State::Quoted,
+                State::Plain => return Err(row.len() + 1),
+                State::Quoted => state = State::Closed,
+                State::Closed => {
+                    field.push(c);
+                    state = State::Quoted;
                 }
-                row.push(field);
-                break;
             }
-            (State::Closed, _) => {
-                return Err(CsvError::InvalidQuote { record, field: row.len() + 1 });
+        } else if matches!(state, State::Quoted) {
+            field.push(c);
+        } else if c == ',' {
+            row.push(field);
+            field = String::new();
+            state = State::Start;
+        } else if c == '\r' || c == '\n' {
+            row.push(field);
+            let rest = chars.as_str();
+            return Ok((row, if c == '\r' { without_prefix(rest, "\n") } else { rest }));
+        } else if matches!(state, State::Closed) {
+            return Err(row.len() + 1);
+        } else {
+            field.push(c);
+            state = State::Plain;
+        }
+    }
+    if matches!(state, State::Quoted) { return Err(row.len() + 1); }
+    row.push(field);
+    Ok((row, ""))
+}
+
+/// Where the next comma, quote or line break is, or the end.
+#[inline]
+fn plain_end(bytes: &[u8], start: usize) -> usize
+    requires inside { start ≤ length bytes.now }
+    ensures kept { (start ≤ result) × (result ≤ length bytes.now) }
+    ensures plain { specs.any_special (take (result - start) (drop start bytes.now)) ≡ false }
+    ensures stops { specs.StopsAt specs.is_special bytes.now result }
+{
+    let mut pos = start;
+    while pos < bytes.len() {
+        if matches!(bytes[pos], b',' | b'\r' | b'\n' | b'"') { break; }
+        pos += 1;
+    }
+    pos
+}
+
+/// Where the next quote is, or the end.
+#[inline]
+fn quote_end(bytes: &[u8], start: usize) -> usize
+    requires inside { start ≤ length bytes.now }
+    ensures kept { (start ≤ result) × (result ≤ length bytes.now) }
+    ensures plain { specs.any_of specs.is_quote (take (result - start) (drop start bytes.now)) ≡ false }
+    ensures stops { specs.StopsAt specs.is_quote bytes.now result }
+{
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"' { break; }
+        pos += 1;
+    }
+    pos
+}
+
+/// The record at `start`, and where the next one starts. Its fields are borrowed,
+/// but come decoded instead if a quote is doubled. An error is the number of the field.
+fn next_fields<'a>(text: &'a str, start: usize, fields: &mut Vec<&'a str>) -> Result<(usize, Option<Vec<String>>), usize>
+    requires some { start < length text.now }
+    requires whole { specs.Cut text.now start }
+    ensures reads {
+        elim result [
+          Ok found ↦ Ok (elim found.1 [ Some row ↦ row | None ↦ specs.text_row fields.new ], drop found.0 text.now)
+        | Err field ↦ Err field
+        ] ≡ specs.first_record (drop start text.now)
+    }
+    ensures onward {
+        elim result [ Ok found ↦ (start < found.0) × (found.0 ≤ length text.now) × specs.Cut text.now found.0 | Err _ ↦ ⊤ ]
+    }
+{
+    let bytes = text.as_bytes();
+    fields.clear();
+    let mut pos = start;
+    loop {
+        match next_field(text, pos) {
+            Field::Wrong => return Err(fields.len() + 1),
+            Field::Doubled => {
+                // Only a doubled quote needs decoding into owned storage.
+                let (row, rest) = read_record(&text[start..])?;
+                return Ok((bytes.len() - rest.as_bytes().len(), Some(row)));
             }
-            (_, Some(c)) => {
-                field.push(c);
-                state = State::Plain;
+            Field::Part(part, end) => {
+                fields.push(part);
+                if end == bytes.len() { return Ok((end, None)); }
+                if bytes[end] != b',' { return Ok((after_break(bytes, end), None)); }
+                pos = end + 1;
             }
         }
     }
-    Ok((row, chars.as_str()))
+}
+
+#[derive(Drop)]
+enum Field<'a> {
+    // And where it ends: at a comma, a line break or the end of the text.
+    Part(&'a str, usize),
+    Doubled,
+    Wrong,
+}
+
+#[inline(always)]
+fn next_field<'a>(text: &'a str, start: usize) -> Field<'a>
+    requires whole { specs.Cut text.now start }
+    ensures { specs.FieldAt text.now start result }
+{
+    let bytes = text.as_bytes();
+    let end = plain_end(bytes, start);
+    if end == bytes.len() || bytes[end] != b'"' {
+        // Each cut is next to an ASCII byte or an end, so never inside a character.
+        return Field::Part(&text[start..end], end);
+    }
+    if end != start { return Field::Wrong; }
+    let close = quote_end(bytes, start + 1);
+    if close == bytes.len() { return Field::Wrong; }
+    if close + 1 < bytes.len() {
+        if bytes[close + 1] == b'"' { return Field::Doubled; }
+        if !matches!(bytes[close + 1], b',' | b'\r' | b'\n') { return Field::Wrong; }
+    }
+    Field::Part(&text[start + 1..close], close + 1)
+}
+
+/// Where the next line starts, after the break that starts here.
+#[inline(always)]
+fn after_break(bytes: &[u8], at: usize) -> usize
+    requires inside { at < length bytes.now }
+    ensures {
+        (at < result) × (result ≤ length bytes.now)
+          × ((byte : ℕ) → specs.HasByte bytes.now at byte → drop result bytes.now ≡ specs.after_break byte (drop (at + 1) bytes.now))
+    }
+{
+    if bytes[at] == b'\r' && at + 1 < bytes.len() && bytes[at + 1] == b'\n' { at + 2 } else { at + 1 }
 }
 
 impl CsvTable {
-    pub fn column_index(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|column| column == name)
+    pub fn column_index(&self, name: &str) -> Option<usize>
+        ensures { result ≡ specs.name_place name.now self.now.columns }
+    {
+        let mut i = 0usize;
+        while i < self.columns.len() {
+            if same_name(name, &self.columns[i]) { return Some(i); }
+            i += 1;
+        }
+        None
     }
 
     /// Encode a header and all records with LF endings, checking edited tables too.
-    pub fn to_csv(&self) -> Result<String, CsvError> {
+    pub fn to_csv(&self) -> Result<String, CsvError>
+        ensures { result ≡ specs.csv_text self.now.columns self.now.rows.rows }
+    {
         validate_header(&self.columns)?;
         let mut output = String::new();
         write_record(&mut output, &self.columns);
-        for (i, row) in self.rows.rows().iter().enumerate() {
-            check_width(i.saturating_add(2), self.columns.len(), row.len())?;
-            write_record(&mut output, row);
+        let rows = self.rows.rows();
+        let mut i = 0usize;
+        while i < rows.len() {
+            check_width(i + 2, self.columns.len(), rows[i].len())?;
+            write_record(&mut output, &rows[i]);
+            i += 1;
         }
         Ok(output)
     }
 }
 
-fn write_record(out: &mut String, fields: &[String]) {
-    for (i, field) in fields.iter().enumerate() {
-        if i != 0 {
-            out.push(',');
-        }
-        let empty_record = fields.len() == 1 && field.is_empty();
+fn write_record(out: &mut String, fields: &[String])
+    ensures { out.new ≡ out.old ++ specs.line (specs.is_blank out.old) fields.now }
+{
+    let mut i = 0usize;
+    while i < fields.len() {
         // A literal U+FEFF at byte zero would be consumed as a signature.
-        let leading_mark = out.is_empty() && field.starts_with('\u{feff}');
-        if empty_record || leading_mark || field.chars().any(|c| matches!(c, ',' | '"' | '\r' | '\n')) {
-            out.push('"');
-            for c in field.chars() {
-                if c == '"' {
-                    out.push('"');
-                }
-                out.push(c);
-            }
-            out.push('"');
-        } else {
-            out.push_str(field);
-        }
+        let opens = i == 0 && out.is_empty();
+        if i != 0 { out.push(','); }
+        write_cell(out, opens, fields.len() == 1, &fields[i]);
+        i += 1;
     }
     out.push('\n');
+}
+
+fn write_cell(out: &mut String, opens: bool, alone: bool, field: &str)
+    ensures { out.new ≡ out.old ++ specs.csv_cell opens alone field.now }
+{
+    if (alone && field.is_empty()) || (opens && is_marked(field.as_bytes())) || any_special(field.as_bytes()) {
+        out.push('"');
+        for c in field.chars() {
+            if c == '"' { out.push('"'); }
+            out.push(c);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+fn is_marked(field: &[u8]) -> bool
+    ensures { result ≡ specs.is_marked field.now }
+{
+    field.len() >= 3 && field[0] == 0xef && field[1] == 0xbb && field[2] == 0xbf
+}
+
+fn any_special(field: &[u8]) -> bool
+    ensures { result ≡ specs.any_special field.now }
+{
+    plain_end(field, 0) < field.len()
 }

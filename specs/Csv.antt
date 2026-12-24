@@ -1,0 +1,222 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Categories use spot
+from Rattle.dataframe.specs.Columns use is_blank, is_used, using
+from Rattle.dataframe.specs.Texts use without_prefix
+from Rattle.dataframe.types use csv-CsvError, csv-Field, csv-State, csv-typed-ReadError
+from Rattle.std.specs.Collections.BTree use BTreeMap
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, get_elem?
+from Rattle.core.specs.Text.Str use IsBoundary
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use map, ◌++◌
+
+-- Comma-separated text, as bytes. Commas, quotes and line breaks are ASCII, and
+-- no byte of a longer character looks like one.
+
+abbrev pub Row : Type 0
+Row = List (List ℕ)
+
+abbrev pub quote : ℕ
+quote = 34
+
+abbrev pub comma : ℕ
+comma = 44
+
+abbrev pub is_break : ℕ → Bool
+is_break byte = eqb byte 13 || eqb byte 10
+
+abbrev pub in_quotes : csv-State → Bool
+in_quotes csv-State.Quoted = true
+in_quotes _ = false
+
+abbrev pub is_closed : csv-State → Bool
+is_closed csv-State.Closed = true
+is_closed _ = false
+
+-- A line ends with LF, CR or CRLF.
+abbrev pub skip_feed : List ℕ → List ℕ
+skip_feed [] = []
+skip_feed (byte ∷ rest) = cond (eqb byte 10) rest (byte ∷ rest)
+
+abbrev pub after_break : ℕ → List ℕ → List ℕ
+after_break byte rest = cond (eqb byte 13) (skip_feed rest) rest
+
+-- One record, and the text after it: here within a field, after the fields of
+-- `row`. A quote may stand only around a whole field, and doubled inside of one.
+-- Otherwise the answer is the number of the field that is wrong.
+unfoldable pub csv_record : csv-State → (field : List ℕ) → (row : Row) → List ℕ → Result (Row × List ℕ) ℕ
+csv_record state field row [] = cond (in_quotes state) (Err (suc (length row))) (Ok (row ++ (field ∷ []), []))
+csv_record state field row (byte ∷ rest) =
+  cond (eqb byte quote)
+    (elim state [
+      csv-State.Start ↦ csv_record csv-State.Quoted field row rest
+    | csv-State.Plain ↦ Err (suc (length row))
+    | csv-State.Quoted ↦ csv_record csv-State.Closed field row rest
+    | csv-State.Closed ↦ csv_record csv-State.Quoted (field ++ (quote ∷ [])) row rest
+    ])
+    (cond (in_quotes state) (csv_record csv-State.Quoted (field ++ (byte ∷ [])) row rest)
+      (cond (eqb byte comma) (csv_record csv-State.Start [] (row ++ (field ∷ [])) rest)
+        (cond (is_break byte) (Ok (row ++ (field ∷ []), after_break byte rest))
+          (cond (is_closed state) (Err (suc (length row)))
+            (csv_record csv-State.Plain (field ++ (byte ∷ [])) row rest)))))
+
+abbrev pub first_record : List ℕ → Result (Row × List ℕ) ℕ
+first_record = csv_record csv-State.Start [] []
+
+-- The first name that is there twice.
+abbrev pub twice : BTreeMap (RefValue (List ℕ)) (Unit {0}) → Row → Option csv-CsvError
+twice _ [] = None
+twice used (name ∷ rest) = cond (is_used name used) (Some (csv-CsvError.DuplicateColumn name)) (twice (using name used) rest)
+
+abbrev pub is_missing : Row → Bool
+is_missing [] = true
+is_missing (name ∷ []) = is_blank name
+is_missing _ = false
+
+abbrev pub header_fault : Row → Option csv-CsvError
+header_fault columns = cond (is_missing columns) (Some csv-CsvError.MissingHeader) (twice [] columns)
+
+-- The records of a text, each one converted by a step that may keep a state. The
+-- first one that is wrong ends it: badly quoted, too short or long, or record_refused.
+mod _ {𝓁} {F T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (width : ℕ) where
+  pub data Records : F → (number : ℕ) → List ℕ → List T → Result (Unit {0}) (csv-typed-ReadError E) → Type 𝓁 where
+    record_end : {f : F} {n : ℕ} → Records f n [] [] (Ok tt)
+    record_more : {f next : F} {n : ℕ} {text rest : List ℕ} {row : Row} {made : T} {rows : List T} {end : Result (Unit {0}) (csv-typed-ReadError E)}
+      → 0 < length text → first_record text ≡ Ok (row, rest) → length row ≡ width → step f row (Ok made) next
+      → Records next (suc n) rest rows end → Records f n text (made ∷ rows) end
+    record_misquoted : {f : F} {n field : ℕ} {text : List ℕ}
+      → 0 < length text → first_record text ≡ Err field
+      → Records f n text [] (Err (csv-typed-ReadError.Csv (csv-CsvError.InvalidQuote n field)))
+    record_uneven : {f : F} {n : ℕ} {text rest : List ℕ} {row : Row}
+      → 0 < length text → first_record text ≡ Ok (row, rest) → (length row ≡ width → ⊥)
+      → Records f n text [] (Err (csv-typed-ReadError.Csv (csv-CsvError.Width n width (length row))))
+    record_refused : {f next : F} {n : ℕ} {text rest : List ℕ} {row : Row} {error : E}
+      → 0 < length text → first_record text ≡ Ok (row, rest) → length row ≡ width → step f row (Err error) next
+      → Records f n text [] (Err (csv-typed-ReadError.Conversion n error))
+
+abbrev pub is_special : ℕ → Bool
+is_special byte = eqb byte quote || (eqb byte comma || is_break byte)
+
+abbrev pub any_of : (ℕ → Bool) → List ℕ → Bool
+any_of _ [] = false
+any_of test (byte ∷ rest) = test byte || any_of test rest
+
+abbrev pub any_special : List ℕ → Bool
+any_special = any_of is_special
+
+-- A place between two characters.
+abbrev pub Cut : List ℕ → ℕ → Type 0
+Cut = IsBoundary
+
+abbrev pub StopsAt : (ℕ → Bool) → List ℕ → ℕ → Type 0
+StopsAt test bytes at = elim (get_elem? bytes at) [ None ↦ Unit | Some byte ↦ test byte ≡ true ]
+
+abbrev pub HasByte : List ℕ → ℕ → ℕ → Type 0
+HasByte bytes at byte = get_elem? bytes at ≡ Some byte
+
+abbrev pub is_quote : ℕ → Bool
+is_quote byte = eqb byte quote
+
+abbrev pub is_end : ℕ → Bool
+is_end byte = eqb byte comma || is_break byte
+
+-- What a field makes of the record, when the text goes on like this after it.
+abbrev pub closes : List ℕ → Row → List ℕ → Result (Row × List ℕ) ℕ
+closes field row [] = Ok (row ++ (field ∷ []), [])
+closes field row (byte ∷ rest) = cond (eqb byte comma) (csv_record csv-State.Start [] (row ++ (field ∷ [])) rest) (Ok (row ++ (field ∷ []), after_break byte rest))
+
+-- The field that starts here. One with a doubled quote is left to the reader of whole records.
+abbrev pub FieldAt : List ℕ → ℕ → csv-Field → Type 0
+FieldAt text start csv-Field.Wrong = (row : Row) → csv_record csv-State.Start [] row (drop start text) ≡ Err (suc (length row))
+FieldAt _ _ csv-Field.Doubled = Unit
+FieldAt text start (csv-Field.Part part end) = (start ≤ end) × (end ≤ length text) × StopsAt is_end text end
+  × ((row : Row) → csv_record csv-State.Start [] row (drop start text) ≡ closes part.now row (drop end text))
+
+-- A leading byte order mark isn't part of the text.
+abbrev pub order_mark : List ℕ
+order_mark = 239 ∷ (187 ∷ (191 ∷ []))
+
+-- A header, and records as wide.
+mod _ {𝓁} {F T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (start : F) (text : List ℕ) where
+  pub data ReadsTable : Result (Row × List T) (csv-typed-ReadError E) → Type 𝓁 where
+    header_misquoted : {field : ℕ} → first_record (without_prefix order_mark text) ≡ Err field
+      → ReadsTable (Err (csv-typed-ReadError.Csv (csv-CsvError.InvalidQuote 1 field)))
+    header_refused : {columns : Row} {rest : List ℕ} {fault : csv-CsvError} → first_record (without_prefix order_mark text) ≡ Ok (columns, rest)
+      → header_fault columns ≡ Some fault → ReadsTable (Err (csv-typed-ReadError.Csv fault))
+    table_read : {columns : Row} {rest : List ℕ} {rows : List T} → first_record (without_prefix order_mark text) ≡ Ok (columns, rest)
+      → header_fault columns ≡ None → Records step (length columns) start 2 rest rows (Ok tt) → ReadsTable (Ok (columns, rows))
+    table_refused : {columns : Row} {rest : List ℕ} {rows : List T} {error : csv-typed-ReadError E} → first_record (without_prefix order_mark text) ≡ Ok (columns, rest)
+      → header_fault columns ≡ None → Records step (length columns) start 2 rest rows (Err error) → ReadsTable (Err error)
+
+-- Reading without converting fails only on the text.
+abbrev pub unconverted : {A : Type 0} → Result A csv-CsvError → Result A (csv-typed-ReadError (Unit {0}))
+unconverted (Ok it) = Ok it
+unconverted (Err fault) = Err (csv-typed-ReadError.Csv fault)
+
+abbrev pub width_checked : (number expected actual : ℕ) → Result (Unit {0}) csv-CsvError
+width_checked number expected actual = cond (eqb actual expected) (Ok tt) (Err (csv-CsvError.Width number expected actual))
+
+-- The names, and the text after them.
+abbrev pub header_of : List ℕ → Result (Row × List ℕ) csv-CsvError
+header_of text = elim (first_record (without_prefix order_mark text)) [
+    Err field ↦ Err (csv-CsvError.InvalidQuote 1 field)
+  | Ok found ↦ elim (header_fault found.0) [ Some fault ↦ Err fault | None ↦ Ok found ]
+  ]
+
+-- Keep each record as it is.
+abbrev pub kept_row : Unit {0} → Row → Result Row (Unit {0}) → Unit {0} → Type 0
+kept_row _ row result _ = result ≡ Ok row
+
+abbrev pub text_row : List (RefValue (List ℕ)) → Row
+text_row = map (λ it. it.now)
+
+-- What a caller's function says of a record's fields.
+abbrev pub ConvertsRow {𝓁} : {F T E : Type 0} → (F → RefValue (List (RefValue (List ℕ))) → Result T E → F → Type 𝓁) → F → Row → Result T E → F → Type 𝓁
+ConvertsRow post before row result after = (fields : List (RefValue (List ℕ))) × (text_row fields ≡ row) × post before (record { now = fields }) result after
+
+-- ---- Writing
+
+abbrev pub is_marked : List ℕ → Bool
+is_marked (a ∷ (b ∷ (c ∷ _))) = eqb a 239 && (eqb b 187 && eqb c 191)
+is_marked _ = false
+
+abbrev pub doubled : List ℕ → List ℕ
+doubled [] = []
+doubled (byte ∷ rest) = cond (eqb byte quote) (quote ∷ (quote ∷ doubled rest)) (byte ∷ doubled rest)
+
+-- Quote a field that has to be: one with a special byte, a record that would be
+-- blank, and a name that would start the text with a byte order mark.
+abbrev pub csv_cell : (opens alone : Bool) → List ℕ → List ℕ
+csv_cell opens alone field = cond ((alone && is_blank field) || ((opens && is_marked field) || any_special field)) (quote ∷ (doubled field ++ (quote ∷ []))) field
+
+abbrev pub more_cells : Row → List ℕ
+more_cells [] = 10 ∷ []
+more_cells (field ∷ rest) = comma ∷ (csv_cell false false field ++ more_cells rest)
+
+abbrev pub line : (opens : Bool) → Row → List ℕ
+line _ [] = 10 ∷ []
+line opens (field ∷ rest) = csv_cell opens (eqb (length rest) 0) field ++ more_cells rest
+
+abbrev pub lines : (number width : ℕ) → List Row → Result (List ℕ) csv-CsvError
+lines _ _ [] = Ok []
+lines number width (row ∷ rest) = cond (eqb (length row) width)
+  (elim (lines (suc number) width rest) [ Ok more ↦ Ok (line false row ++ more) | Err error ↦ Err error ])
+  (Err (csv-CsvError.Width number width (length row)))
+
+abbrev pub csv_text : (columns : Row) → List Row → Result (List ℕ) csv-CsvError
+csv_text columns rows = elim (header_fault columns) [
+    Some fault ↦ Err fault
+  | None ↦ elim (lines 2 (length columns) rows) [ Ok more ↦ Ok (line true columns ++ more) | Err error ↦ Err error ]
+  ]
+
+abbrev pub name_place : List ℕ → Row → Option ℕ
+name_place name columns = spot 0 name columns
+
+-- One record of the right or the wrong width, and its number.
+mod _ {𝓁} {F T E : Type 0} (step : F → Row → Result T E → F → Type 𝓁) (width number : ℕ) where
+  pub data RowResult : F → Row → Result T (csv-typed-ReadError E) → F → Type 𝓁 where
+    row_made : {f next : F} {row : Row} {made : T} → length row ≡ width → step f row (Ok made) next → RowResult f row (Ok made) next
+    row_uneven : {f : F} {row : Row} → (length row ≡ width → ⊥) → RowResult f row (Err (csv-typed-ReadError.Csv (csv-CsvError.Width number width (length row)))) f
+    row_refused : {f next : F} {row : Row} {error : E} → length row ≡ width → step f row (Err error) next → RowResult f row (Err (csv-typed-ReadError.Conversion number error)) next

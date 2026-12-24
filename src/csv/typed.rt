@@ -1,6 +1,6 @@
-use super::{CsvError, check_width, read_record, validate_header};
+use super::{CsvError, check_width, next_fields, read_record, validate_header};
 use crate::DataFrame;
-use std::marker::Unconditional;
+use crate::expr::without_prefix;
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum ReadError<E> {
@@ -9,83 +9,80 @@ pub enum ReadError<E> {
 }
 
 /// Convert each data record once after checking its width. The header is record 1.
-pub fn parse_with<T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E> + Unconditional>(
+pub fn parse_with<T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E>>(
     input: &str, mut convert: F,
-) -> Result<DataFrame<T>, ReadError<E>> {
-    let (_, rows) = read(input, |record, fields| {
-        convert(fields).map_err(|error| ReadError::Conversion { record, error })
-    }, ReadError::Csv)?;
-    Ok(rows)
+) -> Result<DataFrame<T>, ReadError<E>>
+    requires convert_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        (columns : specs.Row)
+          × specs.ReadsTable (specs.ConvertsRow F-FnMut.post) convert input.now
+              (elim result [ Ok table ↦ Ok (columns, table.rows) | Err error ↦ Err error ])
+    }
+{
+    let (columns, body) = match header(input) {
+        Ok(found) => found,
+        Err(error) => return Err(ReadError::Csv(error)),
+    };
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut rows = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let record = rows.len() + 2;
+        let (next, decoded) = match next_fields(body, pos, &mut fields) {
+            Ok(found) => found,
+            Err(field) => return Err(ReadError::Csv(CsvError::InvalidQuote { record, field })),
+        };
+        let made = match &decoded {
+            Some(row) => convert_row(&mut convert, record, columns.len(), &borrowed(row)),
+            None => convert_row(&mut convert, record, columns.len(), &fields),
+        };
+        match made {
+            Ok(row) => rows.push(row),
+            Err(error) => return Err(error),
+        }
+        pos = next;
+    }
+    Ok(DataFrame::new(rows))
 }
 
-pub(super) fn read<T: Drop, E: Drop, F: Drop + FnMut(usize, &[&str]) -> Result<T, E> + Unconditional,
-    C: Drop + Fn(CsvError) -> E + Unconditional>(
-    input: &str, mut convert: F, syntax: C,
-) -> Result<(Vec<String>, DataFrame<T>), E> {
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let (columns, body) = read_record(input, 1).map_err(&syntax)?;
-    validate_header(&columns).map_err(&syntax)?;
-    let width = columns.len();
-    let bytes = body.as_bytes();
-    let mut fields = Vec::with_capacity(width);
-    let mut rows = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        fields.clear();
-        let record = rows.len() + 2;
-        let start = pos;
-        loop {
-            let field = pos;
-            // ASCII delimiters always occur at UTF-8 character boundaries.
-            while pos < bytes.len() && !matches!(bytes[pos], b',' | b'\r' | b'\n' | b'"') {
-                pos += 1;
-            }
-            if pos < bytes.len() && bytes[pos] == b'"' {
-                let invalid = || syntax(CsvError::InvalidQuote { record, field: fields.len() + 1 });
-                if pos != field {
-                    return Err(invalid());
-                }
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    pos += 1;
-                }
-                if pos >= bytes.len() {
-                    return Err(invalid());
-                }
-                let end = pos;
-                pos += 1;
-                if pos < bytes.len() && bytes[pos] == b'"' {
-                    // Only a doubled quote needs decoding into owned storage.
-                    let (row, rest) = read_record(body.get(start..).unwrap_or(""), record).map_err(&syntax)?;
-                    check_width(record, width, row.len()).map_err(&syntax)?;
-                    let refs = row.iter().map(|s| s.as_str()).collect::<Vec<_>>();
-                    rows.push(convert(record, &refs)?);
-                    pos = body.len().saturating_sub(rest.len());
-                    break;
-                }
-                if pos < bytes.len() && !matches!(bytes[pos], b',' | b'\r' | b'\n') {
-                    return Err(invalid());
-                }
-                let Some(text) = body.get(field + 1..end) else { return Err(invalid()); };
-                fields.push(text);
-            } else {
-                // A delimiter is ASCII, so the cut is never inside a character.
-                fields.push(body.get(field..pos).unwrap_or(""));
-            }
-            if pos < bytes.len() {
-                let delimiter = bytes[pos];
-                pos += 1;
-                if delimiter == b',' {
-                    continue;
-                }
-                if delimiter == b'\r' && pos < bytes.len() && bytes[pos] == b'\n' {
-                    pos += 1;
-                }
-            }
-            check_width(record, width, fields.len()).map_err(&syntax)?;
-            rows.push(convert(record, &fields)?);
-            break;
-        }
+#[inline(always)]
+pub(super) fn convert_row<T: Drop, E: Drop, F: Drop + FnMut(&[&str]) -> Result<T, E>>(
+    convert: &mut F, number: usize, width: usize, row: &[&str],
+) -> Result<T, ReadError<E>>
+    requires convert_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+    ensures {
+        specs.RowResult (specs.ConvertsRow F-FnMut.post) width number convert.old (specs.text_row row.now) result convert.new
     }
-    Ok((columns, DataFrame::new(rows)))
+{
+    match check_width(number, width, row.len()) {
+        Ok(_) => {}
+        Err(error) => return Err(ReadError::Csv(error)),
+    }
+    match convert(row) {
+        Ok(made) => return Ok(made),
+        Err(error) => return Err(ReadError::Conversion { record: number, error }),
+    }
+}
+
+pub(super) fn borrowed(row: &[String]) -> Vec<&str>
+    ensures { specs.text_row result ≡ row.now }
+{
+    let mut fields = Vec::with_capacity(row.len());
+    for field in row { fields.push(field.as_str()); }
+    fields
+}
+
+/// The checked header, and the text after it.
+pub(super) fn header(input: &str) -> Result<(Vec<String>, &str), CsvError>
+    ensures {
+        elim result [ Ok found ↦ Ok (found.0, found.1.now) | Err error ↦ Err error ]
+          ≡ specs.header_of input.now
+    }
+{
+    let (columns, body) = match read_record(without_prefix(input, "\u{feff}")) {
+        Ok(found) => found,
+        Err(field) => return Err(CsvError::InvalidQuote { record: 1, field }),
+    };
+    validate_header(&columns)?;
+    Ok((columns, body))
 }
