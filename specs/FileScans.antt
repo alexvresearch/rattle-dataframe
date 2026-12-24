@@ -9,11 +9,11 @@ from Rattle.dataframe.specs.ParquetSchemas use ColumnsNow, is_nil
 from Rattle.dataframe.specs.Picks use aligned
 from Rattle.dataframe.specs.Pruning use inputs, range_of
 from Rattle.dataframe.specs.Visits use counted
-from Rattle.dataframe.specs.Scans use Accepts, AcceptsAligned, History, Opens, ReadsArrowFile, ReadsStream, ScanRun, TakesBatch, all_read, ended, failed_run, fresh_run, is_over, outcome
+from Rattle.dataframe.specs.Scans use Accepts, AcceptsAligned, AllRecall, History, Opens, ReadsArrowFile, ReadsStream, ScanRun, TakesBatch, all_read, ended, failed_run, fresh_run, is_over, outcome
 from Rattle.dataframe.specs.Schemas use Fields, accepted, blank_table, header, narrowed, same_type
 from Rattle.dataframe.specs.Talks use Answer, Happens, Meets, Question, Seekers
 from Rattle.dataframe.specs.ThriftBytes use Thrift
-from Rattle.dataframe.types use batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, csv-batches-BatchReadError, jsonl-Error, parquet-Error, parquet-reader-Budget, scan-Scan, scan-ScanError, scan-files-Format, scan-files-Input, scan-files-Source, scan-files-Stream, scan-files-Work, scan-steps-Operation
+from Rattle.dataframe.types use batch-RecordBatch, batch-schema-Schema, batch-schema-SchemaError, csv-batches-BatchReadError, jsonl-Error, parquet-Error, parquet-reader-Budget, scan-Scan, scan-ScanError, scan-files-Format, scan-files-Input, scan-files-Source, scan-files-Stream, scan-files-Work, scan-steps-Memory, scan-steps-Operation
 from Rattle.std.specs.System.Io.Seeking use Seeking
 from Rattle.std.specs.System.Io.Streams use Giving, Reading
 from RattleGenerated.Prelude use Lift, List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, ℕ
@@ -121,7 +121,17 @@ ReadsParquetFile {S = S} shows answers scan fit run before result after end =
 
 -- ---- Text files
 
--- The columns of a text are checked against the schema before anything is read.
+abbrev pub Same : {V : Type 0} → V → V → Type 0
+Same one other = one ≡ other
+
+-- No later table can tell these two runs apart: one state of the program stands for both.
+-- `same` says when that is so of the visitor.
+abbrev pub SameRun : {V : Type 0} → (same : V → V → Type 0) → List scan-steps-Operation → (one other : ScanRun V) → Type 0
+SameRun same operations one other = same one.visitor other.visitor × (one.delivered ≡ other.delivered) × (one.stopped ≡ other.stopped) × (one.error ≡ other.error)
+  × elim other.error [ None ↦ (memories : List scan-steps-Memory) × AllRecall operations memories one.histories × AllRecall operations memories other.histories | Some _ ↦ ⊤ ]
+
+-- The columns of a text are checked against the schema before anything is read. A reader can
+-- be left with bytes that nobody asked for. The scan goes on the same, whatever they are.
 abbrev pub fitting : {E : Type 0} → (E → scan-ScanError) → Fit → Result Table E → Option scan-ScanError
 fitting wrap _ (Err error) = Some (wrap error)
 fitting _ fit (Ok empty) = elim (accepted (header empty) fit.0 fit.1) [ Err error ↦ Some (scan-ScanError.Schema error) | Ok _ ↦ None ]
@@ -133,23 +143,23 @@ ReadsText {E = E} wrap no_rows None size visits run before result after end = co
   (Lift {0, 𝓁} ((result ≡ Err (wrap no_rows)) × (after ≡ before) × (end ≡ run)))
   ((read : Result ℕ E) × visits read × (result ≡ all_read wrap read))
 
-abbrev pub ReadsStreamFile {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → Reading S ℕ → scan-Scan → (limit : ℕ) → batch-schema-Schema → scan-files-Stream
+abbrev pub ReadsStreamFile {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (same : V → V → Type 0) → Reading S ℕ → scan-Scan → (limit : ℕ) → batch-schema-Schema → scan-files-Stream
   → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
-ReadsStreamFile shows reads scan limit schema scan-files-Stream.Arrow = ReadsStream shows reads scan limit (Some (record { now = schema }))
-ReadsStreamFile {V = V} {S = S} shows reads scan limit schema (scan-files-Stream.Csv fields size) = λ run before result after end.
+ReadsStreamFile shows same reads scan limit schema scan-files-Stream.Arrow = ReadsStream shows reads scan limit (Some (record { now = schema }))
+ReadsStreamFile {V = V} {S = S} shows same reads scan limit schema (scan-files-Stream.Csv fields size) = λ run before result after end.
   ReadsText {V = V} {S = S} scan-ScanError.Csv csv-batches-BatchReadError.ZeroBatchSize (fitting scan-ScanError.Csv (fit_of schema) (schema_checked (csv_columns fields.now))) size
-    (λ read. Visited reads (λ broke text read last. VisitsBatches (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit false broke run text read last) (is_unread read) before after read end)
+    (λ read. Visited reads (λ broke text read last. (left : ScanRun V) × VisitsBatches (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit false broke run text read left × SameRun same scan.operations left last) (is_unread read) before after read end)
     run before result after end
-ReadsStreamFile {V = V} {S = S} shows reads scan limit schema (scan-files-Stream.JsonLines fields size) = λ run before result after end.
+ReadsStreamFile {V = V} {S = S} shows same reads scan limit schema (scan-files-Stream.JsonLines fields size) = λ run before result after end.
   ReadsText {V = V} {S = S} scan-ScanError.JsonLines jsonl-Error.ZeroBatchSize (fitting scan-ScanError.JsonLines (fit_of schema) (json_checked (json_columns fields.now))) size
-    (λ read. Visited reads (λ broke text read last. VisitsLines (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit broke run text read last) (is_cut_off read) before after read end)
+    (λ read. Visited reads (λ broke text read last. (left : ScanRun V) × VisitsLines (TakesBatch shows scan (Some (record { now = schema }))) fields.now size limit broke run text read left × SameRun same scan.operations left last) (is_cut_off read) before after read end)
     run before result after end
 
-abbrev pub ReadsFormat {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → Reading S ℕ → Seeking S → Giving S ℕ → scan-Scan → batch-schema-Schema → scan-files-Format
+abbrev pub ReadsFormat {𝓁} : {V S : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (same : V → V → Type 0) → (bits : ℕ) → Reading S ℕ → Seeking S → Giving S ℕ → scan-Scan → batch-schema-Schema → scan-files-Format
   → ScanRun V → (before : S) → Result ⊤ scan-ScanError → (after : S) → ScanRun V → Type 𝓁
-ReadsFormat shows bits reads seeks tells scan schema scan-files-Format.Parquet = ReadsParquetFile shows (Seekers bits reads seeks tells) scan (fit_of schema)
-ReadsFormat shows bits reads seeks tells scan schema scan-files-Format.ArrowFile = ReadsArrowFile shows (Seekers bits reads seeks tells) scan (Some (record { now = schema }))
-ReadsFormat shows bits reads _ _ scan schema (scan-files-Format.Sequential stream) = ReadsStreamFile shows reads scan (2 ^ bits - 1) schema stream
+ReadsFormat shows same bits reads seeks tells scan schema scan-files-Format.Parquet = ReadsParquetFile shows (Seekers bits reads seeks tells) scan (fit_of schema)
+ReadsFormat shows same bits reads seeks tells scan schema scan-files-Format.ArrowFile = ReadsArrowFile shows (Seekers bits reads seeks tells) scan (Some (record { now = schema }))
+ReadsFormat shows same bits reads _ _ scan schema (scan-files-Format.Sequential stream) = ReadsStreamFile shows same reads scan (2 ^ bits - 1) schema stream
 
 -- ---- One file of the list
 
@@ -164,8 +174,8 @@ some_seek _ _ _ _ = ⊤
 abbrev pub some_place : Giving ⊤ ℕ
 some_place _ _ _ = ⊤
 
-abbrev pub ReadsUnknown {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → scan-Scan → batch-schema-Schema → scan-files-Format → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
-ReadsUnknown shows bits scan schema format run result end = ReadsFormat shows bits some_bytes some_seek some_place scan schema format run tt result tt end
+abbrev pub ReadsUnknown {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (same : V → V → Type 0) → (bits : ℕ) → scan-Scan → batch-schema-Schema → scan-files-Format → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+ReadsUnknown shows same bits scan schema format run result end = ReadsFormat shows same bits some_bytes some_seek some_place scan schema format run tt result tt end
 
 -- What the caller put in the list.
 pub data SourceNow : Type 0 where
@@ -182,11 +192,11 @@ source_now input = elim input.field-0 [
   ]
 
 -- A path that can't be opened gives an error with the reason that the system gave.
-abbrev pub ReadsSource {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (bits : ℕ) → scan-Scan → batch-schema-Schema → SourceNow → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
-ReadsSource shows bits scan schema (lent_reader format) run result end = ReadsUnknown shows bits scan schema format run result end
-ReadsSource shows bits scan schema (at_path path format) run result end = ReadsUnknown shows bits scan schema format run result end
+abbrev pub ReadsSource {𝓁} : {V : Type 0} → (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) → (same : V → V → Type 0) → (bits : ℕ) → scan-Scan → batch-schema-Schema → SourceNow → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type 𝓁
+ReadsSource shows same bits scan schema (lent_reader format) run result end = ReadsUnknown shows same bits scan schema format run result end
+ReadsSource shows same bits scan schema (at_path path format) run result end = ReadsUnknown shows same bits scan schema format run result end
   ⊎ Lift {0, 𝓁} ((kind : _) × (result ≡ Err (scan-ScanError.Open (record { bytes = path }) kind)) × (end ≡ run))
-ReadsSource shows bits scan schema (lent_table batch) run result end = (goes : Bool) × AcceptsAligned shows scan schema run batch.columns goes end × (result ≡ Ok tt)
+ReadsSource shows same bits scan schema (lent_table batch) run result end = (goes : Bool) × AcceptsAligned shows scan schema run batch.columns goes end × (result ≡ Ok tt)
 
 -- ---- The whole list
 
@@ -196,18 +206,18 @@ file_fault (Err error) _ = Some error
 file_fault (Ok _) error = error
 
 -- The files are asked for one at a time, and none after the scan is over.
-mod _ {𝓁 𝓂} {I V : Type 0} (gives : I → Option scan-files-Input → I → Type 𝓂) (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) (bits : ℕ) (scan : scan-Scan) (schema : batch-schema-Schema) where
+mod _ {𝓁 𝓂} {I V : Type 0} (gives : I → Option scan-files-Input → I → Type 𝓂) (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) (same : V → V → Type 0) (bits : ℕ) (scan : scan-Scan) (schema : batch-schema-Schema) where
   pub data ReadsFiles : (index : ℕ) → I → ScanRun V → Result ⊤ scan-ScanError → ScanRun V → Type (𝓁 ⊔ 𝓂) where
     no_more_files : {index : ℕ} {files left : I} {run : ScanRun V} → gives files None left → ReadsFiles index files run (Ok tt) run
     file_failed : {index : ℕ} {files left : I} {run end : ScanRun V} {input : scan-files-Input} {read : Result ⊤ scan-ScanError} {error : scan-ScanError}
-      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read end → file_fault read end.error ≡ Some error
+      → gives files (Some input) left → ReadsSource shows same bits scan schema (source_now input) run read end → file_fault read end.error ≡ Some error
       → ReadsFiles index files run (Err (scan-ScanError.File index error)) end
     last_file : {index : ℕ} {files left : I} {run end : ScanRun V} {input : scan-files-Input} {read : Result ⊤ scan-ScanError}
-      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read end → file_fault read end.error ≡ None → is_over scan end ≡ true
+      → gives files (Some input) left → ReadsSource shows same bits scan schema (source_now input) run read end → file_fault read end.error ≡ None → is_over scan end ≡ true
       → ReadsFiles index files run (Ok tt) end
     next_file : {index : ℕ} {files left : I} {run middle end : ScanRun V} {input : scan-files-Input} {read result : Result ⊤ scan-ScanError}
-      → gives files (Some input) left → ReadsSource shows bits scan schema (source_now input) run read middle → file_fault read middle.error ≡ None → is_over scan middle ≡ false
-      → ReadsFiles (counted 18446744073709551615 index) left middle result end → ReadsFiles index files run result end
+      → gives files (Some input) left → ReadsSource shows same bits scan schema (source_now input) run read middle → file_fault read middle.error ≡ None → is_over scan middle ≡ false
+      → ReadsFiles (counted (2 ^ bits - 1) index) left middle result end → ReadsFiles index files run result end
 
   -- The steps are tried on the schema first. `Ends` tells what the end of the scan and what the visitor then holds come to.
   abbrev pub ScansFilesTo : (begins : I → Type 0) → (visit : V) → (Ends : Result ℕ scan-ScanError → V → Type 0) → Type (𝓁 ⊔ 𝓂)

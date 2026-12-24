@@ -137,7 +137,7 @@ impl Scan {
     where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
-            (end : F) × specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit (λ scanned held. (result ≡ scanned) × (end ≡ held))
+            (end : F) × specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post specs.Same usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit (λ scanned held. (result ≡ scanned) × (end ≡ held))
               × F-Drop.dropped end
         }
     {
@@ -148,7 +148,7 @@ impl Scan {
     pub(super) fn scan_files<'a, I, F: Drop + FnMut(RecordBatch) -> bool>(&self, schema: &Schema, files: I, visit: &mut F) -> Result<usize, ScanError>
     where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
-        ensures { specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit.old (λ scanned held. (result ≡ scanned) × (visit.new ≡ held)) }
+        ensures { specs.ScansFilesTo I-IntoIter-Iterator.next_gives F-FnMut.post specs.Same usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) visit.old (λ scanned held. (result ≡ scanned) × (visit.new ≡ held)) }
     {
         let mut exec = self.executor(visit);
         match exec.validate(&schema.empty_batch()) {
@@ -167,7 +167,7 @@ impl Scan {
     pub fn collect_files<'a, I>(&self, schema: &Schema, files: I) -> Result<Vec<RecordBatch>, ScanError>
     where I: Drop + IntoIterator<Item = Input<'a>>, I::IntoIter: Drop
         ensures {
-            specs.ScansFilesTo I-IntoIter-Iterator.next_gives specs.Gathers usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) []
+            specs.ScansFilesTo I-IntoIter-Iterator.next_gives specs.Gathers specs.Same usize_bits self.now schema.now (I-IntoIterator.into_iter_gives files) []
               (λ scanned kept. result ≡ specs.all_kept scanned kept)
         }
     {
@@ -242,7 +242,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
             (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
-              → (after : specs.ScanRun F) × specs.ReadsFiles I-Iterator.next_gives F-FnMut.post usize_bits scan schema.now 0 files.old run result after
+              → (after : specs.ScanRun F) × specs.ReadsFiles I-Iterator.next_gives F-FnMut.post specs.Same usize_bits scan schema.now 0 files.old run result after
                   × specs.Leaves scan last self.new result after
         }
     {
@@ -261,7 +261,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
             (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
-              → (after : specs.ScanRun F) × specs.ReadsSource F-FnMut.post usize_bits scan schema.now (specs.source_now input) run result after
+              → (after : specs.ScanRun F) × specs.ReadsSource F-FnMut.post specs.Same usize_bits scan schema.now (specs.source_now input) run result after
                   × specs.Leaves scan last self.new result after
         }
     {
@@ -283,40 +283,58 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
             (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
-              → (after : specs.ScanRun F) × specs.ReadsStreamFile F-FnMut.post R-Read.read_gives scan (2 ^ usize_bits - 1) schema.now format run reader.old result reader.new after
+              → (after : specs.ScanRun F) × specs.ReadsStreamFile F-FnMut.post specs.Same R-Read.read_gives scan (2 ^ usize_bits - 1) schema.now format run reader.old result reader.new after
                   × specs.Leaves scan last self.new result after
         }
     {
         match format {
             Stream::Arrow => self.read_stream(Some(schema), reader),
-            Stream::Csv(fields, rows) => {
-                let empty = match csv::empty_batch(fields) {
-                    Ok(empty) => empty,
-                    Err(error) => return Err(ScanError::Csv(error)),
-                };
-                match schema.validate(&empty) {
-                    Ok(()) => (),
-                    Err(error) => return Err(ScanError::Schema(error)),
-                }
-                match self.read_csv(Some(schema), reader, fields, rows, false) {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(ScanError::Csv(error)),
-                }
-            }
-            Stream::JsonLines(fields, rows) => {
-                let empty = match jsonl::empty_batch(fields) {
-                    Ok(empty) => empty,
-                    Err(error) => return Err(ScanError::JsonLines(error)),
-                };
-                match schema.validate(&empty) {
-                    Ok(()) => (),
-                    Err(error) => return Err(ScanError::Schema(error)),
-                }
-                match self.read_jsonl(Some(schema), reader, fields, rows) {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(ScanError::JsonLines(error)),
-                }
-            }
+            Stream::Csv(fields, rows) => self.csv_text(schema, reader, fields, rows),
+            Stream::JsonLines(fields, rows) => self.json_text(schema, reader, fields, rows),
+        }
+    }
+
+    fn csv_text<R: Drop + Read>(&mut self, schema: &Schema, reader: &mut R, fields: &[(&str, csv::CsvType)], rows: usize) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsStreamFile F-FnMut.post specs.Same R-Read.read_gives scan (2 ^ usize_bits - 1) schema.now (scan_files_Stream.Csv fields rows) run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let empty = match csv::empty_batch(fields) {
+            Ok(empty) => empty,
+            Err(error) => return Err(ScanError::Csv(error)),
+        };
+        match schema.validate(&empty) {
+            Ok(()) => (),
+            Err(error) => return Err(ScanError::Schema(error)),
+        }
+        match self.read_csv(Some(schema), reader, fields, rows, false) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(ScanError::Csv(error)),
+        }
+    }
+
+    fn json_text<R: Drop + Read>(&mut self, schema: &Schema, reader: &mut R, fields: &[(&str, jsonl::JsonType)], rows: usize) -> Result<(), ScanError>
+        requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
+        ensures {
+            (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
+              → (after : specs.ScanRun F) × specs.ReadsStreamFile F-FnMut.post specs.Same R-Read.read_gives scan (2 ^ usize_bits - 1) schema.now (scan_files_Stream.JsonLines fields rows) run reader.old result reader.new after
+                  × specs.Leaves scan last self.new result after
+        }
+    {
+        let empty = match jsonl::empty_batch(fields) {
+            Ok(empty) => empty,
+            Err(error) => return Err(ScanError::JsonLines(error)),
+        };
+        match schema.validate(&empty) {
+            Ok(()) => (),
+            Err(error) => return Err(ScanError::Schema(error)),
+        }
+        match self.read_jsonl(Some(schema), reader, fields, rows) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(ScanError::JsonLines(error)),
         }
     }
 
@@ -324,7 +342,7 @@ impl<'a, F: Drop + FnMut(RecordBatch) -> bool> Executor<'a, F> {
         requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
         ensures {
             (scan : _) (last : F) (run : specs.ScanRun F) → specs.RunsAs scan last self.old run → run.error ≡ None
-              → (after : specs.ScanRun F) × specs.ReadsFormat F-FnMut.post usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives scan schema.now format run reader.old result reader.new after
+              → (after : specs.ScanRun F) × specs.ReadsFormat F-FnMut.post specs.Same usize_bits R-Read.read_gives R-Seek.seek_gives R-Seek.stream_position_gives scan schema.now format run reader.old result reader.new after
                   × specs.Leaves scan last self.new result after
         }
     {
