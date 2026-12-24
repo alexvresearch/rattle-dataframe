@@ -252,7 +252,7 @@ impl CompactColumn {
         requires inside { row < self.now.len }
         ensures { result ≡ specs.present self.now.validity row }
     {
-        self.validity.is_empty() || bit(&self.validity, row)
+        is_present(&self.validity, row)
     }
 
     #[inline(always)]
@@ -463,6 +463,67 @@ fn spread<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + std::marker::Unc
     out.push(pick(mask, 7, h, read));
 }
 
+/// Every row of these buffers. Without a bitmap all of them are present.
+fn decode<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + std::marker::Unconditional>(
+    validity: &[u8], values: &[u8], len: usize, out: &mut Vec<Option<T>>, read: F,
+)
+    requires width { (0 < W) × (length values.now ≡ len * W) }
+    requires marks { (length validity.now ≡ 0) ⊎ (length validity.now ≡ specs.bitmap_len len) }
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
+          out.new ≡ specs.readings (λ row. value (specs.word W values.now row)) validity.now 0 len
+    }
+{
+    let words = values.as_chunks::<W>().0;
+    out.clear();
+    out.reserve(words.len());
+    if validity.is_empty() {
+        out.extend(words.iter().map(|word| Some(read(*word))));
+        return;
+    }
+    let (groups, tail) = words.as_chunks::<8>();
+    for (group, &mask) in groups.iter().zip(validity) { spread(mask, group, &read, out); }
+    if let Some(&mask) = validity.get(groups.len()) {
+        for (place, word) in tail.iter().enumerate() { out.push(pick(mask, place, word, &read)); }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn is_present(validity: &[u8], row: usize) -> bool
+    ensures { result ≡ specs.present validity.now row }
+{
+    validity.is_empty() || bit(validity, row)
+}
+
+/// Replace a column of this type by the rows of these buffers.
+pub(crate) fn unpack_parts(ty: DataType, len: usize, validity: &[u8], values: &[u8], column: &mut Column) -> Result<(), CompactError>
+    requires sized { specs.Sized ty len validity.now values.now }
+    ensures returns {
+        result ≡ cond (eqb (specs.type_code ty) (specs.type_code (specs.type_of column.old))) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
+    }
+    ensures cells {
+        column.new ≡ cond (eqb (specs.type_code ty) (specs.type_code (specs.type_of column.old)))
+          (specs.unpacked column.old (specs.buffers_of ty len validity.now values.now)) column.old
+    }
+{
+    if code(ty) != code(column.data_type()) { return Err(CompactError::TypeMismatch); }
+    match column {
+        Column::Int32(v) | Column::Date32(v) => decode(validity, values, len, v, i32::from_le_bytes),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => decode(validity, values, len, v, i64::from_le_bytes),
+        Column::Float32(v) => decode(validity, values, len, v, f32::from_le_bytes),
+        Column::Float64(v) => decode(validity, values, len, v, f64::from_le_bytes),
+        Column::Boolean(v) => {
+            v.clear();
+            v.reserve(len);
+            for i in 0..len {
+                v.push(if is_present(validity, i) { Some(bit(values, i)) } else { None });
+            }
+        }
+        _ => return Err(CompactError::UnsupportedType(ty)),
+    }
+    Ok(())
+}
+
 // Null payloads are zeroed. Keep no validity buffer for dense inputs.
 fn encode<T: Drop + Copy, const W: usize, F: Drop + Fn(T) -> [u8; W]>(
     ty: DataType, input: &[Option<T>], bytes: F,
@@ -530,30 +591,6 @@ impl CompactColumn {
         }
     }
 
-    fn decode<T: Drop, const W: usize, F: Drop + Fn([u8; W]) -> T + std::marker::Unconditional>(
-        &self, out: &mut Vec<Option<T>>, read: F,
-    )
-        requires width { (0 < W) × (length self.now.values ≡ self.now.len * W) }
-        requires marks { (length self.now.validity ≡ 0) ⊎ (length self.now.validity ≡ specs.bitmap_len self.now.len) }
-        ensures {
-            (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it) →
-              out.new ≡ specs.readings (λ row. value (specs.word W self.now.values row)) self.now.validity 0 self.now.len
-        }
-    {
-        let words = self.values.as_chunks::<W>().0;
-        out.clear();
-        out.reserve(words.len());
-        if self.validity.is_empty() {
-            out.extend(words.iter().map(|word| Some(read(*word))));
-            return;
-        }
-        let (groups, tail) = words.as_chunks::<8>();
-        for (group, &mask) in groups.iter().zip(&self.validity) { spread(mask, group, &read, out); }
-        if let Some(&mask) = self.validity.get(groups.len()) {
-            for (place, word) in tail.iter().enumerate() { out.push(pick(mask, place, word, &read)); }
-        }
-    }
-
     /// Replace a column of the same logical type. Retain capacity across batches.
     pub fn unpack_into(&self, column: &mut Column) -> Result<(), CompactError>
         ensures returns {
@@ -564,22 +601,7 @@ impl CompactColumn {
               (specs.unpacked column.old self.now) column.old
         }
     {
-        if code(self.ty) != code(column.data_type()) { return Err(CompactError::TypeMismatch); }
-        match column {
-            Column::Int32(v) | Column::Date32(v) => self.decode(v, i32::from_le_bytes),
-            Column::Int64(v) | Column::Timestamp(_, _, v) => self.decode(v, i64::from_le_bytes),
-            Column::Float32(v) => self.decode(v, f32::from_le_bytes),
-            Column::Float64(v) => self.decode(v, f64::from_le_bytes),
-            Column::Boolean(v) => {
-                v.clear();
-                v.reserve(self.len);
-                for i in 0..self.len {
-                    v.push(if self.present(i) { Some(bit(&self.values, i)) } else { None });
-                }
-            }
-            _ => return Err(CompactError::UnsupportedType(self.ty)),
-        }
-        Ok(())
+        unpack_parts(self.ty, self.len, &self.validity, &self.values, column)
     }
 
     pub fn to_column(&self) -> Column

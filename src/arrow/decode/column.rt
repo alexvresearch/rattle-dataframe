@@ -1,0 +1,93 @@
+//! One column from its buffers.
+
+use super::buffers::Buffers;
+use crate::arrow::flat::{size, word};
+use crate::arrow::{Budget, Error};
+use crate::batch::{Column, DataType};
+use crate::compact::{is_present, size as storage, unpack_parts};
+use std::marker::Unconditional;
+
+/// Rows of one width. Arrow may pad them past the last row.
+fn fixed(ty: DataType, n: usize, validity: &[u8], data: &[u8]) -> Result<Column, Error>
+    requires { (length validity.now ≡ 0) ⊎ (length validity.now ≡ specs.bitmap_len n) }
+    ensures { result ≡ specs.fixed_from ty n validity.now data.now }
+{
+    let Ok(len) = storage(ty, n) else { return Err(Error::InvalidBuffer) };
+    if data.len() < len { return Err(Error::InvalidBuffer); }
+    let mut column = ty.empty();
+    // The new column has this type, which is always read.
+    let _ = unpack_parts(ty, n, validity, &data[..len], &mut column);
+    Ok(column)
+}
+
+/// The place where a row ends.
+fn offset(offsets: &[u8], row: usize) -> Result<usize, Error>
+    requires { 4 * row < 2 ^ 63 }
+    ensures { result ≡ specs.offset_at offsets.now row }
+{
+    size(word(offsets, 4 * row)? as i64)
+}
+
+/// Rows of different lengths, one after another. The offsets say where each one ends.
+fn variable<T: Drop, F: Drop + Fn(&[u8]) -> Result<T, Error> + Unconditional>(
+    validity: &[u8], n: usize, offsets: &[u8], data: &[u8], read: F,
+) -> Result<Vec<Option<T>>, Error>
+    ensures {
+        (value : List ℕ → _) → ((it : _) (made : _) → F-Fn.post read it made → made ≡ value it.now) →
+          result ≡ specs.variable_from value validity.now n offsets.now data.now
+    }
+{
+    if n == 0 && offsets.is_empty() { return Ok(Vec::new()); }
+    if offsets.len() / 4 <= n { return Err(Error::InvalidBuffer); }
+    let mut start = offset(offsets, 0)?;
+    if start > data.len() { return Err(Error::InvalidBuffer); }
+    let mut values = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let end = offset(offsets, i + 1)?;
+        if end < start || end > data.len() { return Err(Error::InvalidBuffer); }
+        values.push(if is_present(validity, i) { Some(read(&data[start..end])?) } else { None });
+        start = end;
+        i += 1;
+    }
+    Ok(values)
+}
+
+fn owned(bytes: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ Ok bytes.now }
+{
+    Ok(bytes.to_vec())
+}
+
+fn text(bytes: &[u8]) -> Result<String, Error>
+    ensures { result ≡ specs.text_from bytes.now }
+{
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(String::from(text)),
+        Err(_) => Err(Error::InvalidUtf8),
+    }
+}
+
+impl<'a> Buffers<'a> {
+    pub(super) fn column(&mut self, ty: DataType, n: usize, nulls: usize, budget: &mut Budget) -> Result<Column, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, (specs.left_now self.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+              ≡ specs.next_column ty n nulls (specs.left_now self.old) (specs.budget_now budget.old)
+        }
+    {
+        let bitmap = self.validity(n, nulls, budget)?;
+        let values = self.take(budget)?;
+        match ty {
+            DataType::Categorical => Err(Error::UnsupportedType),
+            DataType::Binary => {
+                let data = self.take(budget)?;
+                Ok(Column::Binary(variable(bitmap.bytes(), n, values.bytes(), data.bytes(), owned)?))
+            }
+            DataType::Utf8 => {
+                let data = self.take(budget)?;
+                Ok(Column::Utf8(variable(bitmap.bytes(), n, values.bytes(), data.bytes(), text)?))
+            }
+            _ => fixed(ty, n, bitmap.bytes(), values.bytes()),
+        }
+    }
+}

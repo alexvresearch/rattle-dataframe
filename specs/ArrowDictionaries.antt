@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Traits.Cmp use Ordering, int_cmp
+from Rattle.dataframe.specs.ArrowColumns use bad_buffer, layout_from, next_column, nulls_at
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, byte_field, child_of, long_field, on_ok
+from Rattle.dataframe.specs.ArrowSchemas use ArrowField
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow
+from Rattle.dataframe.specs.Changes use joined_columns
+from Rattle.dataframe.specs.Columns use is_blank, type_of
+from Rattle.dataframe.specs.Compact use present, word
+from Rattle.dataframe.specs.Schemas use blank, same_type
+from Rattle.dataframe.types use arrow-Error, arrow-decode-dictionary-Dictionaries, arrow-decode-dictionary-Encoding, arrow-decode-dictionary-Entry, batch-Column, batch-DataType
+from Rattle.std.specs.Collections.BTree use altered, entries, lookup
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- Dictionaries, which other columns choose their values from.
+
+-- Each number's dictionary, by number, and how many bytes of text can still be copied from them.
+abbrev pub Shelf : Type 0
+Shelf = List (ℤ × arrow-decode-dictionary-Entry)
+
+abbrev pub shelf_now : arrow-decode-dictionary-Dictionaries → Shelf × ℕ
+shelf_now it = (entries it.entries, it.bytes_left)
+
+abbrev pub by_id : ℤ → ℤ → Ordering
+by_id id other = int_cmp id other
+
+abbrev pub entry_with : (defined : Bool) → batch-Column → arrow-decode-dictionary-Entry
+entry_with defined values = record { defined = defined; values = values }
+
+-- The number of a field's dictionary is new, or has a dictionary of the same type.
+abbrev pub entering : Shelf → (id : ℤ) → batch-DataType → Result Shelf arrow-Error
+entering shelf id type = elim (lookup (by_id id) shelf) as (λ _. Result Shelf arrow-Error) [
+    Some entry ↦ cond (same_type (type_of entry.values) type) (Ok shelf) (Err arrow-Error.SchemaMismatch)
+  | None ↦ let entry = entry_with false (blank type 0) in Ok (altered (by_id id) (Some (id, entry)) (Some entry) shelf)
+  ]
+
+abbrev pub entering_one : Shelf → ArrowField → Result Shelf arrow-Error
+entering_one shelf (_, (type, (_, encoding))) = elim encoding as (λ _. Result Shelf arrow-Error) [ None ↦ Ok shelf | Some it ↦ entering shelf it.id type ]
+
+abbrev pub entering_all : Shelf → List ArrowField → Result Shelf arrow-Error
+entering_all shelf [] = Ok shelf
+entering_all shelf (field ∷ rest) = on_ok (entering_one shelf field) (λ shelf. entering_all shelf rest)
+
+-- A message replaces a dictionary's values or adds to them. A file defines each only once.
+abbrev pub adds : (delta : ℕ) (defined file : Bool) → Result Bool arrow-Error
+adds delta defined file = cond (ltb 1 delta || ((eqb delta 1 && not defined) || (file && (eqb delta 0 && defined)))) (Err arrow-Error.InvalidMetadata) (Ok (eqb delta 1))
+
+abbrev pub single_column : FlatTable → (body : List ℕ) → batch-DataType → BudgetNow → Result (batch-Column × BudgetNow) arrow-Error
+single_column meta body type budget = on_ok (layout_from meta 1 0 budget) (λ it. let (rows, (nodes, (places, codec))) = it.0 in
+  on_ok (nulls_at nodes 0 rows) (λ nulls. on_ok (next_column type rows nulls (codec, (places, (body, 0))) it.1) (λ column.
+    cond (is_blank column.1.0.1.0) (Ok (column.0, column.1.1)) bad_buffer)))
+
+abbrev pub values_after : (more : Bool) → (old new : batch-Column) → Result batch-Column arrow-Error
+values_after false _ new = Ok new
+values_after true old new = elim (joined_columns old new) as (λ _. Result batch-Column arrow-Error) [ Ok it ↦ Ok it | Err _ ↦ Err arrow-Error.SchemaMismatch ]
+
+abbrev pub defining : FlatTable → (body : List ℕ) (file : Bool) → Shelf × ℕ → BudgetNow → Result ((Shelf × ℕ) × BudgetNow) arrow-Error
+defining header body file (shelf, left) budget = on_ok (long_field header 0) (λ id. elim (lookup (by_id id) shelf) as (λ _. Result ((Shelf × ℕ) × BudgetNow) arrow-Error) [
+    None ↦ Err arrow-Error.InvalidMetadata
+  | Some entry ↦ on_ok (on_ok (byte_field header 2) (λ delta. adds delta entry.defined file)) (λ more.
+      on_ok (on_ok (child_of header 1) (λ meta. single_column meta body (type_of entry.values) budget)) (λ it.
+        on_ok (values_after more entry.values it.0) (λ values. Ok ((altered (by_id id) None (Some (entry_with true values)) shelf, left), it.1))))
+  ])
+
+-- ---- Choosing from one
+
+-- An index has 1, 2, 4 or 8 bytes. A negative one has its top bit set.
+abbrev pub index_of : (signed : Bool) → List ℕ → Result ℕ arrow-Error
+index_of signed bytes = cond (signed && ltb 127 (get_or bytes (length bytes - 1) 0)) bad_buffer
+  (cond (eqb (length bytes) 1 || (eqb (length bytes) 2 || (eqb (length bytes) 4 || eqb (length bytes) 8))) (Ok (of_little_endian bytes)) bad_buffer)
+
+-- A row of the dictionary, and what is left of the allowance.
+abbrev pub chosen_from : {A : Type 0} → (long : A → ℕ) → List (Option A) → (index left : ℕ) → Result (Option A × ℕ) arrow-Error
+chosen_from {A} long dictionary index left = elim (get_elem? dictionary index) as (λ _. Result (Option A × ℕ) arrow-Error) [
+    None ↦ bad_buffer
+  | Some None ↦ Ok (None, left)
+  | Some (Some it) ↦ cond (ltb left (long it)) (Err arrow-Error.LimitExceeded) (Ok (Some it, left - long it))
+  ]
+
+abbrev pub gathered_row : {A : Type 0} → (long : A → ℕ) → (signed there : Bool) (bytes : List ℕ) → List (Option A) → (left : ℕ) → Result (Option A × ℕ) arrow-Error
+gathered_row _ _ false _ _ left = Ok (None, left)
+gathered_row long signed true bytes dictionary left = on_ok (index_of signed bytes) (λ index. chosen_from long dictionary index left)
+
+-- The rows from `row` on.
+abbrev pub gathered_rows : {A : Type 0} → (long : A → ℕ) → (signed : Bool) (width : ℕ) (validity indices : List ℕ) → List (Option A) → (left row rows : ℕ) → Result (List (Option A) × ℕ) arrow-Error
+gathered_rows _ _ _ _ _ _ left _ zero = Ok ([], left)
+gathered_rows long signed width validity indices dictionary left row (suc rows) =
+  on_ok (gathered_row long signed (present validity row) (word width indices row) dictionary left) (λ first.
+    on_ok (gathered_rows long signed width validity indices dictionary first.1 (row + 1) rows) (λ more. Ok (first.0 ∷ more.0, more.1)))
+
+abbrev pub no_length : {A : Type 0} → A → ℕ
+no_length _ = 0
+
+abbrev pub expanded_from : arrow-decode-dictionary-Encoding → (rows : ℕ) (validity indices : List ℕ) → batch-Column → (left : ℕ) → Result (batch-Column × ℕ) arrow-Error
+expanded_from encoding rows validity indices column left = elim column as (λ _. Result (batch-Column × ℕ) arrow-Error) [
+    batch-Column.Date32 v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Date32 it.0, it.1))
+  | batch-Column.Timestamp unit zone v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Timestamp unit zone it.0, it.1))
+  | batch-Column.Int32 v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Int32 it.0, it.1))
+  | batch-Column.Int64 v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Int64 it.0, it.1))
+  | batch-Column.Float32 v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Float32 it.0, it.1))
+  | batch-Column.Float64 v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Float64 it.0, it.1))
+  | batch-Column.Boolean v ↦ on_ok (gathered_rows no_length encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Boolean it.0, it.1))
+  | batch-Column.Binary v ↦ on_ok (gathered_rows (λ it. length it) encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Binary it.0, it.1))
+  | batch-Column.Utf8 v ↦ on_ok (gathered_rows (λ it. length it) encoding.signed encoding.width validity indices v left 0 rows) (λ it. Ok (batch-Column.Utf8 it.0, it.1))
+  | batch-Column.Categorical _ ↦ Err arrow-Error.UnsupportedType
+  ]
+
+abbrev pub expanding : arrow-decode-dictionary-Encoding → (rows : ℕ) (validity indices : List ℕ) → Shelf × ℕ → Result (batch-Column × (Shelf × ℕ)) arrow-Error
+expanding encoding rows validity indices (shelf, left) = elim (lookup (by_id encoding.id) shelf) as (λ _. Result (batch-Column × (Shelf × ℕ)) arrow-Error) [
+    None ↦ Err arrow-Error.InvalidMetadata
+  | Some entry ↦ cond (ltb (length indices) (rows * encoding.width)) bad_buffer
+      (on_ok (expanded_from encoding rows validity indices entry.values left) (λ it. Ok (it.0, (shelf, it.1))))
+  ]

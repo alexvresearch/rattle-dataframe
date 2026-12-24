@@ -1,0 +1,182 @@
+//! The buffers of a record batch, in the order they are listed.
+
+use crate::arrow::flat::{size, span, wide, Table};
+use crate::arrow::{Budget, Compression, Error};
+use crate::compact::{bitmap_len, ones};
+
+/// Plain and uncompressed buffers borrow the input. Only a compressed one owns storage.
+#[derive(Drop)]
+pub(super) enum Buffer<'a> {
+    Raw(&'a [u8]),
+    Decoded(Vec<u8>),
+}
+
+impl<'a> Buffer<'a> {
+    pub(super) fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ specs.bytes_in self.now }
+    {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Decoded(bytes) => bytes,
+        }
+    }
+
+    /// The first bytes alone, if there are more.
+    pub(super) fn cut(self, len: usize) -> Self
+        ensures { specs.bytes_in result ≡ take len (specs.bytes_in self) }
+    {
+        match self {
+            Self::Raw(bytes) => Self::Raw(if len < bytes.len() { &bytes[..len] } else { bytes }),
+            Self::Decoded(mut bytes) => {
+                bytes.truncate(len);
+                Self::Decoded(bytes)
+            }
+        }
+    }
+}
+
+/// Where the next buffer starts and how long it is. Buffers don't overlap.
+pub(super) fn descriptor(descriptors: &mut &[u8], end: &mut usize) -> Result<(usize, usize), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, (descriptors.new.now, end.new)) | Err error ↦ Err error ]
+          ≡ specs.next_place descriptors.old.now end.old
+    }
+{
+    let start = size(wide(descriptors, 0)?)?;
+    let len = size(wide(descriptors, 8)?)?;
+    if start < *end || start % 8 != 0 { return Err(Error::InvalidBuffer); }
+    *descriptors = &descriptors[16..];
+    *end = start + len;
+    Ok((start, len))
+}
+
+/// A buffer of a compressed body starts with the size it has unpacked, or -1 if it isn't compressed.
+pub(super) fn unpack<'a>(data: &'a [u8], budget: &mut Budget, codec: Compression) -> Result<Buffer<'a>, Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (specs.bytes_in it, specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.unpacked_buffer data.now codec (specs.budget_now budget.old)
+    }
+{
+    if data.len() < 8 { return Err(Error::InvalidBuffer); }
+    let stored = wide(data, 0)?;
+    let payload = &data[8..];
+    if stored == -1 {
+        budget.take_buffer(payload.len())?;
+        return Ok(Buffer::Raw(payload));
+    }
+    if stored < 0 { return Err(Error::InvalidBuffer); }
+    let expected = stored as usize;
+    budget.take_buffer(expected)?;
+    let decoded = match codec {
+        Compression::Lz4 => ::lz4::decode_frame(payload, expected),
+        Compression::Zstd => ::zstd::decode(payload, expected),
+        Compression::None => None,
+    };
+    match decoded {
+        Some(bytes) => Ok(Buffer::Decoded(bytes)),
+        None => Err(Error::InvalidBuffer),
+    }
+}
+
+/// What is left to read of a batch.
+#[derive(Drop)]
+pub(super) struct Buffers<'a> {
+    pub(super) codec: Compression,
+    pub(super) descriptors: &'a [u8],
+    pub(super) body: &'a [u8],
+    pub(super) end: usize,
+}
+
+impl<'a> Buffers<'a> {
+    pub(super) fn take(&mut self, budget: &mut Budget) -> Result<Buffer<'a>, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (specs.bytes_in it, (specs.left_now self.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+              ≡ specs.next_buffer (specs.left_now self.old) (specs.budget_now budget.old)
+        }
+    {
+        let (start, len) = descriptor(&mut self.descriptors, &mut self.end)?;
+        let data = span(self.body, start, len)?;
+        if data.is_empty() { return Ok(Buffer::Raw(data)); }
+        if let Compression::None = self.codec { return Ok(Buffer::Raw(data)); }
+        unpack(data, budget, self.codec)
+    }
+
+    /// The bitmap of the rows that are there, or nothing if all are.
+    pub(super) fn validity(&mut self, n: usize, nulls: usize, budget: &mut Budget) -> Result<Buffer<'a>, Error>
+        ensures read {
+            elim result [ Ok it ↦ Ok (specs.bytes_in it, (specs.left_now self.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+              ≡ specs.next_validity n nulls (specs.left_now self.old) (specs.budget_now budget.old)
+        }
+        ensures sized {
+            elim result [ Ok it ↦ (length (specs.bytes_in it) ≡ 0) ⊎ (length (specs.bytes_in it) ≡ specs.bitmap_len n) | Err _ ↦ ⊤ ]
+        }
+    {
+        let buffer = self.take(budget)?;
+        let there = bitmap(buffer.bytes(), n, nulls)?;
+        Ok(if there { buffer.cut(bitmap_len(n)) } else { Buffer::Raw(&[]) })
+    }
+}
+
+/// Check a bitmap against the number of absent rows. Tell whether it's needed: it isn't if every
+/// row is present. The last byte can contain arbitrary padding bits.
+fn bitmap(validity: &[u8], n: usize, nulls: usize) -> Result<bool, Error>
+    ensures read { elim result [ Ok needed ↦ Ok (cond needed (take (specs.bitmap_len n) validity.now) []) | Err error ↦ Err error ] ≡ specs.bitmap_from validity.now n nulls }
+    ensures enough { elim result [ Ok needed ↦ needed ≡ true → specs.bitmap_len n ≤ length validity.now | Err _ ↦ ⊤ ] }
+{
+    if validity.is_empty() && nulls == 0 { return Ok(false); }
+    if validity.len() < bitmap_len(n) { return Err(Error::InvalidBuffer); }
+    let there = ones(validity, n);
+    if there > n || n - there != nulls { return Err(Error::InvalidBuffer); }
+    Ok(nulls != 0)
+}
+
+/// The rows, the entries for each column, the buffers' places and the compression.
+pub(super) fn layout<'a>(meta: &Table<'a>, columns: usize, names: usize, budget: &mut Budget)
+    -> Result<(usize, &'a [u8], &'a [u8], Compression), Error>
+    ensures read {
+        elim result [ Ok it ↦ Ok ((it.0, (it.1.now, (it.2.now, it.3))), specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.layout_from (specs.flat_of meta.now) columns names (specs.budget_now budget.old)
+    }
+    ensures entries { elim result [ Ok it ↦ length it.1.now / 16 ≡ columns | Err _ ↦ ⊤ ] }
+{
+    let codec = codec(meta)?;
+    meta.require_empty(4)?;
+    let n = meta.count(0)?;
+    budget.take(n, columns, names)?;
+    let nodes = meta.vector(1, 16)?;
+    if nodes.len() / 16 != columns { return Err(Error::InvalidMetadata); }
+    Ok((n, nodes, meta.vector(2, 16)?, codec))
+}
+
+fn codec(meta: &Table<'_>) -> Result<Compression, Error>
+    ensures { result ≡ specs.codec_from (specs.flat_of meta.now) }
+{
+    if !meta.present(3)? { return Ok(Compression::None); }
+    let config = meta.child(3)?;
+    if config.byte(1)? != 0 { return Err(Error::UnsupportedEncoding); }
+    match config.byte(0)? {
+        0 => Ok(Compression::Lz4),
+        1 => Ok(Compression::Zstd),
+        _ => Err(Error::UnsupportedEncoding),
+    }
+}
+
+/// How many rows of a column are absent. Its entry repeats the number of rows.
+pub(super) fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error>
+    requires { i < length nodes.now / 16 }
+    ensures { result ≡ specs.nulls_at nodes.now i n }
+{
+    let rows = size(wide(nodes, 16 * i)?)?;
+    let nulls = size(wide(nodes, 16 * i + 8)?)?;
+    if rows != n || nulls > n { return Err(Error::InvalidMetadata); }
+    Ok(nulls)
+}
+
+pub(super) fn field_nulls(nullable: bool, nodes: &[u8], i: usize, n: usize) -> Result<usize, Error>
+    requires { i < length nodes.now / 16 }
+    ensures { result ≡ specs.field_nulls nullable nodes.now i n }
+{
+    let nulls = null_count(nodes, i, n)?;
+    if !nullable && nulls != 0 { return Err(Error::InvalidMetadata); }
+    Ok(nulls)
+}

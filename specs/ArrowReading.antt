@@ -1,0 +1,109 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.dataframe.specs.ArrowColumns use Left, bad_buffer, field_nulls, layout_from, next_buffer, next_column, next_validity
+from Rattle.dataframe.specs.ArrowDictionaries use Shelf, defining, entering_all, expanding
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, child_of, list_field, on_ok, size_of, wide_at
+from Rattle.dataframe.specs.ArrowMessages use MessageNow, definitions_in, entries_after, footer_in, invalid, message_at
+from Rattle.dataframe.specs.ArrowSchemas use ArrowField, names_sum, same_schema, schema_in
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow
+from Rattle.dataframe.specs.Columns use Table, checked, is_blank
+from Rattle.dataframe.types use arrow-Error, batch-Column, batch-RecordBatch
+from native.Bool use eqb, ltb
+from native.List use take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use map
+
+-- What a whole Arrow stream or file holds, or the first thing that is wrong with it.
+
+abbrev pub tables_of : List batch-RecordBatch → List Table
+tables_of list = map (λ (it : batch-RecordBatch). it.columns) list
+
+-- The dictionaries with their allowance, and the budget.
+abbrev pub Supplies : Type 0
+Supplies = (Shelf × ℕ) × BudgetNow
+
+-- One column, by value or through a dictionary, and what is left after it.
+abbrev pub arrow_column : ArrowField → (nodes : List ℕ) (column rows : ℕ) → Left → Shelf × ℕ → BudgetNow → Result (batch-Column × (Left × Supplies)) arrow-Error
+arrow_column (_, (type, (nullable, encoding))) nodes column rows left shelf budget = on_ok (field_nulls nullable nodes column rows) (λ nulls.
+  elim encoding as (λ _. Result (batch-Column × (Left × Supplies)) arrow-Error) [
+    None ↦ on_ok (next_column type rows nulls left budget) (λ it. Ok (it.0, (it.1.0, (shelf, it.1.1))))
+  | Some encoding ↦ on_ok (next_validity rows nulls left budget) (λ validity. on_ok (next_buffer validity.1.0 validity.1.1) (λ indices.
+      on_ok (expanding encoding rows validity.0 indices.0 shelf) (λ it. Ok (it.0, (indices.1.0, (it.1, indices.1.1))))))
+  ])
+
+abbrev pub arrow_columns : List ArrowField → (nodes : List ℕ) (column rows : ℕ) → Left → Shelf × ℕ → BudgetNow → Result (Table × (Left × Supplies)) arrow-Error
+arrow_columns [] _ _ _ left shelf budget = Ok ([], (left, (shelf, budget)))
+arrow_columns (field ∷ rest) nodes column rows left shelf budget = on_ok (arrow_column field nodes column rows left shelf budget) (λ it.
+  on_ok (arrow_columns rest nodes (column + 1) rows it.1.0 it.1.1.0 it.1.1.1) (λ more. Ok ((field.0, it.0) ∷ more.0, more.1)))
+
+abbrev pub whole_table : Table → Result Table arrow-Error
+whole_table columns = elim (checked columns) as (λ _. Result Table arrow-Error) [ Ok it ↦ Ok it | Err _ ↦ invalid ]
+
+-- A batch uses every buffer that it lists.
+abbrev pub batch_of : List ArrowField → (header : FlatTable) (body : List ℕ) → Shelf × ℕ → BudgetNow → Result (Table × Supplies) arrow-Error
+batch_of fields header body shelf budget = on_ok (layout_from header (length fields) (names_sum fields) budget) (λ it. let (rows, (nodes, (places, codec))) = it.0 in
+  on_ok (arrow_columns fields nodes 0 rows (codec, (places, (body, 0))) shelf it.1) (λ made. cond (is_blank made.1.0.1.0)
+    (on_ok (whole_table made.0) (λ table. Ok (table, made.1.1))) bad_buffer))
+
+-- ---- Streams
+
+abbrev pub schema_at : (bytes : List ℕ) (at : ℕ) → Result (List ArrowField × ℕ) arrow-Error
+schema_at bytes at = on_ok (message_at bytes at) (λ it. elim it.0 as (λ _. Result (List ArrowField × ℕ) arrow-Error) [
+    None ↦ Err arrow-Error.MissingSchema
+  | Some (tag, (header, (body, _))) ↦ cond (eqb tag 1 && is_blank body) (on_ok (schema_in header) (λ fields. Ok (fields, it.1))) (Err arrow-Error.MissingSchema)
+  ])
+
+-- What a message, or the end, makes of a stream. `next` reads on from a place.
+abbrev pub stream_found : (next : ℕ → Shelf × ℕ → BudgetNow → Result (List Table) arrow-Error) → List ArrowField → (total : ℕ) → Shelf × ℕ → BudgetNow → Option MessageNow × ℕ → Result (List Table) arrow-Error
+stream_found _ _ total _ _ (None, at) = cond (eqb at total) (Ok []) invalid
+stream_found next fields _ shelf budget (Some (tag, (header, (body, _))), at) = cond (eqb tag 2) (on_ok (defining header body false shelf budget) (λ it. next at it.0 it.1))
+  (cond (eqb tag 3) (on_ok (batch_of fields header body shelf budget) (λ it. on_ok (next at it.1.0 it.1.1) (λ more. Ok (it.0 ∷ more)))) (Err arrow-Error.UnsupportedEncoding))
+
+-- The messages from `at` on. No more than `steps` are read, and each takes some bytes.
+abbrev pub stream_from : (steps : ℕ) → List ArrowField → (bytes : List ℕ) (at : ℕ) → Shelf × ℕ → BudgetNow → Result (List Table) arrow-Error
+stream_from zero _ _ _ _ _ = invalid
+stream_from (suc steps) fields bytes at shelf budget = cond (ltb at (length bytes))
+  (on_ok (message_at bytes at) (stream_found (stream_from steps fields bytes) fields (length bytes) shelf budget)) (cond (eqb at (length bytes)) (Ok []) invalid)
+
+abbrev pub full_budget : BudgetNow
+full_budget = (16777216, (67108864, 268435456))
+
+abbrev pub all_dictionaries : List ArrowField → Result (Shelf × ℕ) arrow-Error
+all_dictionaries fields = on_ok (entering_all [] fields) (λ it. Ok (it, 67108864))
+
+abbrev pub stream_of : List ℕ → Result (List Table) arrow-Error
+stream_of bytes = on_ok (schema_at bytes 0) (λ it. on_ok (all_dictionaries it.0) (λ shelf. stream_from (suc (length bytes)) it.0 bytes it.1 shelf full_budget))
+
+-- ---- Files
+
+-- Every message is listed in the footer, in order. Dictionaries are defined, and rows are left for later.
+abbrev pub defined_found : (next : ℕ → List ℕ → List ℕ → Shelf × ℕ → BudgetNow → Result Supplies arrow-Error) → (total : ℕ) (definitions records : List ℕ) → Shelf × ℕ → BudgetNow
+  → Option MessageNow × ℕ → Result Supplies arrow-Error
+defined_found _ total definitions records shelf budget (None, at) = cond (is_blank definitions && (is_blank records && eqb at total)) (Ok (shelf, budget)) invalid
+defined_found next _ definitions records shelf budget (Some (tag, (header, (body, block))), at) = cond (eqb tag 2)
+  (on_ok (entries_after definitions block) (λ after. on_ok (defining header body true shelf budget) (λ it. next at after records it.0 it.1)))
+  (cond (eqb tag 3) (on_ok (entries_after records block) (λ after. next at definitions after shelf budget)) (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub defined_all : (steps : ℕ) → (bytes : List ℕ) (at : ℕ) (definitions records : List ℕ) → Shelf × ℕ → BudgetNow → Result Supplies arrow-Error
+defined_all zero _ _ _ _ _ _ = invalid
+defined_all (suc steps) bytes at definitions records shelf budget =
+  on_ok (message_at bytes at) (defined_found (defined_all steps bytes) (length bytes) definitions records shelf budget)
+
+abbrev pub record_at : (bytes records : List ℕ) (entry : ℕ) → List ArrowField → Shelf × ℕ → BudgetNow → Result (Table × Supplies) arrow-Error
+record_at bytes records entry fields shelf budget = on_ok (on_ok (wide_at records (24 * entry)) size_of) (λ at. on_ok (message_at bytes at) (λ it.
+  elim it.0 as (λ _. Result (Table × Supplies) arrow-Error) [ None ↦ invalid | Some (_, (header, (body, _))) ↦ batch_of fields header body shelf budget ]))
+
+abbrev pub records_from : (bytes records : List ℕ) (entry left : ℕ) → List ArrowField → Shelf × ℕ → BudgetNow → Result (List Table) arrow-Error
+records_from _ _ _ zero _ _ _ = Ok []
+records_from bytes records entry (suc left) fields shelf budget = on_ok (record_at bytes records entry fields shelf budget) (λ next.
+  on_ok (records_from bytes records (entry + 1) left fields next.1.0 next.1.1) (λ more. Ok (next.0 ∷ more)))
+
+-- The schema stands both at the start and in the footer.
+abbrev pub indexed_from : (bytes : List ℕ) → (root : FlatTable) → Result (List Table) arrow-Error
+indexed_from bytes root = on_ok (schema_at bytes 8) (λ it. on_ok (all_dictionaries it.0) (λ shelf. on_ok (on_ok (child_of root 1) schema_in) (λ again_.
+  cond (same_schema again_ it.0) (on_ok (definitions_in root) (λ definitions. on_ok (list_field root 3 24) (λ records.
+    on_ok (defined_all (suc (length bytes)) bytes it.1 definitions records shelf full_budget) (λ next.
+      records_from bytes records 0 (length records / 24) it.0 next.0 next.1)))) (Err arrow-Error.SchemaMismatch))))
+
+abbrev pub file_of : List ℕ → Result (List Table) arrow-Error
+file_of input = on_ok (footer_in input) (λ it. indexed_from (take it.0 input) it.1)

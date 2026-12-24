@@ -1,0 +1,61 @@
+//! A record batch from its message.
+
+use super::buffers::{field_nulls, layout, Buffers};
+use super::dictionary::Dictionaries;
+use super::schema::{names_size, Field};
+use crate::arrow::flat::Table;
+use crate::arrow::{Budget, Error};
+use crate::batch::{Column, RecordBatch};
+
+ghost { from std.List use map };
+
+fn column(field: &Field<'_>, nodes: &[u8], i: usize, n: usize, buffers: &mut Buffers<'_>, dictionaries: &mut Dictionaries, budget: &mut Budget)
+    -> Result<Column, Error>
+    requires { i < length nodes.now / 16 }
+    ensures {
+        elim result [ Ok it ↦ Ok (it, (specs.left_now buffers.new, (specs.shelf_now dictionaries.new, specs.budget_now budget.new))) | Err error ↦ Err error ]
+          ≡ specs.arrow_column (specs.field_now field.now) nodes.now i n (specs.left_now buffers.old) (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
+    }
+{
+    let nulls = field_nulls(field.nullable, nodes, i, n)?;
+    let Some(encoding) = &field.encoding else { return buffers.column(field.ty, n, nulls, budget) };
+    let validity = buffers.validity(n, nulls, budget)?;
+    let indices = buffers.take(budget)?;
+    dictionaries.expand(encoding, n, validity.bytes(), indices.bytes())
+}
+
+fn columns(fields: &[Field<'_>], nodes: &[u8], n: usize, buffers: &mut Buffers<'_>, dictionaries: &mut Dictionaries, budget: &mut Budget)
+    -> Result<Vec<(String, Column)>, Error>
+    requires { length nodes.now / 16 ≡ length fields.now }
+    ensures {
+        elim result [ Ok it ↦ Ok (it, (specs.left_now buffers.new, (specs.shelf_now dictionaries.new, specs.budget_now budget.new))) | Err error ↦ Err error ]
+          ≡ specs.arrow_columns (map specs.field_now fields.now) nodes.now 0 n (specs.left_now buffers.old) (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
+    }
+{
+    let mut columns = Vec::with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        let values = column(&fields[i], nodes, i, n, buffers, dictionaries, budget)?;
+        columns.push((String::from(fields[i].name), values));
+        i += 1;
+    }
+    Ok(columns)
+}
+
+pub(super) fn batch(fields: &[Field<'_>], header: &Table<'_>, body: &[u8], dictionaries: &mut Dictionaries, budget: &mut Budget)
+    -> Result<RecordBatch, Error>
+    requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        elim result [ Ok it ↦ Ok (it.columns, (specs.shelf_now dictionaries.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+          ≡ specs.batch_of (map specs.field_now fields.now) (specs.flat_of header.now) body.now (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
+    }
+{
+    let (n, nodes, descriptors, codec) = layout(header, fields.len(), names_size(fields), budget)?;
+    let mut buffers = Buffers { codec, descriptors, body, end: 0 };
+    let columns = columns(fields, nodes, n, &mut buffers, dictionaries, budget)?;
+    if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+    match RecordBatch::new(columns) {
+        Ok(batch) => Ok(batch),
+        Err(_) => Err(Error::InvalidMetadata),
+    }
+}

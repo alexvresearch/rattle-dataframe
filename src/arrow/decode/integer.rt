@@ -1,6 +1,10 @@
-use super::{bit, field_nulls, payload, visit, Budget, Buffer, Compression, DataType, Error, BATCH};
+use super::buffers::{field_nulls, layout, Buffer, Buffers};
+use super::{visit, Budget, Error, BATCH};
+use crate::batch::DataType;
+use crate::arrow::flat::{size as number, wide};
+use crate::arrow::Compression;
 use crate::BatchError;
-use crate::compact::bitmap_len;
+use crate::compact::{bitmap_len, is_present};
 use std::io::Read;
 use std::marker::Unconditional;
 
@@ -29,10 +33,10 @@ enum Storage {
 }
 
 impl Storage {
-    fn retain(buffer: Buffer<'_>, end: usize, keep_body: bool, size: usize) -> Self {
+    fn retain(buffer: Buffer<'_>, start: usize, keep_body: bool, size: usize) -> Self {
         match buffer {
             Buffer::Decoded(bytes) => Self::Owned(bytes),
-            Buffer::Raw(bytes) if keep_body => Self::Range(end.saturating_sub(bytes.len()), end),
+            Buffer::Raw(bytes) if keep_body => Self::Range(start, start.saturating_add(bytes.len())),
             Buffer::Raw(bytes) => Self::Owned(bytes.get(..size).unwrap_or(bytes).to_vec()),
         }
     }
@@ -54,7 +58,7 @@ impl Block {
         let (chunks, _) = data.as_chunks::<N>();
         let rows = chunks.get(..self.len).ok_or_else(missing)?;
         for (i, row) in rows.iter().enumerate() {
-            if !validity.is_empty() && !bit(validity, i) { continue; }
+            if !is_present(validity, i) { continue; }
             sum = sum.checked_add(decode(*row)).ok_or_else(|| BatchError::SumOverflow {
                 name: name.to_string(), row: self.start.saturating_add(i),
             })?;
@@ -127,7 +131,7 @@ impl IntegerTable {
         let block = self.blocks.get(index).ok_or_else(missing)?;
         let i = row.saturating_sub(block.start);
         let (validity, data) = block.buffers(column).ok_or_else(missing)?;
-        if !validity.is_empty() && !bit(validity, i) {
+        if !is_present(validity, i) {
             return Ok(None);
         }
         Ok(Some(if ty == DataType::Int32 {
@@ -158,21 +162,25 @@ pub fn read_integer_stream<R: Drop + Read>(reader: &mut R) -> Result<IntegerTabl
     let mut scratch = visit::Scratch::new();
     while let Some(msg) = scratch.next(reader, 0)? {
         if msg.tag != BATCH { return Err(Error::UnsupportedEncoding); }
-        let (n, nodes, mut buffers) = payload(msg.header, msg.body, fields.len(), names, &mut budget)?;
+        let (n, nodes, descriptors, codec) = layout(&msg.header, fields.len(), names, &mut budget)?;
+        let mut buffers = Buffers { codec, descriptors, body: msg.body, end: 0 };
         // Preserve ordinary bodies in place. Discard compressed payloads and
         // excessive padding so retained raw storage is bounded by the cell cap.
         let keep_body = buffers.codec == Compression::None && msg.body.len() <= n.saturating_mul(fields.len()).saturating_mul(16);
         let mut columns = Vec::with_capacity(fields.len());
         for (i, (field, total)) in schema.iter().zip(&mut nulls).enumerate() {
-            let missing = field_nulls(field, nodes, i, n)?;
+            if i >= nodes.len() / 16 { return Err(Error::InvalidMetadata); }
+            let missing = field_nulls(field.nullable, nodes, i, n)?;
             *total = total.saturating_add(missing);
-            let bitmap = buffers.validity(n, missing)?;
+            let start = number(wide(buffers.descriptors, 0)?)?;
+            let bitmap = buffers.validity(n, missing, &mut budget)?;
             let size = if missing == 0 { 0 } else { bitmap_len(n) };
-            let validity = Storage::retain(bitmap, buffers.end, keep_body, size);
-            let values = buffers.take()?;
+            let validity = Storage::retain(bitmap, start, keep_body, size);
+            let start = number(wide(buffers.descriptors, 0)?)?;
+            let values = buffers.take(&mut budget)?;
             let len = n.saturating_mul(if field.ty == DataType::Int32 { 4 } else { 8 });
             if values.bytes().len() < len { return Err(Error::InvalidBuffer); }
-            columns.push((validity, Storage::retain(values, buffers.end, keep_body, len)));
+            columns.push((validity, Storage::retain(values, start, keep_body, len)));
         }
         if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
         if n != 0 {

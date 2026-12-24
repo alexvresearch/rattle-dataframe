@@ -1,10 +1,17 @@
-use super::{bit, payload, Field, Table};
+use super::buffers::{layout, null_count, Buffers};
+use super::{Field, Table};
 use crate::arrow::{Budget, Error};
+use crate::compact::is_present;
+use crate::batch::{same_type, DataType};
 use crate::Column;
 use std::collections::BTreeMap;
 use std::marker::Unconditional;
 
-#[derive(PartialEq, Drop)]
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from std.List use map };
+
+/// How a field refers to its dictionary.
+#[derive(Drop)]
 pub(super) struct Encoding {
     id: i64,
     width: usize,
@@ -12,39 +19,61 @@ pub(super) struct Encoding {
     ordered: bool,
 }
 
-impl Encoding {
-    pub(super) fn parse(table: Table<'_>) -> Result<Self, Error> {
-        if table.short(3)? != 0 {
-            return Err(Error::UnsupportedEncoding);
-        }
-        if table.byte(2)? > 1 {
-            return Err(Error::InvalidMetadata);
-        }
-        let (width, signed) = if table.present(1)? {
-            let index = table.child(1)?;
-            let bits = index.int(0)?;
-            if !matches!(bits, 8 | 16 | 32 | 64) || index.byte(1)? > 1 {
-                return Err(Error::InvalidMetadata);
-            }
-            (bits as usize / 8, index.byte(1)? == 1)
-        } else {
-            (4, true)
-        };
-        Ok(Self { id: table.long(0)?, width, signed, ordered: table.byte(2)? != 0 })
-    }
+pub(super) fn same_encoding(left: &Encoding, right: &Encoding) -> bool
+    ensures { result ≡ specs.same_encoding left.now right.now }
+{
+    left.id == right.id && left.width == right.width && left.signed == right.signed && left.ordered == right.ordered
+}
 
-    fn index(&self, bytes: &[u8]) -> Result<usize, Error> {
-        // A negative index has its top bit set.
-        if self.signed && bytes.last().is_some_and(|byte| *byte & 128 != 0) {
-            return Err(Error::InvalidBuffer);
-        }
-        match *bytes {
-            [a] => Ok(a as usize),
-            [a, b] => Ok(u16::from_le_bytes([a, b]) as usize),
-            [a, b, c, d] => Ok(u32::from_le_bytes([a, b, c, d]) as usize),
-            [a, b, c, d, e, f, g, h] => Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize),
-            _ => Err(Error::InvalidBuffer),
-        }
+pub(super) fn flag(byte: u8) -> Result<bool, Error>
+    ensures { result ≡ specs.is_one byte }
+{
+    if byte > 1 { Err(Error::InvalidMetadata) } else { Ok(byte == 1) }
+}
+
+fn index_width(bits: i32) -> Result<usize, Error>
+    ensures { result ≡ specs.index_width bits }
+{
+    match bits {
+        8 => Ok(1),
+        16 => Ok(2),
+        32 => Ok(4),
+        64 => Ok(8),
+        _ => Err(Error::InvalidMetadata),
+    }
+}
+
+fn index_type(table: &Table<'_>) -> Result<(usize, bool), Error>
+    ensures { result ≡ specs.index_from (specs.flat_of table.now) }
+{
+    if !table.present(1)? { return Ok((4, true)); }
+    let index = table.child(1)?;
+    let width = index_width(index.int(0)?)?;
+    Ok((width, flag(index.byte(1)?)?))
+}
+
+impl Encoding {
+    pub(super) fn parse(table: &Table<'_>) -> Result<Self, Error>
+        ensures { result ≡ specs.encoding_from (specs.flat_of table.now) }
+    {
+        if table.short(3)? != 0 { return Err(Error::UnsupportedEncoding); }
+        let ordered = flag(table.byte(2)?)?;
+        let (width, signed) = index_type(table)?;
+        Ok(Self { id: table.long(0)?, width, signed, ordered })
+    }
+}
+
+/// The row of the dictionary that these bytes choose. A negative one has its top bit set.
+fn index(bytes: &[u8], signed: bool) -> Result<usize, Error>
+    ensures { result ≡ specs.index_of signed bytes.now }
+{
+    if signed && bytes.last().is_some_and(|byte| *byte >= 128) { return Err(Error::InvalidBuffer); }
+    match *bytes {
+        [a] => Ok(a as usize),
+        [a, b] => Ok(u16::from_le_bytes([a, b]) as usize),
+        [a, b, c, d] => Ok(u32::from_le_bytes([a, b, c, d]) as usize),
+        [a, b, c, d, e, f, g, h] => Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize),
+        _ => Err(Error::InvalidBuffer),
     }
 }
 
@@ -62,107 +91,154 @@ pub(super) struct Dictionaries {
     bytes_left: usize,
 }
 
+/// Whether a message adds to a dictionary. In a file only the first one can define it, and the
+/// others add to it.
+fn adds(delta: u8, defined: bool, file: bool) -> Result<bool, Error>
+    ensures { result ≡ specs.adds delta defined file }
+{
+    if delta > 1 || (delta == 1 && !defined) || (file && delta == 0 && defined) { return Err(Error::InvalidMetadata); }
+    Ok(delta == 1)
+}
+
+/// A batch of a single column.
+fn single(meta: &Table<'_>, body: &[u8], ty: DataType, budget: &mut Budget) -> Result<Column, Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.single_column (specs.flat_of meta.now) body.now ty (specs.budget_now budget.old)
+    }
+{
+    let (n, nodes, descriptors, codec) = layout(meta, 1, 0, budget)?;
+    let nulls = null_count(nodes, 0, n)?;
+    let mut buffers = Buffers { codec, descriptors, body, end: 0 };
+    let values = buffers.column(ty, n, nulls, budget)?;
+    if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+    Ok(values)
+}
+
+/// Enter the dictionary of a field, still without values. Fields can share one of their type.
+fn enter(entries: &mut BTreeMap<i64, Entry>, id: i64, ty: DataType) -> Result<(), Error>
+    ensures { elim result [ Ok _ ↦ Ok (entries.new) | Err error ↦ Err error ] ≡ specs.entering entries.old id ty }
+{
+    if let Some(entry) = entries.get(&id) {
+        return if same_type(entry.values.data_type(), ty) { Ok(()) } else { Err(Error::SchemaMismatch) };
+    }
+    entries.insert(id, Entry { defined: false, values: ty.empty() });
+    Ok(())
+}
+
 impl Dictionaries {
-    pub(super) fn new(fields: &[Field<'_>]) -> Result<Self, Error> {
-        let mut entries: BTreeMap<i64, Entry> = BTreeMap::new();
-        for field in fields {
-            let Some(encoding) = &field.encoding else { continue };
-            if let Some(entry) = entries.get(&encoding.id) {
-                if entry.values.data_type() != field.ty {
-                    return Err(Error::SchemaMismatch);
-                }
-                continue;
-            }
-            let values = field.ty.empty();
-            entries.insert(encoding.id, Entry { defined: false, values });
+    pub(super) fn new(fields: &[Field<'_>]) -> Result<Self, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (specs.shelf_now it) | Err error ↦ Err error ]
+              ≡ specs.on_ok (specs.entering_all [] (map specs.field_now fields.now)) (λ it. Ok (it, 67108864))
+        }
+    {
+        let mut entries = BTreeMap::new();
+        let mut i = 0;
+        while i < fields.len() {
+            if let Some(encoding) = &fields[i].encoding { enter(&mut entries, encoding.id, fields[i].ty)?; }
+            i += 1;
         }
         Ok(Self { entries, bytes_left: MAX_EXPANDED_BYTES })
     }
 
-    pub(super) fn reset_expansion(&mut self) {
+    pub(super) fn reset_expansion(&mut self)
+        ensures { specs.shelf_now self.new ≡ ((specs.shelf_now self.old).0, 67108864) }
+    {
         self.bytes_left = MAX_EXPANDED_BYTES;
     }
 
-    pub(super) fn define(&mut self, header: Table<'_>, body: &[u8], file: bool,
-        budget: &mut Budget) -> Result<(), Error> {
+    pub(super) fn define(&mut self, header: &Table<'_>, body: &[u8], file: bool, budget: &mut Budget) -> Result<(), Error>
+        ensures {
+            elim result [ Ok _ ↦ Ok (specs.shelf_now self.new, specs.budget_now budget.new) | Err error ↦ Err error ]
+              ≡ specs.defining (specs.flat_of header.now) body.now file (specs.shelf_now self.old) (specs.budget_now budget.old)
+        }
+    {
         let id = header.long(0)?;
-        let entry = self.entries.get_mut(&id).ok_or(Error::InvalidMetadata)?;
-        let delta = header.byte(2)?;
-        if delta > 1 || (delta == 1 && !entry.defined) || (file && delta == 0 && entry.defined) {
-            return Err(Error::InvalidMetadata);
-        }
-        let (n, nodes, mut buffers) = payload(header.child(1)?, body, 1, 0, budget)?;
-        let nulls = super::null_count(nodes, 0, n)?;
-        let values = buffers.column(entry.values.data_type(), n, nulls)?;
-        if !buffers.descriptors.is_empty() {
-            return Err(Error::InvalidBuffer);
-        }
-        if delta == 0 {
-            entry.values = values;
+        let Some(entry) = self.entries.get_mut(&id) else { return Err(Error::InvalidMetadata) };
+        let more = adds(header.byte(2)?, entry.defined, file)?;
+        let values = single(&header.child(1)?, body, entry.values.data_type(), budget)?;
+        if more {
+            if entry.values.append(values).is_err() { return Err(Error::SchemaMismatch); }
         } else {
-            entry.values.append(values).map_err(|_| Error::SchemaMismatch)?;
+            entry.values = values;
         }
         entry.defined = true;
         Ok(())
     }
 
-    pub(super) fn expand(&mut self, encoding: &Encoding, n: usize, validity: &[u8],
-        indices: &[u8]) -> Result<Column, Error> {
-        let entry = self.entries.get(&encoding.id).ok_or(Error::InvalidMetadata)?;
-        let size = n.checked_mul(encoding.width).ok_or(Error::LimitExceeded)?;
-        let data = indices.get(..size).ok_or(Error::InvalidBuffer)?;
-        let keys = Keys { encoding, data, validity };
-        match &entry.values {
-            Column::Date32(v) => Ok(Column::Date32(keys.gather(v, |_| Ok(()))?)),
-            Column::Timestamp(unit, zone, v) => Ok(Column::Timestamp(*unit, *zone, keys.gather(v, |_| Ok(()))?)),
-            Column::Int32(v) => Ok(Column::Int32(keys.gather(v, |_| Ok(()))?)),
-            Column::Int64(v) => Ok(Column::Int64(keys.gather(v, |_| Ok(()))?)),
-            Column::Float32(v) => Ok(Column::Float32(keys.gather(v, |_| Ok(()))?)),
-            Column::Float64(v) => Ok(Column::Float64(keys.gather(v, |_| Ok(()))?)),
-            Column::Boolean(v) => Ok(Column::Boolean(keys.gather(v, |_| Ok(()))?)),
-            Column::Binary(v) => {
-                let remaining = &mut self.bytes_left;
-                Ok(Column::Binary(keys.gather(v, |bytes| {
-                    *remaining = remaining.checked_sub(bytes.len()).ok_or(Error::LimitExceeded)?;
-                    Ok(())
-                })?))
-            }
-            Column::Categorical(_) => Err(Error::UnsupportedType),
-            Column::Utf8(v) => {
-                let remaining = &mut self.bytes_left;
-                Ok(Column::Utf8(keys.gather(v, |text| {
-                    *remaining = remaining.checked_sub(text.len()).ok_or(Error::LimitExceeded)?;
-                    Ok(())
-                })?))
-            }
+    /// The column whose rows choose from a dictionary. Texts and bytes share an allowance.
+    pub(super) fn expand(&mut self, encoding: &Encoding, n: usize, validity: &[u8], indices: &[u8]) -> Result<Column, Error>
+        ensures {
+            elim result [ Ok it ↦ Ok (it, specs.shelf_now self.new) | Err error ↦ Err error ]
+              ≡ specs.expanding encoding.now n validity.now indices.now (specs.shelf_now self.old)
+        }
+    {
+        let Some(entry) = self.entries.get(&encoding.id) else { return Err(Error::InvalidMetadata) };
+        let left = &mut self.bytes_left;
+        match n.checked_mul(encoding.width) {
+            Some(size) if size <= indices.len() => {}
+            _ => return Err(Error::InvalidBuffer),
+        }
+        Ok(match &entry.values {
+            Column::Date32(v) => Column::Date32(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Timestamp(unit, zone, v) => Column::Timestamp(*unit, *zone, gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Int32(v) => Column::Int32(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Int64(v) => Column::Int64(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Float32(v) => Column::Float32(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Float64(v) => Column::Float64(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Boolean(v) => Column::Boolean(gather(encoding, n, validity, indices, v, left, |_| 0)?),
+            Column::Binary(v) => Column::Binary(gather(encoding, n, validity, indices, v, left, |bytes| bytes.len())?),
+            Column::Utf8(v) => Column::Utf8(gather(encoding, n, validity, indices, v, left, |text| text.len())?),
+            Column::Categorical(_) => return Err(Error::UnsupportedType),
+        })
+    }
+}
+
+/// One row, and what it takes of the allowance.
+#[inline(always)]
+fn chosen<T: Drop + Clone, F: Drop + Fn(&T) -> usize + Unconditional>(
+    dictionary: &[Option<T>], index: usize, left: &mut usize, cost: &F,
+) -> Result<Option<T>, Error>
+    requires { IsEquality T-Clone.is_clone }
+    ensures {
+        (long : _ → ℕ) → ((it : _) (made : _) → F-Fn.post cost.now it made → made ≡ long it.now) →
+          elim result [ Ok it ↦ Ok (it, left.new) | Err error ↦ Err error ] ≡ specs.chosen_from long dictionary.now index left.old
+    }
+{
+    if index >= dictionary.len() { return Err(Error::InvalidBuffer); }
+    match &dictionary[index] {
+        None => Ok(None),
+        Some(value) => {
+            let size = cost(value);
+            if size > *left { return Err(Error::LimitExceeded); }
+            *left -= size;
+            Ok(Some(value.clone()))
         }
     }
 }
 
-#[derive(Drop)]
-struct Keys<'a> {
-    encoding: &'a Encoding,
-    data: &'a [u8],
-    validity: &'a [u8],
-}
-
-impl<'a> Keys<'a> {
-    fn gather<T: Drop + Clone, F: Drop + FnMut(&T) -> Result<(), Error> + Unconditional>(&self, dictionary: &[Option<T>],
-        mut charge: F) -> Result<Vec<Option<T>>, Error> {
-        let mut result = Vec::new();
-        for (i, bytes) in self.data.chunks_exact(self.encoding.width.max(1)).enumerate() {
-            // Masked indices may contain arbitrary bytes and may precede the dictionary.
-            if !self.validity.is_empty() && !bit(self.validity, i) {
-                result.push(None);
-                continue;
-            }
-            let index = self.encoding.index(bytes)?;
-            let value = dictionary.get(index).ok_or(Error::InvalidBuffer)?;
-            if let Some(v) = value {
-                charge(v)?;
-            }
-            result.push(value.clone());
-        }
-        Ok(result)
+/// The rows that the indices choose. An absent row's index can be anything.
+fn gather<T: Drop + Clone, F: Drop + Fn(&T) -> usize + Unconditional>(
+    encoding: &Encoding, n: usize, validity: &[u8], indices: &[u8], dictionary: &[Option<T>], left: &mut usize, cost: F,
+) -> Result<Vec<Option<T>>, Error>
+    requires clones { IsEquality T-Clone.is_clone }
+    requires enough { n * encoding.now.width ≤ length indices.now }
+    ensures {
+        (long : _ → ℕ) → ((it : _) (made : _) → F-Fn.post cost it made → made ≡ long it.now) →
+          elim result [ Ok it ↦ Ok (it, left.new) | Err error ↦ Err error ]
+            ≡ specs.gathered_rows long encoding.now.signed encoding.now.width validity.now indices.now dictionary.now left.old 0 n
     }
+{
+    let width = encoding.width;
+    let mut rest = indices;
+    let mut result = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let (bytes, after) = rest.split_at(width);
+        result.push(if is_present(validity, i) { chosen(dictionary, index(bytes, encoding.signed)?, left, &cost)? } else { None });
+        rest = after;
+        i += 1;
+    }
+    Ok(result)
 }

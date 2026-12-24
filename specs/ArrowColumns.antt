@@ -1,0 +1,149 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, byte_field, child_of, count_field, has_field, list_field, nothing_in, on_ok, size_of, span_at, wide_at, word_at
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow, after_taking
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.Columns use is_blank
+from Rattle.dataframe.specs.Compact use bitmap_len, buffers_of, bytes_for, marks, present, unpacked
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-decode-buffers-Buffer, arrow-decode-buffers-Buffers, batch-Column, batch-DataType
+from Rattle.lz4.specs use frame_out
+from Rattle.zstd.specs use decoded
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- What the buffers of a record batch hold.
+
+abbrev pub bad_buffer : {A : Type 0} → Result A arrow-Error
+bad_buffer = Err arrow-Error.InvalidBuffer
+
+abbrev pub bytes_in : arrow-decode-buffers-Buffer → List ℕ
+bytes_in (arrow-decode-buffers-Buffer.Raw bytes) = bytes.now
+bytes_in (arrow-decode-buffers-Buffer.Decoded bytes) = bytes
+
+-- The compression, the places not used yet, the body, and where the last buffer ended.
+abbrev pub Left : Type 0
+Left = arrow-Compression × (List ℕ × (List ℕ × ℕ))
+
+abbrev pub left_now : arrow-decode-buffers-Buffers → Left
+left_now it = (it.codec, (it.descriptors.now, (it.body.now, it.end)))
+
+-- A place is two numbers: a start, which is a multiple of 8, and a length.
+abbrev pub next_place : (places : List ℕ) (end : ℕ) → Result ((ℕ × ℕ) × (List ℕ × ℕ)) arrow-Error
+next_place places end = on_ok (on_ok (wide_at places 0) size_of) (λ start. on_ok (on_ok (wide_at places 8) size_of) (λ len.
+  cond (ltb start end || not (eqb (start % 8) 0)) bad_buffer (Ok ((start, len), (drop 16 places, start + len)))))
+
+abbrev pub taking_buffer : (budget : BudgetNow) (len : ℕ) → Result BudgetNow arrow-Error
+taking_buffer (cells, (names, bytes)) len = cond (ltb bytes len) (Err arrow-Error.LimitExceeded) (Ok (cells, (names, bytes - len)))
+
+abbrev pub decoded_by : arrow-Compression → (payload : List ℕ) (expected : ℕ) → Option (List ℕ)
+decoded_by arrow-Compression.None _ _ = None
+decoded_by arrow-Compression.Lz4 payload expected = frame_out payload expected
+decoded_by arrow-Compression.Zstd payload expected = decoded payload expected
+
+-- The size once unpacked comes first. -1 is for bytes that aren't compressed.
+abbrev pub unpacked_buffer : List ℕ → arrow-Compression → BudgetNow → Result (List ℕ × BudgetNow) arrow-Error
+unpacked_buffer content codec budget = cond (ltb (length content) 8) bad_buffer (on_ok (wide_at content 0) (λ stored.
+  elim stored as (λ _. Result (List ℕ × BudgetNow) arrow-Error) [
+    pos expected ↦ on_ok (taking_buffer budget expected) (λ budget.
+      elim (decoded_by codec (drop 8 content) expected) as (λ _. Result (List ℕ × BudgetNow) arrow-Error) [ None ↦ bad_buffer | Some it ↦ Ok (it, budget) ])
+  | negsuc zero ↦ on_ok (taking_buffer budget (length (drop 8 content))) (λ budget. Ok (drop 8 content, budget))
+  | negsuc (suc _) ↦ bad_buffer
+  ]))
+
+abbrev pub plain_codec : arrow-Compression → Bool
+plain_codec arrow-Compression.None = true
+plain_codec _ = false
+
+-- What reading gives, what is left, and the budget after it.
+abbrev pub BufferRead : Type 0 → Type 0
+BufferRead A = Result (A × (Left × BudgetNow)) arrow-Error
+
+abbrev pub next_buffer : Left → BudgetNow → BufferRead (List ℕ)
+next_buffer (codec, (places, (body, end))) budget = on_ok (next_place places end) (λ it. on_ok (span_at body it.0.0 it.0.1) (λ content.
+  cond (is_blank content || plain_codec codec) (Ok (content, ((codec, (it.1.0, (body, it.1.1))), budget)))
+    (on_ok (unpacked_buffer content codec budget) (λ made. Ok (made.0, ((codec, (it.1.0, (body, it.1.1))), made.1))))))
+
+-- The bitmap of the rows that are there. It is left out if every row is.
+abbrev pub bitmap_from : (validity : List ℕ) (rows nulls : ℕ) → Result (List ℕ) arrow-Error
+bitmap_from validity rows nulls = cond (is_blank validity && eqb nulls 0) (Ok []) (cond (ltb (length validity) (bitmap_len rows)) bad_buffer
+  (cond (eqb (marks validity rows + nulls) rows) (Ok (cond (eqb nulls 0) [] (take (bitmap_len rows) validity))) bad_buffer))
+
+abbrev pub next_validity : (rows nulls : ℕ) → Left → BudgetNow → BufferRead (List ℕ)
+next_validity rows nulls left budget = on_ok (next_buffer left budget) (λ it. on_ok (bitmap_from it.0 rows nulls) (λ validity. Ok (validity, it.1)))
+
+-- ---- Columns
+
+-- Values of one width, from a buffer that can be longer.
+abbrev pub fixed_from : batch-DataType → (rows : ℕ) (validity values : List ℕ) → Result batch-Column arrow-Error
+fixed_from type rows validity values = elim (bytes_for type rows) as (λ _. Result batch-Column arrow-Error) [
+    Err _ ↦ bad_buffer
+  | Ok len ↦ cond (ltb (length values) len) bad_buffer (Ok (unpacked (blank type 0) (buffers_of type rows validity (take len values))))
+  ]
+
+abbrev pub offset_at : (offsets : List ℕ) (row : ℕ) → Result ℕ arrow-Error
+offset_at offsets row = on_ok (word_at offsets (4 * row)) size_of
+
+abbrev pub read_if : {A : Type 0} → (List ℕ → Result A arrow-Error) → (there : Bool) → List ℕ → Result (Option A) arrow-Error
+read_if read true bytes = on_ok (read bytes) (λ it. Ok (Some it))
+read_if _ false _ = Ok None
+
+-- The rows from `row` on, the first of them starting at `start`.
+abbrev pub slices_from : {A : Type 0} → (List ℕ → Result A arrow-Error) → (validity offsets values : List ℕ) (start row rows : ℕ) → Result (List (Option A)) arrow-Error
+slices_from _ _ _ _ _ _ zero = Ok []
+slices_from read validity offsets values start row (suc rows) = on_ok (offset_at offsets (row + 1)) (λ end.
+  cond (ltb end start || ltb (length values) end) bad_buffer
+    (on_ok (read_if read (present validity row) (take (end - start) (drop start values))) (λ first.
+      on_ok (slices_from read validity offsets values end (row + 1) rows) (λ more. Ok (first ∷ more)))))
+
+-- Values of different lengths. No rows can also have no offsets.
+abbrev pub variable_from : {A : Type 0} → (List ℕ → Result A arrow-Error) → (validity : List ℕ) (rows : ℕ) (offsets values : List ℕ) → Result (List (Option A)) arrow-Error
+variable_from read validity rows offsets values = cond (eqb rows 0 && is_blank offsets) (Ok []) (cond (ltb rows (length offsets / 4))
+  (on_ok (offset_at offsets 0) (λ start. cond (ltb (length values) start) bad_buffer (slices_from read validity offsets values start 0 rows))) bad_buffer)
+
+abbrev pub text_from : List ℕ → Result (List ℕ) arrow-Error
+text_from bytes = cond (is_utf8 bytes) (Ok bytes) (Err arrow-Error.InvalidUtf8)
+
+abbrev pub bytes_from : List ℕ → Result (List ℕ) arrow-Error
+bytes_from bytes = Ok bytes
+
+abbrev pub values_with : (rows : ℕ) (validity : List ℕ) → batch-DataType → (values : List ℕ) → Left → BudgetNow → BufferRead batch-Column
+values_with _ _ batch-DataType.Categorical _ _ _ = Err arrow-Error.UnsupportedType
+values_with rows validity batch-DataType.Binary offsets left budget = on_ok (next_buffer left budget) (λ values.
+  on_ok (variable_from bytes_from validity rows offsets values.0) (λ it. Ok (batch-Column.Binary it, values.1)))
+values_with rows validity batch-DataType.Utf8 offsets left budget = on_ok (next_buffer left budget) (λ values.
+  on_ok (variable_from text_from validity rows offsets values.0) (λ it. Ok (batch-Column.Utf8 it, values.1)))
+values_with rows validity type values left budget = on_ok (fixed_from type rows validity values) (λ it. Ok (it, (left, budget)))
+
+abbrev pub next_column : batch-DataType → (rows nulls : ℕ) → Left → BudgetNow → BufferRead batch-Column
+next_column type rows nulls left budget = on_ok (next_validity rows nulls left budget) (λ validity. on_ok (next_buffer validity.1.0 validity.1.1) (λ values.
+  values_with rows validity.0 type values.0 values.1.0 values.1.1))
+
+-- ---- What comes before the buffers
+
+abbrev pub codec_from : FlatTable → Result arrow-Compression arrow-Error
+codec_from meta = on_ok (has_field meta 3) (λ there. cond there
+  (on_ok (child_of meta 3) (λ config. on_ok (byte_field config 1) (λ method. cond (eqb method 0)
+    (on_ok (byte_field config 0) (λ codec. cond (eqb codec 0) (Ok arrow-Compression.Lz4) (cond (eqb codec 1) (Ok arrow-Compression.Zstd) (Err arrow-Error.UnsupportedEncoding))))
+    (Err arrow-Error.UnsupportedEncoding))))
+  (Ok arrow-Compression.None))
+
+-- The rows, an entry of 16 bytes for each column, the buffers' places and the compression.
+abbrev pub Layout : Type 0
+Layout = ℕ × (List ℕ × (List ℕ × arrow-Compression))
+
+abbrev pub layout_from : FlatTable → (columns names : ℕ) → BudgetNow → Result (Layout × BudgetNow) arrow-Error
+layout_from meta columns names budget = on_ok (codec_from meta) (λ codec. on_ok (nothing_in meta 4) (λ _. on_ok (count_field meta 0) (λ rows.
+  on_ok (after_taking budget rows columns names) (λ budget. on_ok (list_field meta 1 16) (λ nodes. cond (eqb (length nodes / 16) columns)
+    (on_ok (list_field meta 2 16) (λ places. Ok ((rows, (nodes, (places, codec))), budget))) (Err arrow-Error.InvalidMetadata))))))
+
+abbrev pub nulls_at : (nodes : List ℕ) (column rows : ℕ) → Result ℕ arrow-Error
+nulls_at nodes column rows = on_ok (on_ok (wide_at nodes (16 * column)) size_of) (λ stored. on_ok (on_ok (wide_at nodes (16 * column + 8)) size_of) (λ nulls.
+  cond (eqb stored rows && not (ltb rows nulls)) (Ok nulls) (Err arrow-Error.InvalidMetadata)))
+
+-- Only a nullable column can have absent rows.
+abbrev pub field_nulls : (nullable : Bool) (nodes : List ℕ) (column rows : ℕ) → Result ℕ arrow-Error
+field_nulls nullable nodes column rows = on_ok (nulls_at nodes column rows) (λ nulls.
+  cond (nullable || eqb nulls 0) (Ok nulls) (Err arrow-Error.InvalidMetadata))

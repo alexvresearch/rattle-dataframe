@@ -1,9 +1,12 @@
-use super::{batch, header, metadata_len, schema, Block, Budget, Dictionaries, Error, Field, Message,
-    RecordBatch, BATCH, DICTIONARY, SCHEMA};
-use super::{block_at, footer_root, size, wide, word, Table};
+use super::message::{block_at, definitions, footer_root, header, metadata_len, Message};
+use super::{batch, same_schema, schema, Budget, Dictionaries, Error, Field, RecordBatch, BATCH, DICTIONARY, SCHEMA};
+use crate::arrow::flat::{size, wide, word, Table};
+use crate::arrow::Block;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::collections::BTreeMap;
 use std::marker::Unconditional;
+
+ghost { from std.List use map };
 
 #[derive(Drop)]
 pub(crate) enum Input {
@@ -56,10 +59,12 @@ pub(super) fn next_metadata<R: Drop + Read>(reader: &mut R, bytes: &mut Vec<u8>)
     Ok(true)
 }
 
-pub(super) fn fields<'a, R: Drop + Read>(reader: &mut R, metadata: &'a mut Vec<u8>) -> Result<Vec<Field<'a>>, Error> {
+pub(super) fn fields<'a, R: Drop + Read>(reader: &mut R, metadata: &'a mut Vec<u8>) -> Result<Vec<Field<'a>>, Error>
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
     if !next_metadata(reader, metadata)? { return Err(Error::MissingSchema); }
     match header(metadata)? {
-        (SCHEMA, table, 0) => schema(table),
+        (SCHEMA, table, 0) => schema(&table),
         _ => Err(Error::MissingSchema),
     }
 }
@@ -124,15 +129,17 @@ impl State {
         if !msg.header.child(1)?.present(3)? {
             self.remaining.take_buffer(msg.body.len())?;
         }
-        self.dictionaries.define(msg.header, msg.body, file, &mut self.remaining)?;
+        self.dictionaries.define(&msg.header, msg.body, file, &mut self.remaining)?;
         cost.0 = cost.0.saturating_add(cells.saturating_sub(self.remaining.cells));
         cost.1 = cost.1.saturating_add(bytes.saturating_sub(self.remaining.buffer_bytes));
         Ok(())
     }
 
-    fn decode(&mut self, fields: &[Field<'_>], msg: Message<'_>) -> Result<RecordBatch, Error> {
+    fn decode(&mut self, fields: &[Field<'_>], msg: Message<'_>) -> Result<RecordBatch, Error>
+        requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    {
         self.dictionaries.reset_expansion();
-        batch(fields, msg, &mut self.dictionaries, &mut Budget::new())
+        batch(fields, &msg.header, msg.body, &mut self.dictionaries, &mut Budget::new())
     }
 }
 
@@ -213,22 +220,24 @@ impl Scratch {
         seek(reader, block.offset)?;
         let mut limited = reader.take(block.metadata.saturating_add(block.body) as u64);
         let msg = self.next(&mut limited, block.offset)?.ok_or(Error::InvalidMetadata)?;
-        if msg.tag != tag || msg.block != block { return Err(Error::InvalidMetadata); }
+        if msg.tag != tag || msg.block.offset != block.offset || msg.block.metadata != block.metadata || msg.block.body != block.body { return Err(Error::InvalidMetadata); }
         Ok(msg)
     }
 }
 
 pub(super) fn file_schema<'a, 'b, R: Drop + Read + Seek>(
     reader: &mut R, metadata: &'a mut Vec<u8>, footer: &'b mut Vec<u8>,
-) -> Result<(Vec<Field<'a>>, &'b [u8], &'b [u8]), Error> {
+) -> Result<(Vec<Field<'a>>, &'b [u8], &'b [u8]), Error>
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it.0) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
     let (end, root) = index(reader, footer)?;
     seek(reader, 0)?;
     if read_bytes(reader, metadata, 8)? != 8 { return Err(Error::Truncated); }
     if !metadata.starts_with(b"ARROW1") { return Err(Error::InvalidMagic); }
     let fields = fields(reader, metadata)?;
-    if schema(root.child(1)?)? != fields { return Err(Error::SchemaMismatch); }
+    if !same_schema(&schema(&root.child(1)?)?, &fields) { return Err(Error::SchemaMismatch); }
     let start = reader.stream_position().map_err(|_| Error::Io)? as usize;
-    let defs = if root.present(2)? { root.vector(2, 24)? } else { &[] };
+    let defs = definitions(&root)?;
     let records = root.vector(3, 24)?;
     layout(defs, records, start, end)?;
     Ok((fields, defs, records))

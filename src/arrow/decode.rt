@@ -1,487 +1,146 @@
+//! Whole streams and files in memory.
+
+mod buffers;
+mod column;
 mod dictionary;
+mod message;
+mod rows;
+mod schema;
 pub(super) mod packed;
 pub(super) mod integer;
 pub(super) mod visit;
-use dictionary::{Dictionaries, Encoding};
-use super::flat::{size, span, wide, word, Table};
-use super::{Block, Budget, Compression, Error, COMPRESSED_BODY, MAX_SCHEMA_NAMES, BATCH, SCHEMA, VERSION, INT, FLOAT, DATE, TIMESTAMP, BINARY, BOOL, TEXT};
-use crate::{Column, RecordBatch, TimeUnit, TimeZone};
-use crate::batch::DataType;
-use crate::compact::{bitmap_len, ones};
-use std::collections::BTreeSet;
-use std::marker::Unconditional;
+use dictionary::Dictionaries;
+use message::{definitions, footer, message, verify};
+use rows::batch;
+use schema::{same_schema, schema, Field};
+use super::flat::{size, wide, Table};
+use super::{Budget, Error, BATCH, SCHEMA};
+use crate::RecordBatch;
+pub(crate) use message::embedded_temporal;
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from std.List use map };
 
 const DICTIONARY: u8 = 2;
 
-#[derive(PartialEq, Drop)]
-struct Field<'a> {
-    name: &'a str,
-    ty: DataType,
-    nullable: bool,
-    encoding: Option<Encoding>,
+/// The schema message at `start`, and where the next message starts.
+fn schema_at(bytes: &[u8], start: usize) -> Result<(Vec<Field<'_>>, usize), Error>
+    ensures read { elim result [ Ok it ↦ Ok (map specs.field_now it.0, it.1) | Err error ↦ Err error ] ≡ specs.schema_at bytes.now start }
+    ensures small { elim result [ Ok it ↦ specs.names_sum (map specs.field_now it.0) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
+    let (Some(first), next) = message(bytes, start)? else { return Err(Error::MissingSchema) };
+    if first.tag != SCHEMA || !first.body.is_empty() { return Err(Error::MissingSchema); }
+    Ok((schema(&first.header)?, next))
 }
 
-fn temporal_type(tag: u8, detail: Table<'_>) -> Result<DataType, Error> {
-    if tag == DATE {
-        return if detail.short_or(0, 1)? == 0 { Ok(DataType::Date32) } else { Err(Error::UnsupportedType) };
+/// The batches of a stream, up to its end or the message that ends it.
+fn stream(bytes: &[u8], start: usize, fields: &[Field<'_>], dictionaries: &mut Dictionaries, budget: &mut Budget) -> Result<Vec<RecordBatch>, Error>
+    requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.stream_from (suc (length bytes.now)) (map specs.field_now fields.now) bytes.now start (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
     }
-    let unit = match detail.short(0)? {
-        0 => TimeUnit::Second,
-        1 => TimeUnit::Millisecond,
-        2 => TimeUnit::Microsecond,
-        3 => TimeUnit::Nanosecond,
-        _ => return Err(Error::UnsupportedType),
-    };
-    let zone = if detail.present(1)? { detail.string(1)? } else { "" };
-    match zone {
-        "" => Ok(DataType::Timestamp(unit, TimeZone::Naive)),
-        "UTC" => Ok(DataType::Timestamp(unit, TimeZone::Utc)),
-        _ => Err(Error::UnsupportedType),
-    }
-}
-
-fn schema<'a>(table: Table<'a>) -> Result<Vec<Field<'a>>, Error> {
-    if table.short(0)? != 0 {
-        return Err(Error::UnsupportedEncoding);
-    }
-    table.require_empty(2)?;
-    if table.present(3)? {
-        let features = table.vector(3, 8)?;
-        for feature in features.chunks_exact(8) {
-            if !matches!(wide(feature, 0)?, 1 | COMPRESSED_BODY) {
-                return Err(Error::UnsupportedEncoding);
-            }
-        }
-    }
-    let mut names = BTreeSet::new();
-    let mut names_size = 0usize;
-    let mut fields = Vec::new();
-    for field in table.fields()? {
-        let name = field.string(0)?;
-        names_size = names_size.saturating_add(name.len());
-        if names_size > MAX_SCHEMA_NAMES {
-            return Err(Error::LimitExceeded);
-        }
-        if name.is_empty() || !names.insert(name) || field.byte(1)? > 1 {
-            return Err(Error::InvalidMetadata);
-        }
-        let encoding = if field.present(4)? {
-            Some(Encoding::parse(field.child(4)?)?)
+{
+    let mut at = start;
+    let mut result = Vec::new();
+    while at < bytes.len() {
+        let (found, next) = message(bytes, at)?;
+        at = next;
+        let Some(msg) = found else { break };
+        if msg.tag == DICTIONARY {
+            dictionaries.define(&msg.header, msg.body, false, budget)?;
+        } else if msg.tag == BATCH {
+            result.push(batch(fields, &msg.header, msg.body, dictionaries, budget)?);
         } else {
-            None
-        };
-        field.require_empty(5)?;
-        field.require_empty(6)?;
-        let tag = field.byte(2)?;
-        let detail = field.child(3)?;
-        let ty = match tag {
-            INT if detail.byte(1)? == 1 => match detail.int(0)? {
-                32 => DataType::Int32,
-                64 => DataType::Int64,
-                _ => return Err(Error::UnsupportedType),
-            },
-            FLOAT => match detail.short(0)? {
-                1 => DataType::Float32,
-                2 => DataType::Float64,
-                _ => return Err(Error::UnsupportedType),
-            },
-            DATE | TIMESTAMP => temporal_type(tag, detail)?,
-            BOOL => DataType::Boolean,
-            BINARY => DataType::Binary,
-            TEXT => DataType::Utf8,
-            _ => return Err(Error::UnsupportedType),
-        };
-        fields.push(Field { name, ty, encoding, nullable: field.byte(1)? != 0 });
-    }
-    Ok(fields)
-}
-
-fn bit(bytes: &[u8], i: usize) -> bool {
-    bytes.get(i / 8).is_some_and(|byte| *byte & (1u8 << (i % 8)) != 0)
-}
-
-// Plain and -1 buffers borrow the input. Only a compressed buffer owns storage.
-#[derive(Drop)]
-enum Buffer<'a> {
-    Raw(&'a [u8]),
-    Decoded(Vec<u8>),
-}
-
-impl<'a> Buffer<'a> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Raw(bytes) => bytes,
-            Self::Decoded(bytes) => bytes,
+            return Err(Error::UnsupportedEncoding);
         }
     }
+    if at != bytes.len() { return Err(Error::InvalidMetadata); }
+    Ok(result)
 }
 
-#[derive(Drop)]
-struct Buffers<'a, 'b> {
-    codec: Compression,
-    budget: &'b mut Budget,
-    descriptors: &'a [u8],
-    data: &'a [u8],
-    end: usize,
-}
-
-// Shared by in-memory decoders and readers that consume buffers in wire order.
-fn descriptor(descriptors: &mut &[u8], end: &mut usize) -> Result<(usize, usize), Error> {
-    let start = size(wide(descriptors, 0)?)?;
-    let len = size(wide(descriptors, 8)?)?;
-    *descriptors = descriptors.get(16..).ok_or(Error::InvalidBuffer)?;
-    if start < *end || start % 8 != 0 { return Err(Error::InvalidBuffer); }
-    *end = start.checked_add(len).ok_or(Error::InvalidMetadata)?;
-    Ok((start, len))
-}
-
-fn unpack<'a>(data: &'a [u8], budget: &mut Budget, codec: Compression) -> Result<Buffer<'a>, Error> {
-    let (prefix, payload) = data.split_first_chunk::<8>().ok_or(Error::InvalidBuffer)?;
-    let expected = i64::from_le_bytes(*prefix);
-    if expected == -1 {
-        budget.take_buffer(payload.len())?;
-        return Ok(Buffer::Raw(payload));
+/// Check a file's messages against its footer, and load all dictionaries. They can come after
+/// the rows that use them.
+fn define_all(bytes: &[u8], start: usize, definitions: &[u8], records: &[u8], dictionaries: &mut Dictionaries, budget: &mut Budget) -> Result<(), Error>
+    ensures {
+        elim result [ Ok _ ↦ Ok (specs.shelf_now dictionaries.new, specs.budget_now budget.new) | Err error ↦ Err error ]
+          ≡ specs.defined_all (suc (length bytes.now)) bytes.now start definitions.now records.now (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
     }
-    if expected < 0 { return Err(Error::InvalidBuffer); }
-    budget.take_buffer(expected as usize)?;
-    let decoded = match codec {
-        Compression::Lz4 => ::lz4::decode_frame(payload, expected as usize),
-        Compression::Zstd => ::zstd::decode(payload, expected as usize),
-        Compression::None => return Err(Error::InvalidBuffer),
-    }.ok_or(Error::InvalidBuffer)?;
-    Ok(Buffer::Decoded(decoded))
-}
-
-impl<'a, 'b> Buffers<'a, 'b> {
-    fn take(&mut self) -> Result<Buffer<'a>, Error> {
-        let (start, len) = descriptor(&mut self.descriptors, &mut self.end)?;
-        let data = span(self.data, start, len)?;
-        if self.codec == Compression::None || data.is_empty() { return Ok(Buffer::Raw(data)); }
-        unpack(data, self.budget, self.codec)
-    }
-
-    fn validity(&mut self, n: usize, nulls: usize) -> Result<Buffer<'a>, Error> {
-        let buffer = self.take()?;
-        let validity = buffer.bytes();
-        let needed = bitmap_len(n);
-        if !validity.is_empty() || nulls != 0 {
-            if validity.len() < needed {
-                return Err(Error::InvalidBuffer);
-            }
-            // The final bitmap byte can contain arbitrary padding bits.
-            if n.checked_sub(ones(validity, n)) != Some(nulls) {
-                return Err(Error::InvalidBuffer);
-            }
-            if nulls == 0 { return Ok(Buffer::Raw(&[])); }
-        }
-        Ok(buffer)
-    }
-
-    fn column(&mut self, ty: DataType, n: usize, nulls: usize) -> Result<Column, Error> {
-        let bitmap = self.validity(n, nulls)?;
-        let validity = bitmap.bytes();
-        let values = self.take()?;
-        let data = values.bytes();
-        Ok(match ty {
-            DataType::Date32 => Column::Date32(fixed(validity, n, data, i32::from_le_bytes)?),
-            DataType::Timestamp(unit, zone) => Column::Timestamp(unit, zone,
-                fixed(validity, n, data, i64::from_le_bytes)?),
-            DataType::Int32 => Column::Int32(fixed(validity, n, data, i32::from_le_bytes)?),
-            DataType::Int64 => Column::Int64(fixed(validity, n, data, i64::from_le_bytes)?),
-            DataType::Float32 => Column::Float32(fixed(validity, n, data, f32::from_le_bytes)?),
-            DataType::Float64 => Column::Float64(fixed(validity, n, data, f64::from_le_bytes)?),
-            DataType::Boolean => {
-                if data.len() < bitmap_len(n) { return Err(Error::InvalidBuffer); }
-                let mut values = Vec::with_capacity(n);
-                for i in 0..n {
-                    let present = validity.is_empty() || bit(validity, i);
-                    values.push(if present { Some(bit(data, i)) } else { None });
-                }
-                Column::Boolean(values)
-            }
-            DataType::Binary => Column::Binary(variable(validity, n, data, self.take()?.bytes(), |b| Ok(b.to_vec()))?),
-            DataType::Categorical => return Err(Error::UnsupportedType),
-            DataType::Utf8 => Column::Utf8(variable(validity, n, data, self.take()?.bytes(), |b| {
-                Ok(String::from(std::str::from_utf8(b).map_err(|_| Error::InvalidUtf8)?))
-            })?),
-        })
-    }
-}
-
-// Validate the entire fixed-width buffer once. Arrow may pad it past n rows.
-// An omitted or verified all-present bitmap needs no per-row validity branch.
-fn fixed<T: Drop, const N: usize, F: Drop + Fn([u8; N]) -> T + Unconditional>(
-    validity: &[u8], n: usize, data: &[u8], decode: F,
-) -> Result<Vec<Option<T>>, Error> {
-    let (chunks, _) = data.as_chunks::<N>();
-    let rows = chunks.get(..n).ok_or(Error::InvalidBuffer)?;
-    let mut values = Vec::with_capacity(n);
-    if validity.is_empty() {
-        for row in rows {
-            values.push(Some(decode(*row)));
-        }
-    } else {
-        for (i, row) in rows.iter().enumerate() {
-            values.push(if bit(validity, i) { Some(decode(*row)) } else { None });
+{
+    let mut at = start;
+    let mut definitions = definitions;
+    let mut records = records;
+    loop {
+        let (found, next) = message(bytes, at)?;
+        at = next;
+        let Some(msg) = found else { break };
+        if msg.tag == DICTIONARY {
+            definitions = verify(definitions, msg.block)?;
+            dictionaries.define(&msg.header, msg.body, true, budget)?;
+        } else if msg.tag == BATCH {
+            records = verify(records, msg.block)?;
+        } else {
+            return Err(Error::UnsupportedEncoding);
         }
     }
-    Ok(values)
-}
-
-fn variable<T: Drop, F: Drop + Fn(&[u8]) -> Result<T, Error> + Unconditional>(
-    validity: &[u8], n: usize, offsets: &[u8], data: &[u8], convert: F,
-) -> Result<Vec<Option<T>>, Error> {
-    if n == 0 && offsets.is_empty() { return Ok(Vec::new()); }
-    let (chunks, _) = offsets.as_chunks::<4>();
-    let offsets = chunks.get(..n.saturating_add(1)).ok_or(Error::InvalidBuffer)?;
-    let (first, ends) = offsets.split_first().ok_or(Error::InvalidBuffer)?;
-    let mut start = size(i32::from_le_bytes(*first) as i64)?;
-    if start > data.len() { return Err(Error::InvalidBuffer); }
-    let mut values = Vec::with_capacity(n);
-    for (i, offset) in ends.iter().enumerate() {
-        let end = size(i32::from_le_bytes(*offset) as i64)?;
-        let raw = data.get(start..end).ok_or(Error::InvalidBuffer)?;
-        let present = validity.is_empty() || bit(validity, i);
-        values.push(if present { Some(convert(raw)?) } else { None });
-        start = end;
-    }
-    Ok(values)
-}
-
-fn payload<'a, 'b>(meta: Table<'a>, body: &'a [u8], columns: usize, names: usize, budget: &'b mut Budget)
-    -> Result<(usize, &'a [u8], Buffers<'a, 'b>), Error> {
-    let (n, nodes, descriptors, codec) = layout(meta, columns, names, budget)?;
-    let buffers = Buffers { codec, budget, descriptors, data: body, end: 0 };
-    Ok((n, nodes, buffers))
-}
-
-fn layout<'a>(meta: Table<'a>, columns: usize, names: usize, budget: &mut Budget)
-    -> Result<(usize, &'a [u8], &'a [u8], Compression), Error> {
-    let codec = if meta.present(3)? {
-        let config = meta.child(3)?;
-        if config.byte(1)? != 0 { return Err(Error::UnsupportedEncoding); }
-        match config.byte(0)? {
-            0 => Compression::Lz4,
-            1 => Compression::Zstd,
-            _ => return Err(Error::UnsupportedEncoding),
-        }
-    } else { Compression::None };
-    meta.require_empty(4)?;
-    let n = meta.count(0)?;
-    budget.take(n, columns, names)?;
-    let nodes = meta.vector(1, 16)?;
-    if nodes.len() != columns.saturating_mul(16) {
-        return Err(Error::InvalidMetadata);
-    }
-    Ok((n, nodes, meta.vector(2, 16)?, codec))
-}
-
-fn null_count(nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
-    let start = i.saturating_mul(16);
-    let nulls = size(wide(nodes, start.saturating_add(8))?)?;
-    if size(wide(nodes, start)?)? != n || nulls > n {
-        return Err(Error::InvalidMetadata);
-    }
-    Ok(nulls)
-}
-
-fn field_nulls(field: &Field<'_>, nodes: &[u8], i: usize, n: usize) -> Result<usize, Error> {
-    let nulls = null_count(nodes, i, n)?;
-    if !field.nullable && nulls != 0 { return Err(Error::InvalidMetadata); }
-    Ok(nulls)
-}
-
-fn batch(fields: &[Field<'_>], msg: Message<'_>, dictionaries: &mut Dictionaries,
-    budget: &mut Budget) -> Result<RecordBatch, Error> {
-    let names = fields.iter().map(|f| f.name.len()).sum();
-    let (n, nodes, mut buffers) = payload(msg.header, msg.body, fields.len(), names, budget)?;
-    let mut columns = Vec::with_capacity(fields.len());
-    for (i, field) in fields.iter().enumerate() {
-        let nulls = field_nulls(field, nodes, i, n)?;
-        let column = match &field.encoding {
-            Some(encoding) => {
-                let validity = buffers.validity(n, nulls)?;
-                let indices = buffers.take()?;
-                dictionaries.expand(encoding, n, validity.bytes(), indices.bytes())?
-            }
-            None => buffers.column(field.ty, n, nulls)?,
-        };
-        columns.push((String::from(field.name), column));
-    }
-    if !buffers.descriptors.is_empty() {
-        return Err(Error::InvalidBuffer);
-    }
-    RecordBatch::new(columns).map_err(|_| Error::InvalidMetadata)
-}
-
-fn check_version(table: &Table<'_>) -> Result<(), Error> {
-    if table.short(0)? != VERSION as usize {
-        return Err(Error::UnsupportedVersion);
-    }
+    if !definitions.is_empty() || !records.is_empty() || at != bytes.len() { return Err(Error::InvalidMetadata); }
     Ok(())
 }
 
-#[derive(Drop)]
-struct Message<'a> {
-    tag: u8,
-    header: Table<'a>,
-    body: &'a [u8],
-    block: Block,
+/// The batch of one entry.
+fn record(bytes: &[u8], records: &[u8], i: usize, fields: &[Field<'_>], dictionaries: &mut Dictionaries, budget: &mut Budget) -> Result<RecordBatch, Error>
+    requires few { i < length records.now / 24 }
+    requires small { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        elim result [ Ok it ↦ Ok (it.columns, (specs.shelf_now dictionaries.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+          ≡ specs.record_at bytes.now records.now i (map specs.field_now fields.now) (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
+    }
+{
+    let start = size(wide(records, 24 * i)?)?;
+    let (Some(msg), _) = message(bytes, start)? else { return Err(Error::InvalidMetadata) };
+    batch(fields, &msg.header, msg.body, dictionaries, budget)
 }
 
-fn metadata_len(prefix: &[u8]) -> Result<usize, Error> {
-    if word(prefix, 0)? != -1 {
-        return Err(Error::InvalidMetadata);
+fn records_in(bytes: &[u8], records: &[u8], fields: &[Field<'_>], dictionaries: &mut Dictionaries, budget: &mut Budget) -> Result<Vec<RecordBatch>, Error>
+    requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures {
+        elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ]
+          ≡ specs.records_from bytes.now records.now 0 (length records.now / 24) (map specs.field_now fields.now) (specs.shelf_now dictionaries.old) (specs.budget_now budget.old)
     }
-    let len = size(word(prefix, 4)? as i64)?;
-    if len % 8 != 0 {
-        return Err(Error::InvalidMetadata);
-    }
-    Ok(len)
-}
-
-fn header(bytes: &[u8]) -> Result<(u8, Table<'_>, usize), Error> {
-    let table = Table::root(bytes)?;
-    check_version(&table)?;
-    table.require_empty(4)?;
-    let body_len = table.count(3)?;
-    if body_len % 8 != 0 {
-        return Err(Error::InvalidBuffer);
-    }
-    Ok((table.byte(1)?, table.child(2)?, body_len))
-}
-
-fn message<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<Message<'a>>, Error> {
-    let offset = *cursor;
-    let len = metadata_len(span(bytes, offset, 8)?)?;
-    *cursor = cursor.saturating_add(8);
-    if len == 0 {
-        return Ok(None);
-    }
-    let (tag, header, body_len) = header(span(bytes, *cursor, len)?)?;
-    *cursor = cursor.saturating_add(len);
-    let body = span(bytes, *cursor, body_len)?;
-    *cursor = cursor.saturating_add(body_len);
-    let block = Block { offset, metadata: len.saturating_add(8), body: body_len };
-    Ok(Some(Message { tag, header, body, block }))
-}
-
-// Parquet's ARROW:schema value is a single encapsulated schema message.
-// Inspect only the logical date and timestamp types. User metadata and
-// dictionary encodings do not affect the Parquet column layout.
-pub(crate) fn embedded_temporal(bytes: &[u8]) -> Result<Vec<(&str, Option<DataType>)>, Error> {
-    let mut cursor = 0;
-    let msg = message(bytes, &mut cursor)?.ok_or(Error::MissingSchema)?;
-    if msg.tag != SCHEMA || !msg.body.is_empty() || cursor != bytes.len() {
-        return Err(Error::InvalidMetadata);
-    }
+{
     let mut result = Vec::new();
-    let mut remaining = MAX_SCHEMA_NAMES;
-    for field in msg.header.fields()? {
-        let name = field.string(0)?;
-        remaining = remaining.checked_sub(name.len()).ok_or(Error::LimitExceeded)?;
-        let tag = field.byte(2)?;
-        let ty = match tag {
-            DATE | TIMESTAMP => Some(temporal_type(tag, field.child(3)?)?),
-            _ => None,
-        };
-        result.push((name, ty));
+    let mut i = 0;
+    while i < records.len() / 24 {
+        result.push(record(bytes, records, i, fields, dictionaries, budget)?);
+        i += 1;
     }
     Ok(result)
 }
 
-fn footer(bytes: &[u8]) -> Result<(usize, Table<'_>), Error> {
-    if !bytes.starts_with(b"ARROW1") || !bytes.ends_with(b"ARROW1") {
-        return Err(Error::InvalidMagic);
-    }
-    let end = bytes.len().checked_sub(10).ok_or(Error::Truncated)?;
-    let len = size(word(bytes, end)? as i64)?;
-    let start = end.checked_sub(len).ok_or(Error::Truncated)?;
-    if start < 8 || start % 8 != 0 {
-        return Err(Error::InvalidMetadata);
-    }
-    Ok((start, footer_root(span(bytes, start, len)?)?))
-}
-
-fn footer_root(bytes: &[u8]) -> Result<Table<'_>, Error> {
-    let root = Table::root(bytes)?;
-    check_version(&root)?;
-    root.require_empty(4)?;
-    Ok(root)
-}
-
-pub(super) fn read(input: &[u8], file: bool) -> Result<Vec<RecordBatch>, Error> {
-    let mut cursor = 0;
-    let mut index = None;
-    let mut bytes = input;
-    if file {
-        let (end, root) = footer(input)?;
-        bytes = input.get(..end).ok_or(Error::Truncated)?;
-        cursor = 8;
-        index = Some(root);
-    }
-    let first = message(bytes, &mut cursor)?.ok_or(Error::MissingSchema)?;
-    if first.tag != SCHEMA || !first.body.is_empty() {
-        return Err(Error::MissingSchema);
-    }
-    let fields = schema(first.header)?;
+pub(super) fn read_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>, Error>
+    ensures { elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ] ≡ specs.stream_of bytes.now }
+{
+    let (fields, next) = schema_at(bytes, 0)?;
     let mut dictionaries = Dictionaries::new(&fields)?;
-    let mut result = Vec::new();
+    stream(bytes, next, &fields, &mut dictionaries, &mut Budget::new())
+}
+
+fn indexed(bytes: &[u8], root: &Table<'_>) -> Result<Vec<RecordBatch>, Error>
+    ensures { elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ] ≡ specs.indexed_from bytes.now (specs.flat_of root.now) }
+{
+    let (fields, next) = schema_at(bytes, 8)?;
+    let mut dictionaries = Dictionaries::new(&fields)?;
+    if !same_schema(&schema(&root.child(1)?)?, &fields) { return Err(Error::SchemaMismatch); }
+    let definitions = definitions(root)?;
+    let records = root.vector(3, 24)?;
     let mut budget = Budget::new();
-    if let Some(root) = index {
-        if schema(root.child(1)?)? != fields {
-            return Err(Error::SchemaMismatch);
-        }
-        // A file can put dictionaries after the rows that use them. Check every
-        // block against the stream and load all dictionaries before expanding rows.
-        let mut defs = if root.present(2)? { root.vector(2, 24)? } else { &[] };
-        let records = root.vector(3, 24)?;
-        let mut expected = records;
-        while let Some(msg) = message(bytes, &mut cursor)? {
-            match msg.tag {
-                DICTIONARY => {
-                    defs = verify(defs, msg.block)?;
-                    dictionaries.define(msg.header, msg.body, true, &mut budget)?;
-                }
-                BATCH => expected = verify(expected, msg.block)?,
-                _ => return Err(Error::UnsupportedEncoding),
-            }
-        }
-        if !defs.is_empty() || !expected.is_empty() || cursor != bytes.len() {
-            return Err(Error::InvalidMetadata);
-        }
-        for block in records.chunks_exact(24) {
-            let mut offset = size(wide(block, 0)?)?;
-            let msg = message(bytes, &mut offset)?.ok_or(Error::InvalidMetadata)?;
-            result.push(batch(&fields, msg, &mut dictionaries, &mut budget)?);
-        }
-    } else {
-        while cursor < bytes.len() {
-            let Some(msg) = message(bytes, &mut cursor)? else { break };
-            match msg.tag {
-                DICTIONARY => dictionaries.define(msg.header, msg.body, false, &mut budget)?,
-                BATCH => result.push(batch(&fields, msg, &mut dictionaries, &mut budget)?),
-                _ => return Err(Error::UnsupportedEncoding),
-            }
-        }
-        if cursor != bytes.len() {
-            return Err(Error::InvalidMetadata);
-        }
-    }
-    Ok(result)
+    define_all(bytes, next, definitions, records, &mut dictionaries, &mut budget)?;
+    records_in(bytes, records, &fields, &mut dictionaries, &mut budget)
 }
 
-fn block_at(blocks: &[u8]) -> Result<Block, Error> {
-    Ok(Block {
-        offset: size(wide(blocks, 0)?)?,
-        metadata: size(word(blocks, 8)? as i64)?,
-        body: size(wide(blocks, 16)?)?,
-    })
-}
-
-fn verify(blocks: &[u8], actual: Block) -> Result<&[u8], Error> {
-    if block_at(blocks)? != actual {
-        return Err(Error::InvalidMetadata);
-    }
-    blocks.get(24..).ok_or(Error::InvalidMetadata)
+pub(super) fn read_file(input: &[u8]) -> Result<Vec<RecordBatch>, Error>
+    ensures { elim result [ Ok list ↦ Ok (specs.tables_of list) | Err error ↦ Err error ] ≡ specs.file_of input.now }
+{
+    let (end, root) = footer(input)?;
+    indexed(&input[..end], &root)
 }

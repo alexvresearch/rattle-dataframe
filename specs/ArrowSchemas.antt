@@ -1,0 +1,149 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.calendar.types use TimeUnit, TimeZone
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, byte_field, child_of, has_field, int_field, list_field, long_field, nothing_in, on_ok, short_field, tables_in, text_field, wide_at
+from Rattle.dataframe.specs.Columns use Names, is_blank, is_used, same_name, using
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use arrow-Error, arrow-decode-dictionary-Encoding, arrow-decode-schema-Field, batch-DataType
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- What a schema says of its fields, or why it can't be read.
+
+abbrev pub unsupported : {A : Type 0} → Result A arrow-Error
+unsupported = Err arrow-Error.UnsupportedType
+
+abbrev pub unit_from : ℕ → Result TimeUnit arrow-Error
+unit_from code = cond (eqb code 0) (Ok TimeUnit.Second) (cond (eqb code 1) (Ok TimeUnit.Millisecond)
+  (cond (eqb code 2) (Ok TimeUnit.Microsecond) (cond (eqb code 3) (Ok TimeUnit.Nanosecond) unsupported)))
+
+abbrev pub zone_from : List ℕ → Result TimeZone arrow-Error
+zone_from name = cond (is_blank name) (Ok TimeZone.Naive) (cond (same_name name (85 ∷ 84 ∷ 67 ∷ [])) (Ok TimeZone.Utc) unsupported)
+
+-- Dates are stored in days or in milliseconds. Only days are supported.
+abbrev pub date_from : FlatTable → Result batch-DataType arrow-Error
+date_from detail = on_ok (short_field detail 0 1) (λ unit. cond (eqb unit 0) (Ok batch-DataType.Date32) unsupported)
+
+abbrev pub timestamp_from : FlatTable → Result batch-DataType arrow-Error
+timestamp_from detail = on_ok (on_ok (short_field detail 0 0) unit_from) (λ unit. on_ok (has_field detail 1) (λ there.
+  cond there (on_ok (on_ok (text_field detail 1) zone_from) (λ zone. Ok (batch-DataType.Timestamp unit zone))) (Ok (batch-DataType.Timestamp unit TimeZone.Naive))))
+
+abbrev pub temporal_from : (tag : ℕ) → FlatTable → Result batch-DataType arrow-Error
+temporal_from tag detail = cond (eqb tag 8) (date_from detail) (timestamp_from detail)
+
+abbrev pub whole_number_is : ℤ → ℕ → Bool
+whole_number_is (pos n) m = eqb n m
+whole_number_is (negsuc _) _ = false
+
+-- Whole numbers have a sign and 32 or 64 bits.
+abbrev pub integer_kind : FlatTable → Result batch-DataType arrow-Error
+integer_kind detail = on_ok (byte_field detail 1) (λ sign. cond (eqb sign 1)
+  (on_ok (int_field detail 0) (λ bits. cond (whole_number_is bits 32) (Ok batch-DataType.Int32) (cond (whole_number_is bits 64) (Ok batch-DataType.Int64) unsupported)))
+  unsupported)
+
+abbrev pub float_from : FlatTable → Result batch-DataType arrow-Error
+float_from detail = on_ok (short_field detail 0 0) (λ precision. cond (eqb precision 1) (Ok batch-DataType.Float32) (cond (eqb precision 2) (Ok batch-DataType.Float64) unsupported))
+
+abbrev pub kind_from : (tag : ℕ) → FlatTable → Result batch-DataType arrow-Error
+kind_from tag detail = cond (eqb tag 2) (integer_kind detail) (cond (eqb tag 3) (float_from detail)
+  (cond (eqb tag 4) (Ok batch-DataType.Binary) (cond (eqb tag 5) (Ok batch-DataType.Utf8) (cond (eqb tag 6) (Ok batch-DataType.Boolean)
+    (cond (eqb tag 8 || eqb tag 10) (temporal_from tag detail) unsupported)))))
+
+-- The first two features are known: dictionaries may be replaced, and bodies compressed.
+abbrev pub features_from : (bytes : List ℕ) (at count : ℕ) → Result ⊤ arrow-Error
+features_from _ _ zero = Ok tt
+features_from bytes at (suc count) = on_ok (wide_at bytes (8 * at)) (λ feature.
+  cond (whole_number_is feature 1 || whole_number_is feature 2) (features_from bytes (at + 1) count) (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub features_in : FlatTable → Result ⊤ arrow-Error
+features_in table = on_ok (has_field table 3) (λ there. cond there (on_ok (list_field table 3 8) (λ list. features_from list 0 (length list / 8))) (Ok tt))
+
+-- ---- Dictionaries
+
+abbrev pub encoding_with : (id : ℤ) (width : ℕ) (signed ordered : Bool) → arrow-decode-dictionary-Encoding
+encoding_with id width signed ordered = record { id = id; width = width; signed = signed; ordered = ordered }
+
+-- How many bytes an index takes.
+abbrev pub index_width : ℤ → Result ℕ arrow-Error
+index_width bits = cond (whole_number_is bits 8) (Ok 1) (cond (whole_number_is bits 16) (Ok 2)
+  (cond (whole_number_is bits 32) (Ok 4) (cond (whole_number_is bits 64) (Ok 8) (Err arrow-Error.InvalidMetadata))))
+
+abbrev pub is_one : ℕ → Result Bool arrow-Error
+is_one flag = cond (ltb 1 flag) (Err arrow-Error.InvalidMetadata) (Ok (eqb flag 1))
+
+-- The width of an index and whether it has a sign. Without a type it has a sign and four bytes.
+abbrev pub index_from : FlatTable → Result (ℕ × Bool) arrow-Error
+index_from table = on_ok (has_field table 1) (λ there. cond there
+  (on_ok (child_of table 1) (λ index. on_ok (on_ok (int_field index 0) index_width) (λ width. on_ok (on_ok (byte_field index 1) is_one) (λ signed. Ok (width, signed)))))
+  (Ok (4, true)))
+
+abbrev pub encoding_from : FlatTable → Result arrow-decode-dictionary-Encoding arrow-Error
+encoding_from table = on_ok (short_field table 3 0) (λ kind. cond (eqb kind 0)
+  (on_ok (on_ok (byte_field table 2) is_one) (λ ordered. on_ok (index_from table) (λ index. on_ok (long_field table 0) (λ id.
+    Ok (encoding_with id index.0 index.1 ordered)))))
+  (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub coded_field : FlatTable → Result (Option arrow-decode-dictionary-Encoding) arrow-Error
+coded_field table = on_ok (has_field table 4) (λ there. cond there (on_ok (on_ok (child_of table 4) encoding_from) (λ it. Ok (Some it))) (Ok None))
+
+-- ---- Fields
+
+-- A name, its type, whether rows can be absent, and its dictionary if it has one.
+abbrev pub ArrowField : Type 0
+ArrowField = List ℕ × (batch-DataType × (Bool × Option arrow-decode-dictionary-Encoding))
+
+abbrev pub field_now : arrow-decode-schema-Field → ArrowField
+field_now it = (it.name.now, (it.ty, (it.nullable, it.encoding)))
+
+abbrev pub field_with : FlatTable → (name : List ℕ) (nullable : Bool) → Result ArrowField arrow-Error
+field_with table name nullable = on_ok (coded_field table) (λ encoding. on_ok (nothing_in table 5) (λ _. on_ok (nothing_in table 6) (λ _.
+  on_ok (byte_field table 2) (λ tag. on_ok (on_ok (child_of table 3) (kind_from tag)) (λ kind. Ok (name, (kind, (nullable, encoding))))))))
+
+-- One more field, the names so far and how many bytes they have. Names are there, differ, and
+-- have no more than 2^20 bytes together.
+abbrev pub field_after : (used : Names) (size : ℕ) → FlatTable → Result (ArrowField × (Names × ℕ)) arrow-Error
+field_after used size table = on_ok (text_field table 0) (λ name.
+  cond (ltb 1048576 (size + length name)) (Err arrow-Error.LimitExceeded) (cond (is_blank name || is_used name used) (Err arrow-Error.InvalidMetadata)
+    (on_ok (on_ok (byte_field table 1) is_one) (λ nullable. on_ok (field_with table name nullable) (λ field. Ok (field, (using name used, size + length name)))))))
+
+abbrev pub fields_after : (used : Names) (size : ℕ) → List FlatTable → Result (List ArrowField) arrow-Error
+fields_after _ _ [] = Ok []
+fields_after used size (table ∷ rest) = on_ok (field_after used size table) (λ it.
+  on_ok (fields_after it.1.0 it.1.1 rest) (λ more. Ok (it.0 ∷ more)))
+
+-- Only little-endian schemas without metadata are supported.
+abbrev pub schema_in : FlatTable → Result (List ArrowField) arrow-Error
+schema_in table = on_ok (short_field table 0 0) (λ order. cond (eqb order 0)
+  (on_ok (nothing_in table 2) (λ _. on_ok (features_in table) (λ _. on_ok (tables_in table) (λ tables. fields_after [] 0 tables))))
+  (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub same_flag : Bool → Bool → Bool
+same_flag true it = it
+same_flag false it = not it
+
+abbrev pub same_integer : ℤ → ℤ → Bool
+same_integer (pos m) (pos n) = eqb m n
+same_integer (negsuc m) (negsuc n) = eqb m n
+same_integer _ _ = false
+
+abbrev pub same_encoding : arrow-decode-dictionary-Encoding → arrow-decode-dictionary-Encoding → Bool
+same_encoding one other = same_integer one.id other.id && (eqb one.width other.width && (same_flag one.signed other.signed && same_flag one.ordered other.ordered))
+
+abbrev pub same_coding : Option arrow-decode-dictionary-Encoding → Option arrow-decode-dictionary-Encoding → Bool
+same_coding None None = true
+same_coding (Some one) (Some other) = same_encoding one other
+same_coding _ _ = false
+
+abbrev pub same_field : ArrowField → ArrowField → Bool
+same_field (name, (kind, (nullable, encoding))) (name', (kind', (nullable', encoding'))) =
+  same_name name name' && (same_type kind kind' && (same_flag nullable nullable' && same_coding encoding encoding'))
+
+abbrev pub same_schema : List ArrowField → List ArrowField → Bool
+same_schema [] [] = true
+same_schema (one ∷ rest) (other ∷ more) = same_field one other && same_schema rest more
+same_schema _ _ = false
+
+abbrev pub names_sum : List ArrowField → ℕ
+names_sum [] = 0
+names_sum (first ∷ rest) = length first.0 + names_sum rest

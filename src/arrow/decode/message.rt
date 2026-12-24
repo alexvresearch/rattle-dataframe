@@ -1,0 +1,149 @@
+//! Messages, their places in a file, and what else a schema message is read for.
+
+use super::schema::temporal_type;
+use crate::arrow::flat::{size, span, wide, word, Table};
+use crate::arrow::{Block, Error, DATE, MAX_SCHEMA_NAMES, SCHEMA, TIMESTAMP, VERSION};
+use crate::batch::DataType;
+
+ghost { from std.List use map };
+
+fn check_version(table: &Table<'_>) -> Result<(), Error>
+    ensures { result ≡ specs.right_version (specs.flat_of table.now) }
+{
+    if table.short(0)? != VERSION as usize { return Err(Error::UnsupportedVersion); }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub(super) struct Message<'a> {
+    pub(super) tag: u8,
+    pub(super) header: Table<'a>,
+    pub(super) body: &'a [u8],
+    pub(super) block: Block,
+}
+
+/// How long the next message's metadata is, from the 8 bytes before it.
+pub(super) fn metadata_len(prefix: &[u8]) -> Result<usize, Error>
+    ensures { result ≡ specs.metadata_size prefix.now }
+{
+    if word(prefix, 0)? != -1 { return Err(Error::InvalidMetadata); }
+    let len = size(word(prefix, 4)? as i64)?;
+    if len % 8 != 0 { return Err(Error::InvalidMetadata); }
+    Ok(len)
+}
+
+/// The kind of a message, its header, and how long its body is.
+pub(super) fn header(bytes: &[u8]) -> Result<(u8, Table<'_>, usize), Error>
+    ensures { elim result [ Ok it ↦ Ok (it.0, (specs.flat_of it.1, it.2)) | Err error ↦ Err error ] ≡ specs.header_in bytes.now }
+{
+    let table = Table::root(bytes)?;
+    check_version(&table)?;
+    table.require_empty(4)?;
+    let body_len = table.count(3)?;
+    if body_len % 8 != 0 { return Err(Error::InvalidBuffer); }
+    Ok((table.byte(1)?, table.child(2)?, body_len))
+}
+
+/// The message at `offset`, or none where the stream ends, and where the next one starts.
+pub(super) fn message(bytes: &[u8], offset: usize) -> Result<(Option<Message<'_>>, usize), Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.message_shown it.0, it.1) | Err error ↦ Err error ] ≡ specs.message_at bytes.now offset }
+    ensures inside { elim result [ Ok it ↦ (offset < it.1) × (it.1 ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+{
+    let len = metadata_len(span(bytes, offset, 8)?)?;
+    let start = offset + 8;
+    if len == 0 { return Ok((None, start)); }
+    let (tag, header, body_len) = header(span(bytes, start, len)?)?;
+    let body = span(bytes, start + len, body_len)?;
+    let block = Block { offset, metadata: len + 8, body: body_len };
+    Ok((Some(Message { tag, header, body, block }), start + len + body_len))
+}
+
+/// The entry of a block in a file's footer.
+pub(super) fn block_at(blocks: &[u8]) -> Result<Block, Error>
+    ensures { result ≡ specs.block_in blocks.now }
+{
+    Ok(Block {
+        offset: size(wide(blocks, 0)?)?,
+        metadata: size(word(blocks, 8)? as i64)?,
+        body: size(wide(blocks, 16)?)?,
+    })
+}
+
+/// Check the first entry against a message that was read. Give the entries after it.
+pub(super) fn verify(blocks: &[u8], actual: Block) -> Result<&[u8], Error>
+    ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.entries_after blocks.now actual }
+{
+    let block = block_at(blocks)?;
+    if block.offset != actual.offset || block.metadata != actual.metadata || block.body != actual.body { return Err(Error::InvalidMetadata); }
+    if blocks.len() < 24 { return Err(Error::InvalidMetadata); }
+    Ok(&blocks[24..])
+}
+
+/// Where a file's messages end, and its footer.
+pub(super) fn footer(bytes: &[u8]) -> Result<(usize, Table<'_>), Error>
+    ensures { elim result [ Ok it ↦ Ok (it.0, specs.flat_of it.1) | Err error ↦ Err error ] ≡ specs.footer_in bytes.now }
+    ensures inside { elim result [ Ok it ↦ it.0 ≤ length bytes.now | Err _ ↦ ⊤ ] }
+{
+    if !bytes.starts_with(b"ARROW1") || !bytes.ends_with(b"ARROW1") { return Err(Error::InvalidMagic); }
+    if bytes.len() < 10 { return Err(Error::Truncated); }
+    let end = bytes.len() - 10;
+    let len = size(word(bytes, end)? as i64)?;
+    if len > end { return Err(Error::Truncated); }
+    let start = end - len;
+    if start < 8 || start % 8 != 0 { return Err(Error::InvalidMetadata); }
+    Ok((start, footer_root(span(bytes, start, len)?)?))
+}
+
+pub(super) fn footer_root(bytes: &[u8]) -> Result<Table<'_>, Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.flat_of it) | Err error ↦ Err error ] ≡ specs.footer_table bytes.now }
+{
+    let root = Table::root(bytes)?;
+    check_version(&root)?;
+    root.require_empty(4)?;
+    Ok(root)
+}
+
+/// The entries of a file's dictionaries. The list can be left out if there are none.
+pub(super) fn definitions<'a>(root: &Table<'a>) -> Result<&'a [u8], Error>
+    ensures { elim result [ Ok it ↦ Ok it.now | Err error ↦ Err error ] ≡ specs.definitions_in (specs.flat_of root.now) }
+{
+    if root.present(2)? { root.vector(2, 24) } else { Ok(&[]) }
+}
+
+/// The name of a field, and its type if that is a date or a timestamp.
+fn temporal<'a>(field: &Table<'a>, left: &mut usize) -> Result<(&'a str, Option<DataType>), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok ((it.0.now, it.1), left.new) | Err error ↦ Err error ] ≡ specs.temporal_field (specs.flat_of field.now) left.old
+    }
+{
+    let name = field.string(0)?;
+    if name.len() > *left { return Err(Error::LimitExceeded); }
+    *left -= name.len();
+    let tag = field.byte(2)?;
+    if tag != DATE && tag != TIMESTAMP { return Ok((name, None)); }
+    Ok((name, Some(temporal_type(tag, &field.child(3)?)?)))
+}
+
+fn temporals<'a>(fields: &[Table<'a>]) -> Result<Vec<(&'a str, Option<DataType>)>, Error>
+    ensures { elim result [ Ok list ↦ Ok (map specs.temporal_shown list) | Err error ↦ Err error ] ≡ specs.temporal_from_all 1048576 (map specs.flat_of fields.now) }
+{
+    let mut result = Vec::new();
+    let mut left = MAX_SCHEMA_NAMES;
+    let mut i = 0;
+    while i < fields.len() {
+        result.push(temporal(&fields[i], &mut left)?);
+        i += 1;
+    }
+    Ok(result)
+}
+
+/// Parquet's ARROW:schema value is a single encapsulated schema message.
+/// Inspect only the logical date and timestamp types. User metadata and
+/// dictionary encodings do not affect the Parquet column layout.
+pub(crate) fn embedded_temporal(bytes: &[u8]) -> Result<Vec<(&str, Option<DataType>)>, Error>
+    ensures { elim result [ Ok list ↦ Ok (map specs.temporal_shown list) | Err error ↦ Err error ] ≡ specs.temporal_fields bytes.now }
+{
+    let (Some(first), end) = message(bytes, 0)? else { return Err(Error::MissingSchema) };
+    if first.tag != SCHEMA || !first.body.is_empty() || end != bytes.len() { return Err(Error::InvalidMetadata); }
+    temporals(&first.header.fields()?)
+}

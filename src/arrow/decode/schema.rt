@@ -1,0 +1,201 @@
+//! What a schema message says: each field's name, type and dictionary.
+
+use super::dictionary::{flag, same_encoding, Encoding};
+use crate::arrow::flat::{wide, Table};
+use crate::arrow::{Error, BINARY, BOOL, COMPRESSED_BODY, DATE, FLOAT, INT, MAX_SCHEMA_NAMES, TEXT, TIMESTAMP};
+use crate::batch::{same_name, same_type, DataType};
+use crate::{TimeUnit, TimeZone};
+use std::collections::BTreeSet;
+
+ghost { from std.List use map };
+
+#[derive(Drop)]
+pub(super) struct Field<'a> {
+    pub(super) name: &'a str,
+    pub(super) ty: DataType,
+    pub(super) nullable: bool,
+    pub(super) encoding: Option<Encoding>,
+}
+
+fn unit(code: usize) -> Result<TimeUnit, Error>
+    ensures { result ≡ specs.unit_from code }
+{
+    match code {
+        0 => Ok(TimeUnit::Second),
+        1 => Ok(TimeUnit::Millisecond),
+        2 => Ok(TimeUnit::Microsecond),
+        3 => Ok(TimeUnit::Nanosecond),
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn zone(name: &str) -> Result<TimeZone, Error>
+    ensures { result ≡ specs.zone_from name.now }
+{
+    if name.is_empty() { return Ok(TimeZone::Naive); }
+    if same_name(name, "UTC") { return Ok(TimeZone::Utc); }
+    Err(Error::UnsupportedType)
+}
+
+fn date(detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.date_from (specs.flat_of detail.now) }
+{
+    if detail.short_or(0, 1)? == 0 { Ok(DataType::Date32) } else { Err(Error::UnsupportedType) }
+}
+
+fn timestamp(detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.timestamp_from (specs.flat_of detail.now) }
+{
+    let unit = unit(detail.short(0)?)?;
+    if !detail.present(1)? { return Ok(DataType::Timestamp(unit, TimeZone::Naive)); }
+    Ok(DataType::Timestamp(unit, zone(detail.string(1)?)?))
+}
+
+/// The type of a date or a timestamp.
+pub(super) fn temporal_type(tag: u8, detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.temporal_from tag (specs.flat_of detail.now) }
+{
+    if tag == DATE { date(detail) } else { timestamp(detail) }
+}
+
+fn integer(detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.integer_kind (specs.flat_of detail.now) }
+{
+    if detail.byte(1)? != 1 { return Err(Error::UnsupportedType); }
+    match detail.int(0)? {
+        32 => Ok(DataType::Int32),
+        64 => Ok(DataType::Int64),
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn float(detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.float_from (specs.flat_of detail.now) }
+{
+    match detail.short(0)? {
+        1 => Ok(DataType::Float32),
+        2 => Ok(DataType::Float64),
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn kind(tag: u8, detail: &Table<'_>) -> Result<DataType, Error>
+    ensures { result ≡ specs.kind_from tag (specs.flat_of detail.now) }
+{
+    match tag {
+        INT => integer(detail),
+        FLOAT => float(detail),
+        BINARY => Ok(DataType::Binary),
+        TEXT => Ok(DataType::Utf8),
+        BOOL => Ok(DataType::Boolean),
+        DATE | TIMESTAMP => temporal_type(tag, detail),
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+/// Only dictionary replacement and compressed bodies are known features.
+fn features(table: &Table<'_>) -> Result<(), Error>
+    ensures { result ≡ specs.features_in (specs.flat_of table.now) }
+{
+    if !table.present(3)? { return Ok(()); }
+    let list = table.vector(3, 8)?;
+    let mut i = 0;
+    while i < list.len() / 8 {
+        let feature = wide(list, 8 * i)?;
+        if feature != 1 && feature != COMPRESSED_BODY { return Err(Error::UnsupportedEncoding); }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn encoding(table: &Table<'_>) -> Result<Option<Encoding>, Error>
+    ensures { result ≡ specs.coded_field (specs.flat_of table.now) }
+{
+    if !table.present(4)? { return Ok(None); }
+    Ok(Some(Encoding::parse(&table.child(4)?)?))
+}
+
+fn field<'a>(table: &Table<'_>, name: &'a str, nullable: bool) -> Result<Field<'a>, Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.field_now it) | Err error ↦ Err error ] ≡ specs.field_with (specs.flat_of table.now) name.now nullable }
+{
+    let encoding = encoding(table)?;
+    table.require_empty(5)?;
+    table.require_empty(6)?;
+    let tag = table.byte(2)?;
+    let ty = kind(tag, &table.child(3)?)?;
+    Ok(Field { name, ty, nullable, encoding })
+}
+
+/// The next field. Its name differs from those before it.
+fn next_field<'a>(table: &Table<'a>, names: &mut BTreeSet<&'a str>, size: &mut usize) -> Result<Field<'a>, Error>
+    requires { size.old ≤ 1048576 }
+    ensures {
+        elim result [ Ok it ↦ Ok (specs.field_now it, (names.new, size.new)) | Err error ↦ Err error ]
+          ≡ specs.field_after names.old size.old (specs.flat_of table.now)
+    }
+    ensures small { size.new ≤ 1048576 }
+    ensures grown { elim result [ Ok it ↦ size.new ≡ size.old + length it.name.now | Err _ ↦ ⊤ ] }
+{
+    let name = table.string(0)?;
+    if name.len() > MAX_SCHEMA_NAMES - *size { return Err(Error::LimitExceeded); }
+    *size += name.len();
+    if name.is_empty() || !names.insert(name) { return Err(Error::InvalidMetadata); }
+    let nullable = flag(table.byte(1)?)?;
+    field(table, name, nullable)
+}
+
+pub(super) fn schema<'a>(table: &Table<'a>) -> Result<Vec<Field<'a>>, Error>
+    ensures read { elim result [ Ok list ↦ Ok (map specs.field_now list) | Err error ↦ Err error ] ≡ specs.schema_in (specs.flat_of table.now) }
+    ensures small { elim result [ Ok list ↦ specs.names_sum (map specs.field_now list) ≤ 1048576 | Err _ ↦ ⊤ ] }
+{
+    if table.short(0)? != 0 { return Err(Error::UnsupportedEncoding); }
+    table.require_empty(2)?;
+    features(table)?;
+    let tables = table.fields()?;
+    let mut names = BTreeSet::new();
+    let mut size = 0;
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while i < tables.len() {
+        fields.push(next_field(&tables[i], &mut names, &mut size)?);
+        i += 1;
+    }
+    Ok(fields)
+}
+
+fn same_field(left: &Field<'_>, right: &Field<'_>) -> bool
+    ensures { result ≡ specs.same_field (specs.field_now left.now) (specs.field_now right.now) }
+{
+    same_name(left.name, right.name) && same_type(left.ty, right.ty) && left.nullable == right.nullable
+        && match (&left.encoding, &right.encoding) {
+            (None, None) => true,
+            (Some(one), Some(other)) => same_encoding(one, other),
+            _ => false,
+        }
+}
+
+pub(super) fn same_schema(left: &[Field<'_>], right: &[Field<'_>]) -> bool
+    ensures { result ≡ specs.same_schema (map specs.field_now left.now) (map specs.field_now right.now) }
+{
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() {
+        if !same_field(&left[i], &right[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// How many bytes the names take.
+pub(super) fn names_size(fields: &[Field<'_>]) -> usize
+    requires { specs.names_sum (map specs.field_now fields.now) ≤ 1048576 }
+    ensures { result ≡ specs.names_sum (map specs.field_now fields.now) }
+{
+    let mut size = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        size += fields[i].name.len();
+        i += 1;
+    }
+    size
+}

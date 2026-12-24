@@ -1,0 +1,102 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Sequences.Search use ends_with, starts_with
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, byte_field, child_of, count_field, flat_of, has_field, list_field, nothing_in, on_ok, root_of, short_field, size_of, span_at, tables_in, text_field, wide_at, word_at
+from Rattle.dataframe.specs.ArrowSchemas use temporal_from
+from Rattle.dataframe.specs.ArrowWriting use magic
+from Rattle.dataframe.specs.Columns use is_blank
+from Rattle.dataframe.types use arrow-Block, arrow-Error, arrow-decode-message-Message, batch-DataType
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- Messages: a prefix with the metadata's length, the metadata, and a body.
+
+abbrev pub invalid : {A : Type 0} → Result A arrow-Error
+invalid = Err arrow-Error.InvalidMetadata
+
+abbrev pub right_version : FlatTable → Result ⊤ arrow-Error
+right_version table = on_ok (short_field table 0 0) (λ version. cond (eqb version 4) (Ok tt) (Err arrow-Error.UnsupportedVersion))
+
+abbrev pub minus_one : ℤ → Bool
+minus_one (negsuc zero) = true
+minus_one _ = false
+
+abbrev pub metadata_size : List ℕ → Result ℕ arrow-Error
+metadata_size prefix = on_ok (word_at prefix 0) (λ mark. cond (minus_one mark)
+  (on_ok (on_ok (word_at prefix 4) size_of) (λ len. cond (eqb (len % 8) 0) (Ok len) invalid)) invalid)
+
+abbrev pub header_in : List ℕ → Result (ℕ × (FlatTable × ℕ)) arrow-Error
+header_in bytes = on_ok (root_of bytes) (λ table. on_ok (right_version table) (λ _. on_ok (nothing_in table 4) (λ _. on_ok (count_field table 3) (λ len.
+  cond (eqb (len % 8) 0) (on_ok (byte_field table 1) (λ tag. on_ok (child_of table 2) (λ header. Ok (tag, (header, len))))) (Err arrow-Error.InvalidBuffer)))))
+
+abbrev pub block_with : (offset metadata body : ℕ) → arrow-Block
+block_with offset metadata body = record { offset = offset; metadata = metadata; body = body }
+
+-- Its kind, header and body, and its place.
+abbrev pub MessageNow : Type 0
+MessageNow = ℕ × (FlatTable × (List ℕ × arrow-Block))
+
+abbrev pub message_now : arrow-decode-message-Message → MessageNow
+message_now it = (it.tag, (flat_of it.header, (it.body.now, it.block)))
+
+abbrev pub message_shown : Option arrow-decode-message-Message → Option MessageNow
+message_shown None = None
+message_shown (Some it) = Some (message_now it)
+
+-- The message at `at`, and where the next one starts. Metadata of no length ends a stream.
+abbrev pub message_at : (bytes : List ℕ) (at : ℕ) → Result (Option MessageNow × ℕ) arrow-Error
+message_at bytes at = on_ok (on_ok (span_at bytes at 8) metadata_size) (λ len. cond (eqb len 0) (Ok (None, at + 8))
+  (on_ok (on_ok (span_at bytes (at + 8) len) header_in) (λ head. on_ok (span_at bytes (at + 8 + len) head.1.1) (λ body.
+    Ok (Some (head.0, (head.1.0, (body, block_with at (len + 8) head.1.1))), at + 8 + len + head.1.1)))))
+
+-- ---- Footers
+
+abbrev pub block_in : List ℕ → Result arrow-Block arrow-Error
+block_in entry = on_ok (on_ok (wide_at entry 0) size_of) (λ offset. on_ok (on_ok (word_at entry 8) size_of) (λ metadata. on_ok (on_ok (wide_at entry 16) size_of) (λ body.
+  Ok (block_with offset metadata body))))
+
+abbrev pub same_block : arrow-Block → arrow-Block → Bool
+same_block one other = eqb one.offset other.offset && (eqb one.metadata other.metadata && eqb one.body other.body)
+
+abbrev pub entries_after : List ℕ → arrow-Block → Result (List ℕ) arrow-Error
+entries_after entries actual = on_ok (block_in entries) (λ block. cond (same_block block actual) (Ok (drop 24 entries)) invalid)
+
+abbrev pub footer_table : List ℕ → Result FlatTable arrow-Error
+footer_table bytes = on_ok (root_of bytes) (λ root. on_ok (right_version root) (λ _. on_ok (nothing_in root 4) (λ _. Ok root)))
+
+-- A file starts and ends with ARROW1. The footer's length stands before the last one.
+abbrev pub footer_in : List ℕ → Result (ℕ × FlatTable) arrow-Error
+footer_in bytes = cond (starts_with eqb bytes magic && ends_with eqb bytes magic)
+  (cond (ltb (length bytes) 10) (Err arrow-Error.Truncated) (on_ok (on_ok (word_at bytes (length bytes - 10)) size_of) (λ len.
+    let end = length bytes - 10 in cond (ltb end len) (Err arrow-Error.Truncated)
+      (cond (ltb (end - len) 8 || not (eqb ((end - len) % 8) 0)) invalid (on_ok (on_ok (span_at bytes (end - len) len) footer_table) (λ root. Ok (end - len, root)))))))
+  (Err arrow-Error.InvalidMagic)
+
+abbrev pub definitions_in : FlatTable → Result (List ℕ) arrow-Error
+definitions_in root = on_ok (has_field root 2) (λ there. cond there (list_field root 2 24) (Ok []))
+
+-- ---- Dates and timestamps alone
+
+abbrev pub TemporalField : Type 0
+TemporalField = List ℕ × Option batch-DataType
+
+abbrev pub temporal_shown : RefValue (List ℕ) × Option batch-DataType → TemporalField
+temporal_shown it = (it.0.now, it.1)
+
+abbrev pub temporal_field : FlatTable → (left : ℕ) → Result (TemporalField × ℕ) arrow-Error
+temporal_field field left = on_ok (text_field field 0) (λ name. cond (ltb left (length name)) (Err arrow-Error.LimitExceeded)
+  (on_ok (byte_field field 2) (λ tag. cond (eqb tag 8 || eqb tag 10) (on_ok (on_ok (child_of field 3) (temporal_from tag)) (λ kind. Ok ((name, Some kind), left - length name)))
+    (Ok ((name, None), left - length name)))))
+
+abbrev pub temporal_from_all : (left : ℕ) → List FlatTable → Result (List TemporalField) arrow-Error
+temporal_from_all _ [] = Ok []
+temporal_from_all left (field ∷ rest) = on_ok (temporal_field field left) (λ it. on_ok (temporal_from_all it.1 rest) (λ more. Ok (it.0 ∷ more)))
+
+abbrev pub temporal_fields : List ℕ → Result (List TemporalField) arrow-Error
+temporal_fields bytes = on_ok (message_at bytes 0) (λ it. elim it.0 as (λ _. Result (List TemporalField) arrow-Error) [
+    None ↦ Err arrow-Error.MissingSchema
+  | Some (tag, (header, (body, _))) ↦ cond (eqb tag 1 && (is_blank body && eqb it.1 (length bytes))) (on_ok (tables_in header) (temporal_from_all 1048576)) invalid
+  ])
