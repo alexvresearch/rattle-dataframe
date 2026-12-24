@@ -1,0 +1,78 @@
+-- Frames, RFC 8878 section 3.1.1.
+mod Frames where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.zstd.specs.Blocks use Past, block_in, byte_in, fresh, number_in, taken
+from Rattle.zstd.specs.Checksum use xxh64_low
+from Rattle.zstd.specs.Reading use on_some
+from native.Bool use eqb, ltb
+from native.List use drop, length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub window_in : (single : Bool) → List ℕ → Option (ℕ × List ℕ)
+window_in single text = cond single (some (0, text)) (on_some (byte_in text) (λ code.
+  cond (ltb 536870912 (2 ^ (7 + code.0 / 8) * (8 + code.0 % 8))) none (some (2 ^ (7 + code.0 / 8) * (8 + code.0 % 8), code.1))))
+
+abbrev pub id_long : (form : ℕ) → ℕ
+id_long form = cond (eqb form 3) 4 form
+
+abbrev pub size_long : (form : ℕ) → (single : Bool) → ℕ
+size_long form single = cond (eqb form 0) (cond single 1 0) (cond (eqb form 1) 2 (cond (eqb form 2) 4 8))
+
+-- The window, whether the header gives the size, where the content ends, and whether a checksum follows.
+abbrev pub Header : Type 0
+Header = ℕ × Bool × ℕ × Bool
+
+abbrev pub size_in : List ℕ → (long window : ℕ) → (single summed : Bool) → (start expected : ℕ) → Option (Header × List ℕ)
+size_in text long window single summed start expected = cond (eqb long 0) (some ((window, false, expected, summed), text))
+  (on_some (number_in long text) (λ size. cond (ltb (expected - start) (size.0 + cond (eqb long 2) 256 0)) none
+    (some ((cond single (size.0 + cond (eqb long 2) 256 0) window, true, start + (size.0 + cond (eqb long 2) 256 0), summed), size.1))))
+
+abbrev pub header_in : List ℕ → (start expected : ℕ) → Option (Header × List ℕ)
+header_in text start expected = on_some (byte_in text) (λ flags. cond (eqb (flags.0 / 8 % 2) 0)
+  (on_some (window_in (eqb (flags.0 / 32 % 2) 1) flags.1) (λ window. on_some (number_in (id_long (flags.0 % 4)) window.1) (λ id. cond (eqb id.0 0)
+    (size_in id.1 (size_long (flags.0 / 64) (eqb (flags.0 / 32 % 2) 1)) window.0 (eqb (flags.0 / 32 % 2) 1) (eqb (flags.0 / 4 % 2) 1) start expected) none))) none)
+
+-- Whether the block is the last one, what stays for the next, and the output with it.
+abbrev pub Chunk : Type 0
+Chunk = Bool × Past × List ℕ
+
+abbrev pub chunk_with : List ℕ → (kind n : ℕ) → (last : Bool) → Past → (out : List ℕ) → (start window end : ℕ) → Option (Chunk × List ℕ)
+chunk_with text kind n last past out start window end =
+  cond (eqb kind 0) (cond (ltb (end - length out) n) none (on_some (taken n text) (λ it. some ((last, past, out ++ it.0), it.1))))
+    (cond (eqb kind 1) (cond (ltb (end - length out) n) none (on_some (byte_in text) (λ it. some ((last, past, out ++ replicate n it.0), it.1))))
+      (cond (eqb kind 2) (on_some (taken n text) (λ it.
+        on_some (block_in it.0 past out start window (length out + min (min window 131072) (end - length out))) (λ after. some ((last, after.0, after.1), it.1)))) none))
+
+abbrev pub chunk_in : List ℕ → Past → (out : List ℕ) → (start window end : ℕ) → Option (Chunk × List ℕ)
+chunk_in text past out start window end = on_some (number_in 3 text) (λ head. cond (ltb (min window 131072) (head.0 / 8)) none
+  (chunk_with head.1 (head.0 / 2 % 4) (head.0 / 8) (eqb (head.0 % 2) 1) past out start window end))
+
+abbrev pub chunks_in : (steps : ℕ) → List ℕ → Past → (out : List ℕ) → (start window end : ℕ) → Option (List ℕ × List ℕ)
+chunks_in zero _ _ _ _ _ _ = none
+chunks_in (suc steps) text past out start window end = on_some (chunk_in text past out start window end) (λ chunk.
+  cond chunk.0.0 (some (chunk.0.2, chunk.1)) (chunks_in steps chunk.1 chunk.0.1 chunk.0.2 start window end))
+
+-- The content ends where the header says, and its checksum is right.
+abbrev pub checked : Header → (start : ℕ) → (out text : List ℕ) → Option (List ℕ × List ℕ)
+checked (_, sized, end, summed) start out text = cond (sized && cond (eqb (length out) end) false true) none
+  (cond summed (on_some (number_in 4 text) (λ sum. cond (eqb sum.0 (xxh64_low (drop start out))) (some (out, sum.1)) none)) (some (out, text)))
+
+-- The output with this frame's content, and what follows the frame.
+abbrev pub frame_in : List ℕ → (out : List ℕ) → (expected : ℕ) → Option (List ℕ × List ℕ)
+frame_in text out expected = on_some (header_in text (length out) expected) (λ header.
+  on_some (chunks_in (length header.1) header.1 fresh out (length out) header.0.0 header.0.2) (λ body. checked header.0 (length out) body.0 body.1))
+
+-- Frames in a row. Those to skip have a size and any content.
+abbrev pub frames_in : (steps : ℕ) → List ℕ → (found : Bool) → (out : List ℕ) → (expected : ℕ) → Option (List ℕ)
+frames_in _ [] found out expected = cond (found && eqb (length out) expected) (some out) none
+frames_in zero (_ ∷ _) _ _ _ = none
+frames_in (suc steps) (first ∷ more) found out expected = on_some (number_in 4 (first ∷ more)) (λ magic.
+  cond (eqb magic.0 4247762216) (on_some (frame_in magic.1 out expected) (λ after. frames_in steps after.1 true after.0 expected))
+    (cond (eqb (magic.0 / 16) 25481893) (on_some (number_in 4 magic.1) (λ size. on_some (taken size.0 size.1) (λ it. frames_in steps it.1 found out expected))) none))
+
+-- What the bytes stand for, if they are whole frames with `expected` bytes of content.
+abbrev pub decoded : List ℕ → (expected : ℕ) → Option (List ℕ)
+decoded input expected = cond (ltb 536870912 expected) none (frames_in (length input) input false [] expected)

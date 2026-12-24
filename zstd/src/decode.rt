@@ -1,10 +1,10 @@
 use crate::{MAGIC, MAX_BLOCK};
 use crate::bits::{number, power};
 use crate::checksum::checksum;
-use crate::sequences::History;
+use crate::sequences::{History, Place};
 
 ghost { from Prim.Native.Nat use ◌*◌, ◌<◌, ◌≤◌, ◌^◌ };
-ghost { from RattleGenerated.Prelude use Some };
+ghost { from RattleGenerated.Prelude use None, Some };
 ghost { from native.List use length };
 ghost { from std.Path use ◌≡◌ };
 
@@ -19,6 +19,8 @@ impl<'a> Cursor<'a> {
     #[inline]
     pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]>
         ensures size { (it : _) → result ≡ Some it → length it.now ≡ n }
+        ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures exact { specs.taken n self.old.rest.now ≡ elim result [ Some it ↦ Some (it.now, self.new.rest.now) | None ↦ None ] }
     {
         if n > self.rest.len() { return None; }
         let (bytes, rest) = self.rest.split_at(n);
@@ -26,76 +28,163 @@ impl<'a> Cursor<'a> {
         Some(bytes)
     }
 
-    pub(crate) fn byte(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
+    pub(crate) fn byte(&mut self) -> Option<u8>
+        ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures exact { specs.byte_in self.old.rest.now ≡ elim result [ Some it ↦ Some (it, self.new.rest.now) | None ↦ None ] }
+    {
+        if self.rest.is_empty() { return None; }
+        let byte = self.rest[0];
+        self.rest = &self.rest[1..];
+        Some(byte)
+    }
 
     pub(crate) fn number(&mut self, n: usize) -> Option<usize>
         requires few { n ≤ 8 }
         ensures small { (it : _) → result ≡ Some it → it < 2 ^ (8 * n) }
+        ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures exact { specs.number_in n self.old.rest.now ≡ elim result [ Some it ↦ Some (it, self.new.rest.now) | None ↦ None ] }
     {
         Some(number(self.take(n)?))
+    }
+}
+
+/// What a frame's header says.
+#[derive(Drop)]
+struct Header {
+    window: usize,
+    sized: bool,
+    end: usize,
+    summed: bool,
+}
+
+/// The window's size, for a frame that is more than one segment.
+fn window(source: &mut Cursor<'_>, single: bool) -> Option<usize>
+    ensures few { (it : _) → result ≡ Some it → it ≤ 536870912 }
+    ensures shorter { length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact { specs.window_in single source.old.rest.now ≡ elim result [ Some it ↦ Some (it, source.new.rest.now) | None ↦ None ] }
+{
+    if single { return Some(0); }
+    let descriptor = source.byte()? as usize;
+    let window = power(7 + descriptor / 8) * (8 + descriptor % 8);
+    if window > MAX_BYTES { None } else { Some(window) }
+}
+
+/// How many bytes hold the size of the content.
+fn size_long(form: usize, single: bool) -> usize
+    ensures { result ≡ specs.size_long form single }
+    ensures few { result ≤ 8 }
+{
+    if form == 0 { return if single { 1 } else { 0 }; }
+    if form == 1 { 2 } else if form == 2 { 4 } else { 8 }
+}
+
+fn id_long(form: usize) -> usize
+    requires form { form ≤ 3 }
+    ensures { result ≡ specs.id_long form }
+    ensures few { result ≤ 4 }
+{
+    if form == 3 { 4 } else { form }
+}
+
+fn header(source: &mut Cursor<'_>, start: usize, expected: usize) -> Option<Header>
+    requires room { start ≤ expected }
+    ensures inside { (it : _) → result ≡ Some it → (start ≤ it.end) × (it.end ≤ expected) }
+    ensures shorter { length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact {
+        specs.header_in source.old.rest.now start expected
+            ≡ elim result [ Some it ↦ Some ((it.window, it.sized, it.end, it.summed), source.new.rest.now) | None ↦ None ]
+    }
+{
+    let flags = source.byte()? as usize;
+    if flags / 8 % 2 != 0 { return None; }
+    let single = flags / 32 % 2 == 1;
+    let summed = flags / 4 % 2 == 1;
+    let window = window(source, single)?;
+    // A dictionary has to come with the frame, and here none does.
+    if source.number(id_long(flags % 4))? != 0 { return None; }
+    let long = size_long(flags / 64, single);
+    if long == 0 { return Some(Header { window, sized: false, end: expected, summed }); }
+    let size = source.number(long)?;
+    let size = if long == 2 { size + 256 } else { size };
+    if size > expected - start { return None; }
+    Some(Header { window: if single { size } else { window }, sized: true, end: start + size, summed })
+}
+
+/// Decode one block. Also return whether it is the last one.
+fn block(source: &mut Cursor<'_>, history: &mut History, out: &mut Vec<u8>, start: usize, window: usize, end: usize) -> Option<bool>
+    requires started { start ≤ length out.old }
+    requires room { length out.old ≤ end }
+    ensures grown { (it : _) → result ≡ Some it → (start ≤ length out.new) × (length out.new ≤ end) }
+    ensures shorter { (it : _) → result ≡ Some it → length source.new.rest.now < length source.old.rest.now }
+    ensures exact {
+        specs.chunk_in source.old.rest.now (specs.past_now history.old) out.old start window end
+            ≡ elim result [ Some it ↦ Some ((it, specs.past_now history.new, out.new), source.new.rest.now) | None ↦ None ]
+    }
+{
+    let most = window.min(MAX_BLOCK);
+    let header = source.number(3)?;
+    let last = header % 2 == 1;
+    let kind = header / 2 % 4;
+    let n = header / 8;
+    if n > most { return None; }
+    if kind == 0 {
+        if n > end - out.len() { return None; }
+        let raw = source.take(n)?;
+        out.extend_from_slice(raw);
+        return Some(last);
+    }
+    if kind == 1 {
+        if n > end - out.len() { return None; }
+        let value = source.byte()?;
+        out.resize(out.len() + n, value);
+        return Some(last);
+    }
+    if kind == 2 {
+        let limit = out.len() + most.min(end - out.len());
+        history.block(source.take(n)?, out, &Place { start, window, limit })?;
+        return Some(last);
+    }
+    None
+}
+
+fn blocks(source: &mut Cursor<'_>, out: &mut Vec<u8>, start: usize, window: usize, end: usize) -> Option<()>
+    requires started { start ≤ length out.old }
+    requires room { length out.old ≤ end }
+    ensures grown { result ≡ Some tt → (start ≤ length out.new) × (length out.new ≤ end) }
+    ensures shorter { result ≡ Some tt → length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact {
+        specs.chunks_in (length source.old.rest.now) source.old.rest.now specs.fresh out.old start window end
+            ≡ elim result [ Some _ ↦ Some (out.new, source.new.rest.now) | None ↦ None ]
+    }
+{
+    let mut history = History::new();
+    loop {
+        if block(source, &mut history, out, start, window, end)? { return Some(()); }
     }
 }
 
 fn frame(source: &mut Cursor<'_>, out: &mut Vec<u8>, expected: usize) -> Option<()>
     requires room { length out.old ≤ expected }
     ensures grown { result ≡ Some tt → length out.new ≤ expected }
+    ensures shorter { result ≡ Some tt → length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact {
+        specs.frame_in source.old.rest.now out.old expected ≡ elim result [ Some _ ↦ Some (out.new, source.new.rest.now) | None ↦ None ]
+    }
 {
     let start = out.len();
-    let flags = source.byte()? as usize;
-    if flags / 8 % 2 != 0 { return None; }
-    let single = flags / 32 % 2 != 0;
-    let mut window = 0usize;
-    if !single {
-        let descriptor = source.byte()? as usize;
-        window = power(7 + descriptor / 8) * (8 + descriptor % 8);
-        if window > MAX_BYTES { return None; }
-    }
-    let id_bytes = match flags % 4 { 0 => 0, 1 => 1, 2 => 2, _ => 4 };
-    if source.number(id_bytes)? != 0 { return None; }
-    let size_bytes = match flags / 64 { 0 => single as usize, 1 => 2, 2 => 4, _ => 8 };
-    let end = if size_bytes == 0 { expected } else {
-        let mut n = source.number(size_bytes)?;
-        if size_bytes == 2 { n += 256; }
-        if n > expected - start { return None; }
-        if single { window = n; }
-        start + n
-    };
-    let max_block = window.min(MAX_BLOCK);
-    let mut history = History::new();
-    loop {
-        let header = source.number(3)?;
-        let n = header / 8;
-        if n > max_block { return None; }
-        match header / 2 % 4 {
-            0 if n <= end - out.len() => {
-                let raw = source.take(n)?;
-                out.try_reserve(n).ok()?;
-                out.extend_from_slice(raw);
-            }
-            1 if n <= end - out.len() => {
-                let value = source.byte()?;
-                out.try_reserve(n).ok()?;
-                out.resize(out.len() + n, value);
-            }
-            2 => {
-                let limit = out.len() + max_block.min(end - out.len());
-                history.block(source.take(n)?, out, start, window, limit)?;
-            }
-            _ => return None,
-        }
-        if header % 2 == 1 { break; }
-    }
-    if size_bytes != 0 && out.len() != end { return None; }
-    if flags / 4 % 2 != 0 && source.number(4)? != checksum(&out[start..]) as usize {
-        return None;
-    }
-    Some(())
+    let header = header(source, start, expected)?;
+    blocks(source, out, start, header.window, header.end)?;
+    if header.sized && out.len() != header.end { return None; }
+    if !header.summed { return Some(()); }
+    let sum = source.number(4)?;
+    if sum == checksum(&out[start..]) as usize { Some(()) } else { None }
 }
 
 /// Decode complete frames of known combined size, up to 512 MiB.
 /// An external dictionary, malformed frame or length mismatch returns None.
 pub fn decode(input: &[u8], expected: usize) -> Option<Vec<u8>>
     ensures size { (it : _) → result ≡ Some it → length it ≡ expected }
+    ensures exact { result ≡ specs.decoded input.now expected }
 {
     if expected > MAX_BYTES { return None; }
     let mut source = Cursor { rest: input };

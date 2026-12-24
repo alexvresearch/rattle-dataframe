@@ -5,10 +5,11 @@ use crate::decode::Cursor;
 use crate::fse::Fse;
 use crate::huffman::{literals, Huffman};
 
-ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌, ◌^◌ };
-ghost { from RattleGenerated.Prelude use Some };
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌, ◌^◌, ◌+◌ };
+ghost { from RattleGenerated.Prelude use None, Some };
 ghost { from native.List use length };
 ghost { from std.Path use ◌≡◌ };
+
 
 // Section 3.1.1.3.2.2, codes for the predefined tables: each count and one more.
 const LL: [u16; 36] = [
@@ -25,94 +26,225 @@ const ML: [u16; 53] = [
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-fn table<'a>(
-    source: &mut Cursor<'_>, slot: &'a mut Option<Fse>, mode: usize,
-    predefined: &[u16], log: usize, max_symbol: u8,
-) -> Option<&'a Fse>
-    requires small { log < 64 }
+/// The table by mode: the predefined one, one symbol, one in the input, or
+/// the last one again.
+fn table(
+    source: &mut Cursor<'_>, slot: &mut Option<Fse>, mode: usize, codes: &[u16], log: usize, highest: u8,
+) -> Option<()>
+    requires few { length source.old.rest.now ≤ 131072 }
+    requires small { log ≤ 6 }
+    ensures shorter { length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact {
+        specs.table_for source.old.rest.now (specs.table_now slot.old) mode codes.now log highest
+            ≡ elim result [ Some _ ↦ specs.on_some (specs.table_now slot.new) (λ it. Some (it, source.new.rest.now)) | None ↦ None ]
+    }
 {
-    *slot = Some(match mode {
-        0 => Fse::new(predefined, log)?,
-        1 => {
-            let symbol = source.byte()?;
-            if symbol > max_symbol { return None; }
-            Fse::rle(symbol)
-        }
-        2 => {
-            let (result, n) = Fse::parse(source.rest, max_symbol as usize, log + 3)?;
-            source.take(n)?;
-            result
-        }
-        3 => return slot.as_ref(),
-        _ => return None,
-    });
-    slot.as_ref()
+    if mode == 0 {
+        *slot = Some(Fse::new(codes, log)?);
+        return Some(());
+    }
+    if mode == 1 {
+        let symbol = source.byte()?;
+        if symbol > highest { return None; }
+        *slot = Some(Fse::rle(symbol));
+        return Some(());
+    }
+    if mode == 2 {
+        let (table, n) = Fse::parse(source.rest, highest as usize, log + 3)?;
+        source.take(n)?;
+        *slot = Some(table);
+        return Some(());
+    }
+    if mode == 3 && slot.is_some() { Some(()) } else { None }
 }
 
 fn literal_length(code: usize, bits: &mut Bits<'_>) -> Option<usize>
     ensures small { (it : _) → result ≡ Some it → it < 2 ^ 42 }
+    ensures input { bits.new.input ≡ bits.old.input }
+    ensures exact { specs.literals_long code bits.old.input.now bits.old.end ≡ elim result [ Some it ↦ Some (it, bits.new.end) | None ↦ None ] }
 {
-    let (base, width) = match code {
-        0..=15 => return Some(code),
-        16..=19 => (16 + 2 * (code - 16), 1),
-        20..=21 => (24 + 4 * (code - 20), 2),
-        22..=23 => (32 + 8 * (code - 22), 3),
-        24 => (48, 4),
-        25..=35 => (power(code - 19), code - 19),
-        _ => return None,
-    };
+    if code > 35 { return None; }
+    let (base, width) = if code < 16 { (code, 0) }
+        else if code < 20 { (16 + 2 * (code - 16), 1) }
+        else if code < 22 { (24 + 4 * (code - 20), 2) }
+        else if code < 24 { (32 + 8 * (code - 22), 3) }
+        else if code < 25 { (48, 4) }
+        else { (power(code - 19), code - 19) };
     Some(base + bits.read(width)?)
 }
 
 fn match_length(code: usize, bits: &mut Bits<'_>) -> Option<usize>
     ensures small { (it : _) → result ≡ Some it → it < 2 ^ 42 }
+    ensures input { bits.new.input ≡ bits.old.input }
+    ensures exact { specs.match_long code bits.old.input.now bits.old.end ≡ elim result [ Some it ↦ Some (it, bits.new.end) | None ↦ None ] }
 {
-    let (base, width) = match code {
-        0..=31 => return Some(code + 3),
-        32..=35 => (35 + 2 * (code - 32), 1),
-        36..=37 => (43 + 4 * (code - 36), 2),
-        38..=39 => (51 + 8 * (code - 38), 3),
-        40..=41 => (67 + 16 * (code - 40), 4),
-        42 => (99, 5),
-        43..=52 => (3 + power(code - 36), code - 36),
-        _ => return None,
-    };
-    Some(base + bits.read(width)?)
+    if code > 52 { return None; }
+    let (base, width) = if code < 32 { (code, 0) }
+        else if code < 36 { (32 + 2 * (code - 32), 1) }
+        else if code < 38 { (40 + 4 * (code - 36), 2) }
+        else if code < 40 { (48 + 8 * (code - 38), 3) }
+        else if code < 42 { (64 + 16 * (code - 40), 4) }
+        else if code < 43 { (96, 5) }
+        else { (power(code - 36), code - 36) };
+    Some(base + 3 + bits.read(width)?)
 }
 
-fn distance(recent: &mut [usize; 3], value: usize, literals: usize) -> Option<usize> {
-    let [a, b, c] = *recent;
-    let next = if value > 3 {
-        [value - 3, a, b]
-    } else {
-        // With no intervening literals, code 3 creates a new offset.
-        match value + (literals == 0) as usize {
-            1 => [a, b, c],
-            2 => [b, a, c],
-            3 => [c, a, b],
-            4 if a > 1 => [a - 1, a, b],
-            _ => return None,
-        }
-    };
-    *recent = next;
-    Some(next[0])
+/// The last three offsets, the latest first.
+type Recent = (usize, usize, usize);
+
+fn offsets(recent: Recent, value: usize, literals: usize) -> Option<Recent>
+    ensures { result ≡ specs.offsets_after (recent.0, recent.1, recent.2) value literals }
+{
+    let (a, b, c) = recent;
+    if value > 3 { return Some((value - 3, a, b)); }
+    // With no intervening literals, code 3 creates a new offset.
+    let code = value + if literals == 0 { 1 } else { 0 };
+    if code == 1 { return Some((a, b, c)); }
+    if code == 2 { return Some((b, a, c)); }
+    if code == 3 { return Some((c, a, b)); }
+    if code == 4 && a > 1 { Some((a - 1, a, b)) } else { None }
 }
 
-/// Copy what `out` holds from `back` bytes before its end.
-#[inline]
-fn repeat(out: &mut Vec<u8>, back: usize, len: usize)
-    requires behind { back ≤ length out.old }
-    requires some { 0 < back }
-    ensures longer { length out.new ≡ length out.old + len }
+/// Add `len` bytes, each the one that is `offset` before it.
+fn copy(out: &mut Vec<u8>, offset: usize, len: usize)
+    requires offset { (1 ≤ offset) × (offset ≤ length out.old) }
+    ensures { out.new ≡ specs.copied offset len out.old }
 {
-    // Each appended prefix becomes available to an overlapping copy.
-    let base = out.len() - back;
-    let mut left = len;
-    while left > 0 {
-        let n = left.min(out.len() - base);
+    // Doubling the available prefix also handles overlapping runs.
+    let base = out.len() - offset;
+    let mut remaining = len;
+    while remaining != 0 {
+        let n = remaining.min(out.len() - base);
         out.extend_from_within(base..base + n);
-        left -= n;
+        remaining -= n;
     }
+}
+
+/// One state each for literal lengths, offsets and match lengths.
+type Turn = (usize, usize, usize);
+
+#[derive(Drop)]
+struct Coding<'a> {
+    ll: &'a Fse,
+    of: &'a Fse,
+    ml: &'a Fse,
+}
+
+impl<'a> Coding<'a> {
+    fn start(&self, bits: &mut Bits<'_>) -> Option<Turn>
+        ensures input { bits.new.input ≡ bits.old.input }
+        ensures exact {
+            specs.start_in (specs.three_now self.now) bits.old.input.now bits.old.end
+                ≡ elim result [ Some it ↦ Some ((it.0, it.1, it.2), bits.new.end) | None ↦ None ]
+        }
+    {
+        let l = self.ll.start(bits)?;
+        let o = self.of.start(bits)?;
+        let m = self.ml.start(bits)?;
+        Some((l, o, m))
+    }
+
+    /// How many literals come first, how long the match is, and the offsets.
+    #[inline]
+    fn step(&self, turn: Turn, recent: Recent, bits: &mut Bits<'_>) -> Option<(usize, usize, Recent)>
+        ensures small { (it : _) → result ≡ Some it → (it.0 < 2 ^ 42) × (it.1 < 2 ^ 42) }
+        ensures input { bits.new.input ≡ bits.old.input }
+        ensures exact {
+            specs.step_in (specs.coding_now self.now) (turn.0, turn.1, turn.2) (recent.0, recent.1, recent.2) bits.old.input.now bits.old.end
+                ≡ elim result [ Some it ↦ Some ((it.0, it.1, (it.2.0, it.2.1, it.2.2)), bits.new.end) | None ↦ None ]
+        }
+    {
+        let width = self.of.symbol(turn.1)?;
+        let extra = bits.read(width)?;
+        let matched = match_length(self.ml.symbol(turn.2)?, bits)?;
+        let literals = literal_length(self.ll.symbol(turn.0)?, bits)?;
+        let recent = offsets(recent, power(width) + extra, literals)?;
+        Some((literals, matched, recent))
+    }
+
+    #[inline]
+    fn next(&self, turn: Turn, bits: &mut Bits<'_>) -> Option<Turn>
+        ensures input { bits.new.input ≡ bits.old.input }
+        ensures exact {
+            specs.turn_after (specs.coding_now self.now) (turn.0, turn.1, turn.2) bits.old.input.now bits.old.end
+                ≡ elim result [ Some it ↦ Some ((it.0, it.1, it.2), bits.new.end) | None ↦ None ]
+        }
+    {
+        let l = self.ll.next(turn.0, bits)?;
+        let m = self.ml.next(turn.2, bits)?;
+        let o = self.of.next(turn.1, bits)?;
+        Some((l, o, m))
+    }
+}
+
+/// Where a block may write, and how far back its matches may reach.
+#[derive(Drop)]
+pub(crate) struct Place {
+    pub(crate) start: usize,
+    pub(crate) window: usize,
+    pub(crate) limit: usize,
+}
+
+/// Add the literals and the match of one sequence.
+#[inline]
+fn grow(place: &Place, literals: usize, matched: usize, back: usize, pending: &mut Cursor<'_>, out: &mut Vec<u8>) -> Option<()>
+    requires few { (literals < 2 ^ 42) × (matched < 2 ^ 42) }
+    requires started { place.now.start ≤ length out.old }
+    requires room { length out.old ≤ place.now.limit }
+    ensures grown { result ≡ Some tt → (length out.old ≤ length out.new) × (length out.new ≤ place.now.limit) }
+    ensures exact {
+        (b c : _) → specs.grown_by place.now.start place.now.window place.now.limit (literals, matched, (back, b, c)) pending.old.rest.now out.old
+            ≡ elim result [ Some _ ↦ Some (pending.new.rest.now, out.new) | None ↦ None ]
+    }
+{
+    if back == 0 || literals + matched > place.limit - out.len() || back > place.window ||
+        back > out.len() - place.start + literals { return None; }
+    let raw = pending.take(literals)?;
+    out.extend_from_slice(raw);
+    copy(out, back, matched);
+    Some(())
+}
+
+/// Decode `count` sequences and add what they stand for.
+fn sequences(
+    coding: &Coding<'_>, count: usize, input: &[u8], place: &Place, recent: Recent, literals: &[u8], out: &mut Vec<u8>,
+) -> Option<Recent>
+    requires few { length input.now ≤ 131072 }
+    requires started { place.now.start ≤ length out.old }
+    requires room { length out.old ≤ place.now.limit }
+    ensures grown { (it : _) → result ≡ Some it → (length out.old ≤ length out.new) × (length out.new ≤ place.now.limit) }
+    ensures exact {
+        specs.sequences_in (specs.three_now coding.now) count input.now place.now.start place.now.window place.now.limit (recent.0, recent.1, recent.2) literals.now out.old
+            ≡ elim result [ Some it ↦ Some ((it.0, it.1, it.2), out.new) | None ↦ None ]
+    }
+{
+    let mut bits = Bits::new(input)?;
+    let mut turn = coding.start(&mut bits)?;
+    let mut recent = recent;
+    let mut pending = Cursor { rest: literals };
+    let mut left = count;
+    while left > 0 {
+        let (literals, matched, offsets) = coding.step(turn, recent, &mut bits)?;
+        grow(place, literals, matched, offsets.0, &mut pending, out)?;
+        recent = offsets;
+        left -= 1;
+        if left > 0 { turn = coding.next(turn, &mut bits)?; }
+    }
+    if bits.remaining() != 0 || pending.rest.len() > place.limit - out.len() { return None; }
+    out.extend_from_slice(pending.rest);
+    Some(recent)
+}
+
+/// How many sequences there are.
+fn count(source: &mut Cursor<'_>) -> Option<usize>
+    ensures few { (it : _) → result ≡ Some it → it ≤ 98047 }
+    ensures shorter { length source.new.rest.now ≤ length source.old.rest.now }
+    ensures exact { specs.count_in source.old.rest.now ≡ elim result [ Some it ↦ Some (it, source.new.rest.now) | None ↦ None ] }
+{
+    let first = source.byte()? as usize;
+    if first == 255 { return Some(0x7f00 + source.number(2)?); }
+    if first > 127 { return Some((first - 128) * 256 + source.byte()? as usize); }
+    Some(first)
 }
 
 /// Tables and repeated offsets survive blocks within one frame.
@@ -122,71 +254,72 @@ pub(crate) struct History {
     ll: Option<Fse>,
     of: Option<Fse>,
     ml: Option<Fse>,
-    recent: [usize; 3],
+    recent: Recent,
 }
 
 impl History {
-    pub(crate) fn new() -> Self {
-        Self { tree: None, ll: None, of: None, ml: None, recent: [1, 4, 8] }
+    pub(crate) fn new() -> Self
+        ensures { specs.past_now result ≡ specs.fresh }
+    {
+        Self { tree: None, ll: None, of: None, ml: None, recent: (1, 4, 8) }
     }
 
-    /// Decode one block after what `out` holds, up to a length of `end`.
-    pub(crate) fn block(
-        &mut self, input: &[u8], out: &mut Vec<u8>, start: usize, window: usize, end: usize,
-    ) -> Option<()>
-        requires started { start ≤ length out.old }
-        requires room { length out.old ≤ end }
-        ensures grown { result ≡ Some tt → (start ≤ length out.new) × (length out.new ≤ end) }
+    fn tables(&mut self, source: &mut Cursor<'_>) -> Option<()>
+        requires few { length source.old.rest.now ≤ 131072 }
+        ensures kept { (self.new.tree ≡ self.old.tree) × (self.new.recent ≡ self.old.recent) }
+        ensures shorter { length source.new.rest.now ≤ length source.old.rest.now }
+        ensures exact {
+            specs.three_in source.old.rest.now (specs.table_now self.old.ll) (specs.table_now self.old.of) (specs.table_now self.old.ml)
+                ≡ elim result [ Some _ ↦ specs.three_with self.new source.new.rest.now | None ↦ None ]
+        }
     {
-        let (decoded, used) = literals(input, &mut self.tree, end - out.len())?;
-        let mut pending = Cursor { rest: &decoded };
-        let mut source = Cursor { rest: input.get(used..)? };
-        let first = source.byte()? as usize;
-        let count = match first {
-            255 => 0x7f00 + source.number(2)?,
-            128..=254 => (first - 128) * 256 + source.byte()? as usize,
-            _ => first,
-        };
+        let modes = source.byte()? as usize;
+        if modes % 4 != 0 { return None; }
+        table(source, &mut self.ll, modes / 64, &LL, 6, 35)?;
+        table(source, &mut self.of, modes / 16 % 4, &OF, 5, 31)?;
+        table(source, &mut self.ml, modes / 4 % 4, &ML, 6, 52)
+    }
+
+    /// Everything after the literals.
+    fn rest(&mut self, input: &[u8], literals: &[u8], out: &mut Vec<u8>, place: &Place) -> Option<()>
+        requires few { length input.now ≤ 131072 }
+        requires fits { length literals.now ≤ place.now.limit - length out.old }
+        requires started { place.now.start ≤ length out.old }
+        requires room { length out.old ≤ place.now.limit }
+        ensures grown { result ≡ Some tt → (length out.old ≤ length out.new) × (length out.new ≤ place.now.limit) }
+        ensures exact {
+            specs.block_with input.now (specs.tree_now self.old.tree) (specs.table_now self.old.ll) (specs.table_now self.old.of) (specs.table_now self.old.ml)
+                    self.old.recent literals.now out.old place.now.start place.now.window place.now.limit
+                ≡ elim result [ Some _ ↦ Some (specs.past_now self.new, out.new) | None ↦ None ]
+        }
+    {
+        let mut source = Cursor { rest: input };
+        let count = count(&mut source)?;
         // Zero can use the two-byte form too. Either form ends the section.
         if count == 0 {
             if !source.rest.is_empty() { return None; }
-            out.try_reserve(decoded.len()).ok()?;
-            out.extend_from_slice(&decoded);
+            out.extend_from_slice(literals);
             return Some(());
         }
-        if decoded.len() + count * 3 > end - out.len() { return None; }
-        let modes = source.byte()? as usize;
-        if modes % 4 != 0 { return None; }
-        let ll = table(&mut source, &mut self.ll, modes / 64, &LL, 6, 35)?;
-        let of = table(&mut source, &mut self.of, modes / 16 % 4, &OF, 5, 31)?;
-        let ml = table(&mut source, &mut self.ml, modes / 4 % 4, &ML, 6, 52)?;
-        let mut bits = Bits::new(source.rest)?;
-        let mut l = ll.start(&mut bits)?;
-        let mut o = of.start(&mut bits)?;
-        let mut m = ml.start(&mut bits)?;
-        let mut i = 0usize;
-        while i < count {
-            let width = of.symbol(o)?;
-            let extra = bits.read(width)?;
-            let matched = match_length(ml.symbol(m)?, &mut bits)?;
-            let copied = literal_length(ll.symbol(l)?, &mut bits)?;
-            let back = distance(&mut self.recent, power(width) + extra, copied)?;
-            if back == 0 || copied + matched > end - out.len() || back > window ||
-                back > out.len() - start + copied { return None; }
-            let raw = pending.take(copied)?;
-            out.try_reserve(copied + matched).ok()?;
-            out.extend_from_slice(raw);
-            repeat(out, back, matched);
-            i += 1;
-            if i < count {
-                l = ll.next(l, &mut bits)?;
-                m = ml.next(m, &mut bits)?;
-                o = of.next(o, &mut bits)?;
-            }
-        }
-        if bits.remaining() != 0 || pending.rest.len() > end - out.len() { return None; }
-        out.try_reserve(pending.rest.len()).ok()?;
-        out.extend_from_slice(pending.rest);
+        if literals.len() + count * 3 > place.limit - out.len() { return None; }
+        self.tables(&mut source)?;
+        let coding = Coding { ll: self.ll.as_ref()?, of: self.of.as_ref()?, ml: self.ml.as_ref()? };
+        self.recent = sequences(&coding, count, source.rest, place, self.recent, literals, out)?;
         Some(())
+    }
+
+    /// Decode one block after what `out` holds.
+    pub(crate) fn block(&mut self, input: &[u8], out: &mut Vec<u8>, place: &Place) -> Option<()>
+        requires few { length input.now ≤ 131072 }
+        requires started { place.now.start ≤ length out.old }
+        requires room { length out.old ≤ place.now.limit }
+        ensures grown { result ≡ Some tt → (length out.old ≤ length out.new) × (length out.new ≤ place.now.limit) }
+        ensures exact {
+            specs.block_in input.now (specs.past_now self.old) out.old place.now.start place.now.window place.now.limit
+                ≡ elim result [ Some _ ↦ Some (specs.past_now self.new, out.new) | None ↦ None ]
+        }
+    {
+        let (decoded, used) = literals(input, &mut self.tree, place.limit - out.len())?;
+        self.rest(input.get(used..)?, &decoded, out, place)
     }
 }

@@ -1,0 +1,167 @@
+-- Sequences and blocks, RFC 8878 sections 3.1.1.3.2 and 3.1.1.4.
+mod Blocks where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.zstd.specs.Lengths use copied, literal_base, literal_width, match_base, match_width
+from Rattle.zstd.specs.Literals use Tree, literals_in, tree_now
+from Rattle.zstd.specs.Reading use back_end, back_field, on_some
+from Rattle.zstd.specs.Tables use Table, next_state, rle_states, symbol_at, table_in, table_of
+from Rattle.zstd.types use fse-Fse, fse-State, sequences-Coding, sequences-History
+from native.Bool use eqb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub taken : (n : ℕ) → List ℕ → Option (List ℕ × List ℕ)
+taken n text = cond (ltb (length text) n) none (some (take n text, drop n text))
+
+abbrev pub byte_in : List ℕ → Option (ℕ × List ℕ)
+byte_in [] = none
+byte_in (byte ∷ rest) = some (byte, rest)
+
+abbrev pub number_in : (n : ℕ) → List ℕ → Option (ℕ × List ℕ)
+number_in n text = on_some (taken n text) (λ it. some (of_little_endian it.0, it.1))
+
+-- ---- Tables
+
+-- The codes of the predefined tables: each count and one more.
+abbrev pub literal_codes : List ℕ
+literal_codes = [ 5, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 2, 2, 2, 2, 2, 0, 0, 0, 0 ]
+
+abbrev pub offset_codes : List ℕ
+offset_codes = [ 2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0 ]
+
+abbrev pub match_codes : List ℕ
+match_codes = [ 2, 5, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub table_now : Option fse-Fse → Option Table
+table_now none = none
+table_now (some it) = some (it.log, it.states)
+
+-- By mode: the predefined table, one symbol, a table in the input, or the last one again.
+abbrev pub table_for : List ℕ → Option Table → (mode : ℕ) → (codes : List ℕ) → (log highest : ℕ) → Option (Table × List ℕ)
+table_for text last mode codes log highest = cond (eqb mode 0) (on_some (table_of codes log) (λ table. some (table, text)))
+  (cond (eqb mode 1) (on_some (byte_in text) (λ it. cond (ltb highest it.0) none (some ((0, rle_states it.0), it.1))))
+    (cond (eqb mode 2) (on_some (table_in text highest (log + 3)) (λ table. on_some (taken table.1 text) (λ it. some (table.0, it.1))))
+      (cond (eqb mode 3) (on_some last (λ table. some (table, text))) none)))
+
+-- ---- One sequence
+
+abbrev pub literals_long : (code : ℕ) → List ℕ → (end : ℕ) → Option (ℕ × ℕ)
+literals_long code input end = cond (ltb 35 code) none (on_some (back_field input end (literal_width code)) (λ more. some (literal_base code + more.0, more.1)))
+
+abbrev pub match_long : (code : ℕ) → List ℕ → (end : ℕ) → Option (ℕ × ℕ)
+match_long code input end = cond (ltb 52 code) none (on_some (back_field input end (match_width code)) (λ more. some (match_base code + 3 + more.0, more.1)))
+
+-- The last three offsets, the latest first.
+abbrev pub Recent : Type 0
+Recent = ℕ × ℕ × ℕ
+
+-- Codes up to three name a recent offset. Without literals each means the next one, and the last means the latest less one.
+abbrev pub offsets_after : Recent → (value literals : ℕ) → Option Recent
+offsets_after (a, b, c) value literals = cond (ltb 3 value) (some (value - 3, a, b))
+  (cond (eqb (value + cond (eqb literals 0) 1 0) 1) (some (a, b, c))
+    (cond (eqb (value + cond (eqb literals 0) 1 0) 2) (some (b, a, c))
+      (cond (eqb (value + cond (eqb literals 0) 1 0) 3) (some (c, a, b))
+        (cond (eqb (value + cond (eqb literals 0) 1 0) 4 && ltb 1 a) (some (a - 1, a, b)) none))))
+
+abbrev pub Coding : Type 0
+Coding = List fse-State × List fse-State × List fse-State
+
+-- One state each for literal lengths, offsets and match lengths.
+abbrev pub Turn : Type 0
+Turn = ℕ × ℕ × ℕ
+
+-- How many literals come first, how long the match is, and the offsets, the match's own first.
+abbrev pub Step : Type 0
+Step = ℕ × ℕ × Recent
+
+abbrev pub step_in : Coding → Turn → Recent → List ℕ → (end : ℕ) → Option (Step × ℕ)
+step_in (ll, of, ml) (l, o, m) recent input end =
+  on_some (symbol_at of o) (λ width. on_some (back_field input end width) (λ extra.
+  on_some (symbol_at ml m) (λ matched. on_some (match_long matched input extra.1) (λ matched.
+  on_some (symbol_at ll l) (λ literals. on_some (literals_long literals input matched.1) (λ literals.
+  on_some (offsets_after recent (2 ^ width + extra.0) literals.0) (λ recent. some ((literals.0, matched.0, recent), literals.1))))))))
+
+-- The match stays within the window and what this frame holds.
+abbrev pub grown_by : (start window limit : ℕ) → Step → (pending out : List ℕ) → Option (List ℕ × List ℕ)
+grown_by start window limit (literals, matched, recent) pending out =
+  cond (eqb recent.0 0 || (ltb (limit - length out) (literals + matched) || (ltb window recent.0 || ltb (length out - start + literals) recent.0))) none
+    (on_some (taken literals pending) (λ it. some (it.1, copied recent.0 matched (out ++ it.0))))
+
+abbrev pub turn_after : Coding → Turn → List ℕ → (end : ℕ) → Option (Turn × ℕ)
+turn_after (ll, of, ml) (l, o, m) input end = on_some (next_state ll l input end) (λ l. on_some (next_state ml m input l.1) (λ m. on_some (next_state of o input m.1) (λ o.
+  some ((l.0, o.0, m.0), o.1))))
+
+abbrev pub coding_now : sequences-Coding → Coding
+coding_now it = (it.ll.now.states, it.of.now.states, it.ml.now.states)
+
+-- ---- All sequences
+
+abbrev pub Rest : Type 0
+Rest = Recent × ℕ × List ℕ × List ℕ
+
+-- The states move on after every sequence but the last.
+abbrev pub steps_from : (count : ℕ) → Coding → List ℕ → (start window limit : ℕ) → Turn → Recent → (end : ℕ) → (pending out : List ℕ) → Option Rest
+steps_from zero _ _ _ _ _ _ recent end pending out = some (recent, end, pending, out)
+steps_from (suc count) coding input start window limit turn recent end pending out =
+  on_some (step_in coding turn recent input end) (λ step. on_some (grown_by start window limit step.0 pending out) (λ grown.
+    on_some (cond (eqb count 0) (some (turn, step.1)) (turn_after coding turn input step.1)) (λ next.
+      steps_from count coding input start window limit next.0 step.0.2 next.1 grown.0 grown.1)))
+
+abbrev pub Three : Type 0
+Three = Table × Table × Table
+
+abbrev pub three_now : sequences-Coding → Three
+three_now it = ((it.ll.now.log, it.ll.now.states), (it.of.now.log, it.of.now.states), (it.ml.now.log, it.ml.now.states))
+
+abbrev pub start_in : Three → List ℕ → (end : ℕ) → Option (Turn × ℕ)
+start_in (ll, of, ml) input end = on_some (back_field input end ll.0) (λ l. on_some (back_field input l.1 of.0) (λ o. on_some (back_field input o.1 ml.0) (λ m.
+  some ((l.0, o.0, m.0), m.1))))
+
+-- All bits have a use, and the literals left over end the block.
+abbrev pub sequences_in : Three → (count : ℕ) → List ℕ → (start window limit : ℕ) → Recent → (literals out : List ℕ) → Option (Recent × List ℕ)
+sequences_in (ll, of, ml) count input start window limit recent literals out =
+  on_some (back_end input) (λ end. on_some (start_in (ll, of, ml) input end) (λ first.
+    on_some (steps_from count (ll.1, of.1, ml.1) input start window limit first.0 recent first.1 literals out) (λ last.
+      cond (eqb last.1 0) (cond (ltb (limit - length last.3) (length last.2)) none (some (last.0, last.3 ++ last.2))) none)))
+
+-- ---- Blocks
+
+-- Tables and offsets stay for the next block of the frame.
+abbrev pub Past : Type 0
+Past = Option Tree × Option Table × Option Table × Option Table × Recent
+
+abbrev pub past_now : sequences-History → Past
+past_now it = (tree_now it.tree, table_now it.ll, table_now it.of, table_now it.ml, it.recent)
+
+-- What a frame starts with.
+abbrev pub fresh : Past
+fresh = (none, none, none, none, (1, 4, 8))
+
+abbrev pub three_with : sequences-History → List ℕ → Option (Three × List ℕ)
+three_with it rest = on_some (table_now it.ll) (λ ll. on_some (table_now it.of) (λ of. on_some (table_now it.ml) (λ ml. some ((ll, of, ml), rest))))
+
+abbrev pub count_in : List ℕ → Option (ℕ × List ℕ)
+count_in text = on_some (byte_in text) (λ first. cond (eqb first.0 255) (on_some (number_in 2 first.1) (λ more. some (32512 + more.0, more.1)))
+  (cond (ltb 127 first.0) (on_some (byte_in first.1) (λ more. some ((first.0 - 128) * 256 + more.0, more.1))) (some first)))
+
+abbrev pub three_in : List ℕ → (ll of ml : Option Table) → Option (Three × List ℕ)
+three_in text ll of ml = on_some (byte_in text) (λ modes. cond (eqb (modes.0 % 4) 0)
+  (on_some (table_for modes.1 ll (modes.0 / 64) literal_codes 6 35) (λ ll.
+    on_some (table_for ll.1 of (modes.0 / 16 % 4) offset_codes 5 31) (λ of.
+      on_some (table_for of.1 ml (modes.0 / 4 % 4) match_codes 6 52) (λ ml. some ((ll.0, of.0, ml.0), ml.1))))) none)
+
+abbrev pub block_with : List ℕ → (tree : Option Tree) → (ll of ml : Option Table) → Recent → (literals out : List ℕ) → (start window limit : ℕ) → Option (Past × List ℕ)
+block_with text tree ll of ml recent literals out start window limit = on_some (count_in text) (λ count.
+  cond (eqb count.0 0) (cond (eqb (length count.1) 0) (some ((tree, ll, of, ml, recent), out ++ literals)) none)
+    (cond (ltb (limit - length out) (length literals + count.0 * 3)) none (on_some (three_in count.1 ll of ml) (λ three.
+      on_some (sequences_in three.0 count.0 three.1 start window limit recent literals out) (λ last.
+        some ((tree, some three.0.0, some three.0.1, some three.0.2, last.0), last.1))))))
+
+-- One compressed block after what `out` holds, up to a length of `limit`.
+abbrev pub block_in : List ℕ → Past → (out : List ℕ) → (start window limit : ℕ) → Option (Past × List ℕ)
+block_in input (tree, ll, of, ml, recent) out start window limit = on_some (literals_in input tree (limit - length out)) (λ literals.
+  cond (ltb (length input) literals.0.1) none (block_with (drop literals.0.1 input) literals.1 ll of ml recent literals.0.0 out start window limit))
