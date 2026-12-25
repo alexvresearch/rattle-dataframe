@@ -1,0 +1,226 @@
+from RattleIntegers.Integer use leb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.calendar_dates.types use CalendarUnit, TemporalError, TimeUnit, TimeZone
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- At most `most` away from zero.
+abbrev pub Below : ℕ → ℤ → Type 0
+Below most value = (pos 0 ≤ℤ value +ℤ pos most) × (value ≤ℤ pos most)
+
+-- Days that a timestamp in seconds can reach.
+abbrev pub Near : ℤ → Type 0
+Near = Below 110000000000000
+
+-- Whether a day falls in a 400-year cycle, counted from 800 million cycles
+-- before 0001-01-01.
+abbrev pub InCycle : ℤ → ℕ → Type 0
+InCycle days cycle = (pos (cycle * 146097) ≤ℤ days +ℤ pos 116877600719162)
+    × (days +ℤ pos 116877600719162 <ℤ pos (cycle * 146097 + 146097))
+
+-- The calendar year for a year from 1 to 400 of such a cycle.
+abbrev pub year : ℕ → ℕ → ℤ
+year cycle of_cycle = pos (cycle * 400 + of_cycle) -ℤ pos 320000000000
+
+-- ---- The Gregorian calendar
+
+abbrev pub is_leap : ℕ → Bool
+is_leap year = eqb (year % 4) 0 && (not (eqb (year % 100) 0) || eqb (year % 400) 0)
+
+-- Days of a year before a month. Month 13 is the start of the next year.
+abbrev pub month_start : (leap : Bool) → (month : ℕ) → ℕ
+month_start leap month =
+  get_or [ 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 ] (month - 1) 0 + cond (leap && ltb 2 month) 1 0
+
+-- Days of a 400-year cycle before a year from 1 to 400.
+abbrev pub year_start : ℕ → ℕ
+year_start year = (year - 1) * 365 + (year - 1) / 4 - (year - 1) / 100
+
+-- The first day of a month, counted from 1970-01-01.
+abbrev pub first_of : (cycle year month : ℕ) → ℤ
+first_of cycle year month =
+  pos (cycle * 146097 + year_start year + month_start (is_leap year) month) -ℤ pos 116877600719162
+
+-- The day of the month counts from 1, and the next month has not begun.
+abbrev pub Dated : ℤ → (cycle year month day : ℕ) → Type 0
+Dated days cycle year month day =
+  (days ≡ first_of cycle year month +ℤ pos (day - 1)) × (days <ℤ first_of cycle year (month + 1))
+    × ((1 ≤ year) × (year ≤ 400)) × ((1 ≤ month) × (month ≤ 12)) × (1 ≤ day)
+
+-- The calendar date of a day.
+abbrev pub IsDate : (days calendar_year : ℤ) → (month day : ℕ) → Type 0
+IsDate days calendar_year month day =
+  (cycle of_cycle : ℕ) × Dated days cycle of_cycle month day × (calendar_year ≡ year cycle of_cycle)
+
+abbrev pub ticks_in_day : TimeUnit → ℕ
+ticks_in_day TimeUnit.Second = 86400
+ticks_in_day TimeUnit.Millisecond = 86400000
+ticks_in_day TimeUnit.Microsecond = 86400000000
+ticks_in_day TimeUnit.Nanosecond = 86400000000000
+
+-- The day began at or before the tick, and ends after it.
+abbrev pub HoldsTick : TimeUnit → (ticks day : ℤ) → Type 0
+HoldsTick unit ticks day =
+  (day *ℤ pos (ticks_in_day unit) ≤ℤ ticks) × (ticks <ℤ day *ℤ pos (ticks_in_day unit) +ℤ pos (ticks_in_day unit))
+
+abbrev pub HasDateOfTick : TimeUnit → (ticks calendar_year : ℤ) → (month day : ℕ) → Type 0
+HasDateOfTick unit ticks calendar_year month day = (held : ℤ) × HoldsTick unit ticks held × IsDate held calendar_year month day
+
+-- The tick is this many after the start of the day.
+abbrev pub TickInDay : TimeUnit → (ticks day : ℤ) → (part : ℕ) → Type 0
+TickInDay unit ticks day part = (ticks ≡ day *ℤ pos (ticks_in_day unit) +ℤ pos part) × (part < ticks_in_day unit)
+
+abbrev pub ClockOfTick : TimeUnit → (ticks calendar_year : ℤ) → (month day part : ℕ) → Type 0
+ClockOfTick unit ticks calendar_year month day part = (held : ℤ) × TickInDay unit ticks held part × IsDate held calendar_year month day
+
+-- ---- Periods
+
+-- A period of `size` months starts with month 1, 1 + size, and so on.
+abbrev pub Months : (size : ℕ) → (start next : ℤ) → Type 0
+Months size start next =
+  (cycle year index : ℕ) × ((1 ≤ year) × (year ≤ 400)) × (index * size + size ≤ 12)
+    × (start ≡ first_of cycle year (index * size + 1)) × (next ≡ first_of cycle year (index * size + size + 1))
+
+-- The first day of a period and the first one after it. 1970-01-05 was a Monday.
+abbrev pub IsPeriod : CalendarUnit → (start next : ℤ) → Type 0
+IsPeriod CalendarUnit.Day start next = next ≡ start +ℤ pos 1
+IsPeriod CalendarUnit.Week start next = ((week : ℤ) × (start ≡ week *ℤ pos 7 +ℤ pos 4)) × (next ≡ start +ℤ pos 7)
+IsPeriod CalendarUnit.Month start next = Months 1 start next
+IsPeriod CalendarUnit.Quarter start next = Months 3 start next
+IsPeriod CalendarUnit.Year start next = Months 12 start next
+
+-- The period that holds a day starts here.
+abbrev pub StartsPeriod : CalendarUnit → (day start : ℤ) → Type 0
+StartsPeriod unit day start = (next : ℤ) × IsPeriod unit start next × (start ≤ℤ day) × (day <ℤ next)
+
+abbrev pub StartsPeriodOfTick : TimeUnit → CalendarUnit → (ticks start : ℤ) → Type 0
+StartsPeriodOfTick tick unit ticks start = (day : ℤ) × HoldsTick tick ticks day × StartsPeriod unit day start
+
+-- Two columns with the same missing cells, whose present cells belong together.
+abbrev pub EachPresent : (ℤ → ℤ → Type 0) → (cells keys : List (Option ℤ)) → Type 0
+EachPresent _ [] [] = Unit
+EachPresent Belongs (none ∷ cells) (none ∷ keys) = EachPresent Belongs cells keys
+EachPresent Belongs (some cell ∷ cells) (some key ∷ keys) = Belongs cell key × EachPresent Belongs cells keys
+EachPresent _ _ _ = ⊥
+
+-- ---- Text
+
+abbrev pub is_digit : ℕ → Bool
+is_digit byte = leb 48 byte && leb byte 57
+
+-- The number that decimal digits spell, after `value` for the digits before them.
+abbrev pub number_after : (value : ℕ) → List ℕ → Option ℕ
+number_after value [] = some value
+number_after value (byte ∷ rest) = cond (is_digit byte) (number_after (value * 10 + (byte - 48)) rest) none
+
+abbrev pub number_in : List ℕ → Option ℕ
+number_in = number_after 0
+
+-- A day of a year from 0000 on, counted from 1970-01-01. The year is some place in a 400-year cycle.
+abbrev pub day_number : (year month day : ℕ) → ℤ
+day_number year month day = first_of (799999999 + (year + 399) / 400) ((year + 399) % 400 + 1) month +ℤ pos (day - 1)
+
+abbrev pub is_day : (year month day : ℕ) → Bool
+is_day year month day = leb 1 month && leb month 12 && leb 1 day && leb (month_start (is_leap year) month + day) (month_start (is_leap year) (month + 1))
+
+-- The day that YYYY-MM-DD names, if it is one.
+abbrev pub date_in : List ℕ → Option ℤ
+date_in bytes = cond (eqb (length bytes) 10 && eqb (get_or bytes 4 0) 45 && eqb (get_or bytes 7 0) 45)
+  (elim (number_in (take 4 bytes)) [
+      none ↦ none
+    | some year ↦ elim (number_in (take 2 (drop 5 bytes))) [
+        none ↦ none
+      | some month ↦ elim (number_in (drop 8 bytes)) [ none ↦ none | some day ↦ cond (is_day year month day) (some (day_number year month day)) none ]
+      ]
+    ])
+  none
+
+-- The result for a text: a day that has this year, month and day, or no such text.
+abbrev pub date_of_text : List ℕ → Result ℤ TemporalError
+date_of_text bytes = elim (date_in bytes) [ none ↦ Err TemporalError.InvalidDate | some days ↦ Ok days ]
+
+abbrev pub in_word : ℤ → Bool
+in_word value = leb_ℤ (pos 0) (value +ℤ pos 9223372036854775808) && leb_ℤ value (pos 9223372036854775807)
+
+-- Seconds ahead of UTC, for a text after the time.
+abbrev pub utc_offset : List ℕ → Result ℤ TemporalError
+utc_offset bytes = cond (eqb (length bytes) 1 && eqb (get_or bytes 0 0) 90) (Ok (pos 0))
+  (cond (eqb (length bytes) 6 && (eqb (get_or bytes 0 0) 43 || eqb (get_or bytes 0 0) 45) && eqb (get_or bytes 3 0) 58)
+    (elim (number_in (take 2 (drop 1 bytes))) [
+        none ↦ Err TemporalError.InvalidOffset
+      | some hours ↦ elim (number_in (drop 4 bytes)) [
+          none ↦ Err TemporalError.InvalidOffset
+        | some minutes ↦ cond (leb hours 23 && leb minutes 59)
+            (Ok (cond (eqb (get_or bytes 0 0) 45) (pos 0 -ℤ pos (hours * 3600 + minutes * 60)) (pos (hours * 3600 + minutes * 60))))
+            (Err TemporalError.InvalidOffset)
+        ]
+      ])
+    (Err TemporalError.InvalidOffset))
+
+abbrev pub offset_in : TimeZone → List ℕ → Result ℤ TemporalError
+offset_in TimeZone.Naive bytes = cond (eqb (length bytes) 0) (Ok (pos 0)) (Err TemporalError.ZoneMismatch)
+offset_in TimeZone.Utc bytes = cond (eqb (length bytes) 0) (Err TemporalError.ZoneMismatch) (utc_offset bytes)
+
+-- The ticks that decimals spell, each worth a tenth of the one before it, and where they end.
+abbrev pub decimals : (place ticks at : ℕ) → List ℕ → Result (ℕ × ℕ) TemporalError
+decimals _ ticks at [] = Ok (ticks, at)
+decimals place ticks at (byte ∷ rest) = cond (is_digit byte)
+  (cond (eqb (place / 10) 0 && not (eqb (byte - 48) 0)) (Err TemporalError.PrecisionLoss) (decimals (place / 10) (ticks + (byte - 48) * (place / 10)) (at + 1) rest))
+  (Ok (ticks, at))
+
+abbrev pub fraction_in : (scale start : ℕ) → List ℕ → Result (ℕ × ℕ) TemporalError
+fraction_in scale start bytes = elim (decimals scale 0 start (drop start bytes)) [
+    Err error ↦ Err error
+  | Ok it ↦ cond (eqb it.1 start) (Err TemporalError.InvalidTime) (Ok it)
+  ]
+
+abbrev pub part_in : (scale : ℕ) → List ℕ → Result (ℕ × ℕ) TemporalError
+part_in scale bytes = cond (ltb 19 (length bytes) && eqb (get_or bytes 19 0) 46) (fraction_in scale 20 bytes) (Ok (0, 19))
+
+-- The seconds since midnight that hh:mm:ss names, from the twelfth byte on.
+abbrev pub time_in : List ℕ → Option ℕ
+time_in bytes = elim (number_in (take 2 (drop 11 bytes))) [
+    none ↦ none
+  | some hours ↦ elim (number_in (take 2 (drop 14 bytes))) [
+      none ↦ none
+    | some minutes ↦ elim (number_in (take 2 (drop 17 bytes))) [
+        none ↦ none
+      | some seconds ↦ cond (leb hours 23 && leb minutes 59 && leb seconds 59) (some (hours * 3600 + minutes * 60 + seconds)) none
+      ]
+    ]
+  ]
+
+abbrev pub second_ticks : TimeUnit → ℕ
+second_ticks TimeUnit.Second = 1
+second_ticks TimeUnit.Millisecond = 1000
+second_ticks TimeUnit.Microsecond = 1000000
+second_ticks TimeUnit.Nanosecond = 1000000000
+
+-- The tick, if 64 bits hold it.
+abbrev pub tick_at : (days : ℤ) → (time : ℕ) → (offset : ℤ) → (scale part : ℕ) → Result ℤ TemporalError
+tick_at days time offset scale part =
+  let tick = (days *ℤ pos 86400 +ℤ pos time -ℤ offset) *ℤ pos scale +ℤ pos part in
+  cond (in_word tick) (Ok tick) (Err TemporalError.Overflow)
+
+abbrev pub is_timestamp : List ℕ → Bool
+is_timestamp bytes = leb 19 (length bytes) && eqb (get_or bytes 10 0) 84 && eqb (get_or bytes 13 0) 58 && eqb (get_or bytes 16 0) 58
+
+-- The tick that YYYY-MM-DDThh:mm:ss names, with its decimals and its offset.
+abbrev pub timestamp_in : TimeUnit → TimeZone → List ℕ → Result ℤ TemporalError
+timestamp_in unit zone bytes = cond (is_timestamp bytes)
+  (elim (date_in (take 10 bytes)) [
+      none ↦ Err TemporalError.InvalidDate
+    | some days ↦ elim (time_in bytes) [
+        none ↦ Err TemporalError.InvalidTime
+      | some time ↦ elim (part_in (second_ticks unit) bytes) [
+          Err error ↦ Err error
+        | Ok it ↦ elim (offset_in zone (drop it.1 bytes)) [ Err error ↦ Err error | Ok offset ↦ tick_at days time offset (second_ticks unit) it.0 ]
+        ]
+      ]
+    ])
+  (Err TemporalError.InvalidTime)

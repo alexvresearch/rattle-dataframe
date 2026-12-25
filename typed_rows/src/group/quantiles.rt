@@ -1,0 +1,181 @@
+use crate::{DataFrame, GroupBy};
+use nan_floats::{count, finite, float, plain};
+use std::num::casts::FloatCast;
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum QuantileError<K> {
+    /// Zero-based position of the first invalid probability.
+    InvalidProbability(usize),
+    /// First failing group in key order, or () for an ungrouped table.
+    NonFinite(K),
+}
+
+/// The position of the first number that is no probability.
+fn invalid(qs: &[f64]) -> Option<usize>
+    ensures { result ≡ specs.invalid qs.now 0 }
+{
+    let mut i = 0usize;
+    for q in qs {
+        if !(0.0 <= *q) { return Some(i); }
+        if !(*q <= 1.0) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Copy the values of the rows, and tell whether all are finite.
+fn gather<T: Drop, F: Drop + Fn(&T) -> f64>(rows: &[T], value: &F, values: &mut Vec<f64>) -> bool
+    requires value_fits { (arguments : _) → F-Fn.pre value.now arguments }
+    ensures { specs.Gathered (F-Fn.post value.now) rows.now [] (specs.if_all result values.new) }
+{
+    values.clear();
+    values.reserve(rows.len());
+    for row in rows {
+        let x = value(row);
+        if !finite(float(x)) { return false; }
+        values.push(x);
+    }
+    true
+}
+
+fn sort(values: &mut [f64])
+    ensures permutes { specs.Reorder values.old values.new }
+    ensures sorts { specs.InOrder values.new }
+{
+    values.sort_unstable_by(|a, b| a.total_cmp(b));
+}
+
+/// Hyndman–Fan type 7, using zero-based ranks in a sorted sample. An empty one gives NaN.
+fn linear(sorted: &[f64], q: f64) -> f64
+    ensures { specs.number result ≡ specs.linear sorted.now q }
+{
+    if sorted.is_empty() { return f64::NAN; }
+    let last = sorted.len() - 1;
+    let rank = float(q) * count(last);
+    let i: usize = FloatCast::cast(rank);
+    if last <= i { return sorted[last]; }
+    between(sorted[i], sorted[i + 1], plain(rank - count(i)))
+}
+
+/// The point a share `t` of the way from `a` to `b`.
+fn between(a: f64, b: f64, t: f64) -> f64
+    ensures { specs.number result ≡ specs.between a b t }
+{
+    if t == 0.0 { return a; }
+    if a == b { return a; }
+    if t == 0.5 { return a.midpoint(b); }
+    let (low, high, part) = (float(a), float(b), float(t));
+    let rest = float(1.0) - part;
+    // The difference between opposite extremes can exceed f64::MAX.
+    if a < 0.0 && 0.0 < b { return plain(rest * low + part * high); }
+    let gap = high - low;
+    if t <= 0.5 { return plain(low + part * gap); }
+    plain(high - rest * gap)
+}
+
+fn quantiles(sorted: &[f64], qs: &[f64]) -> Vec<f64>
+    ensures { specs.Quantiles qs.now sorted.now result }
+{
+    let mut out = Vec::with_capacity(qs.len());
+    for q in qs {
+        out.push(linear(sorted, *q));
+    }
+    out
+}
+
+/// Reduce the sorted values of the rows, unless one is not finite.
+fn sampled<T: Drop, R: Drop, F: Drop + Fn(&T) -> f64, G: Drop + Fn(&[f64]) -> R>(
+    rows: &[T], value: &F, reduce: &G, values: &mut Vec<f64>,
+) -> Result<R, ()>
+    requires value_fits { (arguments : _) → F-Fn.pre value.now arguments }
+    requires reduce_fits { (arguments : _) → G-Fn.pre reduce.now arguments }
+    ensures { specs.Sampled (F-Fn.post value.now) (G-Fn.post reduce.now) rows.now result }
+{
+    if !gather(rows, value, values) { return Err(()); }
+    sort(values);
+    Ok(reduce(values))
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Return linear quantiles in request order, or None for an empty table.
+    pub fn quantiles_f64<F: Drop + Fn(&T) -> f64>(
+        &self, qs: &[f64], value: F,
+    ) -> Result<Option<Vec<f64>>, QuantileError<()>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.QuantilesOf (F-Fn.post value) qs.now self.now.rows result }
+    {
+        if let Some(i) = invalid(qs) { return Err(QuantileError::InvalidProbability(i)); }
+        if self.is_empty() { return Ok(None); }
+        match sampled(self.rows(), &value, &|sorted: &[f64]| quantiles(sorted, qs), &mut Vec::new()) {
+            Ok(out) => Ok(Some(out)),
+            Err(()) => Err(QuantileError::NonFinite(())),
+        }
+    }
+
+    /// The middle value or the midpoint of the two middle values.
+    pub fn median_f64<F: Drop + Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<Option<f64>, QuantileError<()>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.MedianOf (F-Fn.post value) self.now.rows result }
+    {
+        if self.is_empty() { return Ok(None); }
+        match sampled(self.rows(), &value, &|sorted: &[f64]| linear(sorted, 0.5), &mut Vec::new()) {
+            Ok(out) => Ok(Some(out)),
+            Err(()) => Err(QuantileError::NonFinite(())),
+        }
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    /// Each group's values are sorted once, in one buffer for all groups.
+    fn sampled<R: Drop, F: Drop + Fn(&T) -> f64, G: Drop + Fn(&[f64]) -> R>(
+        &self, value: F, reduce: G,
+    ) -> Result<DataFrame<(K, R)>, (K, ())>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        requires reduce_fits { (arguments : _) → G-Fn.pre reduce arguments }
+        ensures {
+            specs.Every K-Clone.is_clone
+              (λ rows made. specs.Sampled (λ row n. F-Fn.post value row.now n) (G-Fn.post reduce) rows.now made)
+              self.now.groups [] (specs.rows_of result)
+        }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        let mut values = Vec::new();
+        for (key, rows) in &self.groups {
+            match sampled(rows.as_slice(), &|row: &&'a T| value(*row), &reduce, &mut values) {
+                Ok(made) => output.push((key.clone(), made)),
+                Err(()) => return Err((key.clone(), ())),
+            }
+        }
+        Ok(DataFrame::new(output))
+    }
+
+    /// Sort each group's projected values once for all requested quantiles.
+    pub fn quantiles_f64<F: Drop + Fn(&T) -> f64>(
+        &self, qs: &[f64], value: F,
+    ) -> Result<DataFrame<(K, Vec<f64>)>, QuantileError<K>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            specs.GroupQuantiles K-Clone.is_clone (λ row n. F-Fn.post value row.now n) qs.now self.now.groups result
+        }
+    {
+        if let Some(i) = invalid(qs) { return Err(QuantileError::InvalidProbability(i)); }
+        match self.sampled(value, |sorted: &[f64]| quantiles(sorted, qs)) {
+            Ok(table) => Ok(table),
+            Err((key, ())) => Err(QuantileError::NonFinite(key)),
+        }
+    }
+
+    pub fn median_f64<F: Drop + Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<DataFrame<(K, f64)>, QuantileError<K>>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.GroupMedians K-Clone.is_clone (λ row n. F-Fn.post value row.now n) self.now.groups result }
+    {
+        match self.sampled(value, |sorted: &[f64]| linear(sorted, 0.5)) {
+            Ok(table) => Ok(table),
+            Err((key, ())) => Err(QuantileError::NonFinite(key)),
+        }
+    }
+}

@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use List, Option, Some, None, [], pos, ◌∷◌, ◌≡◌, ◌++◌, length, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.typed_rows.specs.Joins use Each, Positions, row_at
+from Rattle.typed_rows.specs.Rows use Project
+from RattleIntegers.Integer use negsuc, ℤ, ◌-ℤ◌
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use get_elem?, replicate, set
+from std.Bool use cond
+
+-- The position `periods` places before `at`, if a row is there. Negative periods look ahead.
+abbrev pub before : (periods : ℤ) → (count at : ℕ) → Option ℕ
+before periods count at = elim (pos at -ℤ periods) [ pos j ↦ cond (ltb j count) (Some j) None | negsuc _ ↦ None ]
+
+-- Set one item. Nothing changes if there is none at this position.
+abbrev pub put : {T : Type 0} → List T → (at : ℕ) → T → List T
+put items at value = set items at value
+
+mod _ {T : Type 0} where
+  abbrev pub picked : List T → Option ℕ → Option (RefValue T)
+  picked rows origin = elim origin [ None ↦ None | Some j ↦ row_at rows j ]
+
+  abbrev pub picks : List T → List (Option ℕ) → List (Option (RefValue T))
+  picks _ [] = []
+  picks rows (origin ∷ rest) = picked rows origin ∷ picks rows rest
+
+  -- One entry for each of these rows, the first of which is at `at`.
+  abbrev pub shifts : (periods : ℤ) → (all : List T) → (at : ℕ) → List T → List (Option (RefValue T))
+  shifts _ _ _ [] = []
+  shifts periods all at (_ ∷ rest) = picked all (before periods (length all) at) ∷ shifts periods all (at + 1) rest
+
+  -- The rows at these positions.
+  abbrev pub chosen : List T → List ℕ → List (RefValue T)
+  chosen _ [] = []
+  chosen rows (index ∷ rest) = elim (row_at rows index) [ None ↦ chosen rows rest | Some row ↦ row ∷ chosen rows rest ]
+
+-- A value less the one at the given position.
+abbrev pub difference : List ℤ → (value : ℤ) → Option ℕ → Option ℤ
+difference values value origin = elim (picked values origin) [ None ↦ None | Some old ↦ Some (value -ℤ old.now) ]
+
+abbrev pub changes : (periods : ℤ) → (all : List ℤ) → (at : ℕ) → List ℤ → List (Option ℤ)
+changes _ _ _ [] = []
+changes periods all at (value ∷ rest) = difference all value (before periods (length all) at) ∷ changes periods all (at + 1) rest
+
+abbrev pub changes_from : (all : List ℤ) → List ℤ → List (Option ℕ) → List (Option ℤ)
+changes_from _ [] _ = []
+changes_from _ (_ ∷ _) [] = []
+changes_from all (value ∷ rest) (origin ∷ origins) = difference all value origin ∷ changes_from all rest origins
+
+abbrev pub DiffOf {𝓁} : {T : Type 0} → (RefValue T → ℤ → Type 𝓁) → (periods : ℤ) → List T → List (Option ℤ) → Type 𝓁
+DiffOf value periods rows out = (values : List ℤ) × Project value rows [] values × (out ≡ changes periods values 0 values)
+
+-- `group` holds the positions of the rows with one key. Each of them, from the one
+-- at `at` on, gets the position `periods` places before it in the group.
+abbrev pub traced : (periods : ℤ) → (group : List ℕ) → (at : ℕ) → List ℕ → List (Option ℕ) → List (Option ℕ)
+traced _ _ _ [] origins = origins
+traced periods group at (index ∷ rest) origins =
+  traced periods group (at + 1) rest (put origins index
+    (elim (picked group (before periods (length group) at)) [ None ↦ None | Some j ↦ Some j.now ]))
+
+abbrev pub all_traced : {K : Type 0} → (periods : ℤ) → List (K × List ℕ) → List (Option ℕ) → List (Option ℕ)
+all_traced _ [] origins = origins
+all_traced periods (group ∷ rest) origins = all_traced periods rest (traced periods group.1 0 group.1 origins)
+
+abbrev pub numbered : (group : ℕ) → List ℕ → List ℕ → List ℕ
+numbered _ [] groups = groups
+numbered group (index ∷ rest) groups = numbered group rest (put groups index group)
+
+-- For each position, which group it is in.
+abbrev pub all_numbered : {K : Type 0} → (from : ℕ) → List (K × List ℕ) → List ℕ → List ℕ
+all_numbered _ [] groups = groups
+all_numbered from (group ∷ rest) groups = all_numbered (from + 1) rest (numbered from group.1 groups)
+
+-- Each position gets a clone of the result of its group.
+abbrev pub Handed : {U : Type 0} → (U → U → Type 0) → List U → List ℕ → List U → Type 0
+Handed {U = U} clone results = Each λ group out. (result : U) × (get_elem? results group ≡ Some result) × clone result out
+
+-- What `reduce` makes of the rows of each group.
+abbrev pub Reduces {𝓁} : {K T U : Type 0} → (RefValue (List (RefValue T)) → U → Type 𝓁) → List T → List (K × List ℕ)
+    → (acc results : List U) → Type 𝓁
+Reduces _ _ [] acc results = (results ≡ acc) × Unit {𝓁}
+Reduces {U = U} reduce rows (group ∷ rest) acc results =
+  (made : U) × reduce (record { now = chosen rows group.1 }) made × Reduces reduce rows rest (acc ++ [ made ]) results
+
+mod _ {K T : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub OriginsOf {𝓁} : (RefValue T → K → Type 𝓁) → (periods : ℤ) → List T → List (Option ℕ) → Type 𝓁
+  OriginsOf key periods rows origins =
+    (index : List (K × List ℕ)) × Positions cmp key rows 0 [] index
+      × (origins ≡ all_traced periods index (replicate (length rows) None))
+
+  abbrev pub ShiftedBy {𝓁} : (RefValue T → K → Type 𝓁) → (periods : ℤ) → List T → List (Option (RefValue T)) → Type 𝓁
+  ShiftedBy key periods rows out =
+    (origins : List (Option ℕ)) × OriginsOf key periods rows origins × (out ≡ picks rows origins)
+
+  abbrev pub DiffBy {𝓀 𝓁} : (RefValue T → K → Type 𝓀) → (RefValue T → ℤ → Type 𝓁) → (periods : ℤ) → List T
+      → List (Option ℤ) → Type (𝓀 ⊔ 𝓁)
+  DiffBy key value periods rows out =
+    (origins : List (Option ℕ)) × OriginsOf key periods rows origins ×
+    (values : List ℤ) × Project value rows [] values × (out ≡ changes_from values values origins)
+
+  abbrev pub TransformedBy {𝓀 𝓁} : {U : Type 0} → (U → U → Type 0) → (RefValue T → K → Type 𝓀)
+      → (RefValue (List (RefValue T)) → U → Type 𝓁) → List T → List U → Type (𝓀 ⊔ 𝓁)
+  TransformedBy {U = U} clone key reduce rows out =
+    (index : List (K × List ℕ)) × Positions cmp key rows 0 [] index ×
+    (results : List U) × Reduces reduce rows index [] results ×
+    Handed clone results (all_numbered 0 index (replicate (length rows) 0)) out
