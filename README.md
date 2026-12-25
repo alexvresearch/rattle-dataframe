@@ -33,7 +33,7 @@ You can also [use a compiler that you built](docs/getting-started.md#use-a-compi
 from Anthropic's source, without Docker.
 
 ```sh
-git clone --branch v0.3.0 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.3.1 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```

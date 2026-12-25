@@ -2,6 +2,12 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## 0.3.1
+
+The code is the same as in 0.3.0. Long lines in ten proof files are wrapped, since
+package registries reject lines of more than 1,000 characters. The release also has
+an archive to download.
+
 ## 0.3.0
 
 Every public function now has a proved contract for what it returns, and
