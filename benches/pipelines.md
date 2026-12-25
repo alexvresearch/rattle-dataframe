@@ -76,7 +76,7 @@ new revision.
 | Length, repeated ASCII | 8.740 (8.559–9.015) | 6.890 (6.774–7.002) | 1.27× |
 | Length, unique multilingual | 28.443 (27.750–29.898) | 28.845 (28.394–30.029) | 0.98× |
 
-**Grouping.** The [key index](../src/report/keys.rt) now hashes the
+**Grouping.** The [key index](../src/keys.rt) now hashes the
 complete nullable tuple. The previous ordered tree compared the tuple
 against other keys while searching. A separate output vector preserves
 first appearance in both versions. Shuffling the same 52,921 groups
