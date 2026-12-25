@@ -2,10 +2,21 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
+## Next
+
+1. SQL queries over the files and tables that the library already reads.
+2. Nested columns in Arrow and Parquet.
+3. Time zones other than UTC.
+
+## New in 0.3
+
+Every public function has a [proved contract](API.md#proofs) for what it
+returns, and for when it fails.
+
 ## New in 0.2
 
 The library is [plain Rattle](docs/verification.md) and every crate is
-proved. Contracts now cover more of the row and column operations.
+proved.
 
 [Native Zstandard compression](docs/columnar.md#zstandard-compression)
 works with Arrow IPC files and streams and both Parquet data page versions.
@@ -55,7 +66,7 @@ selection and reading two of eight Parquet columns with pandas and Polars.
 
 ## Release priorities
 
-For the 0.1 series, the first priority is correctness on supported inputs.
+The first priority is correctness on supported inputs.
 Report an incorrect result with a minimal table, the query and the expected
 output. The [compatibility policy](docs/compatibility.md) describes patch
 releases and toolchain changes.
