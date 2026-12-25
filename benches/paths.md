@@ -6,6 +6,69 @@ With matching sorted keys, a join that borrowed its output took **0.837 ms**.
 An independent copy took **10.400 ms**. Which result the caller needs
 matters more here than the improvement to key comparison.
 
+## Release 0.3.0
+
+[Revision 9f1e3e1](https://github.com/alexvresearch/rattle-dataframe/tree/9f1e3e147cafdb239cf86d8bd608dab5c3e4303e)
+has the code of 0.3.0. The first column is the earlier Rattle median from the
+comparison further down. Both peers ran again with the new revision. All
+values are milliseconds.
+
+### 1,024 possible keys in 0.3.0
+
+[Raw samples](paths-9f1e3e1-rows.json)
+
+| Path | 41cd03d | 0.3.0 (range) | pandas | Polars |
+| --- | ---: | ---: | ---: | ---: |
+| Fused filter and projection | 1.295 | 0.601 (0.503–0.693) | 2.702 | 1.795 |
+| Eager filter and projection | 3.583 | 2.959 (2.895–3.108) | 2.702 | 1.795 |
+| Lazy filter and projection | 3.354 | 2.852 (2.774–3.159) | 2.702 | 1.795 |
+| Integer sum | 1.310 | 1.335 (1.300–1.436) | 8.712 | 4.917 |
+| Generic sum | 8.753 | 8.481 (8.165–8.843) | 8.712 | 4.917 |
+| CSV to integer sum | 20.023 | 19.498 (18.897–19.888) | 39.186 | 29.110 |
+
+### 1,000,000 possible keys in 0.3.0
+
+[Raw samples](paths-9f1e3e1-groups.json)
+
+| Path | 41cd03d | 0.3.0 (range) | pandas | Polars |
+| --- | ---: | ---: | ---: | ---: |
+| Fused filter and projection | 1.179 | 0.524 (0.513–0.544) | 2.713 | 1.762 |
+| Eager filter and projection | 3.618 | 3.026 (2.933–3.081) | 2.713 | 1.762 |
+| Lazy filter and projection | 3.347 | 2.868 (2.833–2.932) | 2.713 | 1.762 |
+| Integer sum | 35.681 | 26.439 (25.529–28.740) | 46.413 | 46.762 |
+| Generic sum | 82.988 | 80.852 (80.235–82.240) | 46.413 | 46.762 |
+| CSV to integer sum | 57.621 | 47.514 (46.467–48.946) | 84.351 | 75.409 |
+
+### Joins, columns and files in 0.3.0
+
+[Joins and columns](paths-9f1e3e1-series.json) · [Files](paths-9f1e3e1-scan.json)
+
+| Path | 41cd03d | 0.3.0 (range) | pandas | Polars |
+| --- | ---: | ---: | ---: | ---: |
+| Join, copy output | 10.400 | 10.196 (10.160–10.309) | 2.892 | 75.933 |
+| Join, consume inputs | 0.898 | 1.705 (1.635–1.736) | 2.892 | 75.933 |
+| Join, borrow output | 0.837 | 1.712 (1.609–1.735) | 2.892 | 75.933 |
+| Add, packed | 1.530 | 1.323 (1.281–1.354) | 2.961 | 0.283 |
+| Add, expanded | 3.297 | 3.288 (3.247–3.373) | 2.961 | 0.283 |
+| Convert, fresh output | 3.860 | 3.854 (3.821–3.993) | 3.223 | 2.904 |
+| Convert, reuse output | 1.296 | 1.379 (1.355–1.390) | 3.223 | 2.904 |
+| IPC file, packed | 5.134 | 4.247 (4.106–4.422) | 4.738 | 5.487 |
+| IPC file, visit | 4.079 | 3.194 (2.954–3.302) | 4.738 | 5.487 |
+| Parquet, packed | 6.964 | 7.589 (7.407–7.705) | 10.402 | 10.149 |
+| Parquet, visit | 5.198 | 4.361 (4.244–5.133) | 10.402 | 10.149 |
+| CSV, full | 21.121 | 16.254 (16.102–16.285) | 34.680 | 27.109 |
+| CSV, visit | 23.619 | 19.321 (19.158–19.920) | 34.680 | 27.109 |
+| IPC stream, full | 9.074 | 7.950 (7.849–8.145) | 5.028 | 3.566 |
+| IPC stream, visit | 3.936 | 3.450 (3.092–3.672) | 5.028 | 3.566 |
+| Parquet, full | 9.414 | 8.377 (8.044–8.534) | 8.984 | 6.981 |
+| Parquet, visit | 4.699 | 3.099 (3.062–3.454) | 8.984 | 6.981 |
+
+The fused filter takes half the time it did. Joins on keys that already line
+up take about twice as long as at 41cd03d. That is unchanged since 0.2.0. The
+[changelog](../CHANGELOG.md) lists what got slower since 0.2.0.
+
+## The earlier comparison
+
 We compared [3081b4b](https://github.com/alexvresearch/rattle-dataframe/tree/3081b4b1da822c9abdb5ad9b323bc7ed1897f24d)
 and [41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8).
 Each table shows **median repeat milliseconds**. Change is relative to

@@ -201,7 +201,7 @@ Both methods below accumulate values in input order without storing groups of ro
 
 | Method | Key | Implementation |
 | --- | --- | --- |
-| `df.group_sum(key, value)` | Any `K: Ord` | Update an ordered map in place. This method has an [AnTT specification](#proofs). |
+| `df.group_sum(key, value)` | Any `K: Ord` | Update an ordered map in place. |
 | `df.group_sum_i64(key, value)` | `i64` | Use ordered pages for nearby keys and a growing hash table for distant keys. |
 
 Use `group_sum_i64` for signed integer IDs, including negative keys and widely spaced values. The first key sets the center of the page range. Each page holds 128 possible IDs and is allocated only when touched. Keys outside the range share a hash table whose capacity grows with the number of distinct keys. The result is always sorted, even when both storage methods are used.
@@ -1075,36 +1075,39 @@ assert_eq!(numbers.rows(), &[7, 3]);
 [Learn how to read a contract](docs/verification.md) using a left join as an example.
 
 The library is plain Rattle, and `./run prove` checks every crate and the
-public [dataframe target](BUILD.bazel). The library is proved to stay inside
-its slices, not to overflow an integer, not to shift too far and not to lose
-bits in a cast. The [lz4](lz4/src/lib.rt), [zstd](zstd/src/lib.rt),
-[calendar](calendar/src/lib.rt) and [floats](floats/src/lib.rt) crates are also
-proved not to panic. Methods that take a callback require it to accept every
-row, and a panic in a callback reaches the caller. The specifications and
-loop invariants are in the `specs` and `proofs` folders of each crate.
+public [dataframe target](BUILD.bazel). Every public function has a proved
+contract for what it returns. For a function that can fail, the contract
+also says when it fails and with which error.
 
-| Operation | What its contract covers |
+| Area | What the contracts say |
 | --- | --- |
-| [Row access](frame/src/rows.rt) | `head`, `tail` and `slice` return the exact requested rows, clamped to the input. `concat` appends the second table in order. `len` and `is_empty` agree with the rows. |
-| [Projections](frame/src/lib.rt) | `select` returns one value per row in order. `filter_map` keeps the present results in order. `try_select` returns all values or the first error. |
-| [Filtering](frame/src/lib.rt) | `filter` returns one clone for each matching row, in input order. `filter_select` keeps the projected matches. |
-| [Missing rows](frame/src/rows.rt) | `drop_missing` keeps the present values and `fill_missing` replaces the others. `unique_by` keeps the first row of each key. |
-| [Sorting](frame/src/lib.rt) | `sort_by_key` returns the same rows in key order. |
-| [Joins](frame/src/join.rt) | `join` pairs the rows of each kind of join. A successful `left_join` preserves every left row in order, and duplicate lookup keys produce an error. The two outputs of `partition_by_key` account for the input rows. |
-| [Groups](frame/src/group.rt) | `group_by` puts each row in the group of its key. `count`, `agg` and `describe` return one result per group. The generic `group_sum` follows the ordered map of checked sums, including integer overflow. |
-| [Ranks and counts](frame/src/frequency.rt) | `value_counts`, `n_unique`, `duplicated_by`, `rank_by` and `dense_rank_by` give the counts, repeats and ranks defined over the keys. |
-| [Windows](frame/src/window.rt) | Signed and unsigned cumulative sums give the exact prefix totals. Rolling sums and means reject zero width and return `None` exactly where a full window is unavailable. |
-| [Named columns](src/batch.rt) | `RecordBatch::new` accepts only columns of one length. Lookups, `project`, `filter`, `slice`, `take`, `with_column`, `rename`, `drop_nulls`, null counts, null masks and forward and backward filling return the right columns and cells. |
-| [Compact columns](src/compact.rt) | A column always holds the bytes that its type and length need. `get` returns the value at a row. |
-| Byte reads and codecs | [Arrow ranges](src/arrow/flat.rt), [Parquet](src/parquet/compact.rt) and [LZ4](lz4/src/decode.rt) cursor reads return the exact bytes on success. A successful LZ4 or Zstandard decode has exactly the declared length. |
+| [Typed rows](frame/src/lib.rt) | The exact rows and their order for projections, filters, sorting, `unique_by`, top-k, ranks, counts, partitions, pivots and lazy queries. |
+| [Joins of typed rows](frame/src/join.rt) | The pairs of each kind of join, the single match of a lookup join, and the as-of match for each strategy and tolerance. |
+| [Groups and statistics](frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
+| [Windows](frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
+| [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
+| [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
+| [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |
+| [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
+| [Text, dates and categories](src/temporal.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
+| [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |
+| [Arrow and Parquet](src/parquet.rt) | The bytes that the writers produce, where a compressed part is one that decodes to the right data. The batches that the readers return for the bytes that the source gave, or the error. |
+| [Codecs](zstd/src/lib.rt) | The bytes that LZ4, Snappy, gzip and Zstandard input decodes to. What the encoders write decodes to their input. |
+| [Scans](src/scan.rt) | The result of a plan over CSV, JSON Lines, Arrow and Parquet input and over lists of files, including limits, early stops and skipped row groups. |
 
-Results that involve callbacks, cloning and key comparison depend on their own contracts.
+The library is also proved to stay inside its slices, not to overflow an
+integer, not to shift too far and not to lose bits in a cast. The
+[lz4](lz4/src/lib.rt), [zstd](zstd/src/lib.rt), [codecs](codecs/src/lib.rt),
+[calendar](calendar/src/lib.rt), [floats](floats/src/lib.rt) and
+[texts](texts/src/lib.rt) crates are proved not to panic.
 
-These have runtime tests only:
+The contracts rest on these limits:
 
-- The values of rolling sums and means, row offsets, group transforms, quantiles, variance and correlation, and the totals of the specialized `group_sum_i64`.
-- Top-k selection, pivots, lazy pipelines and as-of matches.
-- Results of column expressions, selectors, named joins, grouped and time windows, grouped reports and file scans.
-- That a decoded file or frame equals what was written, packing into compact columns and calendar values beyond their ranges.
+- A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
+- A reader's results are stated for the bytes that the source gave. The proofs don't cover the operating system, the disk or a source behind `dyn`.
+- `CompactBatch::to_batch`, `Categorical::encode` and `JoinView::into_batch` can panic in principle. The first and last one re-check a table that is already valid, and `encode` stops at more than 2^32 labels.
+- `IntegerTable::buffer_capacity` is only proved to be at least the size of the data, because the allocator picks the rest.
+- The `Debug` text of internal state has no contract.
+- The contracts follow our [specifications](src/) of the file formats. That other programs read them the same way is [tested with PyArrow](tests/interop/).
 
-A contract says what a successful call returns. It does not say when a call succeeds. The [tests](tests/) and examples compile with `--unproved`.
+The [tests](tests/) and examples compile with `--unproved`.

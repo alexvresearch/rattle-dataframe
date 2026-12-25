@@ -5,7 +5,7 @@
 ## Pin a release
 
 Use a release tag and keep the compiler image pinned alongside it. For
-`0.2.0` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
+`0.3.0` the [runner](../run) uses Rattle revision `3237c1496` in a Linux
 x86-64 image. The host must support AVX2 directly or through translation.
 The public Bazel target is `@rattle_dataframe//:dataframe`. The Rattle
 import is `dataframe`.
@@ -57,5 +57,5 @@ check these choices against a small known answer.
 
 The [workflow comparison](../ROADMAP.md#comparison-with-pandas-and-polars)
 lists remaining gaps. [Formal verification](verification.md) describes
-which contracts the checker verifies. End-to-end file queries rely on
-runtime and interoperability tests.
+what the proofs cover. Agreement with other programs' files relies on
+interoperability tests.

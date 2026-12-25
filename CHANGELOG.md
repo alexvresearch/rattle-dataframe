@@ -2,7 +2,60 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
-## Unreleased
+## 0.3.0
+
+Every public function now has a proved contract for what it returns, and
+for when it fails. The [proof coverage](API.md#proofs) describes each area
+and the limits. 0.2.0 proved the results of the typed row methods and a part of the
+named column methods. Expressions, named joins, windows, reports, time
+windows, scans, text, dates and the file readers and writers had tests only.
+
+### Changed
+
+- The callbacks of the CSV, JSON Lines, Arrow, Parquet and scan readers no
+  longer need `Unconditional`.
+- These errors are different for bad input:
+  - The Parquet writer checks shapes and limits before it writes anything,
+    refuses timestamps in seconds with `UnsupportedType` and gives `Limit`
+    for a page over 2,147,483,647 bytes.
+  - The Parquet reader gives `InvalidPage` for run-length data that is
+    malformed or too short, or that has a run header over 5 bytes.
+  - The Arrow reader gives `LimitExceeded` for metadata that is too long
+    and `InvalidBuffer` for dictionary indexes that are too short. The
+    integer reader refuses duplicate column names with `InvalidMetadata`.
+  - The JSON Lines reader refuses an empty string in a date or timestamp
+    column. The final line keeps a carriage return if no line feed follows.
+  - A reader that claims more bytes than it was lent gives `Io`.
+- When input has several faults, a different one can be reported first. Reports
+  give the earliest row, then the first calculation. Scans over files give
+  a source's error before the query's own.
+- For equal extremes such as `-0.0` and `0.0`, windows give the first one.
+- Values and row order are otherwise the same as in 0.2.0.
+
+### Speed
+
+Compared with 0.2.0 on the same inputs, on one CPU under Rosetta:
+
+- Joins on one text key take about 0.4x the time, two spread-out integer
+  keys about 0.8x, and reading and writing JSON Lines less than 0.93x in
+  13 of 14 cases.
+- Resampling with only a sum takes 1.6x to 2.6x as long, and other
+  resampling up to 1.2x.
+- `group_sum_i64` takes 1.6x to 2.3x as long for up to 1,000 keys that lie far apart.
+  With 1,024 nearby keys it is unchanged, and with a million keys it is faster.
+- Backward as-of joins with few groups and dense times take 1.8x as long.
+  With text keys they take 0.7x the time.
+- Joins on several integer keys or dense integer keys take up to 1.45x as long.
+- Filters of compact columns take 1.1x to 1.4x as long, and reading many
+  small compressed or plain integer batches from Arrow up to 3.5x.
+- Text methods `contains`, `upper` and `replace` take about 1.2x as long.
+- Reading Snappy integers from Parquet takes 1.3x as long.
+- Grouped and time windows use more memory.
+
+[Against pandas and Polars](benches/paths.md#release-030), the fused filter
+now takes 0.60 ms for a million rows, from 1.30 ms before the move to plain Rattle.
+
+### Added
 
 - `./run` can use a [compiler that you built](docs/getting-started.md#use-a-compiler-that-you-built)
   from Anthropic's source. Set `RATTLE_SOURCE` to the checkout.

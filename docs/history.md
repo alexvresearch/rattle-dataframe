@@ -2,6 +2,13 @@
 
 [DataFrames for Rattle](README.md) · [Roadmap](../ROADMAP.md) · [Commit history](https://github.com/alexvresearch/rattle-dataframe/commits/main/)
 
+## 0.3 release
+
+Every public function got a [proved contract](../API.md#proofs) for what it
+returns. The text and codec code moved to its own crates, `texts` and
+`codecs`, and the joins, reports, windows and file readers were rewritten
+around their specifications.
+
 ## 0.2 release
 
 Every file moved from the Rust dialect to plain Rattle, and the source was

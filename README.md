@@ -33,14 +33,14 @@ You can also [use a compiler that you built](docs/getting-started.md#use-a-compi
 from Anthropic's source, without Docker.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.3.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```
 
-The library is written in plain Rattle and proved. `./run` compiles
-examples with `--unproved`. Use `./run prove` to check the library's
-[AnTT contracts](docs/verification.md).
+The library is written in plain Rattle. Every public function has a
+[proved contract](API.md#proofs) for what it returns. `./run prove` checks
+them. `./run` compiles examples with `--unproved`.
 
 ## Quick start
 
@@ -105,20 +105,20 @@ the timer. Lower is faster.
 
 | Workload | Rattle | pandas 3.1.2 | Polars 2.2.0 |
 | --- | ---: | ---: | ---: |
-| Filter and project in memory, fused | 1.295 | 2.872 | 1.909 |
-| Filter and project in memory, lazy | 3.354 | 2.872 | 1.909 |
-| Parse CSV, filter and project | 19.850 | 36.211 | 27.451 |
-| Group and sum integer columns | 1.310 | 9.177 | 5.312 |
-| Group and sum with the generic API | 8.753 | 9.177 | 5.312 |
+| Filter and project in memory, fused | 0.601 | 2.702 | 1.795 |
+| Filter and project in memory, lazy | 2.852 | 2.702 | 1.795 |
+| Parse CSV, filter and project | 18.651 | 34.491 | 26.538 |
+| Group and sum integer columns | 1.335 | 8.712 | 4.917 |
+| Group and sum with the generic API | 8.481 | 8.712 | 4.917 |
 
 Both peers finished the in-memory filter sooner than Rattle's lazy
 pipeline. The fused `filter_select` had the lowest median for the same
 result. For grouping, `group_sum_i64` specializes in integer keys and
 values. The generic method accepts any ordered key.
 
-These numbers are from before the move to plain Rattle. We measured [revision 41cd03d](https://github.com/alexvresearch/rattle-dataframe/tree/41cd03df87edbdbcca35bf173fc0b0a9dc4362f8)
+We measured [revision 9f1e3e1](https://github.com/alexvresearch/rattle-dataframe/tree/9f1e3e147cafdb239cf86d8bd608dab5c3e4303e), the code of 0.3.0,
 on one Linux x86-64 Docker CPU under Rosetta on an Apple M4 Pro.
-Translation can affect the engines differently. See the [raw samples](benches/paths-41cd03d-rows.json),
+Translation can affect the engines differently. See the [raw samples](benches/paths-9f1e3e1-rows.json),
 [method, ranges and slower paths](benches/paths.md) and [CSV and Parquet reports](benches/fieldwork.md).
 
 ## Documentation

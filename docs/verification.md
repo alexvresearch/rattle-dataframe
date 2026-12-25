@@ -48,19 +48,26 @@ sh tests/interop/run.sh
 
 ## Where the guarantees apply
 
-Use the [coverage table](../API.md#proofs) to check a specific method.
-For instance, `group_sum` has a contract for checked integer addition.
-The specialized `group_sum_i64` uses separate code and [runtime tests](../tests/integer.rt).
+Every public function has a proved contract. The [coverage table](../API.md#proofs)
+lists what the contracts say for each area, and the limits they rest on.
 
-For Arrow, Parquet, LZ4 and Zstandard, the proofs cover byte reads, sizes
-and staying in bounds on damaged input. Whole-file compatibility
-is tested with [independent fixtures](../tests/interop/fixtures.py).
-The [mixed-source test](../tests/interop/series.py) writes Parquet and
-Arrow inputs with different field orders and integer widths. PyArrow
-then checks the result after Rattle aligns, rolls, resamples and joins
-the batches. [Named joins](../tests/named_join_reference.rt) also have a
-nested-loop reference. These checks are runtime tests. The AnTT contracts
-do not cover equivalence of these queries.
+A contract is only as good as what it says, so two more things matter.
+The specifications are written to be read: each `specs` folder defines a
+result with plain list functions, apart from the code that computes it.
+We also planted about 1,000 random bugs, one per function, and ran the
+proofs on each. Every bug that changed a result was caught. The others
+changed only speed, memory or a branch that can't run.
+
+The Arrow, Parquet, LZ4 and Zstandard contracts state what bytes mean, as
+we understand each format. Whether others agree is a question for tests.
+[Independent fixtures](../tests/interop/fixtures.py) cover the file layouts,
+and the [mixed-source test](../tests/interop/series.py) writes Parquet and
+Arrow inputs with different field orders and integer widths. PyArrow then
+checks the result after Rattle aligns, rolls, resamples and joins them.
+
+The codecs are proved to write data that decodes to their input. For whole
+Arrow, Parquet, CSV and JSON Lines files there is no such theorem yet. The
+writer and the reader each have a contract, and tests cover the round trip.
 
 The local runner compiles example programs with `--unproved`. Running an
 example checks that input and its assertions. It does not prove the calling

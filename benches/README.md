@@ -117,7 +117,7 @@ The [Polars CSV reader](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/p
 
 - [`csv::parse_with`](../src/csv/typed.rt) scans UTF-8 bytes for CSV delimiters, reuses a vector of borrowed fields and converts each record into the requested row type. Quoted fields can contain commas and newlines. Records with doubled quotes use the full decoder. The measurement includes conversion into a table of integer pairs.
 - [`group_sum_i64`](../frame/src/group/integer.rt) keeps up to 4,097 pages around the first key. Each page covers 128 IDs and is allocated on its first use. Reading those pages in order gives sorted totals. Distant IDs use a growing hash table with linear probing. If any distant keys occur, the method sorts the combined output. The number of distinct distant keys determines how much memory the hash table uses.
-- [`group_sum`](../frame/src/lib.rt) accepts any ordered key. It updates existing entries in place and has an [AnTT specification](../frame/specs/Lib.antt). The specialized integer method has differential tests against it. Both stop on the first overflowing addition.
+- [`group_sum`](../frame/src/lib.rt) accepts any ordered key. It updates existing entries in place. Both methods are [proved](../API.md#proofs) to give the same totals. Both stop on the first overflowing addition.
 
 ## Reproduce locally
 

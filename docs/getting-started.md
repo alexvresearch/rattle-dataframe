@@ -12,7 +12,7 @@ It compiles the program with `--unproved` and runs it inside a container.
 Use `./run prove` for the [contract checks](verification.md).
 
 ```sh
-git clone --branch v0.2.0 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.3.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```
@@ -58,8 +58,7 @@ From this repository, run a program and check the proofs.
 ./run prove
 ```
 
-`RATTLE_SOURCE` is newer than v0.2.0. Use the `main` branch until the next
-release. The first run also compiles the standard library, and the
+`RATTLE_SOURCE` needs v0.3.0 or later. The first run also compiles the standard library, and the
 first proof check covers the logic and the standard library too. `--data` still needs
 the container, because programs read it at `/data`.
 
@@ -112,7 +111,7 @@ pinned in [run](../run). Clone `rattle-dataframe` beside the project,
 then add this dependency to the project's `MODULE.bazel`.
 
 ```starlark
-bazel_dep(name = "rattle_dataframe", version = "0.2.0")
+bazel_dep(name = "rattle_dataframe", version = "0.3.0")
 local_path_override(
     module_name = "rattle_dataframe",
     path = "../rattle-dataframe",
