@@ -24,6 +24,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
+| Filter and group in-memory batches in one call (main) | [Shipment totals](reports.md#group-in-memory-batches) |
 | Group batches by multiple keys and calculate one report | [Grouped reports](reports.md) |
 | Rank lap times within each heat (main) | [Grouped dense ranks](windows.md#rank-lap-times-within-each-heat) |
 | Rank totals and break ties by customer (main) | [Breaking ties](reports.md#break-ties-with-another-column) |

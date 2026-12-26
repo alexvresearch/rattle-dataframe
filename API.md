@@ -646,11 +646,27 @@ Floating inputs use compensated summation and can return `BatchError::Float`.
 
 ## Grouped reports
 
-[GroupReport](docs/reports.md) accepts successive record batches. Construct
-one with `GroupReport::new(keys, aggs)`, call `update(&batch)` for each
-input and consume it with `finish()`. Keys and aggregate output names
-must be nonempty and unique in the output. Supply at least one key and
-one aggregate. Keys may have any non-floating type, including categories.
+For a slice of batches, call
+[`GroupReport::aggregate_batches(batches, keys, aggs, filter)`](docs/reports.md#group-in-memory-batches)
+on `main` after 0.4.0. It takes `&[RecordBatch]`, `&[&str]`, `&[Agg]` and
+`Option<&Expr>` and returns `Result<RecordBatch, ScanError>`. Pass `None`
+to keep all rows. With `Some(&expr)`, only true rows reach the report.
+
+The call validates names first, then filters and updates one batch at a
+time. It stops at the first error. `ScanError::Expr` reports filter errors
+within the current batch. `ScanError::Report` wraps the report errors
+below, with row numbers across the retained rows. An empty slice gives
+`ReportError::NoBatches` for a valid request. A typed batch that keeps
+zero rows still binds the input types.
+
+For batches that arrive over time, construct a
+[report](docs/reports.md#add-batches-directly) with
+`GroupReport::new(keys, aggs)`, call `update(&batch)` for each input and
+consume it with `finish()`. Both interfaces use the same rules.
+
+Keys and aggregate output names must be nonempty and unique in the
+output. Supply at least one key and one aggregate. Keys may have any
+non-floating type, including categories.
 The first update binds referenced columns by name and type. Other columns
 and input order may differ between batches.
 
@@ -1141,6 +1157,7 @@ also says when it fails and with which error.
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |
+| [In-memory batch reports](specs/Grouping.antt) | Name validation, the rows retained by each filter, the first filter or report error and the final grouped table over all retained rows. |
 | [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
 | [Text, dates and categories](dataframe_calendar/src/lib.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
 | [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |

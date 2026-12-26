@@ -10,7 +10,12 @@ column. The [ranking example](examples/ranked.rt) orders the totals from
 highest to lowest and breaks ties by customer name. The [lap times
 example](examples/heats.rt) gives each row its [dense rank within a
 heat](API.md#dense-ranks-within-a-batch) while keeping the start list in
-order. SQL input is still planned.
+order.
+
+The [shipment example](examples/shipments.rt) uses
+[`GroupReport::aggregate_batches`](docs/reports.md#group-in-memory-batches)
+to filter and group two in-memory batches, then sort the totals. SQL
+input is still planned.
 
 ## Next
 

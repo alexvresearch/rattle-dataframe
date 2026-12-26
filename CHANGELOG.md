@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Filter and group a slice of record batches](docs/reports.md#group-in-memory-batches)
+  with `GroupReport::aggregate_batches`. One report covers all batches
+  and returns the keys followed by the requested aggregates in order.
+
 - [Rank rows within each group](API.md#dense-ranks-within-a-batch) with
   `RecordBatch::group_dense_rank`. Ties share a rank and leave no gaps.
   Ranks stay in input order.

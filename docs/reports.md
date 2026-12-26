@@ -2,6 +2,39 @@
 
 [User guide](README.md) · [Report API](../API.md#grouped-reports) · [File queries](scans.md)
 
+## Group in-memory batches
+
+Run `./run examples/shipments.rt` on `main` after 0.4.0. The
+[shipment example](../examples/shipments.rt) combines the morning and
+afternoon dispatches in one report. The equivalent SQL is
+
+```sql
+SELECT depot, SUM(units) AS total, AVG(units) AS average,
+       MIN(units) AS low, MAX(units) AS high,
+       COUNT(units) AS measured, COUNT(*) AS shipments
+FROM dispatches
+WHERE shipped
+GROUP BY depot
+ORDER BY total DESC NULLS LAST, depot ASC
+```
+
+Pass the batches to `GroupReport::aggregate_batches` in arrival order.
+The call borrows the slice and applies `Some(&col("shipped"))` to each
+batch. A false or missing flag drops the row. Use `None` to skip filtering.
+Then call `sort_by_many` on the result, with `SortKey::Desc("total")` and
+`SortKey::Asc("depot")` to break ties.
+
+| depot | total | average | low | high | measured | shipments |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 12 | 6 | 5 | 7 | 2 | 2 |
+| 2 | 12 | 4 | 2 | 6 | 3 | 4 |
+| 3 | null | null | null | null | 0 | 1 |
+
+Depot 2 shipped 6 units in the morning. Its afternoon shipments had
+4, 2 and an unknown number of units. The mean is `(6 + 4 + 2) / 3`.
+`Agg::count` counts the three known quantities and `Agg::size` counts
+all four shipments. Depot 3 had one shipment with no quantity.
+
 ## Sort the finished report
 
 Ben's invoice arrives first. You want the final report in alphabetical
@@ -32,9 +65,9 @@ For the highest totals first, call
 `report.finish().unwrap().sort_by_descending("total").unwrap()`.
 Ben's 900 cents come before Ada's 750. Missing totals come last.
 
-With multiple batches, update the same report for each batch and sort
-once at the end. [Batch sorting](../API.md#sorting-a-batch) preserves the
-report's order within each tie.
+With multiple batches, sort once after the last update.
+[Batch sorting](../API.md#sorting-a-batch) preserves the report's order
+within each tie.
 
 ## Break ties with another column
 
