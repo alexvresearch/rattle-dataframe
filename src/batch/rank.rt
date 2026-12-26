@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 ghost { from native.List use replicate, set };
 ghost { from std.List use map };
 ghost { from RattleOwnership.References use RefValue };
+ghost { from Rattle.dataframe_frame.specs use Ranked };
 
 impl RecordBatch {
     /// One-based ascending dense ranks within each key, in input row order.
@@ -14,10 +15,26 @@ impl RecordBatch {
     pub fn group_dense_rank(&self, key: &str, order: &str) -> Result<Vec<usize>, BatchError>
         ensures { result ≡ specs.group_dense_rank self.now.columns key.now order.now }
     {
+        self.group_rank(key, order, true)
+    }
+
+    /// One-based ascending competition ranks within each key, in input row order.
+    /// Ties share their first position and leave gaps (1, 1, 3).
+    /// Null keys group together. Null order values tie before present values.
+    /// Both columns must be non-floating. Categories order by label.
+    pub fn group_min_rank(&self, key: &str, order: &str) -> Result<Vec<usize>, BatchError>
+        ensures { result ≡ specs.group_min_rank self.now.columns key.now order.now }
+    {
+        self.group_rank(key, order, false)
+    }
+
+    fn group_rank(&self, key: &str, order: &str, dense: bool) -> Result<Vec<usize>, BatchError>
+        ensures { result ≡ specs.group_rank dense self.now.columns key.now order.now }
+    {
         let keys = self.require(key)?;
         let values = self.require(order)?;
         let groups = partitions(key, keys)?;
-        rank_groups(order, values, groups, self.len())
+        rank_groups(order, values, groups, self.len(), dense)
     }
 }
 
@@ -48,49 +65,56 @@ fn group_rows<K: Drop + Ord>(keys: &[K]) -> Vec<Vec<usize>>
     rows
 }
 
-fn rank_groups(name: &str, values: &Column, groups: Vec<Vec<usize>>, count: usize) -> Result<Vec<usize>, BatchError>
-    ensures { result ≡ specs.rank_groups name.now values.now groups count }
+fn rank_groups(name: &str, values: &Column, groups: Vec<Vec<usize>>, count: usize, dense: bool) -> Result<Vec<usize>, BatchError>
+    ensures { result ≡ specs.rank_groups dense name.now values.now groups count }
 {
     match values {
-        Column::Int32(v) | Column::Date32(v) => Ok(ranks(v, groups, count)),
-        Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(ranks(v, groups, count)),
-        Column::Boolean(v) => Ok(ranks(v, groups, count)),
-        Column::Binary(v) => Ok(ranks(v, groups, count)),
-        Column::Utf8(v) => Ok(ranks(v, groups, count)),
-        Column::Categorical(v) => Ok(ranks(&v.decode(), groups, count)),
+        Column::Int32(v) | Column::Date32(v) => Ok(ranks(v, groups, count, dense)),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(ranks(v, groups, count, dense)),
+        Column::Boolean(v) => Ok(ranks(v, groups, count, dense)),
+        Column::Binary(v) => Ok(ranks(v, groups, count, dense)),
+        Column::Utf8(v) => Ok(ranks(v, groups, count, dense)),
+        Column::Categorical(v) => Ok(ranks(&v.decode(), groups, count, dense)),
         _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" }),
     }
 }
 
-fn ranks<K: Drop + Ord>(values: &[Option<K>], groups: Vec<Vec<usize>>, count: usize) -> Vec<usize>
-    ensures { result ≡ specs.group_ranks K-Ord.cmp values.now groups (replicate count 0) }
+fn ranks<K: Drop + Ord>(values: &[Option<K>], groups: Vec<Vec<usize>>, count: usize, dense: bool) -> Vec<usize>
+    ensures { result ≡ specs.group_ranks dense K-Ord.cmp values.now groups (replicate count 0) }
 {
     let mut output = vec![0usize; count];
     for group in groups {
         let rows = DataFrame::new(group);
-        let ranked = rank_one(values, &rows);
+        let ranked = rank_one(values, &rows, dense);
         scatter(&mut output, rows.rows(), ranked.rows());
     }
     output
 }
 
-fn rank_one<K: Drop + Ord>(values: &[Option<K>], rows: &DataFrame<usize>) -> DataFrame<usize>
-    ensures { result.rows ≡ specs.dense_values K-Ord.cmp values.now rows.now.rows }
+fn rank_one<K: Drop + Ord>(values: &[Option<K>], rows: &DataFrame<usize>, dense: bool) -> DataFrame<usize>
+    ensures { result.rows ≡ specs.rank_values dense K-Ord.cmp values.now rows.now.rows }
 {
-    dense_by(rows, |row: &usize| -> Option<_>
+    rank_by(rows, dense, |row: &usize| -> Option<_>
         ensures { result ≡ specs.cell_ref (specs.row_value row.now values.now) }
     { cell(values, *row) })
 }
 
 // Express the typed ranker's selector as a function of the input position.
-fn dense_by<K: Drop + Ord, F: Drop + Fn<0>(&usize) -> K>(rows: &DataFrame<usize>, key: F) -> DataFrame<usize>
+fn rank_by<K: Drop + Ord, F: Drop + Fn<0>(&usize) -> K>(rows: &DataFrame<usize>, dense: bool, key: F) -> DataFrame<usize>
     requires key_fits { (arguments : _) → F-Fn.pre key arguments }
     ensures ranked {
         (pick : ℕ → K) → ((row : RefValue ℕ) (k : K) → F-Fn.post key row k → k ≡ pick row.now) →
-        result.rows ≡ specs.dense_ranks K-Ord.cmp (map pick rows.now.rows)
+        result.rows ≡ specs.rank_keys dense K-Ord.cmp (map pick rows.now.rows)
     }
 {
-    rows.dense_rank_by(key)
+    rank_ties(rows, dense, key)
+}
+
+fn rank_ties<K: Drop + Ord, F: Drop + Fn<0>(&usize) -> K>(rows: &DataFrame<usize>, dense: bool, key: F) -> DataFrame<usize>
+    requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+    ensures ranked { Ranked K-Ord.cmp dense (F-Fn.post key) rows.now.rows result.rows }
+{
+    if dense { rows.dense_rank_by(key) } else { rows.rank_by(key) }
 }
 
 fn scatter(output: &mut [usize], rows: &[usize], ranks: &[usize])

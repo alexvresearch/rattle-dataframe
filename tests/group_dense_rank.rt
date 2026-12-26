@@ -6,8 +6,20 @@ fn heats() {
         ("ms".to_string(), Column::Int64(vec![Some(70), Some(91), Some(62), Some(72), Some(62), Some(85)])),
     ]).unwrap();
     assert_eq!(laps.group_dense_rank("heat", "ms").unwrap(), vec![2, 2, 1, 1, 1, 3]);
+    assert_eq!(laps.group_min_rank("heat", "ms").unwrap(), vec![3, 2, 1, 1, 1, 4]);
     assert_eq!(laps.group_dense_rank("heat", "heat").unwrap(), vec![1; 6]);
+    assert_eq!(laps.group_min_rank("heat", "heat").unwrap(), vec![1; 6]);
     assert_eq!(laps.slice(0, 0).group_dense_rank("heat", "ms").unwrap().len(), 0);
+}
+
+fn null_ties() {
+    let laps = RecordBatch::new(vec![
+        ("heat".into(), Column::Int32(vec![None, Some(2), None, Some(2), None, Some(2), None, None])),
+        ("seconds".into(), Column::Int64(vec![Some(2), Some(4), None, Some(1), None, Some(1), Some(2), Some(3)])),
+    ]).unwrap();
+    // SQLite RANK() and DENSE_RANK() OVER (PARTITION BY heat ORDER BY seconds), in input order.
+    assert_eq!(laps.group_min_rank("heat", "seconds").unwrap(), vec![3, 3, 1, 1, 1, 1, 3, 5]);
+    assert_eq!(laps.group_dense_rank("heat", "seconds").unwrap(), vec![2, 2, 1, 1, 1, 1, 2, 3]);
 }
 
 fn column_types() {
@@ -28,6 +40,8 @@ fn column_types() {
     for name in ["flag", "bytes", "date", "time", "label", "text", "n"] {
         assert_eq!(data.group_dense_rank("team", name).unwrap(), vec![3, 1, 2, 2, 1]);
         assert_eq!(data.group_dense_rank(name, "team").unwrap(), vec![1, 1, 1, 2, 2]);
+        assert_eq!(data.group_min_rank("team", name).unwrap(), vec![3, 1, 2, 2, 1]);
+        assert_eq!(data.group_min_rank(name, "team").unwrap(), vec![1, 1, 1, 2, 2]);
     }
 }
 
@@ -43,18 +57,24 @@ fn failures() {
             let bad = Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" });
             assert_eq!(rows.group_dense_rank(name, "id"), bad);
             assert_eq!(rows.group_dense_rank("id", name), bad);
+            assert_eq!(rows.group_min_rank(name, "id"), bad);
+            assert_eq!(rows.group_min_rank("id", name), bad);
         }
         let unknown = Err(BatchError::UnknownColumn("missing".to_string()));
         assert_eq!(rows.group_dense_rank("missing", "other"), unknown);
         assert_eq!(rows.group_dense_rank("id", "missing"), unknown);
         assert_eq!(rows.group_dense_rank("x", "missing"), unknown);
-        assert_eq!(rows.group_dense_rank("y", "x"),
-            Err(BatchError::TypeMismatch { name: "y".to_string(), expected: "non-floating key" }));
+        assert_eq!(rows.group_min_rank("missing", "other"), unknown);
+        assert_eq!(rows.group_min_rank("id", "missing"), unknown);
+        assert_eq!(rows.group_min_rank("x", "missing"), unknown);
+        let wrong = Err(BatchError::TypeMismatch { name: "y".to_string(), expected: "non-floating key" });
+        assert_eq!(rows.group_dense_rank("y", "x"), wrong);
+        assert_eq!(rows.group_min_rank("y", "x"), wrong);
     }
 }
 
 // Enumerate all short sequences of two groups and three ordered values.
-// Count each strictly smaller value just once within the current row's group.
+// Compare direct counts of smaller rows and distinct smaller values within each group.
 fn compare_scans() {
     let groups = [None, Some(7i64)];
     let values = [None, Some(i64::MIN), Some(i64::MAX)];
@@ -69,7 +89,8 @@ fn compare_scans() {
                 order.push(values[code / 2 % 3]);
                 code /= 6;
             }
-            let mut expected = Vec::new();
+            let mut dense = Vec::new();
+            let mut competition = Vec::new();
             for i in 0..len {
                 let mut rank = 1usize;
                 for value in values {
@@ -82,23 +103,30 @@ fn compare_scans() {
                         }
                     }
                 }
-                expected.push(rank);
+                dense.push(rank);
+                let mut place = 1usize;
+                for j in 0..len {
+                    if keys[j] == keys[i] && order[j] < order[i] { place += 1; }
+                }
+                competition.push(place);
             }
             let data = RecordBatch::new(vec![
                 ("key".to_string(), Column::Int64(keys)),
                 ("value".to_string(), Column::Int64(order)),
             ]).unwrap();
-            assert_eq!(data.group_dense_rank("key", "value").unwrap(), expected);
+            assert_eq!(data.group_dense_rank("key", "value").unwrap(), dense);
+            assert_eq!(data.group_min_rank("key", "value").unwrap(), competition);
             cases += 1;
         }
         combinations *= 6;
     }
     assert_eq!(cases, 9331);
-    println!("ok 9331 grouped dense rank comparisons against direct scans");
+    println!("ok 9331 batches checked against direct competition and dense rank scans");
 }
 
 fn main() {
     heats();
+    null_ties();
     column_types();
     failures();
     println!("ok group ranks in input order, nulls, categories and typed errors");
