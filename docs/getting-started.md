@@ -33,8 +33,8 @@ By default `./run` uses a [container image](https://github.com/rattle-tools/ratt
 that the Rattle community built from
 [anthropics/rattle at 3237c14](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
 You don't have to trust that build. Bootstrap the compiler from the same
-revision and point `RATTLE_SOURCE` at the checkout. Then neither the image
-nor Docker is used.
+revision and point `RATTLE_SOURCE` at the checkout. Programs, tests and proofs
+then run without Docker. The [benchmarks](../benches/README.md) still need it.
 
 This needs x86-64 Linux with AVX2. The [bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)
 takes four to six hours on 12 cores and needs 32 GiB of memory, rustup, gcc
