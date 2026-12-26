@@ -501,6 +501,25 @@ or `Float64` key gives `BatchError::TypeMismatch` with the expected type
 `"non-floating key"`. A sort by another key preserves floating columns.
 See the [ranked report](docs/reports.md#break-ties-with-another-column).
 
+### Dense ranks within a batch
+
+On `main` after 0.4.0, `batch.group_dense_rank(key, order)` takes two
+column names and returns `Result<Vec<usize>, BatchError>`. Each entry
+is one plus the number of distinct smaller order values in that row's
+group. Ranks follow the input rows. The batch stays unchanged.
+See the [lap times example](docs/windows.md#rank-lap-times-within-each-heat).
+
+Null keys form one group. Order values follow the [ascending sort
+rules](#sorting-a-batch), including nulls tied at rank one and categories
+ordered by label. Using the same column twice gives every row rank one.
+Each call ranks a complete batch, with no history across calls.
+
+Even for an empty batch, both names are resolved in argument order before
+checking their types in the same order. A missing name gives
+`BatchError::UnknownColumn`. Either floating type gives
+`BatchError::TypeMismatch` with the expected type `"non-floating key"`.
+A valid empty batch returns an empty vector.
+
 ### Editing batches and handling nulls
 
 | Call | Behavior |
@@ -1118,6 +1137,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
+| [Grouped dense ranks](specs/GroupRanks.antt) | Each group's distinct smaller values determine its ranks. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |

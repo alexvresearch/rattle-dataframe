@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Rank rows within each group](API.md#dense-ranks-within-a-batch) with
+  `RecordBatch::group_dense_rank`. Ties share a rank and leave no gaps.
+  Ranks stay in input order.
+
 - [Sort a record batch](API.md#sorting-a-batch) by one or more named
   columns. Choose ascending or descending order for each key with
   `SortKey::Asc` and `SortKey::Desc`. Nulls come first in ascending order

@@ -66,3 +66,26 @@ mean keeps up to its width. Cumulative sums keep a running total. History
 grows with the number of distinct groups and observed rows up to those
 bounds. A new group for every input row can still exhaust memory. Use a
 visitor to process output one batch at a time.
+
+## Rank lap times within each heat
+
+On `main` after 0.4.0, use [`group_dense_rank`](../API.md#dense-ranks-within-a-batch)
+when you have a complete batch. A later lap can change an earlier
+runner's rank, so collect all entries for each heat before ranking.
+
+```rust
+use dataframe::{Column, RecordBatch};
+
+let laps = RecordBatch::new(vec![
+    ("heat".into(), Column::Int32(vec![Some(1), Some(2), Some(1), Some(2), Some(1), Some(1)])),
+    ("seconds".into(), Column::Int64(vec![Some(70), Some(91), Some(62), Some(72), Some(62), Some(85)])),
+]).unwrap();
+let ranks = laps.group_dense_rank("heat", "seconds").unwrap();
+assert_eq!(ranks, vec![2, 2, 1, 1, 1, 3]);
+```
+
+In heat one, both 62-second laps rank first. The 70-second lap ranks
+second, followed by the 85-second lap in third. In heat two, 72 seconds
+wins. The [complete program](../examples/heats.rt) prints each rank
+beside its original lap. To exclude untimed laps, call
+`drop_nulls(&["seconds"])` before ranking. Otherwise nulls tie for first.
