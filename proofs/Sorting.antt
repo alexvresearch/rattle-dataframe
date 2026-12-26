@@ -3,15 +3,15 @@ mod Sorting ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌≤◌
 from Rattle.core.contracts use cmp-impl-PartialEq-for-A-members, cmp-impl-Eq-for-A-members, cmp-impl-PartialOrd-for-A-members, cmp-impl-Ord-for-A-members, option-Option-impl-Ord-members
+from Rattle.core.contracts use cmp-impl-PartialEq-for-Reverse-T-members, cmp-impl-Eq-for-Reverse-T-members, cmp-impl-PartialOrd-for-Reverse-T-members, cmp-impl-Ord-for-Reverse-T-members
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.types use cmp-Reverse
-from Rattle.dataframe.crate.needs use batch-sort-cell-returns-goal, batch-sort-ordered-returns-goal
+from Rattle.dataframe.crate.needs use batch-sort-cell-returns-goal, batch-sort-ordered-returns-goal, batch-sort-flipped-returns-goal
 from Rattle.dataframe.crate.needs use batch-sort-sorted_rows-loop-column-preserved-goal, batch-sort-sorted_rows-returns-goal
-from Rattle.dataframe.crate.needs use batch-sort-impl-RecordBatch-sort_by_many-returns-goal
+from Rattle.dataframe.crate.needs use batch-sort-impl-RecordBatch-sorted-returns-goal
 from Rattle.dataframe.crate.proofs.Places use past
-from Rattle.dataframe.specs use SortPasses, SortedPlan, cell_ref, height, key_cmp, row_order, row_value, sort_plan, upto
+from Rattle.dataframe.specs use SortPasses, cell_ref, flipped_ref, height, key_cmp, row_order, row_value, upto
 from Rattle.dataframe_frame.specs use StableSort
-from RattleGenerated.Prelude use Ok
 from RattleOwnership.References use RefValue
 from native.List use get_elem?, length
 from std.Bool use Bool, false, true
@@ -84,6 +84,56 @@ batch-sort-ordered-returns generics known =
     (subst (λ rows. Perm rows after) all sorted.0,
      subst (λ rows. StableSort (order known.args.descending) rows after) all sorted.1)
 
+pub batch-sort-flipped-returns {𝓁} : batch-sort-flipped-returns-goal {𝓁}
+batch-sort-flipped-returns generics known =
+  let keys = known.args.keys.now in
+  let part = λ (i : ℕ). flipped_ref (row_value i keys) in
+  let K = RefValue generics.K.Value in
+  let eq = cmp-impl-PartialEq-for-A-members generics.K.Value generics.K-PartialEq in
+  let equal = cmp-impl-Eq-for-A-members generics.K.Value generics.K-PartialEq generics.K-Eq in
+  let partial = cmp-impl-PartialOrd-for-A-members generics.K.Value generics.K-PartialEq generics.K-PartialOrd in
+  let total = cmp-impl-Ord-for-A-members generics.K.Value generics.K-PartialEq generics.K-Eq generics.K-PartialOrd generics.K-Ord in
+  let cmp = (option-Option-impl-Ord-members (cmp-Reverse K)
+    (cmp-impl-PartialEq-for-Reverse-T-members K eq)
+    (cmp-impl-Eq-for-Reverse-T-members K eq equal)
+    (cmp-impl-PartialOrd-for-Reverse-T-members K eq partial)
+    (cmp-impl-Ord-for-Reverse-T-members K eq equal partial total)).cmp in
+  let backwards = λ (x y : generics.K.Value). generics.K-Ord.cmp y x in
+  let Same = λ (a b : Option generics.K.Value). cmp (flipped_ref a) (flipped_ref b) ≡ key_cmp backwards a b in
+  let same : (a b : Option generics.K.Value) → Same a b = λ a. elim a as (λ a. (b : Option generics.K.Value) → Same a b) [
+      none ↦ (λ b. elim b as (Same none) [ none ↦ refl | some _ ↦ refl ])
+    | some x ↦ (λ b. elim b as (Same (some x)) [ none ↦ refl | some _ ↦ refl ])
+    ] in
+  let order = λ (down : Bool). row_order down backwards keys in
+  let before = known.new-rows.result.rows in
+  let after = known.if-last.sorted.rows in
+  let Sorted = λ (down : Bool) (rows : List ℕ). Perm before rows × StableSort (order down) before rows in
+  let sorted : Sorted known.args.last after = elim known.if-last.branch [
+    inl way ↦
+      let sort = way.sort_by_key-sorted in
+      let flip : Option (cmp-Reverse (RefValue generics.K.Value)) → cmp-Reverse (Option (cmp-Reverse (RefValue generics.K.Value))) =
+        λ it. record { field-0 = it } in
+      let by-key = sort.ensures.ordered (λ row. flip (part row))
+        (λ row k gave. gave.lower.self-returns ∙ ap flip gave.lower.flipped_cell.ensures) in
+      let agree : (λ i j. cmp (part j) (part i)) ≡ order true = λ t i j. same (row_value j keys) (row_value i keys) t in
+      let ordered = subst (λ cmp. StableSort cmp before sort.result.rows) agree by-key in
+      subst (λ down. Sorted down after) (sym way.if-last.is)
+        (subst (Sorted true) (sym (ap (λ it. it.rows) way.sorted-is)) (sort.ensures.same_rows, ordered))
+  | inr way ↦
+      let sort = way.sort_by_key-sorted-else-last in
+      let by-key = sort.ensures.ordered part
+        (λ row k gave. gave.lower.self-returns ∙ gave.lower.flipped_cell.ensures) in
+      let agree : (λ i j. cmp (part i) (part j)) ≡ order false = λ t i j. same (row_value i keys) (row_value j keys) t in
+      let ordered = subst (λ cmp. StableSort cmp before sort.result.rows) agree by-key in
+      subst (λ down. Sorted down after) (sym way.if-last.is)
+        (subst (Sorted false) (sym (ap (λ it. it.rows) way.sorted-is)) (sort.ensures.same_rows, ordered))
+  ] in
+  let all : before ≡ known.args.indices = known.new-rows.ensures.value in
+  let order-is : known.into_rows.result ≡ after = known.into_rows.ensures.value in
+  subst (λ rows. Perm known.args.indices rows × StableSort (order known.args.last) known.args.indices rows) (sym order-is)
+    (subst (λ rows. Perm rows after) all sorted.0,
+     subst (λ rows. StableSort (order known.args.last) rows after) all sorted.1)
+
 pub batch-sort-sorted_rows-loop-column-preserved {𝓁} : batch-sort-sorted_rows-loop-column-preserved-goal {𝓁}
 batch-sort-sorted_rows-loop-column-preserved known after rest =
   let key = known.in-Some.field-0.now in
@@ -100,12 +150,8 @@ batch-sort-sorted_rows-returns known =
   known.loop-column.invariant known.loop-column.rows
     (subst (λ keys. SortPasses (reverse keys) known.loop-column.rows known.loop-column.rows) (sym empty) refl)
 
-pub batch-sort-impl-RecordBatch-sort_by_many-returns {𝓁} : batch-sort-impl-RecordBatch-sort_by_many-returns-goal {𝓁}
-batch-sort-impl-RecordBatch-sort_by_many-returns known =
-  let columns = known.args.self.now.columns in
-  let plan = known.in_ok-plan.field-0 in
-  let resolved : sort_plan columns known.args.keys.now [] ≡ Ok plan = grind auto in
+pub batch-sort-impl-RecordBatch-sorted-returns {𝓁} : batch-sort-impl-RecordBatch-sorted-returns-goal {𝓁}
+batch-sort-impl-RecordBatch-sorted-returns known =
   let indices = known.sorted_rows-indices.result in
-  let ordered : SortPasses (reverse plan) (upto (height columns)) indices = grind auto in
-  subst (λ it. SortedPlan it columns (Ok known.select_rows.result.columns)) (sym resolved)
-    (indices, ordered, grind auto)
+  let ordered : SortPasses (reverse known.args.plan.now) (upto (height known.args.self.now.columns)) indices = grind auto in
+  (indices, ordered, grind auto)

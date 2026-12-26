@@ -28,10 +28,17 @@ pub(super) fn cell<K: Drop>(keys: &[Option<K>], row: usize) -> Option<&K>
 /// A named key in a stable batch sort. Earlier keys have higher priority.
 #[derive(Clone, Copy, Debug, PartialEq, Drop)]
 pub enum SortKey<'a> {
-    /// Smallest first, with nulls before all values.
+    /// Smallest first, with nulls first by default.
     Asc(&'a str),
-    /// Largest first, with nulls after all values.
+    /// Largest first, with nulls last by default.
     Desc(&'a str),
+}
+
+/// Where missing values belong, independent of the key's direction.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum Nulls {
+    First,
+    Last,
 }
 
 impl RecordBatch {
@@ -57,54 +64,85 @@ impl RecordBatch {
     pub fn sort_by_many(&self, keys: &[SortKey<'_>]) -> Result<Self, BatchError>
         ensures { specs.SortedMany keys.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
     {
-        let plan = self.sort_plan(keys)?;
-        let indices = sorted_rows(&plan, positions(self.len()));
-        Ok(self.select_rows(Selection::Indices(&indices)))
-    }
-
-    fn sort_plan<'a>(&'a self, keys: &[SortKey<'_>]) -> Result<Vec<(&'a Column, bool)>, BatchError>
-        ensures { result ≡ specs.sort_plan self.now.columns keys.now [] }
-    {
         let mut plan = Vec::with_capacity(keys.len());
         for &key in keys {
-            let (name, descending) = match key {
-                SortKey::Asc(name) => (name, false),
-                SortKey::Desc(name) => (name, true),
+            let nulls = match key {
+                SortKey::Asc(_) => Nulls::First,
+                SortKey::Desc(_) => Nulls::Last,
             };
-            let column = self.require(name)?;
-            if matches!(column, Column::Float32(_) | Column::Float64(_)) {
-                return Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" });
-            }
-            plan.push((column, descending));
+            plan.push(self.sort_key(key, nulls)?);
         }
-        Ok(plan)
+        Ok(self.sorted(&plan))
+    }
+
+    /// Stable multi-column sort with explicit null placement for every key.
+    /// Two nulls tie, so the next key can still decide their relative order.
+    /// As in sort_by_many, the first missing or floating key is an error.
+    pub fn sort_by_many_with_nulls(&self, keys: &[(SortKey<'_>, Nulls)]) -> Result<Self, BatchError>
+        ensures { specs.SortedWithNulls keys.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
+        let mut plan = Vec::with_capacity(keys.len());
+        for &(key, nulls) in keys {
+            plan.push(self.sort_key(key, nulls)?);
+        }
+        Ok(self.sorted(&plan))
+    }
+
+    fn sort_key<'a>(&'a self, key: SortKey<'_>, nulls: Nulls) -> Result<(&'a Column, (bool, Nulls)), BatchError>
+        ensures { result ≡ specs.sort_entry self.now.columns key nulls }
+    {
+        let (name, descending) = match key {
+            SortKey::Asc(name) => (name, false),
+            SortKey::Desc(name) => (name, true),
+        };
+        let column = self.require(name)?;
+        if matches!(column, Column::Float32(_) | Column::Float64(_)) {
+            return Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" });
+        }
+        Ok((column, (descending, nulls)))
+    }
+
+    fn sorted(&self, plan: &[(&Column, (bool, Nulls))]) -> Self
+        ensures { specs.SortedPlan (Ok plan.now) self.now.columns (Ok result.columns) }
+    {
+        let indices = sorted_rows(plan, positions(self.len()));
+        self.select_rows(Selection::Indices(&indices))
     }
 }
 
 // Work from the least significant key back to the first. Each stable sort
 // keeps the remaining keys in order within ties. Gather the batch just once.
-fn sorted_rows(plan: &[(&Column, bool)], original: Vec<usize>) -> Vec<usize>
+fn sorted_rows(plan: &[(&Column, (bool, Nulls))], original: Vec<usize>) -> Vec<usize>
     ensures { specs.SortPasses (reverse plan.now) original result }
 {
     let mut rows = original;
-    for &(column, descending) in plan.iter().rev() {
-        rows = sort_pass(column, descending, rows);
+    for &(column, order) in plan.iter().rev() {
+        rows = sort_pass(column, order, rows);
     }
     rows
 }
 
-fn sort_pass(column: &Column, descending: bool, rows: Vec<usize>) -> Vec<usize>
-    ensures { specs.SortPass descending column.now rows result }
+fn sort_pass(column: &Column, order: (bool, Nulls), rows: Vec<usize>) -> Vec<usize>
+    ensures { specs.SortPass order column.now rows result }
 {
     match column {
-        Column::Int32(v) | Column::Date32(v) => ordered(rows, v, descending),
-        Column::Int64(v) | Column::Timestamp(_, _, v) => ordered(rows, v, descending),
-        Column::Boolean(v) => ordered(rows, v, descending),
-        Column::Binary(v) => ordered(rows, v, descending),
-        Column::Utf8(v) => ordered(rows, v, descending),
-        Column::Categorical(v) => ordered(rows, &v.decode(), descending),
+        Column::Int32(v) | Column::Date32(v) => placed(rows, v, order),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => placed(rows, v, order),
+        Column::Boolean(v) => placed(rows, v, order),
+        Column::Binary(v) => placed(rows, v, order),
+        Column::Utf8(v) => placed(rows, v, order),
+        Column::Categorical(v) => placed(rows, &v.decode(), order),
         // The plan rejects both floating types before sorting starts.
         Column::Float32(_) | Column::Float64(_) => rows,
+    }
+}
+
+fn placed<K: Drop + Ord>(indices: Vec<usize>, keys: &[Option<K>], order: (bool, Nulls)) -> Vec<usize>
+    ensures { specs.ByKeyWithNulls order K-Ord.cmp keys.now indices result }
+{
+    match order.1 {
+        Nulls::First => if order.0 { flipped(indices, keys, false) } else { ordered(indices, keys, false) },
+        Nulls::Last => if order.0 { ordered(indices, keys, true) } else { flipped(indices, keys, true) },
     }
 }
 
@@ -117,6 +155,29 @@ fn ordered<K: Drop + Ord>(indices: Vec<usize>, keys: &[Option<K>], descending: b
         rows.sort_by_key(|row: &usize| Reverse(cell(keys, *row)))
     } else {
         rows.sort_by_key(|row: &usize| cell(keys, *row))
+    };
+    sorted.into_rows()
+}
+
+// Reverse only present values. The outer Reverse, when needed, moves nulls
+// to the end and restores ascending value order without reversing ties.
+fn flipped_cell<K: Drop>(keys: &[Option<K>], row: usize) -> Option<Reverse<&K>>
+    ensures { result ≡ specs.flipped_ref (specs.row_value row keys.now) }
+{
+    match cell(keys, row) {
+        Some(value) => Some(Reverse(value)),
+        None => None,
+    }
+}
+
+fn flipped<K: Drop + Ord>(indices: Vec<usize>, keys: &[Option<K>], last: bool) -> Vec<usize>
+    ensures { specs.ByKey last (λ x y. K-Ord.cmp y x) keys.now indices result }
+{
+    let rows = DataFrame::new(indices);
+    let sorted = if last {
+        rows.sort_by_key(|row: &usize| Reverse(flipped_cell(keys, *row)))
+    } else {
+        rows.sort_by_key(|row: &usize| flipped_cell(keys, *row))
     };
     sorted.into_rows()
 }
