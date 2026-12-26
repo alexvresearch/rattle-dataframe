@@ -1,11 +1,11 @@
 # The library's crates in build order, each with the ones that it uses.
 crates='lz4
-codecs
+gzip_snappy
 zstd
-calendar
-floats
-texts
-frame floats'
+calendar_dates
+nan_floats
+text_search
+typed_rows nan_floats'
 
 names=$(echo "$crates" | cut -d' ' -f1)
 all=$(echo $names | tr ' ' ,)

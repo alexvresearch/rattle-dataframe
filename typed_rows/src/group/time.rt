@@ -1,0 +1,202 @@
+
+use super::numeric::Compensated;
+use nan_floats::{count, float, plain};
+use std::slice::Sort;
+use crate::{DataFrame, FloatError, GroupBy};
+
+/// One nonempty interval [start, start + width), labeled by its left boundary.
+#[derive(Debug, PartialEq, Drop)]
+pub struct TimeBucket {
+    pub start: i64,
+    pub count: usize,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub sum: f64,
+    pub mean: f64,
+}
+
+/// K is the failing group key, or () for an ungrouped table.
+#[derive(Debug, PartialEq, Drop)]
+pub enum TimeError<K> {
+    InvalidWidth(i64),
+    StartOverflow(K, i64),
+    Numeric(K, i64, FloatError),
+}
+
+/// The bucket that the sweep is in, so far.
+#[derive(Clone, Copy, Drop)]
+struct Bar {
+    start: i64,
+    count: usize,
+    first: f64,
+    last: f64,
+    total: Compensated,
+}
+
+impl Bar {
+    /// Start a bucket at the largest multiple of the width that isn't after the point.
+    fn open(point: (i64, f64), width: i64) -> Result<Self, TimeError<()>>
+        requires some { pos 0 <ℤ width }
+        ensures { result ≡ specs.opened width point }
+    {
+        let Some(start) = point.0.checked_sub(point.0.rem_euclid(width)) else {
+            return Err(TimeError::StartOverflow((), point.0));
+        };
+        match Compensated::empty().plus(float(point.1)) {
+            Ok(total) => Ok(Self { start, count: 1, first: point.1, last: point.1, total }),
+            Err(error) => Err(TimeError::Numeric((), start, error)),
+        }
+    }
+
+    #[inline]
+    fn holds(&self, time: i64, width: i64) -> bool
+        ensures { result ≡ specs.holds width self.now time }
+    {
+        (time as i128) < (self.start as i128) + (width as i128)
+    }
+
+    #[inline]
+    fn plus(self, value: f64) -> Result<Self, TimeError<()>>
+        requires room { self.count + 1 < 2 ^ 64 }
+        ensures { result ≡ specs.extended self value }
+    {
+        match self.total.plus(float(value)) {
+            Ok(total) => Ok(Self { start: self.start, count: self.count + 1, first: self.first, last: value, total }),
+            Err(error) => Err(TimeError::Numeric((), self.start, error)),
+        }
+    }
+
+    fn finish(self) -> TimeBucket
+        ensures { specs.BucketOf self result }
+    {
+        let sum = self.total.lane.sum + self.total.lost;
+        TimeBucket {
+            start: self.start, count: self.count, open: self.first, high: plain(self.total.lane.max),
+            low: plain(self.total.lane.min), close: self.last, sum: plain(sum), mean: plain(sum / count(self.count)),
+        }
+    }
+}
+
+/// The buckets of points in time order.
+fn buckets(points: &[(i64, f64)], width: i64) -> Result<Vec<TimeBucket>, TimeError<()>>
+    requires some { pos 0 <ℤ width }
+    ensures { specs.Buckets width points.now result }
+{
+    let mut out = Vec::new();
+    let Some((first, rest)) = points.split_first() else { return Ok(out); };
+    let mut bar = match Bar::open(*first, width) {
+        Ok(bar) => bar,
+        Err(error) => return Err(error),
+    };
+    for point in rest {
+        if bar.holds(point.0, width) {
+            match bar.plus(point.1) {
+                Ok(next) => bar = next,
+                Err(error) => return Err(error),
+            }
+        } else {
+            out.push(bar.finish());
+            match Bar::open(*point, width) {
+                Ok(next) => bar = next,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    out.push(bar.finish());
+    Ok(out)
+}
+
+fn points<T: Drop, F: Drop + Fn(&T) -> i64, V: Drop + Fn(&T) -> f64>(rows: &[T], timestamp: &F, value: &V) -> Vec<(i64, f64)>
+    requires timestamp_fits { (arguments : _) → F-Fn.pre timestamp.now arguments }
+    requires value_fits { (arguments : _) → V-Fn.pre value.now arguments }
+    ensures { specs.PointsOf (F-Fn.post timestamp.now) (V-Fn.post value.now) rows.now [] result }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push((timestamp(row), value(row)));
+    }
+    out
+}
+
+/// Ties retain their order.
+fn by_time(mut points: Vec<(i64, f64)>) -> Vec<(i64, f64)>
+    ensures { specs.InTimeOrder points result }
+{
+    Sort::sort_by_key(&mut points[..], |point| point.0);
+    points
+}
+
+fn resampled<T: Drop, F: Drop + Fn(&T) -> i64, V: Drop + Fn(&T) -> f64>(
+    rows: &[T], width: i64, timestamp: &F, value: &V,
+) -> Result<Vec<TimeBucket>, TimeError<()>>
+    requires some { pos 0 <ℤ width }
+    requires timestamp_fits { (arguments : _) → F-Fn.pre timestamp.now arguments }
+    requires value_fits { (arguments : _) → V-Fn.pre value.now arguments }
+    ensures { specs.Resampled (F-Fn.post timestamp.now) (V-Fn.post value.now) width rows.now result }
+{
+    buckets(&by_time(points(rows, timestamp, value)), width)
+}
+
+fn keyed<K: Drop>(key: K, error: TimeError<()>) -> TimeError<K>
+    ensures { result ≡ specs.keyed key error }
+{
+    match error {
+        TimeError::InvalidWidth(width) => TimeError::InvalidWidth(width),
+        TimeError::StartOverflow(_, time) => TimeError::StartOverflow(key, time),
+        TimeError::Numeric(_, start, error) => TimeError::Numeric(key, start, error),
+    }
+}
+
+/// One row for each bucket, with a clone of its group's key.
+fn labeled<K: Drop + Clone>(groups: Vec<(K, Vec<TimeBucket>)>) -> Vec<(K, TimeBucket)>
+    ensures { specs.Labeled K-Clone.is_clone groups [] result }
+{
+    let mut out = Vec::new();
+    for (key, bars) in groups { label(&key, bars, &mut out); }
+    out
+}
+
+fn label<K: Drop + Clone>(key: &K, bars: Vec<TimeBucket>, out: &mut Vec<(K, TimeBucket)>)
+    ensures { specs.LabeledGroup K-Clone.is_clone key.now bars out.old out.new }
+{
+    for bar in bars { out.push((key.clone(), bar)); }
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Resample by positive fixed width, anchored at timestamp zero. Ties retain input order.
+    pub fn resample<F: Drop + Fn(&T) -> i64, V: Drop + Fn(&T) -> f64>(
+        &self, width: i64, timestamp: F, value: V,
+    ) -> Result<DataFrame<TimeBucket>, TimeError<()>>
+        requires timestamp_fits { (arguments : _) → F-Fn.pre timestamp arguments }
+        requires value_fits { (arguments : _) → V-Fn.pre value arguments }
+        ensures { specs.ResampleOf (F-Fn.post timestamp) (V-Fn.post value) width self.now.rows (specs.rows_of result) }
+    {
+        if width <= 0 { return Err(TimeError::InvalidWidth(width)); }
+        match resampled(self.rows(), width, &timestamp, &value) {
+            Ok(rows) => Ok(DataFrame::new(rows)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    /// Resample each group independently. Results and failures follow key order, then time.
+    pub fn resample<F: Drop + Fn(&T) -> i64, V: Drop + Fn(&T) -> f64>(
+        &self, width: i64, timestamp: F, value: V,
+    ) -> Result<DataFrame<(K, TimeBucket)>, TimeError<K>>
+        requires timestamp_fits { (arguments : _) → F-Fn.pre timestamp arguments }
+        requires value_fits { (arguments : _) → V-Fn.pre value arguments }
+        ensures {
+            specs.GroupResampleOf K-Clone.is_clone (λ row n. F-Fn.post timestamp row.now n) (λ row n. V-Fn.post value row.now n)
+              width self.now.groups (specs.rows_of result)
+        }
+    {
+        if width <= 0 { return Err(TimeError::InvalidWidth(width)); }
+        match self.every(|rows| resampled(rows, width, &|row: &&'a T| timestamp(*row), &|row: &&'a T| value(*row))) {
+            Ok(table) => Ok(DataFrame::new(labeled(table.into_rows()))),
+            Err((key, error)) => Err(keyed(key, error)),
+        }
+    }
+}

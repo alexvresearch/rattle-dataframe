@@ -1,0 +1,178 @@
+use crate::{DataFrame, GroupBy};
+use nan_floats::{count, finite, float, plain, Float};
+use std::num::casts::FloatCast;
+
+/// An exact unsigned total and an approximate floating-point mean.
+#[derive(Debug, PartialEq, Drop)]
+pub struct UnsignedSummary {
+    pub count: usize,
+    pub sum: u128,
+    pub min: u64,
+    pub max: u64,
+    pub mean: f64,
+}
+
+/// The total and the count each round once, then their quotient does.
+fn unsigned_mean(sum: u128, rows: usize) -> f64
+    ensures { specs.number result ≡ specs.over (specs.whole sum) (specs.whole rows) }
+{
+    let total: Float = FloatCast::cast(sum);
+    plain(total / count(rows))
+}
+
+fn unsigned<T: Drop, F: Drop + Fn(&T) -> u64>(rows: &[T], value: F) -> Option<UnsignedSummary>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures { specs.UnsignedOf (F-Fn.post value) rows.now result }
+{
+    let (first, rest) = rows.split_first()?;
+    let mut min = value(first);
+    let mut max = min;
+    let mut sum = min as u128;
+    for row in rest {
+        let n = value(row);
+        sum += n as u128;
+        min = min.min(n);
+        max = max.max(n);
+    }
+    let mean = unsigned_mean(sum, rows.len());
+    Some(UnsignedSummary { count: rows.len(), sum, min, max, mean })
+}
+
+impl<T: Drop> DataFrame<T> {
+    pub fn describe_u64<F: Drop + Fn(&T) -> u64>(&self, value: F) -> Option<UnsignedSummary>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.UnsignedOf (F-Fn.post value) self.now.rows result }
+    {
+        unsigned(self.rows(), value)
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    pub fn describe_u64<F: Drop + Fn(&T) -> u64>(&self, value: F) -> DataFrame<(K, UnsignedSummary)>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            specs.Found K-Clone.is_clone (λ rows found. specs.UnsignedOf (λ row n. F-Fn.post value row.now n) rows.now found)
+              self.now.groups [] result.rows
+        }
+    {
+        self.found(|rows| unsigned(rows, |row| value(*row)))
+    }
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub struct FloatSummary {
+    pub count: usize,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum FloatError {
+    NonFinite,
+    Overflow,
+}
+
+/// A total and the extremes.
+#[derive(Clone, Copy, Drop)]
+pub(super) struct Lane {
+    pub(super) sum: Float,
+    pub(super) min: Float,
+    pub(super) max: Float,
+}
+
+impl Lane {
+    #[inline(always)]
+    pub(super) fn empty() -> Self
+        ensures { result ≡ specs.empty_lane }
+    {
+        Self { sum: float(0.0), min: float(f64::INFINITY), max: float(f64::NEG_INFINITY) }
+    }
+
+    pub(super) fn summary(self, rows: usize) -> FloatSummary
+        ensures { specs.SummaryOf rows self result }
+    {
+        FloatSummary {
+            count: rows, sum: plain(self.sum), min: plain(self.min), max: plain(self.max),
+            mean: plain(self.sum / count(rows)),
+        }
+    }
+}
+
+/// What rounding took from the total is kept beside it.
+#[derive(Clone, Copy, Drop)]
+pub(super) struct Compensated {
+    pub(super) lane: Lane,
+    pub(super) lost: Float,
+}
+
+impl Compensated {
+    #[inline(always)]
+    pub(super) fn empty() -> Self
+        ensures { result ≡ specs.nothing_yet }
+    {
+        Self { lane: Lane::empty(), lost: float(0.0) }
+    }
+
+    #[inline(always)]
+    pub(super) fn plus(self, n: Float) -> Result<Self, FloatError>
+        ensures { result ≡ specs.compensated self n }
+    {
+        let Lane { sum, min, max } = self.lane;
+        let next = sum + n;
+        // Neumaier compensation retains low-order terms across cancellation.
+        let lost = self.lost + if n.abs() <= sum.abs() { (sum - next) + n } else { (n - next) + sum };
+        // A non-finite input or raw sum also makes the corrected prefix non-finite.
+        if !finite(next + lost) {
+            return Err(if finite(n) { FloatError::Overflow } else { FloatError::NonFinite });
+        }
+        Ok(Self {
+            lane: Lane { sum: next, min: if n <= min { n } else { min }, max: if max <= n { n } else { max } },
+            lost,
+        })
+    }
+}
+
+pub(super) fn floating<T: Drop, F: Drop + Fn(&T) -> f64>(rows: &[T], value: F) -> Result<Option<FloatSummary>, FloatError>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures { specs.FloatsOf (F-Fn.post value) rows.now result }
+{
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut total = Compensated::empty();
+    for row in rows {
+        match total.plus(float(value(row))) {
+            Ok(next) => total = next,
+            Err(error) => return Err(error),
+        }
+    }
+    let lane = Lane { sum: total.lane.sum + total.lost, min: total.lane.min, max: total.lane.max };
+    Ok(Some(lane.summary(rows.len())))
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Reject NaN and infinity. Return Ok(None) for an empty table.
+    pub fn describe_f64<F: Drop + Fn(&T) -> f64>(&self, value: F) -> Result<Option<FloatSummary>, FloatError>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures { specs.FloatsOf (F-Fn.post value) self.now.rows result }
+    {
+        floating(self.rows(), value)
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    /// On error, return the first failing key in key order.
+    pub fn describe_f64<F: Drop + Fn(&T) -> f64>(
+        &self, value: F,
+    ) -> Result<DataFrame<(K, FloatSummary)>, (K, FloatError)>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures {
+            specs.Tried K-Clone.is_clone (λ rows found. specs.FloatsOf (λ row n. F-Fn.post value row.now n) rows.now found)
+              self.now.groups [] (specs.rows_of result)
+        }
+    {
+        self.tried(|rows| floating(rows, |row| value(*row)))
+    }
+}

@@ -18,7 +18,7 @@ Each query keeps rows where `value` exceeds a threshold, computes `3 * value + k
 | [499,554](transforms.json) | > 0 | 1.449 (1.334–1.538) | 3.330 (3.095–3.406) | 3.504 (3.453–3.916) | 3.038 (2.873–3.202) | 1.906 (1.782–2.091) |
 | [949,500](dense.json) | > -900 | 1.884 (1.649–1.993) | 1.645 (1.495–1.739) | 2.286 (2.185–2.564) | 6.774 (6.534–7.252) | 2.332 (2.194–4.279) |
 
-[`filter_select`](../frame/src/selection.rt) stores matching offsets in a fixed array for up to 256 rows, then projects only those rows. At 50% selectivity it took 1.449 ms, compared with 3.330 ms for the lazy pipeline and 1.906 ms for Polars. The lazy pipeline had a lower median than the fused method at both 5% and 95%. Use a lazy query when you need an early limit.
+[`filter_select`](../typed_rows/src/selection.rt) stores matching offsets in a fixed array for up to 256 rows, then projects only those rows. At 50% selectivity it took 1.449 ms, compared with 3.330 ms for the lazy pipeline and 1.906 ms for Polars. The lazy pipeline had a lower median than the fused method at both 5% and 95%. Use a lazy query when you need an early limit.
 
 ### From CSV to projected values
 
@@ -41,8 +41,8 @@ The [default run](transforms.json) measures count, sum, minimum, maximum and mea
 | 100,000 | 0.159 (0.147–0.188) | 0.056 (0.050–0.069) | 0.540 (0.515–0.611) | 0.117 (0.103–0.155) |
 | 1,000,000 | 1.589 (1.492–1.640) | 0.549 (0.500–0.600) | 4.870 (4.711–4.987) | 1.003 (0.762–1.148) |
 
-- [`describe_f64`](../frame/src/group/numeric.rt) compensates for rounding in input order. A single finite check on the corrected prefix catches a nonfinite input or an overflowing addition. The method checks the input on failure to distinguish the two errors.
-- [`describe_f64_pairwise`](../frame/src/group/pairwise.rt) accumulates four independent sums and extrema and combines the sums in pairs. It checks for nonfinite values after the scan. The order can change rounding and overflow. For `[1e16, 1, -1e16, 0]`, the compensated sum is 1 and the pairwise sum is 0. See the [numeric contracts](../API.md#numeric-summaries).
+- [`describe_f64`](../typed_rows/src/group/numeric.rt) compensates for rounding in input order. A single finite check on the corrected prefix catches a nonfinite input or an overflowing addition. The method checks the input on failure to distinguish the two errors.
+- [`describe_f64_pairwise`](../typed_rows/src/group/pairwise.rt) accumulates four independent sums and extrema and combines the sums in pairs. It checks for nonfinite values after the scan. The order can change rounding and overflow. For `[1e16, 1, -1e16, 0]`, the compensated sum is 1 and the pairwise sum is 0. See the [numeric contracts](../API.md#numeric-summaries).
 
 ### Changes since the baseline
 
@@ -116,8 +116,8 @@ The six earlier grouping runs used the same compiled binary. All 1,428 timed com
 The [Polars CSV reader](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-io/src/csv/read/parser.rs) tracks field positions and processes projected columns in batches. Its [in-memory grouping code](https://github.com/pola-rs/polars/blob/py-2.2.0/crates/polars-core/src/frame/group_by/hashing.rs) uses hash table entries to look up groups.
 
 - [`csv::parse_with`](../src/csv/typed.rt) scans UTF-8 bytes for CSV delimiters, reuses a vector of borrowed fields and converts each record into the requested row type. Quoted fields can contain commas and newlines. Records with doubled quotes use the full decoder. The measurement includes conversion into a table of integer pairs.
-- [`group_sum_i64`](../frame/src/group/integer.rt) keeps up to 4,097 pages around the first key. Each page covers 128 IDs and is allocated on its first use. Reading those pages in order gives sorted totals. Distant IDs use a growing hash table with linear probing. If any distant keys occur, the method sorts the combined output. The number of distinct distant keys determines how much memory the hash table uses.
-- [`group_sum`](../frame/src/lib.rt) accepts any ordered key. It updates existing entries in place. Both methods are [proved](../API.md#proofs) to give the same totals. Both stop on the first overflowing addition.
+- [`group_sum_i64`](../typed_rows/src/group/integer.rt) keeps up to 4,097 pages around the first key. Each page covers 128 IDs and is allocated on its first use. Reading those pages in order gives sorted totals. Distant IDs use a growing hash table with linear probing. If any distant keys occur, the method sorts the combined output. The number of distinct distant keys determines how much memory the hash table uses.
+- [`group_sum`](../typed_rows/src/lib.rt) accepts any ordered key. It updates existing entries in place. Both methods are [proved](../API.md#proofs) to give the same totals. Both stop on the first overflowing addition.
 
 ## Reproduce locally
 

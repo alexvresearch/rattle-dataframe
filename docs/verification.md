@@ -21,13 +21,13 @@ assert_eq!(joined.select(|pair| *pair.0).rows(), observations.rows());
 assert_eq!(joined.rows()[1].1, None);
 ```
 
-In [`DataFrame::left_join`](../frame/src/lib.rt), the `count` postcondition
+In [`DataFrame::left_join`](../typed_rows/src/lib.rt), the `count` postcondition
 relates the two lengths. The `preserve` postcondition projects the joined
 rows back to their left side and requires that sequence to equal the
 input. Checking only the lengths would miss a result that shuffled the rows.
 
-The `matches` postcondition uses the [join specification](../frame/specs/Lib.antt).
-The [loop invariant](../frame/proofs/Invariants.antt) relates the rows already
+The `matches` postcondition uses the [join specification](../typed_rows/specs/Lib.antt).
+The [loop invariant](../typed_rows/proofs/Invariants.antt) relates the rows already
 produced to the rows still to be processed. The matching result depends on
 the supplied key functions and comparator. The caller still chooses which
 fields identify a station.

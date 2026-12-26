@@ -1081,15 +1081,15 @@ also says when it fails and with which error.
 
 | Area | What the contracts say |
 | --- | --- |
-| [Typed rows](frame/src/lib.rt) | The exact rows and their order for projections, filters, sorting, `unique_by`, top-k, ranks, counts, partitions, pivots and lazy queries. |
-| [Joins of typed rows](frame/src/join.rt) | The pairs of each kind of join, the single match of a lookup join, and the as-of match for each strategy and tolerance. |
-| [Groups and statistics](frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
-| [Windows](frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
+| [Typed rows](typed_rows/src/lib.rt) | The exact rows and their order for projections, filters, sorting, `unique_by`, top-k, ranks, counts, partitions, pivots and lazy queries. |
+| [Joins of typed rows](typed_rows/src/join.rt) | The pairs of each kind of join, the single match of a lookup join, and the as-of match for each strategy and tolerance. |
+| [Groups and statistics](typed_rows/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
+| [Windows](typed_rows/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |
 | [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
-| [Text, dates and categories](calendar/src/lib.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
+| [Text, dates and categories](calendar_dates/src/lib.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
 | [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |
 | [Arrow and Parquet](src/parquet.rt) | The bytes that the writers produce, where a compressed part is one that decodes to the right data. The batches that the readers return for the bytes that the source gave, or the error. |
 | [Codecs](zstd/src/lib.rt) | The bytes that LZ4, Snappy, gzip and Zstandard input decodes to. What the encoders write decodes to their input. |
@@ -1097,9 +1097,9 @@ also says when it fails and with which error.
 
 The library is also proved to stay inside its slices, not to overflow an
 integer, not to shift too far and not to lose bits in a cast. The
-[lz4](lz4/src/lib.rt), [zstd](zstd/src/lib.rt), [codecs](codecs/src/lib.rt),
-[calendar](calendar/src/lib.rt), [floats](floats/src/lib.rt) and
-[texts](texts/src/lib.rt) crates are proved not to panic.
+[lz4](lz4/src/lib.rt), [zstd](zstd/src/lib.rt), [gzip_snappy](gzip_snappy/src/lib.rt),
+[calendar_dates](calendar_dates/src/lib.rt), [nan_floats](nan_floats/src/lib.rt) and
+[text_search](text_search/src/lib.rt) crates are proved not to panic.
 
 The contracts rest on these limits:
 
