@@ -6,7 +6,9 @@
 
 The [invoice example](examples/ordered.rt) filters rows, groups them and
 [sorts the report](docs/reports.md#sort-the-finished-report) by one named
-column. It uses the Rattle API. SQL input is still planned.
+column. The [ranking example](examples/ranked.rt) orders the totals from
+highest to lowest and breaks ties by customer name. Both use the Rattle
+API. SQL input is still planned.
 
 ## Next
 

@@ -33,8 +33,26 @@ For the highest totals first, call
 Ben's 900 cents come before Ada's 750. Missing totals come last.
 
 With multiple batches, update the same report for each batch and sort
-once at the end. [Both sort methods](../API.md#sorting-a-batch) preserve
-the report's order within each tie.
+once at the end. [Batch sorting](../API.md#sorting-a-batch) preserves the
+report's order within each tie.
+
+## Break ties with another column
+
+The [ranking example](../examples/ranked.rt) reads invoices in batches of
+two. Ada's invoices for 200 and 300 cents fall in separate batches. Her
+total ties Zoe's 500 cents. Zoe appeared first, but alphabetical order
+puts Ada first within that tie.
+
+Import `dataframe::SortKey` and call
+`totals.sort_by_many(&[SortKey::Desc("total"), SortKey::Asc("customer")])`.
+This gives the order of `ORDER BY total DESC, customer ASC`. Run
+`./run examples/ranked.rt` on `main` after 0.4.0.
+
+```text
+Ben  900
+Ada  500
+Zoe  500
+```
 
 ## Group a file by two columns
 

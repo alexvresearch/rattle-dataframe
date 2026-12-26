@@ -25,6 +25,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
 | Group batches by multiple keys and calculate one report | [Grouped reports](reports.md) |
+| Rank totals and break ties by customer (main) | [Breaking ties](reports.md#break-ties-with-another-column) |
 | Sort invoice totals by customer (main) | [Ordering a report](reports.md#sort-the-finished-report) |
 | Filter strings and encode repeated labels | [Text and categorical columns](text.md) |
 | Calculate a rate, filter on it and average it by station | [Named column expressions](expressions.md) |

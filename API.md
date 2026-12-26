@@ -476,10 +476,17 @@ order with nulls first, or `batch.sort_by_descending("total")` for
 descending order with nulls last. Both return
 `Result<RecordBatch, BatchError>` and leave the input unchanged.
 
-Equal keys, including nulls, keep their input order in either direction.
-The [sorting contract](specs/Sorting.antt) requires every column to follow
-the same stable permutation. Names, types and categorical dictionaries
-stay intact.
+For several keys, import `dataframe::SortKey` and call
+`batch.sort_by_many(&[SortKey::Desc("total"), SortKey::Asc("customer")])`.
+This returns the same result type. The first key sets the order and
+each subsequent key breaks ties. Each key follows its direction's null
+placement. Rows tied on every key, including nulls, keep their input order.
+Repeating a name has no effect. An empty key list keeps the original order.
+
+The [sorting contract](specs/Sorting.antt) requires a stable permutation
+of row indices for each key, from the last key back to the first. The
+batch is gathered once in the resulting order. Names, types and
+categorical dictionaries stay intact.
 
 | Key type | Ascending order |
 | --- | --- |
@@ -488,10 +495,11 @@ stay intact.
 | `Utf8`, `Binary` | Lexicographic byte order |
 | `Categorical` | Lexicographic order of the decoded labels |
 
-A missing name gives `BatchError::UnknownColumn`. A `Float32` or
-`Float64` key gives `BatchError::TypeMismatch`. Both checks apply even
-to an empty batch. A sort by another key preserves floating columns.
-See the [invoice report](docs/reports.md#sort-the-finished-report).
+Validation reports the first invalid key from left to right, even on an
+empty batch. A missing name gives `BatchError::UnknownColumn`. A `Float32`
+or `Float64` key gives `BatchError::TypeMismatch` with the expected type
+`"non-floating key"`. A sort by another key preserves floating columns.
+See the [ranked report](docs/reports.md#break-ties-with-another-column).
 
 ### Editing batches and handling nulls
 

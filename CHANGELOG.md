@@ -4,9 +4,10 @@
 
 ## Unreleased
 
-- [Sort a record batch](API.md#sorting-a-batch) by one named column.
-  Nulls come first in ascending order and last in descending order.
-  Rows with equal keys keep their original order in both directions.
+- [Sort a record batch](API.md#sorting-a-batch) by one or more named
+  columns. Choose ascending or descending order for each key with
+  `SortKey::Asc` and `SortKey::Desc`. Nulls come first in ascending order
+  and last in descending order. Complete ties keep their input order.
 
 ## 0.4.0
 

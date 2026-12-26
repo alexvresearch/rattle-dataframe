@@ -78,6 +78,7 @@ Oslo    8   12    10
 
 | Task | Example | Guide |
 | --- | --- | --- |
+| Rank totals and break ties by customer (main) | [ranked.rt](examples/ranked.rt) | [Breaking ties](docs/reports.md#break-ties-with-another-column) |
 | Sort invoice totals by customer (main) | [ordered.rt](examples/ordered.rt) | [Ordering a report](docs/reports.md#sort-the-finished-report) |
 | Track delays by route and direction | [delays.rt](examples/delays.rt) | [JSON Lines](docs/jsonl.md#track-delays-by-route) |
 | Combine CSV and JSON Lines readings by station | [stations.rt](examples/stations.rt) | [Time windows](docs/time-windows.md#a-five-minute-mean) |
