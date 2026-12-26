@@ -2,20 +2,33 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
-## Unreleased
+## 0.4.0
 
-### Changed
+Alexy Khrabrov contributed a `rat.toml` for each of the eight crates so
+the [rat package manager](https://github.com/querygraph/rat) can resolve
+their dependencies.
 
-- Five inner crates have the library's name in front, so that they can be packages
-  of their own: `frame` is `dataframe_frame`, `calendar` is `dataframe_calendar`,
-  `codecs` is `dataframe_codecs`, `floats` is `dataframe_floats` and `texts` is
-  `dataframe_texts`. Nothing changes for code that uses `dataframe`. Code that names
-  one of these crates or its Bazel target needs the new name.
+### Upgrading from 0.3.1
 
-### Added
+If you use `dataframe`, keep `use dataframe::DataFrame;` and the Bazel
+target `@rattle_dataframe//:dataframe`. The names `lz4` and `zstd` also
+stay the same.
 
-- A `rat.toml` for each crate, for the [rat](https://github.com/querygraph/rat)
-  package manager.
+If you import an inner crate directly, update its import and Bazel
+target. Five crates now have a `dataframe_` prefix to keep their names
+distinct from other packages.
+
+| Previous name | New name |
+| --- | --- |
+| `frame` | `dataframe_frame` |
+| `calendar` | `dataframe_calendar` |
+| `codecs` | `dataframe_codecs` |
+| `floats` | `dataframe_floats` |
+| `texts` | `dataframe_texts` |
+
+For example, if you imported `DataFrame` from `frame`, now write
+`use dataframe_frame::DataFrame;` and depend on
+`@rattle_dataframe//dataframe_frame:dataframe_frame`.
 
 ## 0.3.1
 
