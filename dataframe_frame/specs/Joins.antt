@@ -1,0 +1,91 @@
+from RattleGenerated.Prelude use List, Option, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌++◌, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.dataframe_frame.types use join-JoinKind
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, length, replicate, set
+from std.Bool use Bool, cond
+from std.List use map
+from std.Logic use Lift
+
+abbrev pub Pair : (T R : Type 0) → Type 0
+Pair T R = Option (RefValue T) × Option (RefValue R)
+
+mod _ {R : Type 0} where
+  abbrev pub row_at : List R → ℕ → Option (RefValue R)
+  row_at rows index = elim (get_elem? rows index) [ None ↦ None | Some row ↦ Some (record { now = row }) ]
+
+  -- The rows whose mark is false, in order.
+  abbrev pub unmarked : List Bool → List R → List R
+  unmarked _ [] = []
+  unmarked [] (_ ∷ _) = []
+  unmarked (true ∷ marks) (_ ∷ rows) = unmarked marks rows
+  unmarked (false ∷ marks) (row ∷ rows) = row ∷ unmarked marks rows
+
+-- Set the mark at each of these indices.
+abbrev pub marked : List ℕ → List Bool → List Bool
+marked [] marks = marks
+marked (index ∷ rest) marks = marked rest (set marks index true)
+
+mod _ {K : Type 0} (cmp : K → K → Ordering) where
+  -- For each key, the indices of its rows in ascending order.
+  abbrev pub Positions {𝓁} : {R : Type 0} → (RefValue R → K → Type 𝓁) → List R → ℕ
+      → List (K × List ℕ) → List (K × List ℕ) → Type 𝓁
+  Positions _ [] _ acc answer = (answer ≡ acc) × Unit {𝓁}
+  Positions {R} key (row ∷ rest) at acc answer =
+    let ref : RefValue R = record { now = row } in
+    (k : K) × key ref k ×
+      (let old : List ℕ = elim (lookup (cmp k) acc) [ None ↦ [] | Some indices ↦ indices ] in
+       Positions key rest (at + 1)
+         (altered (cmp k) (Some (k, old ++ [ at ])) (Some (old ++ [ at ])) acc) answer)
+
+  mod _ {T R : Type 0} where
+    -- A left row pairs with each match in turn. One without a match stands
+    -- alone if `keeps_left`, and is left out otherwise.
+    abbrev pub Matches : (keeps_left keeps_right : Bool) → (RefValue T → K → Type 0)
+        → List (K × List ℕ) → List R → List T → List (Pair T R) → List Bool
+        → List (Pair T R) → List Bool → Type 0
+    Matches _ _ _ _ _ [] acc marks answer after = (answer ≡ acc) × (after ≡ marks)
+    Matches keeps_left keeps_right key index right (row ∷ rest) acc marks answer after =
+      let ref : RefValue T = record { now = row } in
+      (k : K) × key ref k ×
+        elim (lookup (cmp k) index) [
+          Some indices ↦ Matches keeps_left keeps_right key index right rest
+            (acc ++ map (λ at. (Some ref, row_at right at)) indices)
+            (cond keeps_right (marked indices marks) marks) answer after
+        | None ↦ Matches keeps_left keeps_right key index right rest
+            (acc ++ cond keeps_left [ (Some ref, None) ] []) marks answer after
+        ]
+
+    -- The pairs in left order, then the unused right rows if `keeps_right`.
+    abbrev pub Pairs : (keeps_left keeps_right : Bool)
+        → (RefValue T → K → Type 0) → (RefValue R → K → Type 0)
+        → List T → List R → List (Pair T R) → Type 0
+    Pairs keeps_left keeps_right left_key right_key left right answer =
+      (index : List (K × List ℕ)) × Positions right_key right 0 [] index ×
+      (found : List (Pair T R)) × (marks : List Bool) ×
+      Matches keeps_left keeps_right left_key index right left []
+        (cond keeps_right (replicate (length right) false) []) found marks ×
+      (answer ≡ found ++ map (λ row. (None, Some (record { now = row }))) (unmarked marks right))
+
+mod _ {K T R : Type 0} (cmp : K → K → Ordering) where
+  -- A right join is the left join of the tables the other way around.
+  abbrev pub JoinsAs : join-JoinKind → (RefValue T → K → Type 0) → (RefValue R → K → Type 0)
+      → List T → List R → List (Pair T R) → Type 0
+  JoinsAs join-JoinKind.Inner left_key right_key left right answer =
+    Pairs cmp false false left_key right_key left right answer
+  JoinsAs join-JoinKind.Left left_key right_key left right answer =
+    Pairs cmp true false left_key right_key left right answer
+  JoinsAs join-JoinKind.Full left_key right_key left right answer =
+    Pairs cmp true true left_key right_key left right answer
+  JoinsAs join-JoinKind.Right left_key right_key left right answer =
+    (swapped : List (Pair R T)) × Pairs cmp true false right_key left_key right left swapped ×
+      (answer ≡ map (λ pair. (pair.1, pair.0)) swapped)
+
+-- One output per item, in order, each related to its item.
+abbrev pub Each {𝓁} : {A B : Type 0} → (A → B → Type 𝓁) → List A → List B → Type 𝓁
+Each _ [] [] = Unit {𝓁}
+Each _ [] (_ ∷ _) = Lift {0, 𝓁} ⊥
+Each _ (_ ∷ _) [] = Lift {0, 𝓁} ⊥
+Each related (item ∷ items) (output ∷ outputs) = related item output × Each related items outputs

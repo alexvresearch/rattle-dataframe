@@ -2,6 +2,21 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## Unreleased
+
+### Changed
+
+- Five inner crates have the library's name in front, so that they can be packages
+  of their own: `frame` is `dataframe_frame`, `calendar` is `dataframe_calendar`,
+  `codecs` is `dataframe_codecs`, `floats` is `dataframe_floats` and `texts` is
+  `dataframe_texts`. Nothing changes for code that uses `dataframe`. Code that names
+  one of these crates or its Bazel target needs the new name.
+
+### Added
+
+- A `rat.toml` for each crate, for the [rat](https://github.com/querygraph/rat)
+  package manager.
+
 ## 0.3.1
 
 The code is the same as in 0.3.0. Long lines in ten proof files are wrapped, since

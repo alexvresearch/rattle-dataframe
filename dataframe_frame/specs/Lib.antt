@@ -1,0 +1,266 @@
+pub mod Joins
+pub mod Tops
+pub mod Reductions
+pub mod Moments
+pub mod Samples
+pub mod Windows
+pub mod Offsets
+pub mod Totals
+pub mod Resampling
+pub mod Pivots
+pub mod Nearby
+pub mod Rows
+pub mod Ranks
+pub from Rattle.dataframe_frame.specs.Joins use *
+pub from Rattle.dataframe_frame.specs.Tops use *
+pub from Rattle.dataframe_frame.specs.Reductions use *
+pub from Rattle.dataframe_frame.specs.Moments use *
+pub from Rattle.dataframe_frame.specs.Samples use *
+pub from Rattle.dataframe_frame.specs.Windows use *
+pub from Rattle.dataframe_frame.specs.Offsets use *
+pub from Rattle.dataframe_frame.specs.Totals use *
+pub from Rattle.dataframe_frame.specs.Resampling use *
+pub from Rattle.dataframe_frame.specs.Pivots use *
+pub from Rattle.dataframe_frame.specs.Nearby use *
+pub from Rattle.dataframe_frame.specs.Rows use *
+pub from Rattle.dataframe_frame.specs.Ranks use *
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false,
+    ◌∷◌, ◌≡◌, ◌++◌, ◌⊎◌
+from RattleOwnership.References use RefValue
+from Rattle.core.specs.Sequences.Sort use Sorts
+from Rattle.core.specs.Traits.Cmp use Ordering, greatest, least
+pub from Rattle.core.specs.Traits.Cmp use int_cmp
+pub from native.List use replicate
+from Rattle.std.specs.Collections.BTree use lookup, altered, is_some, has
+from RattleGenerated.Prelude use ℤ, pos, ◌+ℤ◌
+from Rattle.core.specs.Numbers.Int use Fits, SomeIf
+
+from std.Logic use Lift
+from Rattle.dataframe_frame.specs.Reductions use MeanOf
+from Rattle.dataframe_frame.types use group-Summary
+from std.Bool use Bool
+from RattleGenerated.Prelude use ℕ, length, ◌+◌, ◌<◌, ◌≤◌
+
+-- Evaluate selectors according to their Fn postconditions. The index is
+-- modelled by a list of entries ordered by the key's native comparator.
+mod _ {K R : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub Index : (RefValue R → K → Type 0) → List R → List (K × RefValue R)
+      → Result (List (K × RefValue R)) K → Type 0
+  Index _ [] acc answer = answer ≡ Ok acc
+  Index key (row ∷ rest) acc answer =
+    let ref : RefValue R = record { now = row } in
+    (k : K) × key ref k ×
+      elim (is_some (lookup (cmp k) acc)) [
+        true ↦ answer ≡ Err k
+      | false ↦ Index key rest (altered (cmp k) (Some (k, ref)) (Some ref) acc) answer
+      ]
+
+  abbrev pub Join : {T : Type 0} → (RefValue T → K → Type 0) → List (K × RefValue R)
+      → List T → List (RefValue T × Option (RefValue R))
+      → List (RefValue T × Option (RefValue R)) → Type 0
+  Join _ _ [] acc answer = answer ≡ acc
+  Join {T} key index (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k ×
+      Join key index rest (acc ++ [ (ref, lookup (cmp k) index) ]) answer
+
+abbrev pub KeySet : Type 0 → Type 0
+KeySet K = List (K × Unit {0})
+
+mod _ {K : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub Keys : {R : Type 0} → (RefValue R → K → Type 0) → List R →
+      KeySet K → KeySet K → Type 0
+  Keys _ [] acc answer = answer ≡ acc
+  Keys {R} key (row ∷ rest) acc answer =
+    let ref : RefValue R = record { now = row } in
+    (k : K) × key ref k ×
+      Keys key rest (altered (cmp k) (Some (k, tt)) (Some tt) acc) answer
+
+  abbrev pub Split : {T : Type 0} → (RefValue T → K → Type 0) → KeySet K →
+      List T → List (RefValue T) → List (RefValue T) →
+      List (RefValue T) → List (RefValue T) → Type 0
+  Split _ _ [] hits misses matched unmatched = (matched ≡ hits) × (unmatched ≡ misses)
+  Split {T} key keys (row ∷ rest) hits misses matched unmatched =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k ×
+      elim (has (cmp k) keys) [
+        true ↦ Split key keys rest (hits ++ [ ref ]) misses matched unmatched
+      | false ↦ Split key keys rest hits (misses ++ [ ref ]) matched unmatched
+      ]
+
+-- Add over mathematical integers. Missing groups start at zero. An out of
+-- range intermediate total ends the fold immediately, even if a later row
+-- would bring that group back within range.
+mod _ {K T : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub Sums : (RefValue T → K → Type 0) → (RefValue T → ℤ → Type 0)
+      → List T → List (K × ℤ) → Result (List (K × ℤ)) K → Type 0
+  Sums _ _ [] acc answer = answer ≡ Ok acc
+  Sums key value (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k × (amount : ℤ) × value ref amount ×
+    (let old : ℤ = elim (lookup (cmp k) acc) [ None ↦ pos 0 | Some n ↦ n ] in
+     let total = old +ℤ amount in
+     (checked : Option ℤ) × SomeIf checked (Fits 64 total) total ×
+       elim checked [
+         None ↦ answer ≡ Err k
+       | Some n ↦ Sums key value rest (altered (cmp k) (Some (k, n)) (Some n) acc) answer
+       ])
+
+mod _ {T U : Type 0} where
+  abbrev pub FilterProject {𝓁} : (RefValue T → Option U → Type 𝓁) → List T → List U → List U → Type 𝓁
+  FilterProject _ [] acc answer = (answer ≡ acc) × Unit {𝓁}
+  FilterProject project (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    (out : Option U) × project ref out ×
+      elim out [
+        None ↦ FilterProject project rest acc answer
+      | Some item ↦ FilterProject project rest (acc ++ [ item ]) answer
+      ]
+
+mod _ {T U E : Type 0} where
+  abbrev pub TryProject {𝓁} : (RefValue T → Result U E → Type 𝓁) → List T → List U → Result (List U) E → Type 𝓁
+  TryProject _ [] acc answer = (answer ≡ Ok acc) × Unit {𝓁}
+  TryProject project (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    ((item : U) × project ref (Ok item) × TryProject project rest (acc ++ [ item ]) answer) ⊎
+    ((error : E) × project ref (Err error) × (answer ≡ Err error))
+
+-- Every incomplete trailing window is absent. Every full one has a value.
+mod _ {T U : Type 0} (width : ℕ) where
+  abbrev pub Aligned : List T → List (Option U) → List (Option U) → Type 0
+  Aligned [] acc answer = answer ≡ acc
+  Aligned (_ ∷ rest) acc answer =
+    ((length acc + 1 < width) × Aligned rest (acc ++ [ None ]) answer) ⊎
+    ((width ≤ length acc + 1) × (x : U) × Aligned rest (acc ++ [ Some x ]) answer)
+
+  abbrev pub WindowShape : List T → List (Option U) → Type 0
+  WindowShape rows answer =
+    (0 < width) × (length answer ≡ length rows) × Aligned rows [] answer
+
+-- Fold selector values in input order and emit the new total at every step.
+mod _ {T A : Type 0} (add : A → A → A) where
+  abbrev pub Running {𝓁} : (RefValue T → A → Type 𝓁) → List T → A → List A → List A → Type 𝓁
+  Running _ [] _ acc answer = (answer ≡ acc) × Unit {𝓁}
+  Running value (row ∷ rest) total acc answer =
+    let ref : RefValue T = record { now = row } in
+    (n : A) × value ref n ×
+      Running value rest (add total n) (acc ++ [ add total n ]) answer
+
+-- A true decision emits exactly one clone of this row. False emits nothing.
+mod _ {ℓ} {T : Type 0} where
+  abbrev pub StableFilter : (RefValue T → Bool → Type ℓ) → (T → T → Type 0)
+      → List T → List T → List T → Type ℓ
+  StableFilter _ _ [] acc answer = Lift {0, ℓ} (answer ≡ acc)
+  StableFilter keep clone (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    (decision : Bool) × keep ref decision ×
+      elim decision [
+        true ↦ (copy : T) × clone row copy × StableFilter keep clone rest (acc ++ [ copy ]) answer
+      | false ↦ StableFilter keep clone rest acc answer
+      ]
+
+-- Every key that the selector may give a row is this function's.
+abbrev pub KeyIs {𝓁} : {T K : Type 0} → (RefValue T → K → Type 𝓁) → (T → K) → Type 𝓁
+KeyIs {T} {K} key part = (row : RefValue T) (k : K) → key row k → k ≡ part row.now
+
+-- No row comes before a smaller one, and equal rows keep their input order.
+abbrev pub StableSort : {T : Type 0} → (T → T → Ordering) → List T → List T → Type 0
+StableSort cmp rows answer = Sorts cmp (record { old = rows; new = answer })
+
+mod _ {K T : Type 0} (cmp : K → K → Ordering) (key : RefValue T → K → Type 0) where
+  -- Keep a row just when no earlier row had its key.
+  abbrev pub Firsts : List T → KeySet K → List T → Type 0
+  Firsts [] _ answer = answer ≡ []
+  Firsts (row ∷ rest) seen answer =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k × (later : List T) ×
+      Firsts rest (altered (cmp k) (Some (k, tt)) (Some tt) seen) later ×
+      (answer ≡ elim (has (cmp k) seen) [ true ↦ later | false ↦ row ∷ later ])
+
+  -- Tell of each row whether an earlier row had its key.
+  abbrev pub Repeats : List T → KeySet K → List Bool → List Bool → Type 0
+  Repeats [] _ acc answer = answer ≡ acc
+  Repeats (row ∷ rest) seen acc answer =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k ×
+      Repeats rest (altered (cmp k) (Some (k, tt)) (Some tt) seen) (acc ++ [ has (cmp k) seen ]) answer
+
+  -- Append each row to its key's group. A new group starts empty, and the
+  -- groups are in key order.
+  abbrev pub Groups : List T → List (K × List (RefValue T)) → List (K × List (RefValue T)) → Type 0
+  Groups [] acc answer = answer ≡ acc
+  Groups (row ∷ rest) acc answer =
+    let ref : RefValue T = record { now = row } in
+    (k : K) × key ref k ×
+      (let old : List (RefValue T) = elim (lookup (cmp k) acc) [ None ↦ [] | Some rows ↦ rows ] in
+       Groups rest (altered (cmp k) (Some (k, old ++ [ ref ])) (Some (old ++ [ ref ])) acc) answer)
+
+-- One row per group, in order: a clone of its key and the reduction of its rows.
+mod _ {K T U : Type 0} (clone : K → K → Type 0) where
+  abbrev pub Reduced {𝓁} : (RefValue (List T) → U → Type 𝓁) → List (K × List T)
+      → List (K × U) → List (K × U) → Type 𝓁
+  Reduced _ [] acc answer = (answer ≡ acc) × Unit {𝓁}
+  Reduced reduce (group ∷ rest) acc answer =
+    (copy : K) × clone group.0 copy × (out : U) × reduce (record { now = group.1 }) out ×
+      Reduced reduce rest (acc ++ [ (copy, out) ]) answer
+
+mod _ {T : Type 0} (clone : T → T → Type 0) where
+  -- Clones of the present values, in order.
+  abbrev pub Present : List (Option T) → List T → Type 0
+  Present [] answer = answer ≡ []
+  Present (None ∷ rest) answer = Present rest answer
+  Present (Some _ ∷ _) [] = ⊥
+  Present (Some value ∷ rest) (copy ∷ later) = clone value copy × Present rest later
+
+  -- One clone per row: of its value, or of the replacement where it has none.
+  abbrev pub Filled : T → List (Option T) → List T → Type 0
+  Filled _ [] answer = answer ≡ []
+  Filled _ (_ ∷ _) [] = ⊥
+  Filled value (None ∷ rest) (copy ∷ later) = clone value copy × Filled value rest later
+  Filled value (Some present ∷ rest) (copy ∷ later) = clone present copy × Filled value rest later
+
+-- The exact total and the extremes of the selected values, over a nonempty table.
+mod _ {T : Type 0} where
+  abbrev pub TallyFrom {𝓁} : (RefValue T → ℤ → Type 𝓁) → List T → (sum low high : ℤ)
+      → (total smallest largest : ℤ) → Type 𝓁
+  TallyFrom _ [] sum low high total smallest largest =
+    (total ≡ sum) × (smallest ≡ low) × (largest ≡ high) × Unit {𝓁}
+  TallyFrom value (row ∷ rest) sum low high total smallest largest =
+    let ref : RefValue T = record { now = row } in
+    (n : ℤ) × value ref n ×
+      TallyFrom value rest (sum +ℤ n) (least int_cmp low n) (greatest int_cmp high n) total smallest largest
+
+  -- The total, the smallest and the largest, unless there are no rows.
+  abbrev pub Tally {𝓁} : (RefValue T → ℤ → Type 𝓁) → List T → Option (ℤ × ℤ × ℤ) → Type 𝓁
+  Tally _ [] answer = Lift {0, 𝓁} (answer ≡ None)
+  Tally _ (_ ∷ _) None = Lift {0, 𝓁} ⊥
+  Tally value (row ∷ rest) (Some (total, smallest, largest)) =
+    let ref : RefValue T = record { now = row } in
+    (n : ℤ) × value ref n × TallyFrom value rest n n n total smallest largest
+
+-- One row per group, in order: a clone of its key beside the count, total and
+-- extremes of its values, and their mean. A group without rows would give none.
+mod _ {K T : Type 0} (clone : K → K → Type 0) where
+  abbrev pub Described {𝓁} : (RefValue T → ℤ → Type 𝓁) → List (K × List (RefValue T))
+      → List (K × group-Summary) → List (K × group-Summary) → Type 𝓁
+  Described _ [] acc answer = Lift {0, 𝓁} (answer ≡ acc)
+  Described value (group ∷ rest) acc answer =
+    (Lift {0, 𝓁} (group.1 ≡ []) × Described value rest acc answer) ⊎
+    ((copy : K) × clone group.0 copy × (it : group-Summary) × (it.count ≡ length group.1) × MeanOf it.mean it.sum it.count ×
+      Tally (λ row n. value row.now n) group.1 (Some (it.sum, it.min, it.max)) ×
+      Described value rest (acc ++ [ (copy, it) ]) answer)
+
+-- The cells of a pivot table that have a value, row by row, with clones of their keys.
+mod _ {R C V : Type 0} (row_clone : R → R → Type 0) (column_clone : C → C → Type 0) where
+  abbrev pub RowCells : R → List C → List (Option V) → (acc answer : List (R × C × V)) → Type 0
+  RowCells _ _ [] acc answer = answer ≡ acc
+  RowCells _ [] (_ ∷ _) acc answer = answer ≡ acc
+  RowCells key (_ ∷ columns) (None ∷ cells) acc answer = RowCells key columns cells acc answer
+  RowCells key (column ∷ columns) (Some value ∷ cells) acc answer =
+    (row : R) × row_clone key row × (copy : C) × column_clone column copy
+      × RowCells key columns cells (acc ++ [ (row, copy, value) ]) answer
+
+  abbrev pub Observed : List C → List (R × List (Option V)) → (acc answer : List (R × C × V)) → Type 0
+  Observed _ [] acc answer = answer ≡ acc
+  Observed columns (first ∷ rest) acc answer =
+    (next : List (R × C × V)) × RowCells first.0 columns first.1 acc next × Observed columns rest next answer

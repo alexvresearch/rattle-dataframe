@@ -1,0 +1,207 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌≡◌, ◌++◌, length, ℕ
+from Prim.Native.Nat use suc, ◌+◌
+from Rattle.core.specs.Numbers.F64.Plain use greatest as greater_float, is_finite, least as lesser_float
+from Rattle.core.specs.Traits.Cmp use greatest, least, nat_cmp
+pub from Rattle.dataframe_floats.specs use number
+from Rattle.dataframe_frame.types use DataFrame, group-numeric-Compensated, group-numeric-FloatError, group-numeric-FloatSummary, group-numeric-Lane, group-numeric-UnsignedSummary
+from RattleIeee.Arithmetic use add, div, sub
+from RattleIeee.Compare use le, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, fin, inf, is_nan, with_sign
+from RattleIntegers.Integer use ℤ
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+
+-- Reductions of the values that a selector gives for each row.
+
+abbrev pub plus : Float → Float → Float
+plus = add binary64
+
+abbrev pub minus : Float → Float → Float
+minus = sub binary64
+
+abbrev pub over : Float → Float → Float
+over = div binary64
+
+-- The nearest float.
+abbrev pub whole : ℕ → Float
+whole n = of_int binary64 (pos n)
+
+abbrev pub size : Float → Float
+size = with_sign false
+
+mod _ {T A S : Type 0} where
+  -- Every value changes the state in turn, from `state` to `end`.
+  abbrev pub Folded {𝓁} : (RefValue T → A → Type 𝓁) → (S → A → S) → List T → (state end : S) → Type 𝓁
+  Folded _ _ [] state end = (end ≡ state) × Unit {𝓁}
+  Folded value step (row ∷ rest) state end =
+    (x : A) × value (record { now = row }) x × Folded value step rest (step state x) end
+
+  -- The same for steps that can fail. The first error ends it, and no later row is looked at.
+  abbrev pub TryFolded {𝓁} : {E : Type 0} → (RefValue T → A → Type 𝓁) → (S → A → Result S E) → List T
+      → (state : S) → (end : Result S E) → Type 𝓁
+  TryFolded _ _ [] state end = (end ≡ Ok state) × Unit {𝓁}
+  TryFolded value step (row ∷ rest) state end =
+    (x : A) × value (record { now = row }) x × elim (step state x) [
+      Err error ↦ (end ≡ Err error) × Unit {𝓁}
+    | Ok next ↦ TryFolded value step rest next end
+    ]
+
+-- The mean of whole numbers: their exact total, rounded, over their count.
+abbrev pub MeanOf : (mean : Float) → (total : ℤ) → (count : ℕ) → Type 0
+MeanOf mean total count = number mean ≡ over (of_int binary64 total) (whole count)
+
+-- ---- Each group
+
+abbrev pub rows_of : {T E : Type 0} → Result (DataFrame T) E → Result (List T) E
+rows_of (Ok table) = Ok table.rows
+rows_of (Err error) = Err error
+
+mod _ {K T U : Type 0} (clone : K → K → Type 0) where
+  -- One row for each group that has a result, in order, with a clone of its key.
+  abbrev pub Found {𝓁} : (RefValue (List T) → Option U → Type 𝓁) → List (K × List T) → (acc answer : List (K × U)) → Type 𝓁
+  Found _ [] acc answer = (answer ≡ acc) × Unit {𝓁}
+  Found reduce (group ∷ rest) acc answer =
+    (found : Option U) × reduce (record { now = group.1 }) found × elim found [
+      None ↦ Found reduce rest acc answer
+    | Some it ↦ (copy : K) × clone group.0 copy × Found reduce rest (acc ++ [ (copy, it) ]) answer
+    ]
+
+  -- The same, but the first error ends it, beside a clone of its group's key.
+  abbrev pub Tried {𝓁} : {E : Type 0} → (RefValue (List T) → Result (Option U) E → Type 𝓁) → List (K × List T)
+      → (acc : List (K × U)) → (answer : Result (List (K × U)) (K × E)) → Type 𝓁
+  Tried _ [] acc answer = (answer ≡ Ok acc) × Unit {𝓁}
+  Tried {E = E} reduce (group ∷ rest) acc answer =
+    (found : Result (Option U) E) × reduce (record { now = group.1 }) found × elim found [
+      Err error ↦ (copy : K) × clone group.0 copy × (answer ≡ Err (copy, error)) × Unit {𝓁}
+    | Ok None ↦ Tried reduce rest acc answer
+    | Ok (Some it) ↦ (copy : K) × clone group.0 copy × Tried reduce rest (acc ++ [ (copy, it) ]) answer
+    ]
+
+mod _ {K T U : Type 0} (clone : K → K → Type 0) where
+  -- One row for every group. The first error ends it.
+  abbrev pub Every {𝓁} : {E : Type 0} → (RefValue (List T) → Result U E → Type 𝓁) → List (K × List T)
+      → (acc : List (K × U)) → (answer : Result (List (K × U)) (K × E)) → Type 𝓁
+  Every _ [] acc answer = (answer ≡ Ok acc) × Unit {𝓁}
+  Every {E = E} reduce (group ∷ rest) acc answer =
+    (made : Result U E) × reduce (record { now = group.1 }) made × elim made [
+      Err error ↦ (copy : K) × clone group.0 copy × (answer ≡ Err (copy, error)) × Unit {𝓁}
+    | Ok it ↦ (copy : K) × clone group.0 copy × Every reduce rest (acc ++ [ (copy, it) ]) answer
+    ]
+
+-- ---- Unsigned integers
+
+-- The total, the least and the greatest.
+abbrev pub unsigned_step : ℕ × ℕ × ℕ → ℕ → ℕ × ℕ × ℕ
+unsigned_step (sum, low, high) n = (sum + n, least nat_cmp low n, greatest nat_cmp high n)
+
+abbrev pub UnsignedOf {𝓁} : {T : Type 0} → (RefValue T → ℕ → Type 𝓁) → List T → Option group-numeric-UnsignedSummary → Type 𝓁
+UnsignedOf _ [] result = (result ≡ None) × Unit {𝓁}
+UnsignedOf value (row ∷ rest) result =
+  (n : ℕ) × value (record { now = row }) n × (sum low high : ℕ) × Folded value unsigned_step rest (n, n, n) (sum, low, high)
+    × (it : group-numeric-UnsignedSummary) × (result ≡ Some it) × (it.count ≡ length rest + 1)
+    × (it.sum ≡ sum) × (it.min ≡ low) × (it.max ≡ high) × (number it.mean ≡ over (whole sum) (whole it.count))
+
+-- ---- Floats
+
+abbrev pub empty_lane : group-numeric-Lane
+empty_lane = record { sum = of_int binary64 (pos 0); min = inf false; max = inf true }
+
+abbrev pub SummaryOf : ℕ → group-numeric-Lane → group-numeric-FloatSummary → Type 0
+SummaryOf rows lane it =
+  (it.count ≡ rows) × (number it.sum ≡ lane.sum) × (number it.min ≡ lane.min) × (number it.max ≡ lane.max)
+    × (number it.mean ≡ over lane.sum (whole rows))
+
+abbrev pub Reported : ℕ → Result group-numeric-Lane group-numeric-FloatError
+    → Result (Option group-numeric-FloatSummary) group-numeric-FloatError → Type 0
+Reported _ (Err error) result = result ≡ Err error
+Reported rows (Ok lane) result = (it : group-numeric-FloatSummary) × (result ≡ Ok (Some it)) × SummaryOf rows lane it
+
+-- Neumaier's sum: what rounding takes from the total is added up beside it.
+abbrev pub dropped : (sum n : Float) → Float
+dropped sum n =
+  let next = plus sum n in
+  cond (le (size n) (size sum)) (plus (minus sum next) n) (plus (minus n next) sum)
+
+abbrev pub compensated : group-numeric-Compensated → Float → Result group-numeric-Compensated group-numeric-FloatError
+compensated it n =
+  let next = plus it.lane.sum n in
+  let lost = plus it.lost (dropped it.lane.sum n) in
+  cond (is_finite (plus next lost))
+    (Ok (record {
+      lane = record {
+        sum = next;
+        min = cond (le n it.lane.min) n it.lane.min;
+        max = cond (le it.lane.max n) n it.lane.max;
+      };
+      lost = lost;
+    }))
+    (Err (cond (is_finite n) group-numeric-FloatError.Overflow group-numeric-FloatError.NonFinite))
+
+abbrev pub nothing_yet : group-numeric-Compensated
+nothing_yet = record { lane = empty_lane; lost = of_int binary64 (pos 0) }
+
+abbrev pub settled : Result group-numeric-Compensated group-numeric-FloatError → Result group-numeric-Lane group-numeric-FloatError
+settled (Err error) = Err error
+settled (Ok it) = Ok (record { sum = plus it.lane.sum it.lost; min = it.lane.min; max = it.lane.max })
+
+abbrev pub FloatsOf {𝓁} : {T : Type 0} → (RefValue T → Float → Type 𝓁) → List T
+    → Result (Option group-numeric-FloatSummary) group-numeric-FloatError → Type 𝓁
+FloatsOf _ [] result = (result ≡ Ok None) × Unit {𝓁}
+FloatsOf value (row ∷ rest) result =
+  (end : Result group-numeric-Compensated group-numeric-FloatError)
+    × TryFolded value (λ it n. compensated it (number n)) (row ∷ rest)
+        (record { lane = empty_lane; lost = of_int binary64 (pos 0) }) end
+    × Reported (length rest + 1) (settled end) result
+
+-- Four sums, each of every fourth value.
+abbrev pub lane_plus : group-numeric-Lane → Float → group-numeric-Lane
+lane_plus it n = record {
+  sum = plus it.sum n;
+  min = cond (lt n it.min) n it.min;
+  max = cond (lt it.max n) n it.max;
+}
+
+abbrev pub merged : (one other : group-numeric-Lane) → group-numeric-Lane
+merged one other = record {
+  sum = plus one.sum other.sum;
+  min = lesser_float one.min other.min;
+  max = greater_float one.max other.max;
+}
+
+abbrev pub checked_lane : group-numeric-Lane → Result group-numeric-Lane group-numeric-FloatError
+checked_lane all =
+  cond (is_finite all.min && is_finite all.max)
+    (cond (is_finite all.sum) (Ok all) (Err group-numeric-FloatError.Overflow))
+    (Err group-numeric-FloatError.NonFinite)
+
+abbrev pub joined : (a b c d : group-numeric-Lane) → Result group-numeric-Lane group-numeric-FloatError
+joined a b c d =
+  cond (is_nan a.sum || is_nan b.sum || is_nan c.sum || is_nan d.sum)
+    (Err group-numeric-FloatError.NonFinite)
+    (checked_lane (merged (merged a b) (merged c d)))
+
+mod _ {T : Type 0} where
+  abbrev pub Lanes {𝓁} : (RefValue T → Float → Type 𝓁) → List T → (a b c d : group-numeric-Lane)
+      → (end : Result group-numeric-Lane group-numeric-FloatError) → Type 𝓁
+  Lanes _ [] a b c d end = (end ≡ joined a b c d) × Unit {𝓁}
+  Lanes value (w ∷ []) a b c d end =
+    (v : Float) × value (record { now = w }) v × (end ≡ joined (lane_plus a (number v)) b c d)
+  Lanes value (w ∷ x ∷ []) a b c d end =
+    (v : Float) × value (record { now = w }) v × (v2 : Float) × value (record { now = x }) v2
+      × (end ≡ joined (lane_plus a (number v)) (lane_plus b (number v2)) c d)
+  Lanes value (w ∷ x ∷ y ∷ []) a b c d end =
+    (v : Float) × value (record { now = w }) v × (v2 : Float) × value (record { now = x }) v2
+      × (v3 : Float) × value (record { now = y }) v3
+      × (end ≡ joined (lane_plus a (number v)) (lane_plus b (number v2)) (lane_plus c (number v3)) d)
+  Lanes value (w ∷ x ∷ y ∷ z ∷ rest) a b c d end =
+    (v : Float) × value (record { now = w }) v × (v2 : Float) × value (record { now = x }) v2
+      × (v3 : Float) × value (record { now = y }) v3 × (v4 : Float) × value (record { now = z }) v4
+      × Lanes value rest (lane_plus a (number v)) (lane_plus b (number v2)) (lane_plus c (number v3)) (lane_plus d (number v4)) end
+
+  abbrev pub PairwiseOf {𝓁} : (RefValue T → Float → Type 𝓁) → List T
+      → Result (Option group-numeric-FloatSummary) group-numeric-FloatError → Type 𝓁
+  PairwiseOf _ [] result = (result ≡ Ok None) × Unit {𝓁}
+  PairwiseOf value (row ∷ rest) result =
+    (end : Result group-numeric-Lane group-numeric-FloatError)
+      × Lanes value (row ∷ rest) empty_lane empty_lane empty_lane empty_lane end × Reported (length rest + 1) end result

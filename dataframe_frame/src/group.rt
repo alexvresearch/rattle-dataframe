@@ -1,0 +1,172 @@
+
+mod integer;
+mod moments;
+mod numeric;
+mod pairwise;
+mod quantiles;
+mod time;
+
+pub use numeric::{FloatError, FloatSummary, UnsignedSummary};
+pub use quantiles::QuantileError;
+pub use time::{TimeBucket, TimeError};
+
+use crate::DataFrame;
+use dataframe_floats::{count, plain};
+use std::collections::BTreeMap;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// Groups borrow rows in input order. Aggregations return one row per key in key order.
+#[derive(Drop)]
+#[keyed_by(Ord)]
+pub struct GroupBy<'a, K: Ord, T> {
+    groups: BTreeMap<K, Vec<&'a T>>,
+}
+
+/// Statistics for a nonempty sequence of i64 values. Only the mean is approximate.
+#[derive(Debug, PartialEq, Drop)]
+pub struct Summary {
+    pub count: usize,
+    pub sum: i128,
+    pub min: i64,
+    pub max: i64,
+    pub mean: f64,
+}
+
+/// The total and the count each round once, then their quotient does.
+fn mean(sum: i128, rows: usize) -> f64
+    ensures { specs.MeanOf result sum rows }
+{
+    let sum: MaybeNan<f64> = FloatCast::cast(sum);
+    plain(sum / count(rows))
+}
+
+fn summarize<T: Drop, F: Drop + Fn(&T) -> i64>(rows: &[T], value: F) -> Option<Summary>
+    requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+    ensures count { elim result [ None ↦ rows.now ≡ [] | Some it ↦ it.count ≡ length rows.now ] }
+    ensures tally {
+        specs.Tally (F-Fn.post value) rows.now (elim result [ None ↦ None | Some it ↦ Some (it.sum, it.min, it.max) ])
+    }
+    ensures mean { elim result [ None ↦ ⊤ | Some it ↦ specs.MeanOf it.mean it.sum it.count ] }
+{
+    let (first, rest) = rows.split_first()?;
+    let mut min = value(first);
+    let mut max = min;
+    let mut sum = min as i128;
+    for row in rest {
+        let n = value(row);
+        sum += n as i128;
+        min = min.min(n);
+        max = max.max(n);
+    }
+    Some(Summary { count: rows.len(), sum, min, max, mean: mean(sum, rows.len()) })
+}
+
+impl<T: Drop> DataFrame<T> {
+    pub fn group_by<'a, K: Drop + Ord, F: Drop + Fn<0>(&T) -> K>(&'a self, key: F) -> GroupBy<'a, K, T>
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures grouped { specs.Groups K-Ord.cmp (F-Fn.post key) self.now.rows [] result.groups }
+    {
+        let mut groups: BTreeMap<K, Vec<&'a T>> = BTreeMap::new();
+        for row in self.rows() {
+            groups.entry(key(row)).or_default().push(row);
+        }
+        GroupBy { groups }
+    }
+
+    /// Compute statistics over an integer column. Empty tables return None.
+    pub fn describe<F: Drop + Fn(&T) -> i64>(&self, value: F) -> Option<Summary>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures count { elim result [ None ↦ self.now.rows ≡ [] | Some it ↦ it.count ≡ length self.now.rows ] }
+        ensures tally {
+            specs.Tally (F-Fn.post value) self.now.rows (elim result [ None ↦ None | Some it ↦ Some (it.sum, it.min, it.max) ])
+        }
+        ensures mean { elim result [ None ↦ ⊤ | Some it ↦ specs.MeanOf it.mean it.sum it.count ] }
+    {
+        summarize(self.rows(), value)
+    }
+}
+
+impl<'a, K: Drop + Ord + Clone, T: Drop> GroupBy<'a, K, T> {
+    /// Apply a reduction to each nonempty group. Only the keys are cloned.
+    pub fn agg<U: Drop, F: Drop + Fn(&[&'a T]) -> U>(&self, reduce: F) -> DataFrame<(K, U)>
+        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
+        ensures reduced { specs.Reduced K-Clone.is_clone (F-Fn.post reduce) self.now.groups [] result.rows }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, group) in &self.groups {
+            output.push((key.clone(), reduce(group.as_slice())));
+        }
+        DataFrame::new(output)
+    }
+
+    /// One row for each group whose reduction has a result, in key order.
+    fn found<U: Drop, F: Drop + Fn(&[&'a T]) -> Option<U>>(&self, reduce: F) -> DataFrame<(K, U)>
+        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
+        ensures { specs.Found K-Clone.is_clone (F-Fn.post reduce) self.now.groups [] result.rows }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, group) in &self.groups {
+            let Some(found) = reduce(group.as_slice()) else { continue; };
+            output.push((key.clone(), found));
+        }
+        DataFrame::new(output)
+    }
+
+    /// The same for a reduction that can fail. The first error in key order ends it.
+    fn tried<U: Drop, E: Drop, F: Drop + Fn(&[&'a T]) -> Result<Option<U>, E>>(
+        &self, reduce: F,
+    ) -> Result<DataFrame<(K, U)>, (K, E)>
+        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
+        ensures { specs.Tried K-Clone.is_clone (F-Fn.post reduce) self.now.groups [] (specs.rows_of result) }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, group) in &self.groups {
+            let found = match reduce(group.as_slice()) {
+                Ok(found) => found,
+                Err(error) => return Err((key.clone(), error)),
+            };
+            let Some(found) = found else { continue; };
+            output.push((key.clone(), found));
+        }
+        Ok(DataFrame::new(output))
+    }
+
+    /// One row for every group, in key order. The first error in that order ends it.
+    fn every<U: Drop, E: Drop, F: Drop + Fn(&[&'a T]) -> Result<U, E>>(
+        &self, reduce: F,
+    ) -> Result<DataFrame<(K, U)>, (K, E)>
+        requires reduce_fits { (arguments : _) → F-Fn.pre reduce arguments }
+        ensures { specs.Every K-Clone.is_clone (F-Fn.post reduce) self.now.groups [] (specs.rows_of result) }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, group) in &self.groups {
+            match reduce(group.as_slice()) {
+                Ok(made) => output.push((key.clone(), made)),
+                Err(error) => return Err((key.clone(), error)),
+            }
+        }
+        Ok(DataFrame::new(output))
+    }
+
+    pub fn count(&self) -> DataFrame<(K, usize)>
+        ensures counted {
+            specs.Reduced K-Clone.is_clone (λ rows n. n ≡ length rows.now) self.now.groups [] result.rows
+        }
+    {
+        self.agg(|rows| rows.len())
+    }
+
+    pub fn describe<F: Drop + Fn(&T) -> i64>(&self, value: F) -> DataFrame<(K, Summary)>
+        requires value_fits { (arguments : _) → F-Fn.pre value arguments }
+        ensures described { specs.Described K-Clone.is_clone (F-Fn.post value) self.now.groups [] result.rows }
+    {
+        let mut output = Vec::with_capacity(self.groups.len());
+        for (key, rows) in &self.groups {
+            if let Some(stats) = summarize(rows.as_slice(), |row| value(*row)) {
+                output.push((key.clone(), stats));
+            }
+        }
+        DataFrame::new(output)
+    }
+}

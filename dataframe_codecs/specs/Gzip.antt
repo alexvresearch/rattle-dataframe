@@ -1,0 +1,302 @@
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.dataframe_codecs.specs.Snappy use Read, byte_in, copied, number_in, on_some, taken
+from Rattle.dataframe_codecs.types use bits-Bits, deflate-Writer, huffman-Codes
+from Rattle.core.specs.Numbers.Bits use little_endian
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Checksums (RFC 1952, 8)
+
+abbrev pub crc_bits : (count n : ℕ) → ℕ
+crc_bits zero n = n
+crc_bits (suc count) n = crc_bits count (cond (eqb (n % 2) 0) (n / 2) (bit_xor (n / 2) 3988292384))
+
+abbrev pub crc_byte : (crc byte : ℕ) → ℕ
+crc_byte crc byte = bit_xor (crc / 256) (crc_bits 8 (bit_xor (crc % 256) byte))
+
+abbrev pub crc_from : (crc : ℕ) → List ℕ → ℕ
+crc_from crc [] = crc
+crc_from crc (byte ∷ rest) = crc_from (crc_byte crc byte) rest
+
+abbrev pub crc32 : List ℕ → ℕ
+crc32 bytes = 4294967295 - crc_from 4294967295 bytes
+
+-- ---- Bits (RFC 1951, 3.1.1)
+
+-- The lowest bits of a number, from the lowest.
+abbrev pub bits_in : (count n : ℕ) → List ℕ
+bits_in zero _ = []
+bits_in (suc count) n = n % 2 ∷ bits_in count (n / 2)
+
+-- The same from the highest, as Huffman codes are written.
+abbrev pub high_bits : (count n : ℕ) → List ℕ
+high_bits zero _ = []
+high_bits (suc count) n = n / 2 ^ count % 2 ∷ high_bits count n
+
+abbrev pub all_bits : List ℕ → List ℕ
+all_bits [] = []
+all_bits (byte ∷ rest) = bits_in 8 byte ++ all_bits rest
+
+abbrev pub ahead : bits-Bits → List ℕ
+ahead bits = bits_in bits.left bits.byte ++ all_bits bits.rest.now
+
+abbrev pub bit_in : List ℕ → Option (ℕ × List ℕ)
+bit_in [] = none
+bit_in (bit ∷ bits) = some (bit, bits)
+
+abbrev pub number_bits : (count : ℕ) → List ℕ → Option (ℕ × List ℕ)
+number_bits zero bits = some (0, bits)
+number_bits (suc _) [] = none
+number_bits (suc count) (bit ∷ bits) = on_some (number_bits count bits) (λ more. some (bit + 2 * more.0, more.1))
+
+-- Every eight bits as a byte.
+abbrev pub packed : List ℕ → List ℕ
+packed (a ∷ (b ∷ (c ∷ (d ∷ (e ∷ (f ∷ (g ∷ (h ∷ rest)))))))) = (a + 2 * (b + 2 * (c + 2 * (d + 2 * (e + 2 * (f + 2 * (g + 2 * h))))))) ∷ packed rest
+packed _ = []
+
+-- The whole bytes after these bits, without what is left of a byte that they begin in.
+abbrev pub bytes_left : List ℕ → List ℕ
+bytes_left bits = packed (drop (length bits % 8) bits)
+
+-- ---- Huffman codes (RFC 1951, 3.2.2)
+
+-- The symbols of each width from 1 up, in order. This gives every symbol's code.
+abbrev pub Rows : Type 0
+Rows = List (List ℕ)
+
+abbrev pub of_width : (width : ℕ) → List ℕ → (symbol : ℕ) → List ℕ
+of_width _ [] _ = []
+of_width width (first ∷ widths) symbol = cond (eqb first width) (symbol ∷ of_width width widths (suc symbol)) (of_width width widths (suc symbol))
+
+abbrev pub rows_from : (left width : ℕ) → List ℕ → Rows
+rows_from zero _ _ = []
+rows_from (suc left) width widths = of_width width widths 0 ∷ rows_from left (suc width) widths
+
+-- How many codes of the last width are free, or none if there are too few codes of one.
+abbrev pub free_after : Rows → (free : ℕ) → Option ℕ
+free_after [] free = some free
+free_after (row ∷ rows) free = cond (ltb (free * 2) (length row)) none (free_after rows (free * 2 - length row))
+
+abbrev pub together : Rows → List ℕ
+together [] = []
+together (row ∷ rows) = row ++ together rows
+
+abbrev pub is_single : Rows → Bool
+is_single [] = false
+is_single (row ∷ rows) = eqb (length row) 1 && eqb (length (row ++ together rows)) 1
+
+-- Every code has to be in use, but a single one of one bit can be allowed.
+abbrev pub code_of : (single : Bool) → List ℕ → Option Rows
+code_of single widths = on_some (free_after (rows_from 15 1 widths) 1) (λ free.
+  cond (eqb free 0 || (single && is_single (rows_from 15 1 widths))) (some (rows_from 15 1 widths)) none)
+
+abbrev pub rows_with : List ℕ → List ℕ → Rows
+rows_with [] _ = []
+rows_with (count ∷ counts) symbols = take count symbols ∷ rows_with counts (drop count symbols)
+
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (n ∷ rest) = n + sum rest
+
+abbrev pub rows_now : huffman-Codes → Rows
+rows_now codes = rows_with codes.counts codes.symbols
+
+-- `index` is the place of the bits so far among the codes that are not in the rows before.
+abbrev pub symbol_from : Rows → (index : ℕ) → List ℕ → Option (ℕ × List ℕ)
+symbol_from [] _ _ = none
+symbol_from (_ ∷ _) _ [] = none
+symbol_from (row ∷ rows) index (bit ∷ bits) = cond (ltb (index * 2 + bit) (length row)) (on_some (get_elem? row (index * 2 + bit)) (λ symbol. some (symbol, bits)))
+  (symbol_from rows (index * 2 + bit - length row) bits)
+
+abbrev pub symbol_in : Rows → List ℕ → Option (ℕ × List ℕ)
+symbol_in rows bits = symbol_from rows 0 bits
+
+-- ---- Blocks (RFC 1951, 3.2.3 to 3.2.7)
+
+-- The least length or distance of each symbol, and how many more bits say how much to add.
+abbrev pub Steps : Type 0
+Steps = List (ℕ × ℕ)
+
+abbrev pub small_steps : Steps → Bool
+small_steps [] = true
+small_steps (step ∷ steps) = (leb step.0 32768 && leb step.1 13) && small_steps steps
+
+abbrev pub length_steps : Steps
+length_steps = (3, 0) ∷ (4, 0) ∷ (5, 0) ∷ (6, 0) ∷ (7, 0) ∷ (8, 0) ∷ (9, 0) ∷ (10, 0) ∷ (11, 1) ∷ (13, 1) ∷ (15, 1) ∷ (17, 1) ∷ (19, 2) ∷ (23, 2) ∷ (27, 2) ∷ (31, 2)
+  ∷ (35, 3) ∷ (43, 3) ∷ (51, 3) ∷ (59, 3) ∷ (67, 4) ∷ (83, 4) ∷ (99, 4) ∷ (115, 4) ∷ (131, 5) ∷ (163, 5) ∷ (195, 5) ∷ (227, 5) ∷ (258, 0) ∷ []
+
+abbrev pub distance_steps : Steps
+distance_steps = (1, 0) ∷ (2, 0) ∷ (3, 0) ∷ (4, 0) ∷ (5, 1) ∷ (7, 1) ∷ (9, 2) ∷ (13, 2) ∷ (17, 3) ∷ (25, 3) ∷ (33, 4) ∷ (49, 4) ∷ (65, 5) ∷ (97, 5) ∷ (129, 6) ∷ (193, 6)
+  ∷ (257, 7) ∷ (385, 7) ∷ (513, 8) ∷ (769, 8) ∷ (1025, 9) ∷ (1537, 9) ∷ (2049, 10) ∷ (3073, 10) ∷ (4097, 11) ∷ (6145, 11) ∷ (8193, 12) ∷ (12289, 12) ∷ (16385, 13) ∷ (24577, 13) ∷ []
+
+abbrev pub step_in : Steps → (symbol : ℕ) → List ℕ → Option (ℕ × List ℕ)
+step_in steps symbol bits = on_some (get_elem? steps symbol) (λ step. on_some (number_bits step.1 bits) (λ more. some (step.0 + more.0, more.1)))
+
+-- The length and the distance of a copy.
+abbrev pub pair_in : (distances : Option Rows) → (symbol : ℕ) → List ℕ → Option ((ℕ × ℕ) × List ℕ)
+pair_in distances symbol bits = on_some (step_in length_steps (symbol - 257) bits) (λ size. on_some distances (λ rows. on_some (symbol_in rows size.1) (λ code.
+  on_some (step_in distance_steps code.0 code.1) (λ back. some ((size.0, back.0), back.1)))))
+
+-- No copy starts before `start`, where this member begins, and the output has at most `limit` bytes.
+abbrev pub repeat_step : (limit start : ℕ) → (distances : Option Rows) → (out : List ℕ) → (symbol : ℕ) → List ℕ → Read
+repeat_step limit start distances out symbol bits = on_some (pair_in distances symbol bits) (λ it.
+  cond (ltb (length out - start) it.0.1 || ltb (limit - length out) it.0.0) none (some (copied it.0.1 it.0.0 out, it.1)))
+
+abbrev pub symbol_step : (limit start : ℕ) → (distances : Option Rows) → (out : List ℕ) → (symbol : ℕ) → List ℕ → Read
+symbol_step limit start distances out symbol bits = cond (ltb symbol 256) (cond (leb limit (length out)) none (some (out ++ (symbol ∷ []), bits)))
+  (repeat_step limit start distances out symbol bits)
+
+-- Symbol 256 ends the block. Each symbol takes a bit or more, so there are at most as many as there are bits.
+abbrev pub symbols_from : (steps limit start : ℕ) → (literals : Rows) → (distances : Option Rows) → (out : List ℕ) → List ℕ → Read
+symbols_from zero _ _ _ _ _ _ = none
+symbols_from (suc steps) limit start literals distances out bits = on_some (symbol_in literals bits) (λ it. cond (eqb it.0 256) (some (out, it.1))
+  (on_some (symbol_step limit start distances out it.0 it.1) (λ it. symbols_from steps limit start literals distances it.0 it.1)))
+
+abbrev pub fixed_literals : List ℕ
+fixed_literals = replicate 144 8 ++ (replicate 112 9 ++ (replicate 24 7 ++ replicate 8 8))
+
+abbrev pub Pair : Type 0
+Pair = Rows × Option Rows
+
+abbrev pub distances_now : Option huffman-Codes → Option Rows
+distances_now none = none
+distances_now (some codes) = some (rows_now codes)
+
+abbrev pub pair_now : huffman-Codes × Option huffman-Codes → Pair
+pair_now it = (rows_now it.0, distances_now it.1)
+
+abbrev pub fixed_pair : Option Pair
+fixed_pair = on_some (code_of false fixed_literals) (λ literals. some (literals, code_of false (replicate 32 5)))
+
+-- The order in which the widths of the code for widths come.
+abbrev pub width_order : List ℕ
+width_order = 16 ∷ 17 ∷ 18 ∷ 0 ∷ 8 ∷ 7 ∷ 9 ∷ 6 ∷ 10 ∷ 5 ∷ 11 ∷ 4 ∷ 12 ∷ 3 ∷ 13 ∷ 2 ∷ 14 ∷ 1 ∷ 15 ∷ []
+
+abbrev pub small_widths : (order : List ℕ) → (made : List ℕ) → List ℕ → Option (List ℕ × List ℕ)
+small_widths [] made bits = some (made, bits)
+small_widths (place ∷ order) made bits = on_some (number_bits 3 bits) (λ it. small_widths order (native.List.set made place it.0) it.1)
+
+-- What a symbol of the code for widths stands for: a width, and how often it comes.
+abbrev pub width_run : (symbol : ℕ) → (made : List ℕ) → List ℕ → Option ((ℕ × ℕ) × List ℕ)
+width_run symbol made bits = cond (ltb symbol 16) (some ((symbol, 1), bits))
+  (cond (eqb symbol 16) (on_some (get_elem? made (length made - 1)) (λ last. on_some (number_bits 2 bits) (λ more. some ((last, more.0 + 3), more.1))))
+  (cond (eqb symbol 17) (on_some (number_bits 3 bits) (λ more. some ((0, more.0 + 3), more.1)))
+    (on_some (number_bits 7 bits) (λ more. some ((0, more.0 + 11), more.1)))))
+
+abbrev pub widths_from : (steps total : ℕ) → Rows → (made : List ℕ) → List ℕ → Option (List ℕ × List ℕ)
+widths_from zero _ _ _ _ = none
+widths_from (suc steps) total rows made bits = cond (leb total (length made)) (some (made, bits)) (on_some (symbol_in rows bits) (λ symbol.
+  on_some (width_run symbol.0 made symbol.1) (λ run. cond (ltb (total - length made) run.0.1) none (widths_from steps total rows (made ++ replicate run.0.1 run.0.0) run.1))))
+
+-- Symbol 256 needs a code. One distance of width zero says that there are only literals.
+abbrev pub pair_of : (literals distances : ℕ) → (widths : List ℕ) → Option Pair
+pair_of literals distances widths = cond (eqb (get_or widths 256 0) 0) none (on_some (code_of true (take literals widths)) (λ rows.
+  cond (eqb distances 1 && eqb (get_or widths literals 0) 0) (some (rows, none)) (on_some (code_of true (drop literals widths)) (λ far. some (rows, some far)))))
+
+abbrev pub dynamic_with : (literals distances count : ℕ) → List ℕ → Option (Pair × List ℕ)
+dynamic_with literals distances count bits = cond (ltb 286 literals) none (on_some (small_widths (take count width_order) (replicate 19 0) bits) (λ small.
+  on_some (code_of false small.0) (λ rows. on_some (widths_from (length small.1 + 1) (literals + distances) rows [] small.1) (λ widths.
+    on_some (pair_of literals distances widths.0) (λ pair. some (pair, widths.1))))))
+
+abbrev pub dynamic_in : List ℕ → Option (Pair × List ℕ)
+dynamic_in bits = on_some (number_bits 5 bits) (λ literals. on_some (number_bits 5 literals.1) (λ distances. on_some (number_bits 4 distances.1) (λ count.
+  dynamic_with (literals.0 + 257) (distances.0 + 1) (count.0 + 4) count.1)))
+
+-- Bytes as they are, after their number and the same with every bit turned.
+abbrev pub stored_step : (limit : ℕ) → (out : List ℕ) → (text : List ℕ) → Read
+stored_step limit out text = on_some (number_in 2 text) (λ size. on_some (number_in 2 size.1) (λ turned.
+  cond (eqb (size.0 + turned.0) 65535 && leb size.0 (limit - length out)) (on_some (taken size.0 turned.1) (λ it. some (out ++ it.0, all_bits it.1))) none))
+
+abbrev pub coded_step : (limit start : ℕ) → (out : List ℕ) → Option (Pair × List ℕ) → Read
+coded_step limit start out it = on_some it (λ it. symbols_from (length it.1) limit start it.0.0 it.0.1 out it.1)
+
+abbrev pub block_step : (limit start : ℕ) → (out : List ℕ) → (kind : ℕ) → List ℕ → Read
+block_step limit start out kind bits = cond (eqb kind 0) (stored_step limit out (bytes_left bits))
+  (cond (eqb kind 1) (coded_step limit start out (on_some fixed_pair (λ pair. some (pair, bits))))
+  (cond (eqb kind 2) (coded_step limit start out (dynamic_in bits)) none))
+
+-- The first bit says whether a block is the last.
+abbrev pub blocks_from : (steps limit start : ℕ) → (out : List ℕ) → List ℕ → Read
+blocks_from zero _ _ _ _ = none
+blocks_from (suc steps) limit start out bits = on_some (number_bits 1 bits) (λ last. on_some (number_bits 2 last.1) (λ kind.
+  on_some (block_step limit start out kind.0 kind.1) (λ it. cond (eqb last.0 0) (blocks_from steps limit start it.0 it.1) (some it))))
+
+-- ---- Members (RFC 1952, 2.3)
+
+-- One bit of the flags.
+abbrev pub on : (flags bit : ℕ) → Bool
+on flags bit = eqb (flags / bit % 2) 1
+
+abbrev pub after_zero : List ℕ → Option (List ℕ)
+after_zero [] = none
+after_zero (byte ∷ rest) = cond (eqb byte 0) (some rest) (after_zero rest)
+
+abbrev pub if_on : (goes : Bool) → (List ℕ → Option (List ℕ)) → List ℕ → Option (List ℕ)
+if_on goes next text = cond goes (next text) (some text)
+
+abbrev pub after_extra : List ℕ → Option (List ℕ)
+after_extra text = on_some (number_in 2 text) (λ size. on_some (taken size.0 size.1) (λ it. some it.1))
+
+abbrev pub after_check : (whole text : List ℕ) → Option (List ℕ)
+after_check whole text = on_some (number_in 2 text) (λ sum. cond (eqb (crc32 (take (length whole - length text) whole) % 65536) sum.0) (some sum.1) none)
+
+-- What comes after the header.
+abbrev pub after_header : List ℕ → Option (List ℕ)
+after_header text = on_some (taken 10 text) (λ it. cond (eqb (get_or it.0 0 0) 31 && (eqb (get_or it.0 1 0) 139 && (eqb (get_or it.0 2 0) 8 && ltb (get_or it.0 3 0) 32)))
+  (on_some (if_on (on (get_or it.0 3 0) 4) after_extra it.1) (λ rest. on_some (if_on (on (get_or it.0 3 0) 8) after_zero rest) (λ rest.
+    on_some (if_on (on (get_or it.0 3 0) 16) after_zero rest) (if_on (on (get_or it.0 3 0) 2) (after_check text))))) none)
+
+-- After the blocks: the checksum and the size of this member's output.
+abbrev pub after_member : (start : ℕ) → (out text : List ℕ) → Read
+after_member start out text = on_some (number_in 4 text) (λ sum. on_some (number_in 4 sum.1) (λ size.
+  cond (eqb sum.0 (crc32 (drop start out)) && eqb size.0 ((length out - start) % 2 ^ 32)) (some (out, size.1)) none))
+
+abbrev pub member_step : (limit : ℕ) → (out text : List ℕ) → Read
+member_step limit out text = on_some (after_header text) (λ rest. on_some (blocks_from (length (all_bits rest)) limit (length out) out (all_bits rest)) (λ it.
+  after_member (length out) it.0 (bytes_left it.1)))
+
+abbrev pub members_from : (steps limit : ℕ) → (out text : List ℕ) → Option (List ℕ)
+members_from zero _ _ _ = none
+members_from (suc steps) limit out text = on_some (member_step limit out text) (λ it. cond (eqb (length it.1) 0) (some it.0) (members_from steps limit it.0 it.1))
+
+-- One member or more, with this many bytes in all.
+abbrev pub gzip_out : (expected : ℕ) → List ℕ → Option (List ℕ)
+gzip_out expected text = on_some (members_from (length text) expected [] text) (λ out. cond (eqb (length out) expected) (some out) none)
+
+-- ---- Writing with the fixed codes
+
+abbrev pub fixed_width : (symbol : ℕ) → ℕ
+fixed_width symbol = cond (ltb symbol 144) 8 (cond (ltb symbol 256) 9 (cond (ltb symbol 280) 7 8))
+
+abbrev pub fixed_value : (symbol : ℕ) → ℕ
+fixed_value symbol = cond (ltb symbol 144) (symbol + 48) (cond (ltb symbol 256) (symbol + 256) (cond (ltb symbol 280) (symbol - 256) (symbol - 88)))
+
+-- Each step begins where the one before can still reach, and the last reaches past `most`.
+abbrev pub joins : (most : ℕ) → Steps → Bool
+joins _ [] = false
+joins most (step ∷ []) = ltb most (step.0 + 2 ^ step.1)
+joins most (step ∷ (next ∷ steps)) = leb next.0 (step.0 + 2 ^ step.1) && joins most (next ∷ steps)
+
+abbrev pub fixed_rows : Rows
+fixed_rows = rows_from 15 1 fixed_literals
+
+abbrev pub far_rows : Rows
+far_rows = rows_from 15 1 (replicate 32 5)
+
+-- The writer added these bits.
+abbrev pub Wrote : (old new : deflate-Writer) → (added : List ℕ) → Type 0
+Wrote old new added = (more : List ℕ) × (new.«data» ≡ old.«data» ++ more) × (all_bits more ++ bits_in new.used new.word ≡ bits_in old.used old.word ++ added)
+
+-- Reading these bits with the fixed codes turns any output that has at least `reach` bytes into `next` of it, with `more` bytes added.
+abbrev pub Codes : (next : List ℕ → List ℕ) → (more reach : ℕ) → (added : List ℕ) → Type 0
+Codes next more reach added = (limit : ℕ) (out rest : List ℕ) → reach ≤ length out → length out + more ≤ limit
+  → symbols_from (length (added ++ rest)) limit 0 fixed_rows (some far_rows) out (added ++ rest) ≡ symbols_from (length rest) limit 0 fixed_rows (some far_rows) (next out) rest
+
+-- After the three bits before a block, codes for the bytes up to `at`.
+abbrev pub Coded : (input : List ℕ) → (at : ℕ) → (start now : deflate-Writer) → Type 0
+Coded input at start now = (body : List ℕ) × Wrote start now (1 ∷ (1 ∷ (0 ∷ body))) × ((limit : ℕ) (rest : List ℕ) → at ≤ limit
+  → symbols_from (length (body ++ rest)) limit 0 fixed_rows (some far_rows) [] (body ++ rest) ≡ symbols_from (length rest) limit 0 fixed_rows (some far_rows) (take at input) rest)
