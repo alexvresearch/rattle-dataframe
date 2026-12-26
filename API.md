@@ -479,9 +479,19 @@ descending order with nulls last. Both return
 For several keys, import `dataframe::SortKey` and call
 `batch.sort_by_many(&[SortKey::Desc("total"), SortKey::Asc("customer")])`.
 This returns the same result type. The first key sets the order and
-each subsequent key breaks ties. Each key follows its direction's null
-placement. Rows tied on every key, including nulls, keep their input order.
-Repeating a name has no effect. An empty key list keeps the original order.
+each subsequent key breaks ties. By default, nulls come first for
+`Asc` and last for `Desc`.
+
+To choose null placement independently for each key, import
+`dataframe::Nulls` and pass pairs to `batch.sort_by_many_with_nulls`.
+The [ticket queue](examples/tickets.rt) uses
+`(SortKey::Asc("days_left"), Nulls::Last)` followed by
+`(SortKey::Desc("priority"), Nulls::First)`. Tickets without a deadline
+come last. Within each deadline, missing priorities come first.
+
+Two nulls tie, so the next key can still decide their order. Complete
+ties keep their input order. Repeating a name has no effect. An empty
+key list keeps the original order.
 
 The [sorting contract](specs/Sorting.antt) requires a stable permutation
 of row indices for each key, from the last key back to the first. The

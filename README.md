@@ -78,6 +78,7 @@ Oslo    8   12    10
 
 | Task | Example | Guide |
 | --- | --- | --- |
+| Sort tickets with missing deadlines and priorities (main) | [tickets.rt](examples/tickets.rt) | [Null placement](docs/reports.md#choose-where-nulls-go) |
 | Summarize shipments across batches (main) | [shipments.rt](examples/shipments.rt) | [Grouping in memory](docs/reports.md#group-in-memory-batches) |
 | Rank lap times within each heat (main) | [heats.rt](examples/heats.rt) | [Grouped dense ranks](docs/windows.md#rank-lap-times-within-each-heat) |
 | Rank totals and break ties by customer (main) | [ranked.rt](examples/ranked.rt) | [Breaking ties](docs/reports.md#break-ties-with-another-column) |

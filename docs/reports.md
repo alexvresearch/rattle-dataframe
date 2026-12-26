@@ -87,6 +87,24 @@ Ada  500
 Zoe  500
 ```
 
+## Choose where nulls go
+
+Run `./run examples/tickets.rt` on `main` after 0.4.0. The
+[ticket queue](../examples/tickets.rt) puts the nearest deadlines
+first and leaves unscheduled tickets at the end. Within each deadline,
+review tickets without a priority first, then work from high to low
+priority.
+
+```sql
+ORDER BY days_left ASC NULLS LAST, priority DESC NULLS FIRST
+```
+
+Call [`sort_by_many_with_nulls`](../API.md#sorting-a-batch) with
+`(SortKey::Asc("days_left"), Nulls::Last)` and
+`(SortKey::Desc("priority"), Nulls::First)`. The queue starts with
+ticket 45 for review, followed by 46 at priority 5. Tickets 43 and 47
+tie at priority 3 and stay in arrival order.
+
 ## Group a file by two columns
 
 Report the number of rows, number of measurements and mean reading for

@@ -17,6 +17,10 @@ The [shipment example](examples/shipments.rt) uses
 to filter and group two in-memory batches, then sort the totals. SQL
 input is still planned.
 
+The [ticket queue](examples/tickets.rt) sets [null placement per
+key](API.md#sorting-a-batch) to put unscheduled tickets last and
+unassigned priorities first within a deadline.
+
 ## Next
 
 1. SQL queries over the files and tables that the library already reads.
@@ -97,7 +101,7 @@ native x86-64 before generalizing from translated Docker measurements.
 
 ## Planned features
 
-1. **Sort and rank named columns.** Allow explicit null placement for each sort key. Add minimum and average ranks within groups. Measure long runs, random keys and duplicate-heavy partitions.
+1. **Sort and rank named columns.** Add minimum and average ranks within groups. Measure long runs, random keys and duplicate-heavy partitions.
 2. **Pivot and unpivot named columns.** Reshape record batches, aggregate duplicate cells and preserve missing combinations. Bound the number of output columns before allocation. Test sparse and wide results against small reference tables.
 3. **Compound scan filters.** Combine predicates with three-valued Boolean logic. Use Parquet statistics only when excluding a row group cannot change the result. Check output parity and bytes read on selective and unselective files.
 

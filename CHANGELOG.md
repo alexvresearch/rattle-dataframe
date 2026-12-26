@@ -14,8 +14,10 @@
 
 - [Sort a record batch](API.md#sorting-a-batch) by one or more named
   columns. Choose ascending or descending order for each key with
-  `SortKey::Asc` and `SortKey::Desc`. Nulls come first in ascending order
-  and last in descending order. Complete ties keep their input order.
+  `SortKey::Asc` and `SortKey::Desc`. By default nulls come first in
+  ascending order and last in descending order. Use
+  `RecordBatch::sort_by_many_with_nulls` to choose `Nulls::First` or
+  `Nulls::Last` per key. Complete ties keep their input order.
 
 ## 0.4.0
 
