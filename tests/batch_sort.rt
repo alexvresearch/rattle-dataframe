@@ -1,4 +1,4 @@
-use dataframe::{BatchError, Categorical, Column, RecordBatch, TimeUnit, TimeZone};
+use dataframe::{BatchError, Categorical, Column, RecordBatch, SortKey, TimeUnit, TimeZone};
 
 fn stable_text() {
     let rows = RecordBatch::new(vec![
@@ -22,6 +22,10 @@ fn stable_text() {
     let nulls = rows.take(&[4, 1]).unwrap();
     assert_eq!(nulls.sort_by("key").unwrap(), nulls);
     assert_eq!(nulls.sort_by_descending("key").unwrap(), nulls);
+    let by_id = nulls.sort_by_many(&[SortKey::Desc("key"), SortKey::Asc("id")]).unwrap();
+    assert_eq!(by_id, rows.take(&[1, 4]).unwrap());
+    let all_null = [SortKey::Asc("key"), SortKey::Desc("key")];
+    assert_eq!(nulls.sort_by_many(&all_null).unwrap(), nulls);
 }
 
 fn other_keys() {
@@ -45,6 +49,12 @@ fn other_keys() {
     for key in ["amount", "qty", "date", "time", "flag", "bytes", "category"] {
         assert_eq!(rows.sort_by(key).unwrap(), ascending);
         assert_eq!(rows.sort_by_descending(key).unwrap(), descending);
+        let keys = [SortKey::Asc(key), SortKey::Desc("id")];
+        let ranked = rows.sort_by_many(&keys).unwrap();
+        assert_eq!(ranked, rows.take(&[1, 2, 3, 0]).unwrap());
+        let category = ranked.categorical("category").unwrap();
+        assert_eq!(category.labels(), rows.categorical("category").unwrap().labels());
+        assert_eq!(category.codes(), &[None, Some(1), Some(0), Some(0)]);
     }
     let empty = rows.slice(0, 0);
     for batch in [&rows, &empty] {
@@ -52,6 +62,9 @@ fn other_keys() {
             let error = Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" });
             assert_eq!(batch.sort_by(key), error);
             assert_eq!(batch.sort_by_descending(key), error);
+            assert_eq!(batch.sort_by_many(&[SortKey::Asc("id"), SortKey::Desc(key), SortKey::Asc("absent")]), error);
+            assert_eq!(batch.sort_by_many(&[SortKey::Desc("date"), SortKey::Asc("absent"), SortKey::Desc(key)]),
+                Err(BatchError::UnknownColumn("absent".to_string())));
         }
     }
 }
@@ -70,9 +83,46 @@ fn sorted_groups() {
     assert_eq!(ordered.int64("amount").unwrap(), &[Some(11), Some(3), Some(7)]);
     let ranked = ordered.sort_by_descending("amount").unwrap();
     assert_eq!(ranked, ordered.take(&[0, 2, 1]).unwrap());
+    let by_total = [SortKey::Desc("amount"), SortKey::Asc("customer")];
+    assert_eq!(rows.group_sum("customer", "amount").unwrap().sort_by_many(&by_total).unwrap(), ranked);
+}
+
+fn mixed_priority() {
+    let rows = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![
+            Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7),
+        ])),
+        ("region".to_string(), Column::Utf8(vec![
+            Some("B".to_string()), None, Some("A".to_string()), Some("B".to_string()),
+            None, Some("A".to_string()), Some("B".to_string()), Some("A".to_string()),
+        ])),
+        ("total".to_string(), Column::Int64(vec![
+            None, Some(7), Some(2), Some(5), Some(8), None, Some(5), Some(9),
+        ])),
+    ]).unwrap();
+    let ordered = rows.sort_by_many(&[SortKey::Asc("region"), SortKey::Desc("total")]).unwrap();
+    assert_eq!(ordered, rows.take(&[4, 1, 7, 2, 5, 3, 6, 0]).unwrap());
+    let ranked = rows.sort_by_many(&[
+        SortKey::Desc("region"), SortKey::Asc("total"), SortKey::Desc("id"),
+    ]).unwrap();
+    assert_eq!(ranked, rows.take(&[0, 6, 3, 5, 2, 7, 1, 4]).unwrap());
+
+    let repeated = [SortKey::Asc("region"), SortKey::Desc("region"), SortKey::Desc("total")];
+    let single_key = [SortKey::Desc("region")];
+    assert_eq!(rows.sort_by_many(&single_key).unwrap(), rows.sort_by_descending("region").unwrap());
+    assert_eq!(rows.sort_by_many(&repeated).unwrap(), ordered);
+    assert_eq!(rows.sort_by_many(&[]).unwrap(), rows);
+    let empty = rows.slice(0, 0);
+    assert_eq!(empty.sort_by_many(&repeated).unwrap(), empty);
+    assert_eq!(empty.sort_by_many(&[]).unwrap(), empty);
+    let single = rows.slice(4, 1);
+    assert_eq!(single.sort_by_many(&repeated).unwrap(), single);
+    let tied = rows.take(&[6, 3, 6]).unwrap();
+    assert_eq!(tied.sort_by_many(&repeated).unwrap(), tied);
 }
 
 fn main() {
+    mixed_priority();
     stable_text();
     other_keys();
     sorted_groups();

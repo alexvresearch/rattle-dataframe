@@ -1,14 +1,14 @@
-from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, ◌≡◌, ℕ
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ◌≡◌, ℕ
 from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, int_cmp, text_cmp
 from Rattle.dataframe.specs.Categories use label_of
 from Rattle.dataframe.specs.Columns use Table, column_of, gathered, height, on_rows
 from Rattle.dataframe.specs.ParquetSchemas use upto
 from Rattle.dataframe.specs.Reductions use key_cmp, key_label, row_value
-from Rattle.dataframe.types use batch-BatchError, batch-Column
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-sort-SortKey
 from Rattle.dataframe_frame.specs use StableSort
 from RattleOwnership.References use RefValue
-from std.Bool use Bool, cond, false
-from std.List use Perm, map
+from std.Bool use Bool, cond, false, true
+from std.List use Perm, map, reverse, ◌++◌
 
 abbrev pub cell_ref : {K : Type 0} → Option K → Option (RefValue K)
 cell_ref None = None
@@ -20,30 +20,64 @@ row_order descending cmp keys i j =
   let compare = λ (i j : ℕ). key_cmp cmp (row_value i keys) (row_value j keys) in
   cond descending (compare j i) (compare i j)
 
--- One stable permutation of all input positions determines every output column.
-abbrev pub RowsBy : {K : Type 0} → Bool → (K → K → Ordering) → List (Option K) → Table → Result Table batch-BatchError → Type 0
-RowsBy descending cmp keys columns out =
-  let rows = upto (height columns) in
-  (indices : List ℕ) × Perm rows indices ×
-  StableSort (row_order descending cmp keys) rows indices ×
-  (out ≡ Ok (on_rows (λ _. gathered indices) columns))
+-- Each key stably permutes all indices handed to it by the less significant keys.
+abbrev pub ByKey : {K : Type 0} → Bool → (K → K → Ordering) → List (Option K) → List ℕ → List ℕ → Type 0
+ByKey descending cmp keys before after =
+  Perm before after × StableSort (row_order descending cmp keys) before after
 
-abbrev pub SortedOn : Bool → List ℕ → batch-Column → Table → Result Table batch-BatchError → Type 0
-SortedOn descending _ (batch-Column.Int32 v) = RowsBy descending int_cmp v
-SortedOn descending _ (batch-Column.Int64 v) = RowsBy descending int_cmp v
-SortedOn descending _ (batch-Column.Date32 v) = RowsBy descending int_cmp v
-SortedOn descending _ (batch-Column.Timestamp _ _ v) = RowsBy descending int_cmp v
-SortedOn descending _ (batch-Column.Boolean v) = RowsBy descending bool_cmp v
-SortedOn descending _ (batch-Column.Binary v) = RowsBy descending text_cmp v
-SortedOn descending _ (batch-Column.Utf8 v) = RowsBy descending text_cmp v
-SortedOn descending _ (batch-Column.Categorical v) = RowsBy descending text_cmp (map (label_of v.labels) v.codes)
-SortedOn _ name _ = λ _ out. out ≡ Err (batch-BatchError.TypeMismatch name (record { now = key_label }))
+abbrev pub SortPass : Bool → batch-Column → List ℕ → List ℕ → Type 0
+SortPass descending (batch-Column.Int32 v) = ByKey descending int_cmp v
+SortPass descending (batch-Column.Int64 v) = ByKey descending int_cmp v
+SortPass descending (batch-Column.Date32 v) = ByKey descending int_cmp v
+SortPass descending (batch-Column.Timestamp _ _ v) = ByKey descending int_cmp v
+SortPass descending (batch-Column.Boolean v) = ByKey descending bool_cmp v
+SortPass descending (batch-Column.Binary v) = ByKey descending text_cmp v
+SortPass descending (batch-Column.Utf8 v) = ByKey descending text_cmp v
+SortPass descending (batch-Column.Categorical v) = ByKey descending text_cmp (map (label_of v.labels) v.codes)
+SortPass _ _ = λ before after. after ≡ before
+
+abbrev pub SortPlan : Type 0
+SortPlan = List (RefValue batch-Column × Bool)
+
+abbrev pub SortPasses : SortPlan → List ℕ → List ℕ → Type 0
+SortPasses [] before after = after ≡ before
+SortPasses (key ∷ rest) before after =
+  (next : List ℕ) × SortPass key.1 key.0.now before next × SortPasses rest next after
+
+abbrev pub sort_field : batch-sort-SortKey → List ℕ × Bool
+sort_field (batch-sort-SortKey.Asc name) = (name.now, false)
+sort_field (batch-sort-SortKey.Desc name) = (name.now, true)
+
+abbrev pub sortable : batch-Column → Bool
+sortable (batch-Column.Float32 _) = false
+sortable (batch-Column.Float64 _) = false
+sortable _ = true
+
+-- Resolve in priority order. Even a later key with no ties to break must be valid.
+abbrev pub sort_plan : Table → List batch-sort-SortKey → SortPlan → Result SortPlan batch-BatchError
+sort_plan _ [] plan = Ok plan
+sort_plan columns (key ∷ rest) plan =
+  let field = sort_field key in
+  elim (column_of field.0 columns) [
+    None ↦ Err (batch-BatchError.UnknownColumn field.0)
+  | Some column ↦ cond (sortable column)
+      (sort_plan columns rest (plan ++ [ (record { now = column }, field.1) ]))
+      (Err (batch-BatchError.TypeMismatch field.0 (record { now = key_label })))
+  ]
+
+-- All columns follow the same final permutation, including non-key columns.
+abbrev pub SortedPlan : Result SortPlan batch-BatchError → Table → Result Table batch-BatchError → Type 0
+SortedPlan resolved columns out = elim resolved [
+    Err error ↦ out ≡ Err error
+  | Ok plan ↦ (indices : List ℕ) × SortPasses (reverse plan) (upto (height columns)) indices ×
+      (out ≡ Ok (on_rows (λ _. gathered indices) columns))
+  ]
+
+abbrev pub SortedMany : List batch-sort-SortKey → Table → Result Table batch-BatchError → Type 0
+SortedMany keys columns = SortedPlan (sort_plan columns keys []) columns
 
 abbrev pub SortedIn : Bool → List ℕ → Table → Result Table batch-BatchError → Type 0
-SortedIn descending name columns out = elim (column_of name columns) [
-    None ↦ out ≡ Err (batch-BatchError.UnknownColumn name)
-  | Some keys ↦ SortedOn descending name keys columns out
-  ]
+SortedIn descending name = SortedMany [ cond descending (batch-sort-SortKey.Desc (record { now = name })) (batch-sort-SortKey.Asc (record { now = name })) ]
 
 abbrev pub SortedBy : List ℕ → Table → Result Table batch-BatchError → Type 0
 SortedBy = SortedIn false
