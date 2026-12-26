@@ -1,5 +1,6 @@
 use super::{BatchError, Column, RecordBatch, Selection};
 use crate::DataFrame;
+use std::cmp::Reverse;
 
 fn positions(count: usize) -> Vec<usize>
     ensures { result ≡ specs.upto count }
@@ -28,24 +29,44 @@ impl RecordBatch {
     pub fn sort_by(&self, key: &str) -> Result<Self, BatchError>
         ensures { specs.SortedBy key.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
     {
+        self.sort_in(key, false)
+    }
+
+    /// Copy rows in stable descending key order, with nulls last.
+    /// Categories are ordered by their labels. Floating keys are unsupported.
+    pub fn sort_by_descending(&self, key: &str) -> Result<Self, BatchError>
+        ensures { specs.SortedIn true key.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
+        self.sort_in(key, true)
+    }
+
+    fn sort_in(&self, key: &str, descending: bool) -> Result<Self, BatchError>
+        ensures { specs.SortedIn descending key.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
         match self.require(key)? {
-            Column::Int32(v) | Column::Date32(v) => Ok(self.ordered(v)),
-            Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(self.ordered(v)),
-            Column::Boolean(v) => Ok(self.ordered(v)),
-            Column::Binary(v) => Ok(self.ordered(v)),
-            Column::Utf8(v) => Ok(self.ordered(v)),
-            Column::Categorical(v) => Ok(self.ordered(&v.decode())),
+            Column::Int32(v) | Column::Date32(v) => Ok(self.ordered(v, descending)),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(self.ordered(v, descending)),
+            Column::Boolean(v) => Ok(self.ordered(v, descending)),
+            Column::Binary(v) => Ok(self.ordered(v, descending)),
+            Column::Utf8(v) => Ok(self.ordered(v, descending)),
+            Column::Categorical(v) => Ok(self.ordered(&v.decode(), descending)),
             _ => Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" }),
         }
     }
 
     // Compare borrowed keys and move only row indices. The permutation already
     // fits the batch, so use the same gather as take without a second bounds scan.
-    fn ordered<K: Drop + Ord>(&self, keys: &[Option<K>]) -> Self
-        ensures { specs.RowsBy K-Ord.cmp keys.now self.now.columns (Ok result.columns) }
+    fn ordered<K: Drop + Ord>(&self, keys: &[Option<K>], descending: bool) -> Self
+        ensures { specs.RowsBy descending K-Ord.cmp keys.now self.now.columns (Ok result.columns) }
     {
         let rows = DataFrame::new(positions(self.len()));
-        let indices = rows.sort_by_key(|row: &usize| cell(keys, *row)).into_rows();
+        // Reverse the whole nullable key so nulls move last and ties stay stable.
+        let sorted = if descending {
+            rows.sort_by_key(|row: &usize| Reverse(cell(keys, *row)))
+        } else {
+            rows.sort_by_key(|row: &usize| cell(keys, *row))
+        };
+        let indices = sorted.into_rows();
         self.select_rows(Selection::Indices(&indices))
     }
 }

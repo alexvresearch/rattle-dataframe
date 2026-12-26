@@ -4,14 +4,16 @@ mod Sorting ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌≤◌
 from Rattle.core.contracts use cmp-impl-PartialEq-for-A-members, cmp-impl-Eq-for-A-members, cmp-impl-PartialOrd-for-A-members, cmp-impl-Ord-for-A-members, option-Option-impl-Ord-members
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.types use cmp-Reverse
 from Rattle.dataframe.crate.needs use batch-sort-cell-returns-goal, batch-sort-impl-RecordBatch-ordered-returns-goal
 from Rattle.dataframe.crate.proofs.Places use past
-from Rattle.dataframe.specs use cell_ref, height, key_cmp, row_value, upto
+from Rattle.dataframe.specs use cell_ref, height, key_cmp, row_order, row_value, upto
 from Rattle.dataframe_frame.specs use StableSort
 from Rattle.std.contracts use string-String-read-Hidden
 from RattleOwnership.References use RefValue
 from native.List use get_elem?, length
-from std.List use Perm
+from std.Bool use Bool, false, true
+from std.List use List, Perm
 from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -39,8 +41,6 @@ pub batch-sort-impl-RecordBatch-ordered-returns {𝓁} : ⦃the-string-String-re
 batch-sort-impl-RecordBatch-ordered-returns generics known =
   let keys = known.args.keys.now in
   let part = λ (i : ℕ). cell_ref (row_value i keys) in
-  let by-key = known.sort_by_key.ensures.ordered part
-    (λ row k gave. gave.lower.self-returns ∙ gave.lower.cell.ensures) in
   -- Borrowing a key changes neither its null status nor its ordering.
   let cmp = (option-Option-impl-Ord-members (RefValue generics.K.Value)
     (cmp-impl-PartialEq-for-A-members generics.K.Value generics.K-PartialEq)
@@ -52,12 +52,31 @@ batch-sort-impl-RecordBatch-ordered-returns generics known =
       none ↦ (λ b. elim b as (Same none) [ none ↦ refl | some _ ↦ refl ])
     | some x ↦ (λ b. elim b as (Same (some x)) [ none ↦ refl | some _ ↦ refl ])
     ] in
-  let order = λ (i j : ℕ). key_cmp generics.K-Ord.cmp (row_value i keys) (row_value j keys) in
+  let order = λ (down : Bool). row_order down generics.K-Ord.cmp keys in
   let before = known.new-rows.result.rows in
-  let after = known.sort_by_key.result.rows in
-  let agree : (λ i j. cmp (part i) (part j)) ≡ order = λ t i j. same (row_value i keys) (row_value j keys) t in
-  let ordered = subst (λ cmp. StableSort cmp before after) agree by-key in
+  let after = known.if-descending.sorted.rows in
+  let Sorted = λ (down : Bool) (rows : List ℕ). Perm before rows × StableSort (order down) before rows in
+  let sorted : Sorted known.args.descending after = elim known.if-descending.branch [
+    inl way ↦
+      let sort = way.sort_by_key-sorted in
+      let flip : Option (RefValue generics.K.Value) → cmp-Reverse (Option (RefValue generics.K.Value)) =
+        λ it. record { field-0 = it } in
+      let by-key = sort.ensures.ordered (λ row. flip (part row))
+        (λ row k gave. gave.lower.self-returns ∙ ap flip gave.lower.cell.ensures) in
+      let agree : (λ i j. cmp (part j) (part i)) ≡ order true = λ t i j. same (row_value j keys) (row_value i keys) t in
+      let ordered = subst (λ cmp. StableSort cmp before sort.result.rows) agree by-key in
+      subst (λ down. Sorted down after) (sym way.if-descending.is)
+        (subst (Sorted true) (sym (ap (λ it. it.rows) way.sorted-is)) (sort.ensures.same_rows, ordered))
+  | inr way ↦
+      let sort = way.sort_by_key-sorted-else-descending in
+      let by-key = sort.ensures.ordered part
+        (λ row k gave. gave.lower.self-returns ∙ gave.lower.cell.ensures) in
+      let agree : (λ i j. cmp (part i) (part j)) ≡ order false = λ t i j. same (row_value i keys) (row_value j keys) t in
+      let ordered = subst (λ cmp. StableSort cmp before sort.result.rows) agree by-key in
+      subst (λ down. Sorted down after) (sym way.if-descending.is)
+        (subst (Sorted false) (sym (ap (λ it. it.rows) way.sorted-is)) (sort.ensures.same_rows, ordered))
+  ] in
   let all : before ≡ upto (height known.args.self.now.columns) =
     known.new-rows.ensures.value ∙ known.positions.ensures.value ∙ ap upto known.len.ensures.value in
-  (after, subst (λ rows. Perm rows after) all known.sort_by_key.ensures.same_rows,
-    subst (λ rows. StableSort order rows after) all ordered, grind auto)
+  (after, subst (λ rows. Perm rows after) all sorted.0,
+    subst (λ rows. StableSort (order known.args.descending) rows after) all sorted.1, grind auto)
