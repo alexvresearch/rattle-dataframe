@@ -511,12 +511,17 @@ or `Float64` key gives `BatchError::TypeMismatch` with the expected type
 `"non-floating key"`. A sort by another key preserves floating columns.
 See the [ranked report](docs/reports.md#break-ties-with-another-column).
 
-### Dense ranks within a batch
+### Group ranks within a batch
 
-On `main` after 0.4.0, `batch.group_dense_rank(key, order)` takes two
-column names and returns `Result<Vec<usize>, BatchError>`. Each entry
-is one plus the number of distinct smaller order values in that row's
-group. Ranks follow the input rows. The batch stays unchanged.
+On `main` after 0.4.0, both methods take two column names and return
+`Result<Vec<usize>, BatchError>` in input row order. Ranks start at one
+within each group. The batch stays unchanged.
+
+| Call | What counts toward a row's rank | Ranks for 62, 62, 70, 85 |
+| --- | --- | --- |
+| `batch.group_min_rank(key, order)` | Every row in the group with a smaller order value. Ties share their first position, as in SQL `RANK()`. | 1, 1, 3, 4 |
+| `batch.group_dense_rank(key, order)` | Each distinct smaller order value in the group. Ties leave no gaps. | 1, 1, 2, 3 |
+
 See the [lap times example](docs/windows.md#rank-lap-times-within-each-heat).
 
 Null keys form one group. Order values follow the [ascending sort
@@ -1163,7 +1168,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
-| [Grouped dense ranks](specs/GroupRanks.antt) | Each group's distinct smaller values determine its ranks. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
+| [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |

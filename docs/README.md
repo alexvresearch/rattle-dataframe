@@ -26,7 +26,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
 | Filter and group in-memory batches in one call (main) | [Shipment totals](reports.md#group-in-memory-batches) |
 | Group batches by multiple keys and calculate one report | [Grouped reports](reports.md) |
-| Rank lap times within each heat (main) | [Grouped dense ranks](windows.md#rank-lap-times-within-each-heat) |
+| Rank lap times within each heat (main) | [Competition and dense ranks](windows.md#rank-lap-times-within-each-heat) |
 | Rank totals and break ties by customer (main) | [Breaking ties](reports.md#break-ties-with-another-column) |
 | Sort invoice totals by customer (main) | [Ordering a report](reports.md#sort-the-finished-report) |
 | Filter strings and encode repeated labels | [Text and categorical columns](text.md) |

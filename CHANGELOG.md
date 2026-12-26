@@ -8,9 +8,9 @@
   with `GroupReport::aggregate_batches`. One report covers all batches
   and returns the keys followed by the requested aggregates in order.
 
-- [Rank rows within each group](API.md#dense-ranks-within-a-batch) with
-  `RecordBatch::group_dense_rank`. Ties share a rank and leave no gaps.
-  Ranks stay in input order.
+- [Rank rows within each group](API.md#group-ranks-within-a-batch) in
+  input order. Use `RecordBatch::group_min_rank` for competition ranks
+  (1, 1, 3) or `RecordBatch::group_dense_rank` for dense ranks (1, 1, 2).
 
 - [Sort a record batch](API.md#sorting-a-batch) by one or more named
   columns. Choose ascending or descending order for each key with

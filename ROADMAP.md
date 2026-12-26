@@ -8,9 +8,9 @@ The [invoice example](examples/ordered.rt) filters rows, groups them and
 [sorts the report](docs/reports.md#sort-the-finished-report) by one named
 column. The [ranking example](examples/ranked.rt) orders the totals from
 highest to lowest and breaks ties by customer name. The [lap times
-example](examples/heats.rt) gives each row its [dense rank within a
-heat](API.md#dense-ranks-within-a-batch) while keeping the start list in
-order.
+example](examples/heats.rt) compares [competition and dense
+ranks](API.md#group-ranks-within-a-batch) within each heat while
+keeping the start list in order.
 
 The [shipment example](examples/shipments.rt) uses
 [`GroupReport::aggregate_batches`](docs/reports.md#group-in-memory-batches)
@@ -120,7 +120,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
 | Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Text conversions and automatic type promotion |
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks |
-| Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch dense ranks](API.md#dense-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
+| Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots and unpivot | Named column pivots with aggregation, outer joins in scans |
 | Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [calendar grouping](docs/dates.md), [time windows and resampling](docs/time-windows.md) | Named zones, daylight-saving transitions and calendar-aware windows |

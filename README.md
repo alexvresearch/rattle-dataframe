@@ -80,7 +80,7 @@ Oslo    8   12    10
 | --- | --- | --- |
 | Sort tickets with missing deadlines and priorities (main) | [tickets.rt](examples/tickets.rt) | [Null placement](docs/reports.md#choose-where-nulls-go) |
 | Summarize shipments across batches (main) | [shipments.rt](examples/shipments.rt) | [Grouping in memory](docs/reports.md#group-in-memory-batches) |
-| Rank lap times within each heat (main) | [heats.rt](examples/heats.rt) | [Grouped dense ranks](docs/windows.md#rank-lap-times-within-each-heat) |
+| Rank lap times within each heat (main) | [heats.rt](examples/heats.rt) | [Competition and dense ranks](docs/windows.md#rank-lap-times-within-each-heat) |
 | Rank totals and break ties by customer (main) | [ranked.rt](examples/ranked.rt) | [Breaking ties](docs/reports.md#break-ties-with-another-column) |
 | Sort invoice totals by customer (main) | [ordered.rt](examples/ordered.rt) | [Ordering a report](docs/reports.md#sort-the-finished-report) |
 | Track delays by route and direction | [delays.rt](examples/delays.rt) | [JSON Lines](docs/jsonl.md#track-delays-by-route) |

@@ -69,9 +69,9 @@ visitor to process output one batch at a time.
 
 ## Rank lap times within each heat
 
-On `main` after 0.4.0, use [`group_dense_rank`](../API.md#dense-ranks-within-a-batch)
-when you have a complete batch. A later lap can change an earlier
-runner's rank, so collect all entries for each heat before ranking.
+On `main` after 0.4.0, use [group ranks](../API.md#group-ranks-within-a-batch)
+to assign race places or rank distinct lap times. Collect all entries for
+each heat in one batch since a later lap can change an earlier runner's rank.
 
 ```rust
 use dataframe::{Column, RecordBatch};
@@ -80,12 +80,15 @@ let laps = RecordBatch::new(vec![
     ("heat".into(), Column::Int32(vec![Some(1), Some(2), Some(1), Some(2), Some(1), Some(1)])),
     ("seconds".into(), Column::Int64(vec![Some(70), Some(91), Some(62), Some(72), Some(62), Some(85)])),
 ]).unwrap();
-let ranks = laps.group_dense_rank("heat", "seconds").unwrap();
-assert_eq!(ranks, vec![2, 2, 1, 1, 1, 3]);
+let place = laps.group_min_rank("heat", "seconds").unwrap();
+let dense = laps.group_dense_rank("heat", "seconds").unwrap();
+assert_eq!(place, vec![3, 2, 1, 1, 1, 4]);
+assert_eq!(dense, vec![2, 2, 1, 1, 1, 3]);
 ```
 
-In heat one, both 62-second laps rank first. The 70-second lap ranks
-second, followed by the 85-second lap in third. In heat two, 72 seconds
-wins. The [complete program](../examples/heats.rt) prints each rank
-beside its original lap. To exclude untimed laps, call
+In heat one, both 62-second laps rank first. The 70-second lap takes
+third place because two runners finished faster. It has the second
+distinct time, so its dense rank is two. In heat two, 72 seconds wins.
+The [complete program](../examples/heats.rt) prints both ranks beside
+each original lap. To exclude untimed laps, call
 `drop_nulls(&["seconds"])` before ranking. Otherwise nulls tie for first.
