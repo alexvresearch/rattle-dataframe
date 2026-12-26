@@ -2,6 +2,12 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## Unreleased
+
+- [Sort a record batch](API.md#sorting-a-batch) by one named column in
+  ascending order. Nulls come first. Rows with equal keys keep their
+  original order.
+
 ## 0.4.0
 
 Alexy Khrabrov contributed a `rat.toml` for each of the eight crates so

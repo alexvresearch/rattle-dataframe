@@ -2,6 +2,36 @@
 
 [User guide](README.md) · [Report API](../API.md#grouped-reports) · [File queries](scans.md)
 
+## Sort the finished report
+
+Ben's invoice arrives first. You want the final report in alphabetical
+order, and only invoices of at least 250 cents count. Filter before
+grouping, then sort the smaller table of totals.
+
+The [invoice example](../examples/ordered.rt) uses four invoices in
+arrival order.
+
+| Customer | Cents |
+| --- | ---: |
+| Ben | 900 |
+| Ada | 500 |
+| Ada | 250 |
+| Ben | 100 |
+
+It keeps the first three rows. `GroupReport` produces Ben's total first
+because the group arrived first. Calling
+`report.finish().unwrap().sort_by("customer").unwrap()` puts Ada first.
+Run `./run examples/ordered.rt` on `main` after 0.4.0.
+
+```text
+Ada  750
+Ben  900
+```
+
+With multiple batches, update the same report for each batch and sort
+once at the end. [`RecordBatch::sort_by`](../API.md#sorting-a-batch)
+keeps tied rows in input order and puts missing keys first.
+
 ## Group a file by two columns
 
 Report the number of rows, number of measurements and mean reading for

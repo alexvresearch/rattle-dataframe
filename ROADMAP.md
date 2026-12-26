@@ -2,6 +2,12 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
+## On main after 0.4.0
+
+The [invoice example](examples/ordered.rt) filters rows, groups them and
+[sorts the report](docs/reports.md#sort-the-finished-report) by one named
+column. It uses the Rattle API. SQL input is still planned.
+
 ## Next
 
 1. SQL queries over the files and tables that the library already reads.

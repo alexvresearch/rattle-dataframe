@@ -469,6 +469,27 @@ Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical
 - `describe_i32`, `describe_i64`, `describe_f32` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float32 values widen to `f64` before aggregation. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
 
+### Sorting a batch
+
+On `main` after 0.4.0, `batch.sort_by("customer")` returns
+`Result<RecordBatch, BatchError>`. It copies rows into a new batch in
+ascending key order, with nulls first. The input stays unchanged. Rows with equal keys,
+including nulls, keep their original order. Every column follows the
+same row permutation. Names, types and categorical dictionaries stay
+intact.
+
+| Key type | Order |
+| --- | --- |
+| `Int32`, `Int64`, `Date32`, `Timestamp` | Increasing stored value |
+| `Boolean` | False before true |
+| `Utf8`, `Binary` | Lexicographic byte order |
+| `Categorical` | Lexicographic order of the decoded labels |
+
+A missing name gives `BatchError::UnknownColumn`. A `Float32` or
+`Float64` key gives `BatchError::TypeMismatch`. Both checks apply even
+to an empty batch. A sort by another key preserves floating columns.
+See the [invoice report](docs/reports.md#sort-the-finished-report).
+
 ### Editing batches and handling nulls
 
 | Call | Behavior |
@@ -1085,6 +1106,7 @@ also says when it fails and with which error.
 | [Joins of typed rows](dataframe_frame/src/join.rt) | The pairs of each kind of join, the single match of a lookup join, and the as-of match for each strategy and tolerance. |
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
+| [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |

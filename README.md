@@ -78,6 +78,7 @@ Oslo    8   12    10
 
 | Task | Example | Guide |
 | --- | --- | --- |
+| Sort invoice totals by customer (main) | [ordered.rt](examples/ordered.rt) | [Ordering a report](docs/reports.md#sort-the-finished-report) |
 | Track delays by route and direction | [delays.rt](examples/delays.rt) | [JSON Lines](docs/jsonl.md#track-delays-by-route) |
 | Combine CSV and JSON Lines readings by station | [stations.rt](examples/stations.rt) | [Time windows](docs/time-windows.md#a-five-minute-mean) |
 | Convert between Arrow IPC and Parquet | [convert.rt](examples/convert.rt) | [File conversion](docs/columnar.md#convert-a-file-on-disk) |
