@@ -1,0 +1,129 @@
+use dataframe::{Agg, Column, ExprError, GroupReport, RecordBatch, ReportError, ScanError, SortKey, col};
+use dataframe::expr::{lit_bool, lit_i64};
+
+fn filtered_report() {
+    let first = RecordBatch::new(vec![
+        ("site".to_string(), Column::Int32(vec![Some(2), Some(1), None, Some(1)])),
+        ("value".to_string(), Column::Int64(vec![Some(4), None, Some(3), Some(6)])),
+        ("keep".to_string(), Column::Boolean(vec![Some(true), Some(true), Some(true), None])),
+    ]).unwrap();
+    let second = RecordBatch::new(vec![
+        ("keep".to_string(), Column::Boolean(vec![Some(true), Some(false), Some(true), Some(true)])),
+        ("value".to_string(), Column::Int64(vec![Some(8), Some(99), None, Some(9)])),
+        ("site".to_string(), Column::Int32(vec![Some(2), Some(1), None, Some(2)])),
+    ]).unwrap();
+    let output = GroupReport::aggregate_batches(&[first, second], &["site"], &[
+        Agg::size("rows"), Agg::sum("value", "total"), Agg::min("value", "low"),
+        Agg::count("value", "valid"), Agg::mean("value", "avg"), Agg::max("value", "high"),
+    ], Some(&col("keep"))).unwrap();
+    assert_eq!(output, RecordBatch::new(vec![
+        ("site".to_string(), Column::Int32(vec![Some(2), Some(1), None])),
+        ("rows".to_string(), Column::Int64(vec![Some(3), Some(1), Some(2)])),
+        ("total".to_string(), Column::Int64(vec![Some(21), None, Some(3)])),
+        ("low".to_string(), Column::Int64(vec![Some(4), None, Some(3)])),
+        ("valid".to_string(), Column::Int64(vec![Some(3), Some(0), Some(1)])),
+        ("avg".to_string(), Column::Float64(vec![Some(7.0), None, Some(3.0)])),
+        ("high".to_string(), Column::Int64(vec![Some(9), None, Some(3)])),
+    ]).unwrap());
+}
+
+fn unfiltered_and_sorted() {
+    let data = RecordBatch::new(vec![
+        ("value".into(), Column::Int64(vec![Some(5), Some(2), Some(7), Some(3)])),
+        ("channel".into(), Column::Int32(vec![None, Some(2), Some(1), Some(2)])),
+        ("site".into(), Column::Int32(vec![Some(2), Some(1), Some(1), Some(1)])),
+    ]).unwrap();
+    let batches = [data.slice(0, 2), data.slice(2, 0), data.slice(2, 2)];
+    let sums = GroupReport::aggregate_batches(&batches, &["site", "channel"],
+        &[Agg::sum("value", "total")], None).unwrap();
+    assert_eq!(sums.int64("total").unwrap(), &[Some(5), Some(5), Some(7)]);
+    let ranked = sums.sort_by_many(&[SortKey::Desc("total"), SortKey::Asc("site")]).unwrap();
+    assert_eq!(ranked, RecordBatch::new(vec![
+        ("site".into(), Column::Int32(vec![Some(1), Some(1), Some(2)])),
+        ("channel".into(), Column::Int32(vec![Some(1), Some(2), None])),
+        ("total".into(), Column::Int64(vec![Some(7), Some(5), Some(5)])),
+    ]).unwrap());
+}
+
+fn scalar(values: Column) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("k".into(), Column::Int32(vec![None; values.len()])),
+        ("v".into(), values),
+    ]).unwrap()
+}
+
+fn empty_inputs() {
+    let ops = [Agg::sum("v", "total"), Agg::mean("v", "avg"), Agg::size("n")];
+    let data = scalar(Column::Int32(vec![Some(1)]));
+    let empty = RecordBatch::new(vec![
+        ("k".into(), Column::Int32(vec![])),
+        ("total".into(), Column::Int64(vec![])),
+        ("avg".into(), Column::Float64(vec![])),
+        ("n".into(), Column::Int64(vec![])),
+    ]).unwrap();
+    assert_eq!(GroupReport::aggregate_batches(&[], &["k"], &ops, None),
+        Err(ScanError::Report(ReportError::NoBatches)));
+    assert_eq!(GroupReport::aggregate_batches(&[data.slice(0, 0)], &["k"], &ops, None).unwrap(), empty);
+    assert_eq!(GroupReport::aggregate_batches(&[data], &["k"], &ops, Some(&lit_bool(false))).unwrap(), empty);
+}
+
+fn request_errors() {
+    let count = [Agg::size("n")];
+    assert_eq!(GroupReport::aggregate_batches(&[], &[], &count, None),
+        Err(ScanError::Report(ReportError::NoKeys)));
+    assert_eq!(GroupReport::aggregate_batches(&[], &["k"], &[], None),
+        Err(ScanError::Report(ReportError::NoAggregates)));
+    assert_eq!(GroupReport::aggregate_batches(&[], &["k"], &[Agg::size("")], None),
+        Err(ScanError::Report(ReportError::EmptyName)));
+    assert_eq!(GroupReport::aggregate_batches(&[], &["k", "k"], &count, None),
+        Err(ScanError::Report(ReportError::DuplicateName("k".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&[], &["n"], &count, None),
+        Err(ScanError::Report(ReportError::DuplicateName("n".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&[], &["k"], &[Agg::sum("v", "n"), Agg::size("n")], None),
+        Err(ScanError::Report(ReportError::DuplicateName("n".into()))));
+}
+
+fn schema_and_filter_errors() {
+    let sums = [Agg::sum("v", "total")];
+    let batches = [scalar(Column::Int64(vec![Some(1)])), scalar(Column::Int32(vec![]))];
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["k"], &sums, Some(&lit_bool(false))),
+        Err(ScanError::Report(ReportError::SchemaMismatch("v".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["absent"], &sums, None),
+        Err(ScanError::Report(ReportError::UnknownColumn("absent".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["k"], &[Agg::min("x", "low")], None),
+        Err(ScanError::Report(ReportError::UnknownColumn("x".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&[scalar(Column::Boolean(vec![]))], &["k"], &sums, None),
+        Err(ScanError::Report(ReportError::TypeMismatch("v".into()))));
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["k"], &sums, Some(&col("v"))),
+        Err(ScanError::Expr(ExprError::TypeMismatch)));
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["absent"], &sums, Some(&col("missing"))),
+        Err(ScanError::Expr(ExprError::UnknownColumn("missing".into()))));
+    let divisors = [scalar(Column::Int64(vec![Some(1), Some(2)])), scalar(Column::Int64(vec![Some(0)]))];
+    let check = lit_i64(10).div(col("v")).gt(lit_i64(0));
+    assert_eq!(GroupReport::aggregate_batches(&divisors, &["k"], &sums, Some(&check)),
+        Err(ScanError::Expr(ExprError::DivisionByZero(0))));
+}
+
+fn arithmetic_errors() {
+    let sums = [Agg::sum("v", "total")];
+    let batches = [
+        scalar(Column::Int64(vec![Some(-1), Some(i64::MAX)])),
+        scalar(Column::Int64(vec![Some(1)])),
+        scalar(Column::Boolean(vec![])),
+    ];
+    assert_eq!(GroupReport::aggregate_batches(&batches, &["k"], &sums, Some(&col("v").gt(lit_i64(0)))),
+        Err(ScanError::Report(ReportError::Overflow { name: "total".into(), row: 1 })));
+    let floats = [scalar(Column::Float64(vec![None])), scalar(Column::Float64(vec![Some(f64::NAN)]))];
+    assert_eq!(GroupReport::aggregate_batches(&floats, &["k"], &sums, None),
+        Err(ScanError::Report(ReportError::NonFinite { name: "total".into(), row: 1 })));
+}
+
+fn main() {
+    filtered_report();
+    unfiltered_and_sorted();
+    empty_inputs();
+    request_errors();
+    schema_and_filter_errors();
+    arithmetic_errors();
+    println!("ok one grouped report across filtered and unfiltered batches");
+}

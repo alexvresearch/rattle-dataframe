@@ -1,6 +1,6 @@
 use super::{Scan, ScanError, ScanPlan};
 use super::steps::{owned, views};
-use crate::{Agg, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
+use crate::{Agg, Expr, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
 use std::io::{Read, Seek};
 
 ghost { from Prim.Native.Nat use ◌^◌, ◌-◌ };
@@ -43,6 +43,22 @@ impl Reduction {
         }
     }
 
+    fn update_filtered(&mut self, batch: &RecordBatch, filter: Option<&Expr>) -> Result<(), ScanError>
+        ensures {
+            (query : _) (past : _) → specs.Answers query past self.old
+              → elim result [
+                  Err error ↦ specs.ReportInput query filter past batch.now.columns (Err error)
+                | Ok _ ↦ (kept : _) × specs.ReportInput query filter past batch.now.columns (Ok kept)
+                    × specs.Answers query (past ++ [ kept ]) self.new ]
+        }
+    {
+        let Some(expr) = filter else { return self.update(batch); };
+        match batch.filter_expr(expr) {
+            Ok(kept) => return self.update(&kept),
+            Err(error) => return Err(ScanError::Expr(error)),
+        }
+    }
+
     fn finish(self) -> Result<RecordBatch, ScanError>
         ensures { (query : _) (past : _) → specs.Answers query past self → specs.table_given result ≡ specs.query_answer query past }
     {
@@ -75,6 +91,25 @@ impl Reduction {
                 Err(error) => Err(ScanError::TimeWindow(error)),
             },
         }
+    }
+}
+
+impl GroupReport {
+    /// Filter each batch, then group all retained rows in one report.
+    /// None keeps every row. At least one batch is needed to bind the types.
+    pub fn aggregate_batches(
+        batches: &[RecordBatch], keys: &[&str], aggs: &[Agg], filter: Option<&Expr>,
+    ) -> Result<RecordBatch, ScanError>
+        ensures { specs.Aggregated (specs.contents_of keys.now) aggs.now filter batches.now (specs.table_given result) }
+    {
+        let mut report = match Self::new(keys, aggs) {
+            Ok(report) => Reduction::Groups(report),
+            Err(error) => return Err(ScanError::Report(error)),
+        };
+        for batch in batches {
+            report.update_filtered(batch, filter)?;
+        }
+        report.finish()
     }
 }
 

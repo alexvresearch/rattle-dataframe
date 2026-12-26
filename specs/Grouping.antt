@@ -1,13 +1,16 @@
 from Rattle.dataframe.specs.Buckets use BucketsAfter, bucket_fault, resampled
+from Rattle.dataframe.specs.Changes use filtered_by
 from Rattle.dataframe.specs.Columns use Table, same_name
 from Rattle.dataframe.specs.Pruning use Explained
 from Rattle.dataframe.specs.ParquetScans use ExplainsParquet
-from Rattle.dataframe.specs.Reports use ReportAfter, report_fault, reported
+from Rattle.dataframe.specs.Reports use ReportAfter, report_fault, reported, request_fault
 from Rattle.dataframe.specs.Requests use Aggs
-from Rattle.dataframe.specs.Scans use with_step
+from Rattle.dataframe.specs.Running use Runs
+from Rattle.dataframe.specs.Scans use Scanned, in_scan, with_step
 from Rattle.dataframe.specs.Talks use Answer, Question
-from Rattle.dataframe.types use batch-RecordBatch, report-ReportError, scan-Scan, scan-ScanError, scan-grouped-Fold, scan-grouped-GroupedScan, scan-grouped-Reduction, scan-steps-Operation, time_window-TimeWindowError
+from Rattle.dataframe.types use batch-RecordBatch, expr-Expr, report-ReportError, scan-Scan, scan-ScanError, scan-grouped-Fold, scan-grouped-GroupedScan, scan-grouped-Reduction, scan-steps-Operation, time_window-TimeWindowError
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ, ℤ, ⊤
+from RattleOwnership.References use RefValue
 from std.Bool use Bool, cond, ◌||◌
 from std.List use ◌++◌
 
@@ -51,6 +54,35 @@ query_fault (by_time names time width offset aggs) past table = told_time (bucke
 abbrev pub query_answer : Query → (past : List Table) → Result Table scan-ScanError
 query_answer (by_keys names aggs) past = elim (reported names aggs past) [ Ok table ↦ Ok table | Err error ↦ Err (scan-ScanError.Report error) ]
 query_answer (by_time names time width offset aggs) past = elim (resampled names time width offset aggs past) [ Ok table ↦ Ok table | Err error ↦ Err (scan-ScanError.TimeWindow error) ]
+
+-- ---- Grouping batches supplied by the caller
+
+-- Each filter runs on the original batch, before checking the report inputs.
+abbrev pub ReportRows : Option (RefValue expr-Expr) → Table → Scanned → Type 0
+ReportRows None table result = result ≡ Ok table
+ReportRows (Some expr) table result = (value : _) × Runs table expr.now.steps [] value
+  × (result ≡ in_scan scan-ScanError.Expr (filtered_by table value))
+
+-- Either the first error, or precisely the table added to the report.
+abbrev pub ReportInput : Query → Option (RefValue expr-Expr) → List Table → Table → Scanned → Type 0
+ReportInput query filter past table result = (rows : Scanned) × ReportRows filter table rows × elim rows [
+    Err error ↦ result ≡ Err error
+  | Ok kept ↦ elim result [
+        Err error ↦ query_fault query past kept ≡ Some error
+      | Ok added ↦ (query_fault query past kept ≡ None) × (added ≡ kept) ]
+  ]
+
+abbrev pub Aggregating : Query → Option (RefValue expr-Expr) → List Table → List batch-RecordBatch → Scanned → Type 0
+Aggregating query _ past [] result = result ≡ query_answer query past
+Aggregating query filter past (batch ∷ rest) result =
+  (input : Scanned) × ReportInput query filter past batch.columns input × elim input [
+      Err error ↦ result ≡ Err error
+    | Ok kept ↦ Aggregating query filter (past ++ [ kept ]) rest result ]
+
+abbrev pub Aggregated : List (List ℕ) → Aggs → Option (RefValue expr-Expr) → List batch-RecordBatch → Scanned → Type 0
+Aggregated names aggs filter batches result = elim (request_fault names aggs) [
+    Some error ↦ result ≡ Err (scan-ScanError.Report error)
+  | None ↦ Aggregating (by_keys names aggs) filter [] batches result ]
 
 -- ---- Feeding a report
 

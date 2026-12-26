@@ -4,6 +4,7 @@ mod Collecting {𝓁} ⦃this_target : ThisTarget⦄ where
 from Rattle.dataframe.crate.needs use report-table-impl-GroupReport-validate_schema-returns-goal
 from Rattle.dataframe.crate.needs use scan-files-impl-Scan-collect_files-returns-goal
 from Rattle.dataframe.crate.needs use scan-grouped-impl-Fold-add-returns-goal
+from Rattle.dataframe.crate.needs use scan-grouped-impl-Reduction-update_filtered-returns-else-filter-goal, scan-grouped-impl-Reduction-update_filtered-returns-in-Err-goal, scan-grouped-impl-Reduction-update_filtered-returns-in-Ok-goal
 from Rattle.dataframe.crate.needs use scan-grouped-impl-GroupedScan-collect_arrow_file-returns-goal
 from Rattle.dataframe.crate.needs use scan-grouped-impl-GroupedScan-collect_arrow_stream-returns-goal
 from Rattle.dataframe.crate.needs use scan-grouped-impl-GroupedScan-collect_csv-returns-goal
@@ -18,8 +19,9 @@ from Rattle.dataframe.crate.needs use scan-sources-impl-Scan-collect_jsonl-retur
 from Rattle.dataframe.crate.needs use time_window-resample-impl-Resample-validate_schema-returns-goal
 from Rattle.dataframe.crate.proofs.Carrying use csv-seen, file-seen, files-seen, jsonl-seen, parquet-seen, stream-seen
 from Rattle.dataframe.specs use Answers, Folded, Same, SameFold, Folds, FoldsAs, Gathers, Query, Seekers, Table, all_kept, bucket_fault, report_fault, grouped_as, query_fault, table_given
-from Rattle.dataframe.types use batch-RecordBatch, scan-ScanError, scan-grouped-Fold
-from RattleOwnership.References use MutValue
+from Rattle.dataframe.specs use ReportInput, ReportRows, Runs, filtered_by, in_scan
+from Rattle.dataframe.types use batch-RecordBatch, expr-Expr, expr-ExprError, scan-ScanError, scan-grouped-Fold, scan-grouped-Reduction
+from RattleOwnership.References use MutValue, RefValue
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
 from std.Bool use Bool, false, true
@@ -238,6 +240,51 @@ scan-grouped-impl-Fold-add-returns known = go
             let is = subst (Told query past) way.in-Err.is told in
             ( (past, Some way.in-Err.field-0), gave-up query past batch way.in-Err.field-0 is way.value-is
             , subst (λ it. FoldsAs query it (past, Some way.in-Err.field-0)) (sym known.end-self) way.self-failure-is ) ]
+
+-- ---- Filtering the input to a report
+
+abbrev filter-table : Result batch-RecordBatch expr-ExprError → Result Table expr-ExprError
+filter-table result = elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+
+filter-rows : (table : Table) (filter : Option (RefValue expr-Expr)) (expr : RefValue expr-Expr)
+  (result found : Result batch-RecordBatch expr-ExprError) → filter ≡ Some expr → result ≡ found
+  → ((value : _) × Runs table expr.now.steps [] value × (filter-table result ≡ filtered_by table value))
+  → ReportRows filter table (in_scan scan-ScanError.Expr (filter-table found))
+filter-rows table filter expr result found asked is (value, runs, kept) =
+  subst (λ it. ReportRows it table (in_scan scan-ScanError.Expr (filter-table found))) (sym asked)
+    (value, runs, ap (in_scan scan-ScanError.Expr) (sym (ap filter-table is) ∙ kept))
+
+with-rows : (query : Query) (filter : Option (RefValue expr-Expr)) (past : List Table) (table kept : Table)
+  (after : scan-grouped-Reduction) (result : Result ⊤ scan-ScanError) → ReportRows filter table (Ok kept)
+  → elim result [
+      Err error ↦ query_fault query past kept ≡ Some error
+    | Ok _ ↦ (query_fault query past kept ≡ None) × Answers query (past ++ [ kept ]) after ]
+  → elim result [
+      Err error ↦ ReportInput query filter past table (Err error)
+    | Ok _ ↦ (added : _) × ReportInput query filter past table (Ok added) × Answers query (past ++ [ added ]) after ]
+with-rows _ _ _ _ kept _ (Err _) rows failed = (Ok kept, rows, failed)
+with-rows _ _ _ _ kept _ (Ok _) rows (good, answers) = (kept, (Ok kept, rows, (good, refl)), answers)
+
+pub scan-grouped-impl-Reduction-update_filtered-returns-else-filter : scan-grouped-impl-Reduction-update_filtered-returns-else-filter-goal {𝓁}
+scan-grouped-impl-Reduction-update_filtered-returns-else-filter known query past before =
+  let table = known.args.batch.now.columns in
+  with-rows query known.args.filter past table table known.args.self.new known.update.result
+    (subst (λ it. ReportRows it table (Ok table)) (sym known.in-None.is) refl)
+    (known.update.ensures.value query past before)
+
+pub scan-grouped-impl-Reduction-update_filtered-returns-in-Ok : scan-grouped-impl-Reduction-update_filtered-returns-in-Ok-goal {𝓁}
+scan-grouped-impl-Reduction-update_filtered-returns-in-Ok known query past before =
+  let table = known.args.batch.now.columns in
+  with-rows query known.args.filter past table known.in-Ok.field-0.columns known.args.self.new known.update-in-Ok.result
+    (filter-rows table known.args.filter known.in-Some.field-0 known.filter_expr.result (Ok known.in-Ok.field-0)
+      known.in-Some.is known.in-Ok.is known.filter_expr.ensures.value)
+    (known.update-in-Ok.ensures.value query past before)
+
+pub scan-grouped-impl-Reduction-update_filtered-returns-in-Err : scan-grouped-impl-Reduction-update_filtered-returns-in-Err-goal {𝓁}
+scan-grouped-impl-Reduction-update_filtered-returns-in-Err known _ _ _ =
+  (Err (scan-ScanError.Expr known.in-Err.field-0),
+    filter-rows known.args.batch.now.columns known.args.filter known.in-Some.field-0 known.filter_expr.result (Err known.in-Err.field-0)
+      known.in-Some.is known.in-Err.is known.filter_expr.ensures.value, refl)
 
 -- ---- Trying a report on no rows
 
