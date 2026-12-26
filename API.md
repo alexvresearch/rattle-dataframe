@@ -471,14 +471,17 @@ Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical
 
 ### Sorting a batch
 
-On `main` after 0.4.0, `batch.sort_by("customer")` returns
-`Result<RecordBatch, BatchError>`. It copies rows into a new batch in
-ascending key order, with nulls first. The input stays unchanged. Rows with equal keys,
-including nulls, keep their original order. Every column follows the
-same row permutation. Names, types and categorical dictionaries stay
-intact.
+On `main` after 0.4.0, use `batch.sort_by("customer")` for ascending
+order with nulls first, or `batch.sort_by_descending("total")` for
+descending order with nulls last. Both return
+`Result<RecordBatch, BatchError>` and leave the input unchanged.
 
-| Key type | Order |
+Equal keys, including nulls, keep their input order in either direction.
+The [sorting contract](specs/Sorting.antt) requires every column to follow
+the same stable permutation. Names, types and categorical dictionaries
+stay intact.
+
+| Key type | Ascending order |
 | --- | --- |
 | `Int32`, `Int64`, `Date32`, `Timestamp` | Increasing stored value |
 | `Boolean` | False before true |

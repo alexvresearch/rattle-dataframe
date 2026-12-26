@@ -28,9 +28,13 @@ Ada  750
 Ben  900
 ```
 
+For the highest totals first, call
+`report.finish().unwrap().sort_by_descending("total").unwrap()`.
+Ben's 900 cents come before Ada's 750. Missing totals come last.
+
 With multiple batches, update the same report for each batch and sort
-once at the end. [`RecordBatch::sort_by`](../API.md#sorting-a-batch)
-keeps tied rows in input order and puts missing keys first.
+once at the end. [Both sort methods](../API.md#sorting-a-batch) preserve
+the report's order within each tie.
 
 ## Group a file by two columns
 

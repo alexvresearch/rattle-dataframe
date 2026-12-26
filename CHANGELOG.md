@@ -4,9 +4,9 @@
 
 ## Unreleased
 
-- [Sort a record batch](API.md#sorting-a-batch) by one named column in
-  ascending order. Nulls come first. Rows with equal keys keep their
-  original order.
+- [Sort a record batch](API.md#sorting-a-batch) by one named column.
+  Nulls come first in ascending order and last in descending order.
+  Rows with equal keys keep their original order in both directions.
 
 ## 0.4.0
 
