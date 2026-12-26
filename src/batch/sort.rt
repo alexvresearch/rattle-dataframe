@@ -1,0 +1,51 @@
+use super::{BatchError, Column, RecordBatch, Selection};
+use crate::DataFrame;
+
+fn positions(count: usize) -> Vec<usize>
+    ensures { result ≡ specs.upto count }
+{
+    let mut places = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        places.push(i);
+        i += 1;
+    }
+    places
+}
+
+fn cell<K: Drop>(keys: &[Option<K>], row: usize) -> Option<&K>
+    ensures { result ≡ specs.cell_ref (specs.row_value row keys.now) }
+{
+    match keys.get(row) {
+        Some(Some(value)) => Some(value),
+        _ => None,
+    }
+}
+
+impl RecordBatch {
+    /// Copy rows in stable ascending key order, with nulls first.
+    /// Categories are ordered by their labels. Floating keys are unsupported.
+    pub fn sort_by(&self, key: &str) -> Result<Self, BatchError>
+        ensures { specs.SortedBy key.now self.now.columns (elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]) }
+    {
+        match self.require(key)? {
+            Column::Int32(v) | Column::Date32(v) => Ok(self.ordered(v)),
+            Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(self.ordered(v)),
+            Column::Boolean(v) => Ok(self.ordered(v)),
+            Column::Binary(v) => Ok(self.ordered(v)),
+            Column::Utf8(v) => Ok(self.ordered(v)),
+            Column::Categorical(v) => Ok(self.ordered(&v.decode())),
+            _ => Err(BatchError::TypeMismatch { name: key.to_string(), expected: "non-floating key" }),
+        }
+    }
+
+    // Compare borrowed keys and move only row indices. The permutation already
+    // fits the batch, so use the same gather as take without a second bounds scan.
+    fn ordered<K: Drop + Ord>(&self, keys: &[Option<K>]) -> Self
+        ensures { specs.RowsBy K-Ord.cmp keys.now self.now.columns (Ok result.columns) }
+    {
+        let rows = DataFrame::new(positions(self.len()));
+        let indices = rows.sort_by_key(|row: &usize| cell(keys, *row)).into_rows();
+        self.select_rows(Selection::Indices(&indices))
+    }
+}
