@@ -1,0 +1,84 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, ◌∷◌, ◌++◌, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Traits.Cmp use Ordering, bool_cmp, int_cmp, nat_cmp, text_cmp
+from Rattle.dataframe.specs.Categories use label_of
+from Rattle.dataframe.specs.Columns use Table, column_of, height
+from Rattle.dataframe.specs.Reductions use key_cmp, key_label, row_value
+from Rattle.dataframe.specs.Sorting use cell_ref
+from Rattle.dataframe.types use batch-BatchError, batch-Column
+from Rattle.dataframe_frame.specs use lesser, tallied
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from RattleOwnership.References use RefValue
+from native.List use replicate, set
+from std.List use map
+
+-- Append each input position to the list for its key. Null has its own list.
+mod _ {K : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub partition_rows : List K → ℕ → List (RefValue K × List ℕ) → List (List ℕ)
+  partition_rows [] _ groups = map (λ it. it.1) groups
+  partition_rows (k ∷ rest) row groups =
+    let eq = λ (other : RefValue K). cmp k other.now in
+    let old : List ℕ = elim (lookup eq groups) [ None ↦ [] | Some rows ↦ rows ] in
+    let rows = old ++ [ row ] in
+    partition_rows rest (row + 1) (altered eq (Some (record { now = k }, rows)) (Some rows) groups)
+
+  abbrev pub row_groups : List K → List (List ℕ)
+  row_groups keys = partition_rows keys 0 []
+
+abbrev pub partitions : List ℕ → batch-Column → Result (List (List ℕ)) batch-BatchError
+partitions _ (batch-Column.Int32 v) = Ok (row_groups (key_cmp int_cmp) v)
+partitions _ (batch-Column.Int64 v) = Ok (row_groups (key_cmp int_cmp) v)
+partitions _ (batch-Column.Date32 v) = Ok (row_groups (key_cmp int_cmp) v)
+partitions _ (batch-Column.Timestamp _ _ v) = Ok (row_groups (key_cmp int_cmp) v)
+partitions _ (batch-Column.Boolean v) = Ok (row_groups (key_cmp bool_cmp) v)
+partitions _ (batch-Column.Binary v) = Ok (row_groups (key_cmp text_cmp) v)
+partitions _ (batch-Column.Utf8 v) = Ok (row_groups (key_cmp text_cmp) v)
+partitions _ (batch-Column.Categorical v) = Ok (row_groups (key_cmp nat_cmp) v.codes)
+partitions name _ = Err (batch-BatchError.TypeMismatch name (record { now = key_label }))
+
+-- Pair each rank with the original position from the same group.
+abbrev pub scatter : List ℕ → List ℕ → List ℕ → List ℕ
+scatter out [] _ = out
+scatter out (_ ∷ _) [] = out
+scatter out (row ∷ rows) (rank ∷ ranks) = scatter (set out row rank) rows ranks
+
+-- One plus the number of distinct strictly smaller values.
+abbrev pub dense_ranks : {K : Type 0} → (K → K → Ordering) → List K → List ℕ
+dense_ranks order keys =
+  let unique = tallied order keys [] in
+  map (λ k. lesser order true k unique + 1) keys
+
+mod _ {K : Type 0} (cmp : K → K → Ordering) (values : List (Option K)) where
+  -- Only the cells at this group's positions enter the ranking.
+  abbrev pub dense_values : List ℕ → List ℕ
+  dense_values rows =
+    let keys = map (λ row. cell_ref (row_value row values)) rows in
+    let order = key_cmp (λ (a b : RefValue K). cmp a.now b.now) in
+    dense_ranks order keys
+
+  abbrev pub group_ranks : List (List ℕ) → List ℕ → List ℕ
+  group_ranks [] out = out
+  group_ranks (rows ∷ rest) out = group_ranks rest (scatter out rows (dense_values rows))
+
+abbrev pub rank_groups : List ℕ → batch-Column → List (List ℕ) → ℕ → Result (List ℕ) batch-BatchError
+rank_groups _ (batch-Column.Int32 v) groups n = Ok (group_ranks int_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Int64 v) groups n = Ok (group_ranks int_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Date32 v) groups n = Ok (group_ranks int_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Timestamp _ _ v) groups n = Ok (group_ranks int_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Boolean v) groups n = Ok (group_ranks bool_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Binary v) groups n = Ok (group_ranks text_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Utf8 v) groups n = Ok (group_ranks text_cmp v groups (replicate n 0))
+rank_groups _ (batch-Column.Categorical v) groups n = Ok (group_ranks text_cmp (map (label_of v.labels) v.codes) groups (replicate n 0))
+rank_groups name _ _ _ = Err (batch-BatchError.TypeMismatch name (record { now = key_label }))
+
+abbrev pub group_dense_rank : Table → List ℕ → List ℕ → Result (List ℕ) batch-BatchError
+group_dense_rank columns key order = elim (column_of key columns) [
+    None ↦ Err (batch-BatchError.UnknownColumn key)
+  | Some keys ↦ elim (column_of order columns) [
+      None ↦ Err (batch-BatchError.UnknownColumn order)
+    | Some values ↦ elim (partitions key keys) [
+        Err error ↦ Err error
+      | Ok groups ↦ rank_groups order values groups (height columns)
+      ]
+    ]
+  ]

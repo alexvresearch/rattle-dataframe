@@ -1,0 +1,108 @@
+use super::{BatchError, Column, RecordBatch};
+use super::sort::cell;
+use crate::DataFrame;
+use std::collections::BTreeMap;
+
+ghost { from native.List use replicate, set };
+ghost { from std.List use map };
+ghost { from RattleOwnership.References use RefValue };
+
+impl RecordBatch {
+    /// One-based ascending dense ranks within each key, in input row order.
+    /// Null keys group together. Null order values tie before present values.
+    /// Both columns must be non-floating. Categories order by label.
+    pub fn group_dense_rank(&self, key: &str, order: &str) -> Result<Vec<usize>, BatchError>
+        ensures { result ≡ specs.group_dense_rank self.now.columns key.now order.now }
+    {
+        let keys = self.require(key)?;
+        let values = self.require(order)?;
+        let groups = partitions(key, keys)?;
+        rank_groups(order, values, groups, self.len())
+    }
+}
+
+fn partitions(name: &str, keys: &Column) -> Result<Vec<Vec<usize>>, BatchError>
+    ensures { result ≡ specs.partitions name.now keys.now }
+{
+    match keys {
+        Column::Int32(v) | Column::Date32(v) => Ok(group_rows(v)),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(group_rows(v)),
+        Column::Boolean(v) => Ok(group_rows(v)),
+        Column::Binary(v) => Ok(group_rows(v)),
+        Column::Utf8(v) => Ok(group_rows(v)),
+        Column::Categorical(v) => Ok(group_rows(v.codes())),
+        _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" }),
+    }
+}
+
+// Index rows by borrowed keys. No payload columns are moved or copied.
+fn group_rows<K: Drop + Ord>(keys: &[K]) -> Vec<Vec<usize>>
+    ensures { result ≡ specs.row_groups K-Ord.cmp keys.now }
+{
+    let mut groups: BTreeMap<&K, Vec<usize>> = BTreeMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        groups.entry(key).or_default().push(i);
+    }
+    let mut rows = Vec::with_capacity(groups.len());
+    for entry in groups { rows.push(entry.1); }
+    rows
+}
+
+fn rank_groups(name: &str, values: &Column, groups: Vec<Vec<usize>>, count: usize) -> Result<Vec<usize>, BatchError>
+    ensures { result ≡ specs.rank_groups name.now values.now groups count }
+{
+    match values {
+        Column::Int32(v) | Column::Date32(v) => Ok(ranks(v, groups, count)),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(ranks(v, groups, count)),
+        Column::Boolean(v) => Ok(ranks(v, groups, count)),
+        Column::Binary(v) => Ok(ranks(v, groups, count)),
+        Column::Utf8(v) => Ok(ranks(v, groups, count)),
+        Column::Categorical(v) => Ok(ranks(&v.decode(), groups, count)),
+        _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" }),
+    }
+}
+
+fn ranks<K: Drop + Ord>(values: &[Option<K>], groups: Vec<Vec<usize>>, count: usize) -> Vec<usize>
+    ensures { result ≡ specs.group_ranks K-Ord.cmp values.now groups (replicate count 0) }
+{
+    let mut output = vec![0usize; count];
+    for group in groups {
+        let rows = DataFrame::new(group);
+        let ranked = rank_one(values, &rows);
+        scatter(&mut output, rows.rows(), ranked.rows());
+    }
+    output
+}
+
+fn rank_one<K: Drop + Ord>(values: &[Option<K>], rows: &DataFrame<usize>) -> DataFrame<usize>
+    ensures { result.rows ≡ specs.dense_values K-Ord.cmp values.now rows.now.rows }
+{
+    dense_by(rows, |row: &usize| -> Option<_>
+        ensures { result ≡ specs.cell_ref (specs.row_value row.now values.now) }
+    { cell(values, *row) })
+}
+
+// Express the typed ranker's selector as a function of the input position.
+fn dense_by<K: Drop + Ord, F: Drop + Fn<0>(&usize) -> K>(rows: &DataFrame<usize>, key: F) -> DataFrame<usize>
+    requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+    ensures ranked {
+        (pick : ℕ → K) → ((row : RefValue ℕ) (k : K) → F-Fn.post key row k → k ≡ pick row.now) →
+        result.rows ≡ specs.dense_ranks K-Ord.cmp (map pick rows.now.rows)
+    }
+{
+    rows.dense_rank_by(key)
+}
+
+fn scatter(output: &mut [usize], rows: &[usize], ranks: &[usize])
+    ensures { output.new ≡ specs.scatter output.old rows.now ranks.now }
+{
+    for (row, rank) in rows.iter().zip(ranks.iter()) {
+        put(output, *row, *rank);
+    }
+}
+
+fn put(list: &mut [usize], i: usize, value: usize)
+    ensures { list.new ≡ set list.old i value }
+{
+    if i < list.len() { list[i] = value; }
+}
