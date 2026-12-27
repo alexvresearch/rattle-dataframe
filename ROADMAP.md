@@ -8,7 +8,7 @@ The [invoice example](examples/ordered.rt) filters rows, groups them and
 [sorts the report](docs/reports.md#sort-the-finished-report) by one named
 column. The [ranking example](examples/ranked.rt) orders the totals from
 highest to lowest and breaks ties by customer name. The [lap times
-example](examples/heats.rt) compares [competition and dense
+example](examples/heats.rt) compares [competition, dense and average
 ranks](API.md#group-ranks-within-a-batch) within each heat while
 keeping the start list in order.
 
@@ -101,7 +101,7 @@ native x86-64 before generalizing from translated Docker measurements.
 
 ## Planned features
 
-1. **Sort and rank named columns.** Add minimum and average ranks within groups. Measure long runs, random keys and duplicate-heavy partitions.
+1. **Sort and rank named columns.** Measure sorting and grouped ranking on long runs, random keys and duplicate-heavy partitions.
 2. **Pivot and unpivot named columns.** Reshape record batches, aggregate duplicate cells and preserve missing combinations. Bound the number of output columns before allocation. Test sparse and wide results against small reference tables.
 3. **Compound scan filters.** Combine predicates with three-valued Boolean logic. Use Parquet statistics only when excluding a row group cannot change the result. Check output parity and bytes read on selective and unselective files.
 
@@ -119,7 +119,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md) and [named expressions](docs/expressions.md) | Explicit keyed alignment and index labels |
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
 | Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Text conversions and automatic type promotion |
-| Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks |
+| Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks for typed rows |
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots and unpivot | Named column pivots with aggregation, outer joins in scans |

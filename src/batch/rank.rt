@@ -1,6 +1,7 @@
 use super::{BatchError, Column, RecordBatch};
 use super::sort::cell;
 use crate::DataFrame;
+use dataframe_floats::{count, exact};
 use std::collections::BTreeMap;
 
 ghost { from native.List use replicate, set };
@@ -26,6 +27,18 @@ impl RecordBatch {
         ensures { result ≡ specs.group_min_rank self.now.columns key.now order.now }
     {
         self.group_rank(key, order, false)
+    }
+
+    /// Average the one-based positions occupied by each tie in its group.
+    /// Null keys group together. Null order values occupy the first positions.
+    /// Both columns must be non-floating. Categories order by label.
+    pub fn group_average_rank(&self, key: &str, order: &str) -> Result<Vec<f64>, BatchError>
+        ensures { result ≡ specs.group_average_rank self.now.columns key.now order.now }
+    {
+        let keys = self.require(key)?;
+        let values = self.require(order)?;
+        let groups = partitions(key, keys)?;
+        average_groups(order, values, groups, self.len())
     }
 
     fn group_rank(&self, key: &str, order: &str, dense: bool) -> Result<Vec<usize>, BatchError>
@@ -125,8 +138,68 @@ fn scatter(output: &mut [usize], rows: &[usize], ranks: &[usize])
     }
 }
 
-fn put(list: &mut [usize], i: usize, value: usize)
+fn put<T: Drop>(list: &mut [T], i: usize, value: T)
     ensures { list.new ≡ set list.old i value }
 {
     if i < list.len() { list[i] = value; }
+}
+
+fn average_groups(name: &str, values: &Column, groups: Vec<Vec<usize>>, count: usize) -> Result<Vec<f64>, BatchError>
+    ensures { result ≡ specs.average_groups name.now values.now groups count }
+{
+    match values {
+        Column::Int32(v) | Column::Date32(v) => Ok(averages(v, groups, count)),
+        Column::Int64(v) | Column::Timestamp(_, _, v) => Ok(averages(v, groups, count)),
+        Column::Boolean(v) => Ok(averages(v, groups, count)),
+        Column::Binary(v) => Ok(averages(v, groups, count)),
+        Column::Utf8(v) => Ok(averages(v, groups, count)),
+        Column::Categorical(v) => Ok(averages(&v.decode(), groups, count)),
+        _ => Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" }),
+    }
+}
+
+fn averages<K: Drop + Ord>(values: &[Option<K>], groups: Vec<Vec<usize>>, len: usize) -> Vec<f64>
+    ensures { result ≡ specs.average_ranks K-Ord.cmp values.now groups (replicate len specs.zero_float) }
+{
+    let mut output = vec![0.0; len];
+    for group in groups {
+        let rows = DataFrame::new(group);
+        let ranked = rank_one(values, &rows, false);
+        let ties = tie_counts(ranked.rows());
+        scatter_average(&mut output, rows.rows(), ranked.rows(), &ties);
+    }
+    output
+}
+
+// Equal competition ranks identify exactly the ties in this group.
+// Index by one-based rank, leaving slot zero unused.
+fn tie_counts(ranks: &[usize]) -> Vec<usize>
+    ensures { result ≡ specs.ties ranks.now }
+{
+    let mut counts = vec![0usize; ranks.len()];
+    counts.push(0);
+    for rank in ranks {
+        let n = frequency(&counts, *rank);
+        put(&mut counts, *rank, n.saturating_add(1));
+    }
+    counts
+}
+
+fn frequency(counts: &[usize], rank: usize) -> usize
+    ensures { result ≡ specs.frequency counts.now rank }
+{
+    match counts.get(rank) {
+        Some(n) => *n,
+        None => 0,
+    }
+}
+
+fn scatter_average(output: &mut [f64], rows: &[usize], ranks: &[usize], ties: &[usize])
+    ensures { output.new ≡ specs.scatter_average output.old rows.now ranks.now ties.now }
+{
+    for (row, rank) in rows.iter().zip(ranks.iter()) {
+        let n = frequency(ties, *rank);
+        let average = count(*rank) + (count(n) - count(1)) / count(2);
+        put(output, *row, exact(average));
+    }
 }

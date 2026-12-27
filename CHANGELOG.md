@@ -10,7 +10,8 @@
 
 - [Rank rows within each group](API.md#group-ranks-within-a-batch) in
   input order. Use `RecordBatch::group_min_rank` for competition ranks
-  (1, 1, 3) or `RecordBatch::group_dense_rank` for dense ranks (1, 1, 2).
+  (1, 1, 3), `RecordBatch::group_dense_rank` for dense ranks (1, 1, 2)
+  or `RecordBatch::group_average_rank` to average tied positions (1.5, 1.5, 3).
 
 - [Sort a record batch](API.md#sorting-a-batch) by one or more named
   columns. Choose ascending or descending order for each key with

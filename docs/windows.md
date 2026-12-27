@@ -82,13 +82,16 @@ let laps = RecordBatch::new(vec![
 ]).unwrap();
 let place = laps.group_min_rank("heat", "seconds").unwrap();
 let dense = laps.group_dense_rank("heat", "seconds").unwrap();
+let average = laps.group_average_rank("heat", "seconds").unwrap();
 assert_eq!(place, vec![3, 2, 1, 1, 1, 4]);
 assert_eq!(dense, vec![2, 2, 1, 1, 1, 3]);
+assert_eq!(average, vec![3.0, 2.0, 1.5, 1.0, 1.5, 4.0]);
 ```
 
-In heat one, both 62-second laps rank first. The 70-second lap takes
+In heat one, the two 62-second laps share first place. They occupy
+positions one and two, so each has average rank 1.5. The 70-second lap takes
 third place because two runners finished faster. It has the second
 distinct time, so its dense rank is two. In heat two, 72 seconds wins.
-The [complete program](../examples/heats.rt) prints both ranks beside
+The [complete program](../examples/heats.rt) prints all three ranks beside
 each original lap. To exclude untimed laps, call
-`drop_nulls(&["seconds"])` before ranking. Otherwise nulls tie for first.
+`drop_nulls(&["seconds"])` before ranking. Otherwise nulls occupy the first positions.
