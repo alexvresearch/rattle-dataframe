@@ -1,7 +1,7 @@
 # Two reports from public data
 
 Run these commands at the repository root. The preparation step uses
-`curl` and a SHA-256 utility. The examples read files under
+`curl` and a SHA-256 utility. The two reports read files under
 `/data` through a read-only mount and write one JSON object per group.
 
 ```sh
@@ -36,6 +36,20 @@ mean and maximum use the recorded distances without trimming outliers.
 The Bronx group includes a 154,650.47-mile entry among 1,156 records.
 Its mean of 419.56 miles is a reason to inspect the data before using it
 as a typical trip distance.
+
+## Export pickup hours
+
+[pickups.rt](pickups.rt) reads only the pickup timestamp column. It emits
+one integer per line in file order, January then February. Hour 0 starts
+at midnight on January 1, 2024. Hour 1439 ends at midnight on March 1.
+Missing timestamps and pickups outside those two months are skipped.
+The pinned inputs contain two out-of-window pickups and no missing
+timestamps. This export keeps 110,126 records. It includes trips of zero
+distance because it counts pickups, unlike the distance report above.
+
+```sh
+./run --data .work/fieldwork examples/fieldwork/pickups.rt > .work/pickup-hours.txt
+```
 
 ## Reproduce the inputs
 

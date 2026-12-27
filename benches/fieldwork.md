@@ -9,6 +9,38 @@ projects three columns from two 20-column Parquet files, keeps 104,412
 of 110,128 trips and joins a CSV directory on pickup location. The
 seven borough groups include separate `Unknown` and `N/A` labels.
 
+## December 2026 replay
+
+[Revision 2b30ab6](https://github.com/alexvresearch/rattle-dataframe/tree/2b30ab6b62c9d90dc10fd0094aa24a788bc7d358) · [Seven rounds and checked outputs](fieldwork-2026-12-27.json) · [File checksums](../examples/fieldwork/SHA256SUMS)
+
+| Report | Engine | Repeat median (ms) | Repeat range (ms) | First median (ms) | Peak (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Penguins | Rattle | 0.090 | 0.077–0.144 | 4.605 | 18.625 |
+| Penguins | pandas | 4.432 | 4.239–5.115 | 75.119 | 150.355 |
+| Penguins | Polars | 1.972 | 1.759–2.437 | 111.654 | 135.324 |
+| Taxi trips | Rattle | 6.075 | 5.865–6.397 | 24.576 | 25.156 |
+| Taxi trips | pandas | 15.723 | 15.078–17.071 | 221.156 | 202.785 |
+| Taxi trips | Polars | 6.942 | 6.672–12.825 | 195.741 | 156.289 |
+
+On 27 December the driver pinned the reports to one logical CPU in a
+Linux x86-64 Docker container under translation on an Apple M4 Pro. It
+rotated Rattle, pandas 3.1.2 and Polars 2.2.0 with PyArrow 27.0.0 and NumPy
+2.5.5 available. Each of seven measured rounds started a fresh process
+per engine and dataset after one warm-up round. The driver checked both
+the first and repeated result against an independent row-by-row calculation.
+Peak is median process high-water memory through the first checked result.
+It includes runtime and package overhead.
+
+Both calls reopen the original files. A repeated read can use cached pages.
+The figures describe these complete reports. They do not isolate a decoder
+or establish a speed change from the earlier runs below. To repeat the
+measurement from the repository root, run
+
+```sh
+sh examples/fieldwork/prepare.sh
+./run benchmark --fieldwork --rounds 7 > .work/fieldwork-replay.json
+```
+
 ## Native Zstandard timings
 
 Measured at [da7c21b](https://github.com/alexvresearch/rattle-dataframe/tree/da7c21b4a4f8731077d71bb5fa69a173e8f3e765)
