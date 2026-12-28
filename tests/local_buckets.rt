@@ -1,0 +1,49 @@
+use dataframe::{Column, TimeUnit, TimeZone};
+use dataframe::temporal::{CalendarUnit, local_buckets};
+
+fn main() {
+    boundaries();
+    let events = Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![Some(-1), Some(0), None, Some(3599), Some(3600)]);
+    let days = local_buckets(&events, CalendarUnit::Day, |_, ticks| ticks.checked_sub(3600).ok_or("range")).unwrap();
+    assert_eq!(days, Column::Int64(vec![Some(-1), Some(-1), None, Some(-1), Some(0)]));
+}
+
+fn boundaries() {
+    use dataframe::{col, RecordBatch};
+    use dataframe::temporal::{parse_date, parse_timestamp, ZoneError};
+    for (unit, hour) in [(TimeUnit::Second, 3_600i64), (TimeUnit::Millisecond, 3_600_000),
+                         (TimeUnit::Microsecond, 3_600_000_000), (TimeUnit::Nanosecond, 3_600_000_000_000)] {
+        let tick = parse_timestamp("2024-03-01T01:00:00Z", unit, TimeZone::Utc).unwrap();
+        let utc = Column::Timestamp(unit, TimeZone::Utc, vec![Some(tick - 1), None, Some(tick)]);
+        let frame = RecordBatch::new(vec![("utc".into(), utc.clone())]).unwrap();
+        for (period, previous) in [(CalendarUnit::Day, "2024-02-29"), (CalendarUnit::Month, "2024-02-01")] {
+            let expected = Column::Int64(vec![Some(parse_date(previous).unwrap() as i64), None,
+                Some(parse_date("2024-03-01").unwrap() as i64)]);
+            for split in 0..=3usize {
+                let mut found = Vec::new();
+                for batch in [frame.slice(0, split), frame.slice(split, 3)] {
+                    let keys = local_buckets(batch.column("utc").unwrap(), period, |actual, time| {
+                        assert_eq!(actual, unit);
+                        time.checked_sub(hour).ok_or("range")
+                    }).unwrap();
+                    let Column::Int64(days) = keys else { panic!("wrong key type"); };
+                    found.extend(days);
+                }
+                assert_eq!(Column::Int64(found), expected);
+            }
+            let control = frame.clone().with_expr("bucket".into(), &col("utc").bucket(period)).unwrap();
+            let same = local_buckets(&utc, period, |_, t| Ok::<i64, &str>(t)).unwrap();
+            assert_eq!(&same, control.column("bucket").unwrap());
+            assert_eq!(frame.column("utc").unwrap(), &utc);
+        }
+    }
+    let day = CalendarUnit::Day;
+    let naive = Column::Timestamp(TimeUnit::Second, TimeZone::Naive, vec![Some(0)]);
+    assert_eq!(local_buckets(&naive, day, |_, _| Err("unexpected")), Err(ZoneError::AlreadyInZone));
+    assert_eq!(local_buckets(&Column::Date32(vec![]), day, |_, _| Err("unexpected")),
+        Err(ZoneError::ExpectedTimestamp));
+    let utc = Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![Some(0), None, Some(i64::MAX)]);
+    assert_eq!(local_buckets(&utc, day, |_, ticks| ticks.checked_add(1).ok_or("range")),
+        Err(ZoneError::ResolveFailed { row: 2, error: "range" }));
+    println!("ok half-open leap day and month keys at all precisions, nulls, UTC and resolver errors");
+}

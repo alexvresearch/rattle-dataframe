@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Group UTC events by local calendar periods](docs/dates.md#group-utc-events-by-local-day)
+  with `temporal::local_buckets`. Use a zone resolver to account for
+  clock changes and keep null timestamps in their own group.
+
 - [Interpolate short gaps](API.md#linear-interpolation-by-group)
   with `DataFrame::interpolate_i32`. Each group uses its own
   observations and rejects repeated or decreasing coordinates.

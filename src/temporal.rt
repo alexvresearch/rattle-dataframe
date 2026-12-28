@@ -81,16 +81,36 @@ pub fn convert_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
     ensures { specs.ConvertedZone (F-Fn.post resolve) column.now target result }
 {
+    map_zone(column, target, None, resolve)
+}
+
+/// Group UTC instants by the local calendar. Each key is the signed epoch
+/// day of the start of its period, suitable for GroupReport across batches.
+pub fn local_buckets<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
+    column: &Column, period: CalendarUnit, resolve: F,
+) -> Result<Column, ZoneError<E>>
+    requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
+    ensures { specs.LocalBuckets (F-Fn.post resolve) column.now period result }
+{
+    map_zone(column, TimeZone::Naive, Some(period), resolve)
+}
+
+fn map_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
+    column: &Column, target: TimeZone, period: Option<CalendarUnit>, resolve: F,
+) -> Result<Column, ZoneError<E>>
+    requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
+    ensures { specs.MappedZone (F-Fn.post resolve) column.now target period result }
+{
     let Column::Timestamp(unit, source, cells) = column else { return Err(ZoneError::ExpectedTimestamp); };
     if same_zone(*source, target) { return Err(ZoneError::AlreadyInZone); }
-    convert_ticks(cells, *unit, target, resolve)
+    convert_ticks(cells, *unit, target, period, resolve)
 }
 
 fn convert_ticks<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
-    cells: &[Option<i64>], unit: TimeUnit, target: TimeZone, resolve: F,
+    cells: &[Option<i64>], unit: TimeUnit, target: TimeZone, period: Option<CalendarUnit>, resolve: F,
 ) -> Result<Column, ZoneError<E>>
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
-    ensures { specs.ZoneRows (F-Fn.post resolve) unit target cells.now [] result }
+    ensures { specs.ZoneRows (F-Fn.post resolve) unit target period cells.now [] result }
 {
     let mut out = Vec::with_capacity(cells.len());
     for cell in cells {
@@ -102,5 +122,8 @@ fn convert_ticks<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
             },
         }
     }
-    Ok(Column::Timestamp(unit, target, out))
+    match period {
+        None => Ok(Column::Timestamp(unit, target, out)),
+        Some(period) => Ok(Column::Int64(dataframe_calendar::timestamp_buckets(&out, unit, period))),
+    }
 }

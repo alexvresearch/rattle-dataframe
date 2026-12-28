@@ -1,6 +1,6 @@
 //! Keep UTC for event identity, and derive a display column for New York.
-use dataframe::{Column, RecordBatch, TimeUnit, TimeZone};
-use dataframe::temporal::{convert_zone, parse_timestamp, ZoneError};
+use dataframe::{Agg, Column, GroupReport, RecordBatch, TimeUnit, TimeZone, parquet};
+use dataframe::temporal::{CalendarUnit, convert_zone, local_buckets, parse_date, parse_timestamp, ZoneError};
 use timezones::{Choice, Instant, LocalError, LocalTime, TickUnit, Zone};
 
 fn fraction(unit: TimeUnit) -> Option<TickUnit> {
@@ -12,12 +12,14 @@ fn fraction(unit: TimeUnit) -> Option<TickUnit> {
     }
 }
 
+fn local_tick(zone: &Zone, unit: TimeUnit, ticks: i64) -> Result<i64, LocalError> {
+    let Some(scale) = fraction(unit) else { return zone.to_local(ticks).ok_or(LocalError::Range); };
+    let local = Instant::from_ticks(ticks, scale).to_local(zone).ok_or(LocalError::Range)?;
+    local.to_ticks(scale).map_err(|_| LocalError::Range)
+}
+
 fn display(utc: &Column, zone: &Zone) -> Result<Column, ZoneError<LocalError>> {
-    convert_zone(utc, TimeZone::Naive, |unit, ticks| {
-        let Some(scale) = fraction(unit) else { return zone.to_local(ticks).ok_or(LocalError::Range); };
-        let local = Instant::from_ticks(ticks, scale).to_local(zone).ok_or(LocalError::Range)?;
-        local.to_ticks(scale).map_err(|_| LocalError::Range)
-    })
+    convert_zone(utc, TimeZone::Naive, |unit, ticks| local_tick(zone, unit, ticks))
 }
 
 fn resolve(local: &Column, zone: &Zone, choice: Choice) -> Result<Column, ZoneError<LocalError>> {
@@ -30,6 +32,10 @@ fn resolve(local: &Column, zone: &Zone, choice: Choice) -> Result<Column, ZoneEr
 
 fn main() {
     let york = Zone::named("America/New_York").unwrap();
+    hourly_report(&york, CalendarUnit::Day, "2026-03-08", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z", 23);
+    hourly_report(&york, CalendarUnit::Day, "2026-11-01", "2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z", 25);
+    hourly_report(&york, CalendarUnit::Month, "2024-02-01", "2024-02-01T05:00:00Z", "2024-03-01T05:00:00Z", 29 * 24);
+
     let ns = TimeUnit::Nanosecond;
     let first = parse_timestamp("2026-11-01T05:30:00.000000123Z", ns, TimeZone::Utc).unwrap();
     let last = parse_timestamp("2026-11-01T06:30:00.000000123Z", ns, TimeZone::Utc).unwrap();
@@ -60,4 +66,38 @@ fn main() {
     let extreme = Column::Timestamp(ns, TimeZone::Utc, vec![None, Some(i64::MIN)]);
     assert_eq!(display(&extreme, &york), Err(ZoneError::ResolveFailed { row: 1, error: LocalError::Range }));
     println!("ok both repeated readings, spring gap, negative ticks and range error");
+}
+
+// Read one observation per UTC hour from two Parquet files. In November
+// the two occurrences of 01:00 fall on opposite sides of the file split.
+fn hourly_report(zone: &Zone, period: CalendarUnit, date: &str, start: &str, end: &str, hours: i64) {
+    let unit = TimeUnit::Millisecond;
+    let first = parse_timestamp(start, unit, TimeZone::Utc).unwrap();
+    let stop = parse_timestamp(end, unit, TimeZone::Utc).unwrap();
+    let mut ticks = vec![Some(first - 1)];
+    let mut t = first;
+    while t < stop {
+        ticks.push(Some(t));
+        t += 3_600_000;
+    }
+    ticks.push(Some(stop));
+    ticks.push(None);
+    let input = RecordBatch::new(vec![
+        ("utc".into(), Column::Timestamp(unit, TimeZone::Utc, ticks)),
+    ]).unwrap();
+    let mut report = GroupReport::new(&["local_start"], &[Agg::size("events")]).unwrap();
+    for part in [input.slice(0, 3), input.slice(3, input.len())] {
+        let file = parquet::write_file(&[part]).unwrap();
+        for batch in parquet::read_file(&file).unwrap() {
+            let keys = local_buckets(batch.column("utc").unwrap(), period,
+                |unit, tick| local_tick(zone, unit, tick)).unwrap();
+            report.update(&batch.with_column("local_start".into(), keys).unwrap()).unwrap();
+        }
+    }
+    let totals = report.finish().unwrap();
+    let labels = totals.int64("local_start").unwrap();
+    assert_eq!(labels[1], Some(parse_date(date).unwrap() as i64));
+    assert_eq!(labels[3], None);
+    assert_eq!(totals.int64("events").unwrap(), &[Some(1), Some(hours), Some(1), Some(1)]);
+    println!("{date} local {period:?} contains {hours} hourly readings");
 }

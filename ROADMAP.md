@@ -4,6 +4,9 @@
 
 ## On main after 0.4.0
 
+[Group UTC events by local day or month](docs/dates.md#group-utc-events-by-local-day)
+across Parquet files. The example covers both 23-hour and 25-hour days.
+
 [Interpolate sensor readings](examples/interpolate.rt) only when
 both observations fall within the chosen [span limit](API.md#linear-interpolation-by-group).
 
@@ -63,7 +66,7 @@ unassigned priorities first within a deadline.
 
 1. SQL queries over the files and tables that the library already reads.
 2. Nested columns in Arrow and Parquet.
-3. Named-zone metadata and calendar-aware local windows.
+3. Named-zone metadata and rolling local calendar windows.
 
 ## New in 0.3
 
@@ -161,7 +164,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots, [named pivot](API.md#pivot-named-columns) and [named unpivot](API.md#unpivot-named-columns) | Named column pivots with aggregation, outer joins in scans |
-| Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [calendar grouping](docs/dates.md), [named-zone conversion](docs/dates.md#convert-a-named-zone), [time windows and resampling](docs/time-windows.md) | Named-zone metadata and calendar-aware windows |
+| Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [local calendar grouping](docs/dates.md#group-utc-events-by-local-day), [named-zone conversion](docs/dates.md#convert-a-named-zone), [time windows and resampling](docs/time-windows.md) | Named-zone metadata and rolling local calendar windows |
 | Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [compact fixed-width types](docs/compact.md) | Regular expressions, decimal, list and struct columns |
 | File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Nested JSON and database adapters |
 | Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [multi-file scans](docs/files.md) with Parquet projection and integer pruning | Compound predicates, page-level skipping and spilling large right tables to disk |

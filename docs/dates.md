@@ -89,6 +89,30 @@ example uses `Only` to reject 02:30 on March 8. Out-of-range ticks
 produce a row error. The original UTC column remains available even
 when a local reading cannot identify a unique instant.
 
+## Group UTC events by local day
+
+For each input batch, call
+[`local_buckets`](../API.md#local-calendar-keys) on the original UTC
+column with `CalendarUnit::Day` or `CalendarUnit::Month`. Add the
+result with `with_column`. Use that field alone or alongside a site
+or device key in one `GroupReport`. Feed all batches to the same
+report before calling `finish`. Missing timestamps group under a
+null key. Only observed groups appear.
+
+The [New York example](../examples/timezones/main.rt) reads two
+Parquet files. Both occurrences of 01:00 on November 1 share one
+local day even though the events arrive from different files.
+With one event per UTC hour the example checks these totals.
+
+| Local period | First instant in UTC | First excluded instant in UTC | Events |
+| --- | --- | --- | ---: |
+| March 8, 2026 | March 8 at 05:00 | March 9 at 04:00 | 23 |
+| November 1, 2026 | November 1 at 04:00 | November 2 at 05:00 | 25 |
+| February 2024 | February 1 at 05:00 | March 1 at 05:00 | 696 |
+
+Local calendar keys identify dates. Keep the UTC timestamps for
+elapsed-time calculations and [fixed-width windows](time-windows.md).
+
 ## Preserve precision across formats
 
 | Column | Arrow IPC | Parquet |
