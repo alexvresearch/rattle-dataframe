@@ -1,0 +1,62 @@
+from RattleGenerated.Prelude use List, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, length, ℕ
+from Prim.Native.Nat use max, ◌+◌, ◌*◌, ◌^◌
+from Rattle.dataframe.specs.Columns use Names, Table, checked, column_of, height, is_used, projection, type_of, using
+from Rattle.dataframe.specs.Changes use concatenated
+from Rattle.dataframe.specs.Picks use among_names
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, batch-unpivot-UnpivotError
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from Rattle.dataframe.specs.Expressions use each_row
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub unpivot_fits : ℕ → ℕ → ℕ → ℕ → Bool
+unpivot_fits rows ids measures limit =
+  let width = ids + 2 in
+  let count = max rows 1 * measures in
+  ltb width (2 ^ 64) && (ltb count (2 ^ 64) && (ltb (count * width) (2 ^ 64) && not (ltb limit (count * width))))
+
+abbrev pub measure_check : Table → List (RefValue (List ℕ)) → batch-DataType → Names → List (RefValue (List ℕ)) → Result (Unit {0}) batch-BatchError
+measure_check _ _ _ _ [] = Ok tt
+measure_check table ids kind seen (name ∷ rest) =
+  cond (among_names name.now ids || is_used name.now seen) (Err (batch-BatchError.DuplicateName name.now))
+    (elim (column_of name.now table) [
+        None ↦ Err (batch-BatchError.UnknownColumn name.now)
+      | Some column ↦ cond (same_type kind (type_of column))
+          (measure_check table ids kind (using name.now seen) rest) (Err batch-BatchError.SchemaMismatch) ])
+
+abbrev pub measure_block : Table → List (RefValue (List ℕ)) → List ℕ → List ℕ → List ℕ → Result Table batch-BatchError
+measure_block table ids name variable value =
+  elim (cond (eqb (length ids) 0) (Ok []) (projection ids table)) [
+      Err error ↦ Err error
+    | Ok columns ↦ elim (column_of name table) [
+        None ↦ Err (batch-BatchError.UnknownColumn name)
+      | Some column ↦ checked ((columns ++ [ (variable, batch-Column.Utf8 (each_row (height table) (λ _. Some name))) ]) ++ [ (value, column) ]) ] ]
+
+abbrev pub more_measures : Table → List (RefValue (List ℕ)) → List ℕ → List ℕ → List (RefValue (List ℕ)) → Table → Result Table batch-BatchError
+more_measures _ _ _ _ [] out = Ok out
+more_measures table ids variable value (name ∷ rest) out = elim (measure_block table ids name.now variable value) [
+    Err error ↦ Err error
+  | Ok block ↦ elim (concatenated out block) [
+      Err error ↦ Err error
+    | Ok next ↦ more_measures table ids variable value rest next ] ]
+
+abbrev pub measure_table : Table → List (RefValue (List ℕ)) → List (RefValue (List ℕ)) → List ℕ → List ℕ → Result Table batch-BatchError
+measure_table _ _ [] _ _ = Err batch-BatchError.NoColumns
+measure_table table ids (name ∷ rest) variable value = elim (column_of name.now table) [
+    None ↦ Err (batch-BatchError.UnknownColumn name.now)
+  | Some column ↦ elim (measure_check table ids (type_of column) [] (name ∷ rest)) [
+      Err error ↦ Err error
+    | Ok _ ↦ elim (measure_block table ids name.now variable value) [
+        Err error ↦ Err error
+      | Ok block ↦ more_measures table ids variable value rest block ] ] ]
+
+abbrev pub unpivoted : Table → List (RefValue (List ℕ)) → List (RefValue (List ℕ)) → List ℕ → List ℕ → ℕ → Result Table batch-unpivot-UnpivotError
+unpivoted table ids measures variable value limit =
+  cond (eqb (length measures) 0) (Err batch-unpivot-UnpivotError.NoMeasures)
+    (cond (unpivot_fits (height table) (length ids) (length measures) limit)
+      (elim (measure_table table ids measures variable value) [
+          Ok out ↦ Ok out
+        | Err error ↦ Err (batch-unpivot-UnpivotError.Batch error) ])
+      (Err batch-unpivot-UnpivotError.LimitExceeded))

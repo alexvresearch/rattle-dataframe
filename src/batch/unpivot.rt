@@ -1,0 +1,111 @@
+use super::{BatchError, Column, DataType, RecordBatch, same_type};
+use super::pick::among;
+use std::collections::BTreeSet;
+
+ghost { from std.List use [] };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum UnpivotError {
+    NoMeasures,
+    LimitExceeded,
+    Batch(BatchError),
+}
+
+// Even empty blocks charge one row so the budget also bounds the schema.
+fn fits(rows: usize, ids: usize, measures: usize, limit: usize) -> bool
+    ensures { result ≡ specs.unpivot_fits rows ids measures limit }
+{
+    let Some(width) = ids.checked_add(2) else { return false; };
+    let Some(count) = rows.max(1).checked_mul(measures) else { return false; };
+    let Some(cells) = count.checked_mul(width) else { return false; };
+    cells <= limit
+}
+
+fn measure_labels(name: &str, n: usize) -> Vec<Option<String>>
+    ensures { result ≡ specs.each_row n (λ _. Some name.now) }
+{
+    let mut out = Vec::with_capacity(n);
+    for row in 0..n {
+        out.push(Some(name.to_string()));
+    }
+    out
+}
+
+impl RecordBatch {
+    /// Stack one block per measure, keeping nulls and the input row order.
+    pub fn unpivot(
+        &self, ids: &[&str], measures: &[&str], variable: &str, value: &str, max_cells: usize,
+    ) -> Result<Self, UnpivotError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.unpivoted self.now.columns ids.now measures.now variable.now value.now max_cells
+        }
+    {
+        if measures.is_empty() { return Err(UnpivotError::NoMeasures); }
+        if !fits(self.len(), ids.len(), measures.len(), max_cells) {
+            return Err(UnpivotError::LimitExceeded);
+        }
+        match self.stack_measures(ids, measures, variable, value) {
+            Ok(batch) => Ok(batch),
+            Err(error) => Err(UnpivotError::Batch(error)),
+        }
+    }
+
+    fn stack_measures(
+        &self, ids: &[&str], measures: &[&str], variable: &str, value: &str,
+    ) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.measure_table self.now.columns ids.now measures.now variable.now value.now
+        }
+    {
+        let Some((&first, rest)) = measures.split_first() else { return Err(BatchError::NoColumns); };
+        let kind = self.require(first)?.data_type();
+        self.check_measures(ids, measures, kind)?;
+        let out = self.measure_block(ids, first, variable, value)?;
+        self.add_measures(ids, rest, variable, value, out)
+    }
+
+    fn check_measures(&self, ids: &[&str], measures: &[&str], kind: DataType) -> Result<(), BatchError>
+        ensures { result ≡ specs.measure_check self.now.columns ids.now kind [] measures.now }
+    {
+        let mut seen = BTreeSet::new();
+        for &name in measures {
+            if among(ids, name) || !seen.insert(name) {
+                return Err(BatchError::DuplicateName(name.to_string()));
+            }
+            if !same_type(kind, self.require(name)?.data_type()) { return Err(BatchError::SchemaMismatch); }
+        }
+        Ok(())
+    }
+
+    fn measure_block(
+        &self, ids: &[&str], name: &str, variable: &str, value: &str,
+    ) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.measure_block self.now.columns ids.now name.now variable.now value.now
+        }
+    {
+        let mut columns = if ids.is_empty() { Vec::new() } else { self.project(ids)?.into_columns() };
+        let labels = measure_labels(name, self.len());
+        columns.push((variable.to_string(), Column::Utf8(labels)));
+        columns.push((value.to_string(), self.require(name)?.clone()));
+        Self::new(columns)
+    }
+
+    fn add_measures(
+        &self, ids: &[&str], rest: &[&str], variable: &str, value: &str, mut out: Self,
+    ) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.more_measures self.now.columns ids.now variable.now value.now rest.now out.columns
+        }
+    {
+        for &name in rest {
+            let block = self.measure_block(ids, name, variable, value)?;
+            out = out.concat(block)?;
+        }
+        Ok(out)
+    }
+}

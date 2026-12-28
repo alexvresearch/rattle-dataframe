@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Unpivot named columns](API.md#unpivot-named-columns) with
+  `RecordBatch::unpivot`. Set a cell budget and keep each observation,
+  including missing measurements.
+
 - [Reindex a batch](API.md#reindex-by-named-keys) on one or more explicit
   keys with `RecordBatch::reindex`. Repeat requests, fill missing matches
   with nulls and reject duplicate source keys.

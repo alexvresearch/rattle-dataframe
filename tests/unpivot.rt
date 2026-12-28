@@ -1,0 +1,69 @@
+use dataframe::{BatchError, Column, RecordBatch, UnpivotError};
+
+fn validation(batch: &RecordBatch) {
+    use UnpivotError::{Batch, LimitExceeded, NoMeasures};
+    let months = ["jan", "feb"];
+    assert_eq!(batch.unpivot(&[], &[], "month", "v", 0), Err(NoMeasures));
+    assert_eq!(batch.unpivot(&[], &["unknown"], "month", "v", 1), Err(LimitExceeded));
+    assert_eq!(batch.unpivot(&[], &["unknown"], "month", "v", 4),
+        Err(Batch(BatchError::UnknownColumn("unknown".into()))));
+    assert_eq!(batch.unpivot(&[], &["site", "jan"], "month", "v", 8),
+        Err(Batch(BatchError::SchemaMismatch)));
+    assert_eq!(batch.unpivot(&[], &["jan", "jan"], "month", "v", 8),
+        Err(Batch(BatchError::DuplicateName("jan".into()))));
+    assert_eq!(batch.unpivot(&["jan"], &months, "month", "v", 12),
+        Err(Batch(BatchError::DuplicateName("jan".into()))));
+    assert_eq!(batch.unpivot(&["site"], &months, "site", "v", 12),
+        Err(Batch(BatchError::DuplicateName("site".into()))));
+    assert_eq!(batch.unpivot(&[], &months, "v", "v", 8),
+        Err(Batch(BatchError::DuplicateName("v".into()))));
+    let empty = batch.slice(0, 0);
+    assert_eq!(empty.unpivot(&[], &months, "month", "v", 3), Err(LimitExceeded));
+    let out = empty.unpivot(&[], &months, "month", "v", 4).unwrap();
+    assert_eq!(out.columns(), &[
+        ("month".into(), Column::Utf8(vec![])), ("v".into(), Column::Int64(vec![])),
+    ]);
+    assert_eq!(empty.unpivot(&[], &["site", "jan"], "month", "v", 4),
+        Err(Batch(BatchError::SchemaMismatch)));
+    let narrow = batch.unpivot(&[], &months, "month", "v", 8).unwrap();
+    assert_eq!(narrow.int64("v").unwrap(), &[Some(42), None, None, Some(8)]);
+    println!("ok empty and heterogeneous schemas, name collisions and exact cell budgets");
+}
+
+fn wide() {
+    let mut fields = Vec::new();
+    let mut names = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..128i64 {
+        let name = format!("m{i}");
+        fields.push((name.clone(), Column::Int64(vec![Some(i), None])));
+        names.push(name);
+        expected.push(Some(i));
+        expected.push(None);
+    }
+    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let batch = RecordBatch::new(fields).unwrap();
+    assert_eq!(batch.unpivot(&[], &refs, "metric", "v", 511), Err(UnpivotError::LimitExceeded));
+    let long = batch.unpivot(&[], &refs, "metric", "v", 512).unwrap();
+    assert_eq!(long.int64("v").unwrap(), expected.as_slice());
+    println!("ok 128 sparse measures match the reference values");
+}
+
+fn main() {
+    wide();
+    let batch = RecordBatch::new(vec![
+        ("site".into(), Column::Utf8(vec![Some("A".into()), None])),
+        ("jan".into(), Column::Int64(vec![Some(42), None])),
+        ("feb".into(), Column::Int64(vec![None, Some(8)])),
+    ]).unwrap();
+    validation(&batch);
+    let months = ["feb", "jan"];
+    let out = batch.unpivot(&["site"], &months, "month", "litres", 12).unwrap();
+    assert_eq!(out.columns(), &[
+        ("site".into(), Column::Utf8(vec![Some("A".into()), None, Some("A".into()), None])),
+        ("month".into(), Column::Utf8(vec![Some("feb".into()), Some("feb".into()), Some("jan".into()), Some("jan".into())])),
+        ("litres".into(), Column::Int64(vec![None, Some(8), Some(42), None])),
+    ]);
+    assert_eq!(batch.unpivot(&["site"], &months, "month", "litres", 11), Err(UnpivotError::LimitExceeded));
+    println!("ok named unpivot follows measure order and preserves nullable identifiers and values");
+}

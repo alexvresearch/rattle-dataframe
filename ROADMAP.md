@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+The [monthly meter report](examples/unpivot.rt) uses
+[bounded unpivot](API.md#unpivot-named-columns) to turn one named
+column per month into one row per site and month.
+
 [Reindex a sales table](examples/reindex.rt) by store and month.
 Requested labels keep their order, missing combinations give nulls
 and duplicate source labels raise an error.
@@ -117,7 +121,7 @@ native x86-64 before generalizing from translated Docker measurements.
 ## Planned features
 
 1. **Sort and rank named columns.** Measure sorting and grouped ranking on long runs, random keys and duplicate-heavy partitions.
-2. **Pivot and unpivot named columns.** Reshape record batches, aggregate duplicate cells and preserve missing combinations. Bound the number of output columns before allocation. Test sparse and wide results against small reference tables.
+2. **Pivot named columns.** Widen record batches, aggregate duplicate cells and preserve missing combinations. Bound the number of output columns before allocation. Test sparse and wide results against small reference tables.
 3. **Compound scan filters.** Combine predicates with three-valued Boolean logic. Use Parquet statistics only when excluding a row group cannot change the result. Check output parity and bytes read on selective and unselective files.
 
 These features are candidates for a future minor release. Each needs a documented null policy, reference results and measurements on different input distributions.
@@ -137,7 +141,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks for typed rows |
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
-| Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots and unpivot | Named column pivots with aggregation, outer joins in scans |
+| Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots and [named unpivot](API.md#unpivot-named-columns) | Named column pivots with aggregation, outer joins in scans |
 | Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [calendar grouping](docs/dates.md), [time windows and resampling](docs/time-windows.md) | Named zones, daylight-saving transitions and calendar-aware windows |
 | Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [compact fixed-width types](docs/compact.md) | Regular expressions, decimal, list and struct columns |
 | File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Nested JSON and database adapters |

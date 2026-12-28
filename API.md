@@ -305,6 +305,30 @@ assert_eq!(wide.unpivot().rows(), df.rows());
 
 Both axes are sorted by key. Each row contains the row key and one `Option<V>` per column. The table is dense, so memory grows with the product of the distinct key counts. `wide.unpivot()` consumes the table and emits observed cells in row-key then column-key order.
 
+### Unpivot named columns
+
+`batch.unpivot(ids, measures, variable, value, max_cells)` borrows a
+`RecordBatch` and returns `Result<RecordBatch, UnpivotError>`. Use a
+slice of names for each of `ids` and `measures`. The [meter report](examples/unpivot.rt)
+turns three monthly columns into `site`, `month` and `litres`.
+
+The output contains one block per measure in the supplied order. Each
+block contains every input row in order, including null measurements.
+Identifier columns come first in the requested order. The `variable`
+column holds the measure name as `Utf8`. The `value` column keeps the
+measure type. You can omit identifiers by passing `&[]`.
+
+- An empty measure list gives `UnpivotError::NoMeasures`.
+- Before copying data, the method checks the output width, row count
+  and cell product. Overflow or a cost above `max_cells` gives
+  `UnpivotError::LimitExceeded`. Each measure costs
+  `max(1, batch.len()) * (ids.len() + 2)` cells, so an empty batch
+  still charges for its schema. Variable-length data can still use many bytes per cell.
+- Select each input name at most once. Measures must have the same
+  logical type, including timestamp unit and zone. Output names must be
+  distinct and nonempty. `UnpivotError::Batch` wraps the corresponding
+  `BatchError`, including `SchemaMismatch` for mixed measure types.
+
 ## Joins
 
 Use `left_join` to attach right-hand data. Use `partition_by_key` for a membership test.
@@ -1260,6 +1284,7 @@ also says when it fails and with which error.
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
+| [Named unpivot](specs/Unpivot.antt) | Checked shape limits, identifier projection, measure labels and values in block order, and the first failure. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index, reindexing with a bounded duplicate check and as-of joins. |
