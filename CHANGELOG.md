@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- [Parse dates and timestamps from nullable text columns](API.md#convert-a-text-column).
+  A failed conversion reports the first invalid row, target type and parser error.
+
 - [Choose a missing marker per field](API.md#missing-markers-in-typed-rows)
   in CSV row callbacks. Parse numbers, booleans, dates and timestamps
   while keeping the same text in unrelated labels.

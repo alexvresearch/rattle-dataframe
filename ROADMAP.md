@@ -4,6 +4,9 @@
 
 ## On main after 0.4.0
 
+[Convert nullable text to dates or timestamps](API.md#convert-a-text-column)
+and keep the original strings for review.
+
 [Typed CSV row converters](API.md#missing-markers-in-typed-rows) can treat
 `N/A` as a missing measurement and preserve it as a zone label in the
 same record. Schema-driven batches and scans still use their defaults.
@@ -122,7 +125,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | --- | --- | --- | --- | --- |
 | Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md) and [named expressions](docs/expressions.md) | Explicit keyed alignment and index labels |
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
-| Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Text conversions and automatic type promotion |
+| Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Numeric text conversions and automatic type promotion |
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks for typed rows |
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |

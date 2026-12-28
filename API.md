@@ -780,14 +780,30 @@ The following functions are in `dataframe::temporal`.
 | --- | --- |
 | `parse_date(text)` | Parse Gregorian `YYYY-MM-DD`, years 0000 to 9999, to `i32`. |
 | `parse_timestamp(text, unit, zone)` | Parse `YYYY-MM-DDThh:mm:ss` with optional decimal seconds to `i64`. |
+| `parse_dates(cells)` | Parse a borrowed text column into `Column::Date32`. |
+| `parse_timestamps(cells, unit, zone)` | Parse a borrowed text column into `Column::Timestamp` in the requested unit and zone. |
 | `date_parts(days)`, `timestamp_parts(ticks, unit)` | Year, month and day. The year is `i32` for dates and `i64` for timestamps. |
 | `date_bucket(days, period)`, `timestamp_bucket(ticks, unit, period)` | First epoch day as `i64` for `CalendarUnit::Day`, `Week` (Monday), `Month`, `Quarter` or `Year`. |
 
 `TimeZone::Utc` requires `Z` or a signed `HH:MM` offset and normalizes to UTC.
 `TimeZone::Naive` forbids a suffix. Use uppercase `T` and `Z`. Leap seconds
-are rejected. Excess fractional digits must be zero. The parsers return
+are rejected. Excess fractional digits must be zero. The scalar parsers return
 `Result` with `TemporalError` variants `InvalidDate`, `InvalidTime`, `InvalidOffset`,
 `ZoneMismatch`, `PrecisionLoss` and `Overflow`. See [calendar examples and format support](docs/dates.md).
+
+### Convert a text column
+
+Pass the `&[Option<String>]` from `batch.utf8("raw")?` to
+`temporal::parse_dates` or `temporal::parse_timestamps`. Both return
+`Result<Column, TemporalColumnError>`. Existing nulls keep their positions.
+Every present string, including an empty string, must parse. An empty
+slice yields an empty column of the requested type.
+
+On the first failure, `TemporalColumnError` gives the zero-based `row`,
+the requested `target` as a `DataType` and the parser's `error` as a
+`TemporalError`. The input stays available on success and failure.
+[The column conversion test](tests/parse_columns.rt) uses `with_column`
+to add the parsed dates alongside the raw text.
 
 ## Joining a file query
 
@@ -1205,6 +1221,7 @@ also says when it fails and with which error.
 | [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |
 | [In-memory batch reports](specs/Grouping.antt) | Name validation, the rows retained by each filter, the first filter or report error and the final grouped table over all retained rows. |
 | [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
+| [Temporal columns](src/temporal.rt) | Preserve nulls and row order, apply the ISO parser to every present value and report the first invalid row, target type and cause. |
 | [Text, dates and categories](dataframe_calendar/src/lib.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
 | [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |
 | [Arrow and Parquet](src/parquet.rt) | The bytes that the writers produce, where a compressed part is one that decodes to the right data. The batches that the readers return for the bytes that the source gave, or the error. |
