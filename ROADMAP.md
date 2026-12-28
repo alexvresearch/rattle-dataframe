@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Compare delivery times](examples/delivery_ranks.rt) with
+[average and percentile ranks](API.md#ranking-and-frequency).
+Equal times share the midpoint of their positions.
+
 [Pivot a meter log](examples/named_pivot.rt) into one column per month.
 [Named pivot](API.md#pivot-named-columns) rejects duplicate readings
 and checks both width and cell limits before building the table.
@@ -89,7 +93,7 @@ observations to a station directory.
 | [Work with calendar time](docs/dates.md) | Parse ISO input, normalize offsets to UTC and preserve compatible temporal types in Arrow and Parquet. |
 | [Read fewer columns](docs/columnar.md#decode-only-the-requested-columns) | Choose Parquet columns in any order and skip irrelevant groups using a separate range column. |
 | [Edit and clean batches](docs/columnar.md#clean-and-combine-batches) | Append rows, replace or rename columns, gather row positions, count nulls, build masks and fill gaps in either direction. |
-| [Rank rows](API.md#ranking-and-frequency) | Select a stable top or bottom set, count keys, mark duplicates and assign ranks with or without gaps. |
+| [Rank rows](API.md#ranking-and-frequency) | Select a stable top or bottom set, count keys, mark duplicates and assign competition, dense, average and percentile ranks. |
 | [Compare rows in groups](API.md#row-offsets-and-group-transforms) | Align lags, leads, differences and per-group results with the input. |
 | [Measure variation](API.md#variance-and-correlation) | Compute variance, standard deviation, covariance and Pearson correlation on a table or by group. |
 
@@ -142,7 +146,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md), [named expressions](docs/expressions.md) and [reindexing](API.md#reindex-by-named-keys) | Two-sided keyed alignment |
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
 | Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Numeric text conversions and promotion across numeric families |
-| Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks for typed rows |
+| Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Grouped percentile ranks for named columns |
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation) | Correlation matrices and exponential weighting |
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots, [named pivot](API.md#pivot-named-columns) and [named unpivot](API.md#unpivot-named-columns) | Named column pivots with aggregation, outer joins in scans |

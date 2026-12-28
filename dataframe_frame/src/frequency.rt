@@ -2,6 +2,8 @@
 mod order;
 
 use crate::DataFrame;
+use crate::offset::{at, put};
+use dataframe_floats::{count, exact, Float};
 use order::by_count;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +73,30 @@ impl<T: Drop> DataFrame<T> {
         self.ranks(key, true)
     }
 
+    /// One-based ascending rank, averaging the positions occupied by equal keys.
+    pub fn average_rank_by<K: Drop + Ord, F: Drop + Fn<0>(&T) -> K>(&self, key: F) -> DataFrame<f64>
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures ranked { specs.FractionalRanks K-Ord.cmp false (F-Fn.post key) self.now.rows result.rows }
+    {
+        self.fractional_ranks(key, false)
+    }
+
+    /// Average rank divided by the row count. A singleton has percentile 1.
+    pub fn percentile_rank_by<K: Drop + Ord, F: Drop + Fn<0>(&T) -> K>(&self, key: F) -> DataFrame<f64>
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures ranked { specs.FractionalRanks K-Ord.cmp true (F-Fn.post key) self.now.rows result.rows }
+    {
+        self.fractional_ranks(key, true)
+    }
+
+    fn fractional_ranks<K: Drop + Ord, F: Drop + Fn<0>(&T) -> K>(&self, key: F, percentile: bool) -> DataFrame<f64>
+        requires key_fits { (arguments : _) → F-Fn.pre key arguments }
+        ensures ranked { specs.FractionalRanks K-Ord.cmp percentile (F-Fn.post key) self.now.rows result.rows }
+    {
+        let ranks = self.rank_by(key);
+        scaled(ranks.rows(), percentile)
+    }
+
     fn ranks<K: Drop + Ord, F: Drop + Fn<0>(&T) -> K>(&self, key: F, dense: bool) -> DataFrame<usize>
         requires key_fits { (arguments : _) → F-Fn.pre key arguments }
         ensures ranked { specs.Ranked K-Ord.cmp dense (F-Fn.post key) self.now.rows result.rows }
@@ -95,4 +121,47 @@ impl<T: Drop> DataFrame<T> {
         }
         DataFrame::new(ids)
     }
+}
+
+// Equal competition ranks identify exactly the ties in this group.
+// Index by one-based rank, leaving slot zero unused.
+pub fn tie_counts(ranks: &[usize]) -> Vec<usize>
+    ensures { result ≡ specs.ties ranks.now }
+{
+    let mut counts = vec![0usize; ranks.len()];
+    counts.push(0);
+    for rank in ranks {
+        let n = frequency(&counts, *rank);
+        put(&mut counts, *rank, n.saturating_add(1));
+    }
+    counts
+}
+
+fn frequency(counts: &[usize], rank: usize) -> usize
+    ensures { result ≡ specs.frequency counts.now rank }
+{
+    match at(counts, rank) {
+        Some(n) => *n,
+        None => 0,
+    }
+}
+
+/// Average position for a competition rank and its tie histogram.
+pub fn midrank(rank: usize, ties: &[usize]) -> Float
+    ensures { result ≡ specs.midrank rank ties.now }
+{
+    let n = frequency(ties, rank);
+    count(rank) + (count(n) - count(1)) / count(2)
+}
+
+fn scaled(ranks: &[usize], percentile: bool) -> DataFrame<f64>
+    ensures { result.rows ≡ specs.scaled percentile ranks.now }
+{
+    let ties = tie_counts(ranks);
+    let mut out = Vec::with_capacity(ranks.len());
+    for &rank in ranks {
+        let average = midrank(rank, &ties);
+        out.push(exact(if percentile { average / count(ranks.len()) } else { average }));
+    }
+    DataFrame::new(out)
 }

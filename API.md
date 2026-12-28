@@ -51,7 +51,7 @@ assert_eq!(values.fill_missing(-1).rows(), &[2, -1, 0]);
 
 Each method takes an ordered key computed from a borrowed row. Equal keys
 retain their input order in top and bottom selections. The examples below
-show how ties affect the two ranking methods.
+show how ties affect each ranking method.
 
 | Call | Result |
 | --- | --- |
@@ -61,6 +61,8 @@ show how ties affect the two ranking methods.
 | `df.duplicated_by(key)` | Return a Boolean per input row. The first occurrence of a key is false, later ones true. |
 | `df.rank_by(key)` | One-based ascending rank, with gaps after ties. |
 | `df.dense_rank_by(key)` | One-based ascending rank, counting each distinct key once. |
+| `df.average_rank_by(key)` | Mean of the one-based positions occupied by equal keys, as a `DataFrame<f64>`. |
+| `df.percentile_rank_by(key)` | Average rank divided by the number of rows, as a `DataFrame<f64>`. |
 
 ```rust
 let scores = DataFrame::new(vec![("A", 3), ("B", 1), ("C", 1), ("D", 4)]);
@@ -68,11 +70,17 @@ let best = scores.top_k_by(3, |r| r.1);
 assert_eq!(best.select(|r| r.0).rows(), &["D", "A", "B"]);
 assert_eq!(scores.rank_by(|r| r.1).rows(), &[3, 1, 1, 4]);
 assert_eq!(scores.dense_rank_by(|r| r.1).rows(), &[2, 1, 1, 3]);
+assert_eq!(scores.average_rank_by(|r| r.1).rows(), &[3.0, 1.5, 1.5, 4.0]);
+assert_eq!(scores.percentile_rank_by(|r| r.1).rows(), &[0.75, 0.375, 0.375, 1.0]);
 assert_eq!(scores.value_counts(|r| r.1).rows(), &[(1, 2), (3, 1), (4, 1)]);
 ```
 
-All ranks and duplicate flags align with the original input. A key of
-`None` counts as a distinct key when the selector returns an `Option`.
+All ranks and duplicate flags align with the original input. For an
+`Option` key, `None` forms its own group before every `Some` and counts
+toward the percentile denominator. An empty table gives empty ranks.
+A single row has average rank and percentile rank `1.0`. Ties at the
+top can give a maximum percentile below `1.0`. See the
+[delivery times example](examples/delivery_ranks.rt).
 
 ## Lazy execution
 
@@ -1309,6 +1317,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
+| [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
 | [Named pivot](specs/Pivot.antt) | Header order and bounds, grouped keys, duplicate rejection, source cells and nulls for missing coordinates. |
 | [Named unpivot](specs/Unpivot.antt) | Checked shape limits, identifier projection, measure labels and values in block order, and the first failure. |

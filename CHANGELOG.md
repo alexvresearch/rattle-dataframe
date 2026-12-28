@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- [Rank typed rows](API.md#ranking-and-frequency) with
+  `DataFrame::average_rank_by` and `DataFrame::percentile_rank_by`.
+  Tied rows share the mean of their positions. Percentiles divide
+  that mean by the row count.
+
 - [Pivot named columns](API.md#pivot-named-columns) with `RecordBatch::pivot`.
   Set column and cell limits, reject repeated coordinates and fill
   missing combinations with typed nulls.
