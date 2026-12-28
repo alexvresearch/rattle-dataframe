@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Convert UTC and local timestamps](docs/dates.md#convert-a-named-zone)
+  with `temporal::convert_zone`. Choose a resolver, retain fractional
+  units and nulls, and get the first failed row with its cause.
+
 - [Rank typed rows](API.md#ranking-and-frequency) with
   `DataFrame::average_rank_by` and `DataFrame::percentile_rank_by`.
   Tied rows share the mean of their positions. Percentiles divide

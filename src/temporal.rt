@@ -54,3 +54,53 @@ pub fn parse_timestamps(
     }
     Ok(Column::Timestamp(unit, zone, out))
 }
+
+pub(crate) fn same_zone(one: TimeZone, other: TimeZone) -> bool
+    ensures { result ≡ specs.same_zone one other }
+{
+    match one {
+        TimeZone::Naive => matches!(other, TimeZone::Naive),
+        TimeZone::Utc => matches!(other, TimeZone::Utc),
+    }
+}
+
+/// A conversion failure. Only present cells reach the resolver.
+#[derive(Debug, PartialEq, Drop)]
+pub enum ZoneError<E> {
+    ExpectedTimestamp,
+    AlreadyInZone,
+    ResolveFailed { row: usize, error: E },
+}
+
+/// Convert UTC instants to local clock readings or resolve local readings to UTC.
+/// The resolver takes and returns ticks in the input unit. It chooses the
+/// named zone and how to handle repeated or skipped readings.
+pub fn convert_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
+    column: &Column, target: TimeZone, resolve: F,
+) -> Result<Column, ZoneError<E>>
+    requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
+    ensures { specs.ConvertedZone (F-Fn.post resolve) column.now target result }
+{
+    let Column::Timestamp(unit, source, cells) = column else { return Err(ZoneError::ExpectedTimestamp); };
+    if same_zone(*source, target) { return Err(ZoneError::AlreadyInZone); }
+    convert_ticks(cells, *unit, target, resolve)
+}
+
+fn convert_ticks<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
+    cells: &[Option<i64>], unit: TimeUnit, target: TimeZone, resolve: F,
+) -> Result<Column, ZoneError<E>>
+    requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
+    ensures { specs.ZoneRows (F-Fn.post resolve) unit target cells.now [] result }
+{
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in cells {
+        match cell {
+            None => out.push(None),
+            Some(ticks) => match resolve(unit, *ticks) {
+                Ok(value) => out.push(Some(value)),
+                Err(error) => return Err(ZoneError::ResolveFailed { row: out.len(), error }),
+            },
+        }
+    }
+    Ok(Column::Timestamp(unit, target, out))
+}

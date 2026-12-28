@@ -884,6 +884,7 @@ The following functions are in `dataframe::temporal`.
 | `parse_timestamp(text, unit, zone)` | Parse `YYYY-MM-DDThh:mm:ss` with optional decimal seconds to `i64`. |
 | `parse_dates(cells)` | Parse a borrowed text column into `Column::Date32`. |
 | `parse_timestamps(cells, unit, zone)` | Parse a borrowed text column into `Column::Timestamp` in the requested unit and zone. |
+| `convert_zone(column, target, resolve)` | Convert a borrowed timestamp column to the other clock using a resolver. |
 | `date_parts(days)`, `timestamp_parts(ticks, unit)` | Year, month and day. The year is `i32` for dates and `i64` for timestamps. |
 | `date_bucket(days, period)`, `timestamp_bucket(ticks, unit, period)` | First epoch day as `i64` for `CalendarUnit::Day`, `Week` (Monday), `Month`, `Quarter` or `Year`. |
 
@@ -906,6 +907,22 @@ the requested `target` as a `DataType` and the parser's `error` as a
 `TemporalError`. The input stays available on success and failure.
 [The column conversion test](tests/parse_columns.rt) uses `with_column`
 to add the parsed dates alongside the raw text.
+
+### Convert a timestamp column
+
+`temporal::convert_zone(&column, target, resolve)` returns
+`Result<Column, temporal::ZoneError<E>>`. Target `TimeZone::Naive`
+displays UTC instants on a local clock. Target `TimeZone::Utc` resolves
+local readings to instants. The input stays available. Its unit and
+null positions carry over to the new column.
+
+The resolver takes `(TimeUnit, i64)` and returns `Result<i64, E>` in
+the same unit. It runs on present values in row order and supplies
+the zone and transition policy. A non-timestamp gives
+`ZoneError::ExpectedTimestamp`. A column already in the target zone
+gives `ZoneError::AlreadyInZone`. On the first resolver failure,
+`ZoneError::ResolveFailed { row, error }` carries the zero-based input row and
+the original error. See [converting named zones](docs/dates.md#convert-a-named-zone).
 
 ## Joining a file query
 
@@ -1319,6 +1336,7 @@ also says when it fails and with which error.
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
 | [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
+| [Zone conversion](specs/TypedCells.antt) | Source and target checks, preserved unit and null positions, resolver results in order and the first failed row. The resolver supplies transition rules. |
 | [Named pivot](specs/Pivot.antt) | Header order and bounds, grouped keys, duplicate rejection, source cells and nulls for missing coordinates. |
 | [Named unpivot](specs/Unpivot.antt) | Checked shape limits, identifier projection, measure labels and values in block order, and the first failure. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |

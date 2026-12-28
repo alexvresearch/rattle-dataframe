@@ -62,6 +62,33 @@ For typed rows use `date_bucket` or `timestamp_bucket` in a key selector.
 The timestamp function rounds down, so the tick immediately before the
 epoch falls on December 31.
 
+## Convert a named zone
+
+Keep the UTC column as the event identifier. Two instants an hour
+apart can show the same local time when clocks move back. Use
+[`temporal::convert_zone`](../API.md#convert-a-timestamp-column)
+to add a local display column with `with_column`. Store the zone name
+separately if you need it later.
+
+The [New York example](../examples/timezones/main.rt) uses an optional
+local checkout of [Time Zones](https://github.com/alexvresearch/rattle-timezones)
+with `Instant::from_ticks` and `LocalTime::from_ticks`. Run from the
+DataFrame repository root.
+
+```sh
+sh examples/timezones/run.sh /path/to/rattle-timezones
+```
+
+On November 1, 2026, both 05:30 UTC and 06:30 UTC display as 01:30
+in New York. The example preserves a 123-nanosecond fraction in both
+readings. In the reverse direction `Choice::Only` rejects repeated
+or skipped readings. `Earliest` and `Latest` select the first and last
+instants of a repeated reading. For a gap they move the clock reading
+forward and backward, respectively, by the size of the gap. The
+example uses `Only` to reject 02:30 on March 8. Out-of-range ticks
+produce a row error. The original UTC column remains available even
+when a local reading cannot identify a unique instant.
+
 ## Preserve precision across formats
 
 | Column | Arrow IPC | Parquet |
@@ -71,8 +98,8 @@ epoch falls on December 31.
 | Zone | No zone or UTC | Local clock or UTC-adjusted instant |
 
 A numeric offset in a string is applied during parsing. The UTC value
-retains the instant, and the original offset is discarded. There are no
-named-zone or daylight-saving rules. Parquet stores only an adjustment
+retains the instant, and the original offset is discarded. The column stores
+no named-zone or daylight-saving rules. Parquet stores only an adjustment
 flag. If the file also carries an embedded Arrow schema, the reader checks
 that its zone agrees with the Parquet annotations.
 

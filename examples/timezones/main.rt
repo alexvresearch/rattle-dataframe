@@ -1,0 +1,63 @@
+//! Keep UTC for event identity, and derive a display column for New York.
+use dataframe::{Column, RecordBatch, TimeUnit, TimeZone};
+use dataframe::temporal::{convert_zone, parse_timestamp, ZoneError};
+use timezones::{Choice, Instant, LocalError, LocalTime, TickUnit, Zone};
+
+fn fraction(unit: TimeUnit) -> Option<TickUnit> {
+    match unit {
+        TimeUnit::Second => None,
+        TimeUnit::Millisecond => Some(TickUnit::Milliseconds),
+        TimeUnit::Microsecond => Some(TickUnit::Microseconds),
+        TimeUnit::Nanosecond => Some(TickUnit::Nanoseconds),
+    }
+}
+
+fn display(utc: &Column, zone: &Zone) -> Result<Column, ZoneError<LocalError>> {
+    convert_zone(utc, TimeZone::Naive, |unit, ticks| {
+        let Some(scale) = fraction(unit) else { return zone.to_local(ticks).ok_or(LocalError::Range); };
+        let local = Instant::from_ticks(ticks, scale).to_local(zone).ok_or(LocalError::Range)?;
+        local.to_ticks(scale).map_err(|_| LocalError::Range)
+    })
+}
+
+fn resolve(local: &Column, zone: &Zone, choice: Choice) -> Result<Column, ZoneError<LocalError>> {
+    convert_zone(local, TimeZone::Utc, |unit, ticks| {
+        let Some(scale) = fraction(unit) else { return zone.to_utc(ticks, choice); };
+        let utc = LocalTime::from_ticks(ticks, scale).to_utc(zone, choice)?;
+        utc.to_ticks(scale).map_err(|_| LocalError::Range)
+    })
+}
+
+fn main() {
+    let york = Zone::named("America/New_York").unwrap();
+    let ns = TimeUnit::Nanosecond;
+    let first = parse_timestamp("2026-11-01T05:30:00.000000123Z", ns, TimeZone::Utc).unwrap();
+    let last = parse_timestamp("2026-11-01T06:30:00.000000123Z", ns, TimeZone::Utc).unwrap();
+    let repeated = parse_timestamp("2026-11-01T01:30:00.000000123", ns, TimeZone::Naive).unwrap();
+    let log = RecordBatch::new(vec![
+        ("utc".into(), Column::Timestamp(ns, TimeZone::Utc, vec![Some(first), None, Some(last)])),
+    ]).unwrap();
+    let shown = display(log.column("utc").unwrap(), &york).unwrap();
+    assert_eq!(shown, Column::Timestamp(ns, TimeZone::Naive, vec![Some(repeated), None, Some(repeated)]));
+    assert_eq!(resolve(&shown, &york, Choice::Only),
+        Err(ZoneError::ResolveFailed { row: 0, error: LocalError::Repeated }));
+    for (choice, expected) in [(Choice::Earliest, first), (Choice::Latest, last)] {
+        assert_eq!(resolve(&shown, &york, choice).unwrap(),
+            Column::Timestamp(ns, TimeZone::Utc, vec![Some(expected), None, Some(expected)]));
+    }
+    let report = log.with_column("new_york".into(), shown).unwrap();
+    println!("{} rows retain UTC beside local readings", report.len());
+
+    let gap = parse_timestamp("2026-03-08T02:30:00", ns, TimeZone::Naive).unwrap();
+    let skipped = Column::Timestamp(ns, TimeZone::Naive, vec![None, Some(gap)]);
+    assert_eq!(resolve(&skipped, &york, Choice::Only),
+        Err(ZoneError::ResolveFailed { row: 1, error: LocalError::Skipped }));
+    for unit in [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, ns] {
+        let before = Column::Timestamp(unit, TimeZone::Utc, vec![Some(-1), None]);
+        let local = display(&before, &york).unwrap();
+        assert_eq!(resolve(&local, &york, Choice::Only).unwrap(), before);
+    }
+    let extreme = Column::Timestamp(ns, TimeZone::Utc, vec![None, Some(i64::MIN)]);
+    assert_eq!(display(&extreme, &york), Err(ZoneError::ResolveFailed { row: 1, error: LocalError::Range }));
+    println!("ok both repeated readings, spring gap, negative ticks and range error");
+}

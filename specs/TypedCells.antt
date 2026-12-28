@@ -6,7 +6,9 @@ from Rattle.core.specs.Numbers.Decimal use ReadsAsInteger
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from Rattle.core.specs.Numbers.FloatText use float_of
 from Rattle.dataframe.specs.Columns use Table
-from Rattle.dataframe.types use batch-Column, batch-DataType, temporal-TemporalColumnError
+from Rattle.dataframe.specs.Schemas use same_zone
+from std.Logic use ◌⊎◌
+from Rattle.dataframe.types use batch-Column, batch-DataType, temporal-TemporalColumnError, temporal-ZoneError
 from RattleIntegers.Integer use ℤ
 from RattleIeee.Float use Float, Format, binary32, binary64
 from std.Bool use Bool
@@ -120,3 +122,20 @@ date_column = temporal_column date_of_text batch-DataType.Date32 batch-Column.Da
 
 abbrev pub timestamp_column : TimeUnit → TimeZone → List (Option ℤ) → List (Option (List ℕ)) → Result batch-Column temporal-TemporalColumnError
 timestamp_column unit zone = temporal_column (timestamp_in unit zone) (batch-DataType.Timestamp unit zone) (batch-Column.Timestamp unit zone)
+
+-- A resolver supplies each converted reading in the source unit or fails
+-- at that position. Nulls occupy a position without invoking the resolver.
+mod _ {E : Type 0} (resolve : TimeUnit × ℤ → Result ℤ E → Type 0) where
+  abbrev pub ZoneRows : TimeUnit → TimeZone → List (Option ℤ) → List (Option ℤ)
+    → Result batch-Column (temporal-ZoneError E) → Type 0
+  ZoneRows unit target [] out answer = answer ≡ Ok (batch-Column.Timestamp unit target out)
+  ZoneRows unit target (None ∷ rest) out answer = ZoneRows unit target rest (out ++ [ None ]) answer
+  ZoneRows unit target (Some ticks ∷ rest) out answer =
+    ((value : ℤ) × resolve (unit, ticks) (Ok value) × ZoneRows unit target rest (out ++ [ Some value ]) answer)
+    ⊎ ((error : E) × resolve (unit, ticks) (Err error) × (answer ≡ Err (temporal-ZoneError.ResolveFailed (length out) error)))
+
+  abbrev pub ConvertedZone : batch-Column → TimeZone → Result batch-Column (temporal-ZoneError E) → Type 0
+  ConvertedZone (batch-Column.Timestamp unit source cells) target answer = elim (same_zone source target) [
+      true ↦ answer ≡ Err temporal-ZoneError.AlreadyInZone
+    | false ↦ ZoneRows unit target cells [] answer ]
+  ConvertedZone _ _ answer = answer ≡ Err temporal-ZoneError.ExpectedTimestamp
