@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Fill one missed sample per sensor](examples/sensor_fill.rt) using
+[limited fills by group](API.md#limited-fills-by-group). Forward
+and backward fills retain each group's state across batches.
+
 [Convert named zones](docs/dates.md#convert-a-named-zone) with an
 optional Time Zones checkout. Keep UTC instants alongside local
 readings through a repeated hour.
@@ -148,7 +152,7 @@ columns. A method with a similar name can have different ordering, type and erro
 | Workflow | pandas | Polars | Rattle today | Remaining work |
 | --- | --- | --- | --- | --- |
 | Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md), [named expressions](docs/expressions.md) and [reindexing](API.md#reindex-by-named-keys) | Two-sided keyed alignment |
-| Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
+| Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md), [directional fills](API.md#editing-batches-and-handling-nulls) and [limited grouped fills](API.md#limited-fills-by-group) | Interpolation |
 | Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Numeric text conversions and promotion across numeric families |
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Grouped percentile ranks for named columns |
 | Group and transform | [GroupBy](https://pandas.pydata.org/docs/user_guide/groupby.html) reductions and transforms | [Window expressions](https://docs.pola.rs/user-guide/expressions/window-functions/) | [Multi-key reports](docs/reports.md), [grouped windows](docs/windows.md) and [batch ranks](API.md#group-ranks-within-a-batch) (main) | Group ranks and forward-looking windows in scans |

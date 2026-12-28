@@ -1,0 +1,87 @@
+use dataframe::{DataFrame, GroupFill};
+
+fn main() {
+    let rows = DataFrame::new(vec![
+        ("A", Some(7)), ("B", None), ("A", None), ("B", Some(4)),
+        ("A", None), ("B", None), ("A", Some(9)), ("A", None),
+    ]);
+    let mut forward = GroupFill::forward(1);
+    assert_eq!(forward.push(rows.rows()), vec![Some(7), None, Some(7), Some(4), None, Some(4), Some(9), Some(9)]);
+    let mut backward = GroupFill::backward(1);
+    assert_eq!(backward.push(rows.rows()), vec![Some(7), Some(4), None, Some(4), Some(9), None, Some(9), None]);
+    assert_eq!(forward.push(&[("A", None), ("B", None)]), vec![None, None]);
+    assert_eq!(forward.push(&[("A", Some(2))]), vec![Some(2)]);
+    forward.reset();
+    assert_eq!(forward.push(&[("A", None)]), vec![None]);
+    let mut text = GroupFill::forward(usize::MAX);
+    assert_eq!(text.push(&[(String::from("meter"), Some(String::from("online")))]),
+        vec![Some(String::from("online"))]);
+    assert_eq!(text.push(&[(String::from("meter"), None)]), vec![Some(String::from("online"))]);
+    println!("ok interleaved keys, exhausted limit, explicit reset and owned text across batches");
+    compare_splits();
+}
+
+// Find the nearest original observation in the chosen direction, counting
+// only positions of this key. Never consult a previously filled output.
+fn reference(rows: &[(Option<u8>, Option<i64>)], limit: usize, backward: bool) -> Vec<Option<i64>> {
+    let mut out = Vec::new();
+    for (i, &(key, value)) in rows.iter().enumerate() {
+        let mut found = value;
+        let mut left = limit;
+        let mut at = i;
+        while found.is_none() && left > 0 {
+            if backward {
+                at += 1;
+                if at == rows.len() { break; }
+            } else {
+                if at == 0 { break; }
+                at -= 1;
+            }
+            if rows[at].0 == key {
+                left -= 1;
+                found = rows[at].1;
+            }
+        }
+        out.push(found);
+    }
+    out
+}
+
+fn compare_splits() {
+    let mut cases = 0;
+    let mut combinations = 1usize;
+    for len in 0..=5usize {
+        for mut code in 0..combinations {
+            let mut rows = Vec::new();
+            for i in 0..len {
+                let key = if code % 2 == 0 { None } else { Some(1u8) };
+                let value = if code % 4 < 2 { None } else { Some(i as i64) };
+                rows.push((key, value));
+                code /= 4;
+            }
+            for limit in [0, 1, 2, usize::MAX] {
+                for backward in [false, true] {
+                    let expected = reference(&rows, limit, backward);
+                    let mut state = if backward { GroupFill::backward(limit) } else { GroupFill::forward(limit) };
+                    assert_eq!(state.push(&rows), expected);
+                    for split in 0..=len {
+                        state.reset();
+                        let (head, tail) = rows.split_at(split);
+                        if backward {
+                            assert_eq!(state.push(tail), expected[split..]);
+                            assert!(state.push(&[]).is_empty());
+                            assert_eq!(state.push(head), expected[..split]);
+                        } else {
+                            assert_eq!(state.push(head), expected[..split]);
+                            assert!(state.push(&[]).is_empty());
+                            assert_eq!(state.push(tail), expected[split..]);
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        combinations *= 4;
+    }
+    println!("ok {cases} grouped fills across every split match a direct search");
+}

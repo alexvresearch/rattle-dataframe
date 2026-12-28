@@ -47,6 +47,32 @@ assert_eq!(values.drop_missing().rows(), &[2, 0]);
 assert_eq!(values.fill_missing(-1).rows(), &[2, -1, 0]);
 ```
 
+### Limited fills by group
+
+Use `GroupFill::forward(limit)` to carry a reading through at most
+`limit` consecutive missing samples of the same key. Use
+`GroupFill::backward(limit)` to use the next observation instead.
+Each present value stays unchanged and starts a fresh allowance.
+A zero limit preserves every gap. Only `None` is missing, so a
+floating-point NaN counts as an observation.
+
+`fill.push(rows)` takes a borrowed slice of `(K, Option<V>)` pairs
+such as `frame.rows()` and returns a `Vec<Option<V>>` in the same
+order. Keys must implement `Ord`. Both keys and values must clone
+without changing their value. A `None` key forms its own group.
+
+Order rows as you want them processed. The fill uses position within
+each group, so interleaved groups do not consume each other's limits.
+For forward fill, send batches from first to last. For backward fill,
+send batches from last to first, keeping the original order inside
+each batch. Empty batches have no effect. Call `fill.reset()` before
+starting an unrelated stream.
+
+The [sensor example](examples/sensor_fill.rt) carries a reading across
+a batch boundary. The state retains one key, value and remaining count
+per group with an unused allowance. It drops the entry after the last
+allowed copy.
+
 ## Ranking and frequency
 
 Each method takes an ordered key computed from a borrowed row. Equal keys
@@ -1334,6 +1360,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
+| [Limited grouped fills](dataframe_frame/specs/Fills.antt) | A present value resets its key's allowance. Each filled null consumes one copy. The output and remaining state follow the selected direction across batches. |
 | [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
 | [Zone conversion](specs/TypedCells.antt) | Source and target checks, preserved unit and null positions, resolver results in order and the first failed row. The resolver supplies transition rules. |

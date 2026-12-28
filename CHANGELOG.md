@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Limit fills per group](API.md#limited-fills-by-group) with
+  `GroupFill::forward` and `GroupFill::backward`. Each group keeps
+  its own allowance across batches.
+
 - [Convert UTC and local timestamps](docs/dates.md#convert-a-named-zone)
   with `temporal::convert_zone`. Choose a resolver, retain fractional
   units and nulls, and get the first failed row with its cause.

@@ -1,0 +1,90 @@
+use std::collections::BTreeMap;
+
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from std.List use [] };
+
+/// A limited fill in input order within each group. Feed backward batches last first.
+#[derive(Drop)]
+#[keyed_by(Ord)]
+pub struct GroupFill<K: Ord, V> {
+    limit: usize,
+    backward: bool,
+    pending: BTreeMap<K, (V, usize)>,
+}
+
+impl<K: Drop + Ord, V: Drop> GroupFill<K, V> {
+    /// Copy each observation into at most the next limit nulls of its group.
+    pub fn forward(limit: usize) -> Self
+        ensures { result ≡ record { limit = limit; backward = false; pending = [] } }
+    {
+        Self { limit, backward: false, pending: BTreeMap::new() }
+    }
+
+    /// Copy each observation into at most the preceding limit nulls of its group.
+    pub fn backward(limit: usize) -> Self
+        ensures { result ≡ record { limit = limit; backward = true; pending = [] } }
+    {
+        Self { limit, backward: true, pending: BTreeMap::new() }
+    }
+
+    /// Begin a new stream with the same limit and direction.
+    pub fn reset(&mut self)
+        ensures { self.new ≡ record { limit = self.old.limit; backward = self.old.backward; pending = [] } }
+    {
+        self.pending = BTreeMap::new();
+    }
+}
+
+impl<K: Drop + Ord + Clone, V: Drop + Clone> GroupFill<K, V> {
+    /// Return values in the order of this batch and retain each group's remaining allowance.
+    pub fn push(&mut self, rows: &[(K, Option<V>)]) -> Vec<Option<V>>
+        requires keys { IsEquality K-Clone.is_clone }
+        requires values { IsEquality V-Clone.is_clone }
+        ensures settings { (self.new.limit ≡ self.old.limit) × (self.new.backward ≡ self.old.backward) }
+        ensures filled {
+            (result, self.new.pending) ≡ specs.group_fill K-Ord.cmp self.old.limit self.old.backward rows.now self.old.pending
+        }
+    {
+        scan(&mut self.pending, self.limit, self.backward, rows)
+    }
+}
+
+// Retire a key as soon as the last allowed copy has been used.
+fn emit<K: Drop + Ord + Clone, V: Drop + Clone>(
+    pending: &mut BTreeMap<K, (V, usize)>, limit: usize, key: &K, cell: &Option<V>,
+) -> Option<V>
+    requires keys { IsEquality K-Clone.is_clone }
+    requires values { IsEquality V-Clone.is_clone }
+    ensures { (result, pending.new) ≡ specs.fill_one K-Ord.cmp limit key.now cell.now pending.old }
+{
+    if limit == 0 { return cell.clone(); }
+    if let Some(value) = cell {
+        pending.insert(key.clone(), (value.clone(), limit));
+        return Some(value.clone());
+    }
+    let Some((value, left)) = pending.remove(key) else { return None; };
+    if left == 0 { return None; }
+    if left > 1 { pending.insert(key.clone(), (value.clone(), left - 1)); }
+    Some(value)
+}
+
+fn scan<K: Drop + Ord + Clone, V: Drop + Clone>(
+    pending: &mut BTreeMap<K, (V, usize)>, limit: usize, backward: bool, rows: &[(K, Option<V>)],
+) -> Vec<Option<V>>
+    requires keys { IsEquality K-Clone.is_clone }
+    requires values { IsEquality V-Clone.is_clone }
+    ensures { (result, pending.new) ≡ specs.group_fill K-Ord.cmp limit backward rows.now pending.old }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    if backward {
+        for (key, cell) in rows.iter().rev() {
+            out.push(emit(pending, limit, key, cell));
+        }
+        out.reverse();
+        return out;
+    }
+    for (group, value) in rows {
+        out.push(emit(pending, limit, group, value));
+    }
+    out
+}
