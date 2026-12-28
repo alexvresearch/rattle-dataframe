@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Inline the CSV field conversion and append helpers used by
+  [typed batch scans](benches/workload-csv.md).
+
 - [Filter and group a slice of record batches](docs/reports.md#group-in-memory-batches)
   with `GroupReport::aggregate_batches`. One report covers all batches
   and returns the keys followed by the requested aggregates in order.

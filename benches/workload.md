@@ -1,5 +1,7 @@
 # Late shipment report
 
+[Latest comparison · Parsing shipment rows into CSV batches](workload-csv.md)
+
 Which carrier and depot pairs delivered the most shipments over an hour late?
 The input is a synthetic CSV export of 120,000 completed shipments. Each row
 has two numeric IDs, promised and actual transit times in minutes and a freight
