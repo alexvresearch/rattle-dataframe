@@ -1139,6 +1139,32 @@ assert_eq!(totals.rows(), &[(1, 4), (3, 9)]);
 
 The reader checks the header and each record's width before calling the converter. It stops on the first failure. `ReadError::Csv` wraps a syntax error. `ReadError::Conversion { record, error }` includes the callback's error and the record number, counting the header as 1.
 
+### Missing markers in typed rows
+
+Inside `csv::parse_with` or `csv::visit_with`, call a converter only on
+fields where a marker means missing. For example,
+[`csv::nullable_i64(fields[1], "N/A")`](tests/csv_markers.rt) reads
+a rider count. In the record `N/A,"N/A"`, keeping `fields[0]` as a
+string preserves the zone label `N/A` and the count becomes `None`.
+
+| Converter | Value in `Ok(Some(value))` | Error type tag |
+| --- | --- | --- |
+| `csv::nullable_i32(text, marker)` | `i32` | `CsvType::Int32` |
+| `csv::nullable_i64(text, marker)` | `i64` | `CsvType::Int64` |
+| `csv::nullable_f32(text, marker)` | finite `f32` | `CsvType::Float32` |
+| `csv::nullable_f64(text, marker)` | finite `f64` | `CsvType::Float64` |
+| `csv::nullable_bool(text, marker)` | `true` or `false` | `CsvType::Boolean` |
+| `csv::nullable_date(text, marker)` | `i32` days since 1970-01-01 | `CsvType::Date32` |
+| `csv::nullable_timestamp(text, marker, unit, zone)` | `i64` ticks | `CsvType::Timestamp(unit, zone)` |
+
+Both arguments `text` and `marker` are `&str`. An empty field or an
+exact match after CSV decoding returns `Ok(None)` before conversion.
+Case and whitespace matter. An empty marker selects only empty fields.
+Other inputs follow the typed batch conversion rules. A failed conversion
+returns `Err` with the tag above. Propagate it with `?` to include the
+record number in the reader error, or map the tag to a field name first.
+These helpers leave the defaults for `visit_batches` and scans unchanged.
+
 ### String tables
 
 `dataframe::csv::parse(text)` reads a header and comma-separated UTF-8 records into a `CsvTable`. Its `columns` are strings and its `rows` are a `DataFrame<Vec<String>>`. Empty fields stay empty strings. Convert values explicitly with `try_select` when you need typed rows.
@@ -1183,6 +1209,7 @@ also says when it fails and with which error.
 | [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |
 | [Arrow and Parquet](src/parquet.rt) | The bytes that the writers produce, where a compressed part is one that decodes to the right data. The batches that the readers return for the bytes that the source gave, or the error. |
 | [Codecs](zstd/src/lib.rt) | The bytes that LZ4, Snappy, gzip and Zstandard input decodes to. What the encoders write decodes to their input. |
+| [CSV field converters](src/csv/batches.rt) | Empty fields and exact markers yield null. Any other input yields a value of the requested type or the corresponding type tag if no value satisfies its parsing rules. |
 | [Scans](src/scan.rt) | The result of a plan over CSV, JSON Lines, Arrow and Parquet input and over lists of files, including limits, early stops and skipped row groups. |
 
 The library is also proved to stay inside its slices, not to overflow an

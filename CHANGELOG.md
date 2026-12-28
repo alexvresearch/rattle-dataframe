@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Choose a missing marker per field](API.md#missing-markers-in-typed-rows)
+  in CSV row callbacks. Parse numbers, booleans, dates and timestamps
+  while keeping the same text in unrelated labels.
+
 - Inline the CSV field conversion and append helpers used by
   [typed batch scans](benches/workload-csv.md).
 

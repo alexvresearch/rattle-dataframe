@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Typed CSV row converters](API.md#missing-markers-in-typed-rows) can treat
+`N/A` as a missing measurement and preserve it as a zone label in the
+same record. Schema-driven batches and scans still use their defaults.
+
 The [invoice example](examples/ordered.rt) filters rows, groups them and
 [sorts the report](docs/reports.md#sort-the-finished-report) by one named
 column. The [ranking example](examples/ranked.rt) orders the totals from
