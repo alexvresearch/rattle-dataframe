@@ -1,0 +1,96 @@
+use crate::{DataFrame, GroupFill};
+use crate::offset::at;
+use dataframe_floats::{Float, exact};
+use std::collections::BTreeMap;
+use std::num::casts::FloatCast;
+
+ghost { from std.List use [] };
+
+/// First row whose coordinate does not strictly increase within its group.
+#[derive(Debug, PartialEq, Drop)]
+pub enum InterpolationError {
+    NonIncreasing { row: usize },
+}
+
+type Point = (i32, i32);
+
+impl<K: Drop + Ord> DataFrame<(K, i32, Option<i32>)> {
+    /// Interpolate by coordinate between observations at most max_span ticks apart.
+    /// Keep the original order, leaving unbounded gaps missing.
+    pub fn interpolate_i32(&self, max_span: u16) -> Result<DataFrame<Option<f64>>, InterpolationError>
+        ensures {
+            elim result [ Ok frame ↦ Ok frame.rows | Err error ↦ Err error ]
+              ≡ specs.interpolated K-Ord.cmp max_span self.now.rows
+        }
+    {
+        let points = observations(self.rows())?;
+        let before = GroupFill::forward(usize::MAX).push(&points);
+        let after = GroupFill::backward(usize::MAX).push(&points);
+        Ok(DataFrame::new(estimates(self.rows(), &before, &after, max_span)))
+    }
+}
+
+fn observations<K: Drop + Ord>(
+    rows: &[(K, i32, Option<i32>)],
+) -> Result<Vec<(&K, Option<Point>)>, InterpolationError>
+    ensures { result ≡ specs.observations K-Ord.cmp rows.now [] [] }
+{
+    let mut last = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (key, tick, value) in rows {
+        if let Some(previous) = last.insert(key, *tick) {
+            if *tick <= previous { return Err(InterpolationError::NonIncreasing { row: out.len() }); }
+        }
+        let point = match value {
+            Some(y) => Some((*tick, *y)),
+            None => None,
+        };
+        out.push((key, point));
+    }
+    Ok(out)
+}
+
+fn point_at(points: &[Option<Point>], row: usize) -> Option<Point>
+    ensures { result ≡ specs.point_at points.now row }
+{
+    match at(points, row) {
+        Some(point) => *point,
+        None => None,
+    }
+}
+
+fn estimates<K: Drop>(
+    rows: &[(K, i32, Option<i32>)], before: &[Option<Point>], after: &[Option<Point>], max_span: u16,
+) -> Vec<Option<f64>>
+    ensures { result ≡ specs.estimates max_span before.now after.now rows.now [] }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let i = out.len();
+        let value = match row.2 {
+            Some(y) => Some(exact(FloatCast::cast(y))),
+            None => between(row.1, point_at(before, i), point_at(after, i), max_span),
+        };
+        out.push(value);
+    }
+    out
+}
+
+fn between(tick: i32, before: Option<Point>, after: Option<Point>, max_span: u16) -> Option<f64>
+    ensures { result ≡ specs.between_points tick before after max_span }
+{
+    let Some((x0, y0)) = before else { return None; };
+    let Some((x1, y1)) = after else { return None; };
+    if tick <= x0 || x1 <= tick { return None; }
+    let span = x1 as i64 - x0 as i64;
+    if span > max_span as i64 { return None; }
+
+    // The two integer weights sum to at most 65535. Even for i32::MIN,
+    // their weighted sum fits exactly in binary64 before the division.
+    let left: Float = FloatCast::cast(x1 as i64 - tick as i64);
+    let right: Float = FloatCast::cast(tick as i64 - x0 as i64);
+    let a: Float = FloatCast::cast(y0);
+    let b: Float = FloatCast::cast(y1);
+    let total: Float = FloatCast::cast(span);
+    Some(exact((left * a + right * b) / total))
+}

@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌++◌, length, ℕ
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.dataframe_frame.specs.Fills use group_fill
+from Rattle.dataframe_frame.specs.Joins use row_at
+from Rattle.dataframe_frame.specs.Moments use times
+from Rattle.dataframe_frame.specs.Reductions use plus, over
+from Rattle.dataframe_frame.types use interpolate-InterpolationError
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, ℤ, ◌-ℤ◌
+from RattleIeee.Float use Float, binary64
+from RattleIeee.Convert use of_int
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond, ◌||◌
+
+abbrev pub Observations : Type 0 → Type 0
+Observations K = List (RefValue K × Option (ℤ × ℤ))
+
+-- Check every coordinate, including those with no reading.
+abbrev pub observations : {K : Type 0} → (K → K → Ordering) → List (K × ℤ × Option ℤ)
+    → List (RefValue K × ℤ) → Observations K → Result (Observations K) interpolate-InterpolationError
+observations _ [] _ out = Ok out
+observations {K} cmp (row ∷ rows) last out =
+  let key : RefValue K = record { now = row.0 } in
+  let order = λ (other : RefValue K). cmp row.0 other.now in
+  let bad : Bool = elim (lookup order last) [ None ↦ false | Some prev ↦ leb_ℤ row.1 prev ] in
+  let point : Option (ℤ × ℤ) = elim row.2 [ None ↦ None | Some y ↦ Some (row.1, y) ] in
+  cond bad (Err (interpolate-InterpolationError.NonIncreasing (length out)))
+    (observations cmp rows (altered order (Some (key, row.1)) (Some row.1) last) (out ++ [ (key, point) ]))
+
+abbrev pub point_at : List (Option (ℤ × ℤ)) → ℕ → Option (ℤ × ℤ)
+point_at points i = elim (row_at points i) [ None ↦ None | Some point ↦ point.now ]
+
+abbrev pub between_points : ℤ → Option (ℤ × ℤ) → Option (ℤ × ℤ) → ℕ → Option Float
+between_points _ None _ _ = None
+between_points _ (Some _) None _ = None
+between_points x (Some a) (Some b) limit =
+  let width = b.0 -ℤ a.0 in
+  let number = of_int binary64 in
+  cond ((leb_ℤ x a.0 || leb_ℤ b.0 x) || ltb_ℤ (pos limit) width) None
+    (Some (over (plus (times (number (b.0 -ℤ x)) (number a.1))
+                      (times (number (x -ℤ a.0)) (number b.1))) (number width)))
+
+abbrev pub estimates : {K : Type 0} → ℕ → List (Option (ℤ × ℤ)) → List (Option (ℤ × ℤ))
+    → List (K × ℤ × Option ℤ) → List (Option Float) → List (Option Float)
+estimates _ _ _ [] out = out
+estimates limit before after (row ∷ rest) out =
+  let value : Option Float = elim row.2 [
+      Some y ↦ Some (of_int binary64 y)
+    | None ↦ between_points row.1 (point_at before (length out)) (point_at after (length out)) limit ] in
+  estimates limit before after rest (out ++ [ value ])
+
+-- The previous and next points come from the same original observations.
+abbrev pub interpolated : {K : Type 0} → (K → K → Ordering) → ℕ → List (K × ℤ × Option ℤ)
+    → Result (List (Option Float)) interpolate-InterpolationError
+interpolated {K} cmp limit rows = elim (observations cmp rows [] []) [
+    Err error ↦ Err error
+  | Ok points ↦
+      let fill = group_fill (λ (a b : RefValue K). cmp a.now b.now) 18446744073709551615 in
+      Ok (estimates limit (fill false points []).0 (fill true points []).0 rows []) ]

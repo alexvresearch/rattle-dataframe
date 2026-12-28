@@ -73,6 +73,31 @@ a batch boundary. The state retains one key, value and remaining count
 per group with an unused allowance. It drops the entry after the last
 allowed copy.
 
+### Linear interpolation by group
+
+For a `DataFrame<(K, i32, Option<i32>)>`, each row supplies an ordered
+group key, a coordinate and an optional reading. Calling
+`frame.interpolate_i32(max_span)` returns
+`Result<DataFrame<Option<f64>>, InterpolationError>` in input order.
+Groups may interleave. Within each group the coordinates must increase
+strictly, even on missing rows. A repeated or decreasing coordinate
+gives `InterpolationError::NonIncreasing { row }` at the first offending
+zero-based input position.
+
+Each present reading keeps its exact value. A missing reading needs
+an earlier and a later observation in its own group. The distance
+between those endpoints must be at most `max_span` coordinate ticks.
+Otherwise the result stays missing. Zero disables interpolation and
+still checks ordering. Supply the whole frame so both endpoints are
+available.
+
+For observations `(a, u)` and `(b, v)` around coordinate `x`, the
+estimate is `((b - x) * u + (x - a) * v) / (b - a)`. The span is a
+`u16` (up to 65,535 ticks). This keeps both weighted products and
+their sum exactly representable in binary64 for every `i32` reading.
+Only the final division can round. See the [temperature example](examples/interpolate.rt)
+for irregular sample times and a two-minute limit.
+
 ## Ranking and frequency
 
 Each method takes an ordered key computed from a borrowed row. Equal keys
@@ -1360,6 +1385,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
+| [Linear interpolation](dataframe_frame/specs/Interpolation.antt) | Per-key order checks, preceding and following observations, span checks and binary64 estimates in input order. |
 | [Limited grouped fills](dataframe_frame/specs/Fills.antt) | A present value resets its key's allowance. Each filled null consumes one copy. The output and remaining state follow the selected direction across batches. |
 | [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |

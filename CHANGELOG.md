@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Interpolate short gaps](API.md#linear-interpolation-by-group)
+  with `DataFrame::interpolate_i32`. Each group uses its own
+  observations and rejects repeated or decreasing coordinates.
+
 - [Limit fills per group](API.md#limited-fills-by-group) with
   `GroupFill::forward` and `GroupFill::backward`. Each group keeps
   its own allowance across batches.
