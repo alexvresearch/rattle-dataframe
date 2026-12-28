@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Stack batches with different numeric widths](examples/meter_totals.rt)
+  using `RecordBatch::concat_promoting`. The existing `concat` still
+  requires exact types.
+
 - [Parse dates and timestamps from nullable text columns](API.md#convert-a-text-column).
   A failed conversion reports the first invalid row, target type and parser error.
 

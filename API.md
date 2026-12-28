@@ -547,11 +547,24 @@ A valid empty batch returns an empty vector.
 | `batch.with_column(name, column)` | Consume the batch. Append a new name or replace a column at its current position. The type may change. The length must match. |
 | `batch.rename(old, new)` | Consume the batch and rename a field in place. Renaming a field to itself succeeds. Names must remain nonempty and unique. |
 | `batch.concat(other)` | Consume two batches and append rows. Names, order and types must agree even for empty batches. Mismatches return `BatchError::SchemaMismatch`. |
+| `batch.concat_promoting(other)` | Consume both batches and append rows. Mix `Int32` with `Int64` to get `Int64`, or `Float32` with `Float64` to get `Float64`, in either order. |
 | `batch.take(indices)` | Copy rows in the given order. Repeated positions are valid. An invalid position gives `IndexOutOfBounds { index, len }`. |
 | `batch.null_counts()` | Return borrowed names and missing counts in schema order. |
 | `batch.drop_nulls(names)` | Keep all columns but remove rows missing any named value. An empty list checks every column. Duplicate and unknown names are errors. |
 | `column.is_null()`, `column.is_not_null()` | Return a filter mask, with one present Boolean per value. NaN is present. |
 | `column.forward_fill()`, `column.backward_fill()` | Copy a column, filling gaps from the previous or next present value. Gaps without such a neighbor remain null. |
+
+The [meter example](examples/meter_totals.rt) uses `concat_promoting`
+when a counter changes width between months. The method checks the number
+of columns first, then compares names and types from left to right, even
+for empty batches. Equal types keep their width. The result keeps all
+rows from the first batch followed by all rows from the second, including
+nulls. Floating-point widening preserves finite values exactly. NaN
+payload bits are unspecified.
+
+Other type differences, including integer and float pairs or different
+timestamp units, return `BatchError::SchemaMismatch`. Names must match
+in order. Both methods merge categorical dictionaries using their labels.
 
 See [cleaning a batch](docs/columnar.md#clean-and-combine-batches) for a complete example.
 

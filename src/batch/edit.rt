@@ -1,7 +1,12 @@
 
 use super::pick::project;
-use super::{same_name, same_type, BatchError, Column, RecordBatch, Selection};
+use super::{same_name, same_type, BatchError, Column, RecordBatch, Selection, widened};
+use dataframe_floats::{exact, float};
+use std::num::casts::FloatCast;
 
+ghost { from std.List use map };
+ghost { from native.List use length };
+ghost { from std.Bool use true };
 ghost { from Prim.Native.Nat use ◌≤◌ };
 
 impl RecordBatch {
@@ -110,17 +115,59 @@ impl RecordBatch {
             elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.concatenated self.columns other.columns
         }
     {
+        self.stack(other, false)
+    }
+
+    /// Widen mixed integer widths to Int64 and mixed float widths to Float64.
+    pub fn concat_promoting(self, other: Self) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.stacked true self.columns other.columns
+        }
+    {
+        self.stack(other, true)
+    }
+
+    fn stack(self, other: Self, promote: bool) -> Result<Self, BatchError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.stacked promote self.columns other.columns
+        }
+    {
         if self.columns.len() != other.columns.len() { return Err(BatchError::SchemaMismatch); }
         let mut columns = Vec::with_capacity(self.columns.len());
         let mut others = other.columns.into_iter();
         for (name, column) in self.columns {
             let Some((next, more)) = others.next() else { return Err(BatchError::SchemaMismatch); };
             if !same_name(&name, &next) { return Err(BatchError::SchemaMismatch); }
-            let mut column = column;
+            let (mut column, more) = stack_pair(promote, column, more);
             column.append(more)?;
             columns.push((name, column));
         }
         Ok(Self { columns })
+    }
+}
+
+fn wide_floats(cells: &[Option<f32>]) -> Vec<Option<f64>>
+    ensures { result ≡ map specs.number_cell (map specs.widened_cell cells.now) }
+    ensures size { length result ≡ length cells.now }
+{
+    let mut all = Vec::with_capacity(cells.len());
+    for cell in cells {
+        all.push(match cell { Some(n) => Some(exact(float(FloatCast::cast(*n)))), None => None });
+    }
+    all
+}
+
+fn stack_pair(promote: bool, left: Column, right: Column) -> (Column, Column)
+    ensures { result ≡ specs.stack_pair promote left right }
+    ensures sizes { (specs.cells result.0 ≡ specs.cells left) × (specs.cells result.1 ≡ specs.cells right) }
+{
+    if !promote { return (left, right); }
+    match (left, right) {
+        (Column::Int32(a), Column::Int64(b)) => (Column::Int64(widened(&a)), Column::Int64(b)),
+        (Column::Int64(a), Column::Int32(b)) => (Column::Int64(a), Column::Int64(widened(&b))),
+        (Column::Float32(a), Column::Float64(b)) => (Column::Float64(wide_floats(&a)), Column::Float64(b)),
+        (Column::Float64(a), Column::Float32(b)) => (Column::Float64(a), Column::Float64(wide_floats(&b))),
+        (a, b) => (a, b),
     }
 }
 
