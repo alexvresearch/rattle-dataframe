@@ -1,0 +1,93 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌*◌, ◌^◌
+from Rattle.dataframe.specs.Columns use Names, Table, by_text, checked, column_of, using, utf8_label
+from Rattle.dataframe.specs.GroupRanks use partitions
+from Rattle.dataframe.specs.Reductions use row_value
+from Rattle.dataframe.specs.Assembly use rows_at
+from Rattle.dataframe.specs.Joins use missing
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-pivot-PivotError
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use map, ◌++◌
+
+abbrev pub PivotLabels : Type 0
+PivotLabels = List (Option (List ℕ))
+
+abbrev pub PivotRow : Type 0
+PivotRow = List (RefValue (List ℕ) × ℕ)
+
+abbrev pub pivot_fits : ℕ → ℕ → ℕ → Bool
+pivot_fits rows names limit =
+  let width = names + 1 in
+  ltb width (2 ^ 64) && (ltb (rows * width) (2 ^ 64) && not (ltb limit (rows * width)))
+
+-- The sorted set includes only the observed headers. Reserve one column for the key.
+abbrev pub pivot_names : PivotLabels → ℕ → Names → Result (List (RefValue (List ℕ))) batch-pivot-PivotError
+pivot_names [] _ seen = Ok (map (λ item. item.0) seen)
+pivot_names (None ∷ _) _ _ = Err batch-pivot-PivotError.NullLabel
+pivot_names (Some name ∷ rest) limit seen =
+  let next = using name seen in
+  cond (ltb (length next) limit) (pivot_names rest limit next) (Err batch-pivot-PivotError.WidthExceeded)
+
+abbrev pub pivot_headers : PivotLabels → ℕ → Names → Result (List (RefValue (List ℕ))) batch-pivot-PivotError
+pivot_headers labels limit seen =
+  cond (eqb limit 0) (Err batch-pivot-PivotError.WidthExceeded) (pivot_names labels limit seen)
+
+-- Positions record presence independently of the value, including a null value.
+abbrev pub pivot_positions : PivotLabels → List ℕ → PivotRow → Result PivotRow batch-pivot-PivotError
+pivot_positions _ [] places = Ok places
+pivot_positions labels (row ∷ rest) places = elim (row_value row labels) [
+    None ↦ Err batch-pivot-PivotError.NullLabel
+  | Some name ↦
+      let key : RefValue (List ℕ) = record { now = name } in
+      elim (lookup (by_text key) places) [
+          Some _ ↦ Err (batch-pivot-PivotError.DuplicateCell row)
+        | None ↦ pivot_positions labels rest (altered (by_text key) (Some (key, row)) (Some row) places) ] ]
+
+abbrev pub pivot_index : PivotLabels → List (List ℕ) → List ℕ → List PivotRow → Result (List ℕ × List PivotRow) batch-pivot-PivotError
+pivot_index _ [] first rows = Ok (first, rows)
+pivot_index labels (group ∷ rest) first rows = elim (pivot_positions labels group []) [
+    Err error ↦ Err error
+  | Ok places ↦ pivot_index labels rest (first ++ [ get_or group 0 missing ]) (rows ++ [ places ]) ]
+
+abbrev pub pivot_offset : List ℕ → PivotRow → ℕ
+pivot_offset name row = elim (lookup (by_text (record { now = name })) row) [
+    Some place ↦ place
+  | None ↦ missing ]
+
+abbrev pub pivot_columns : List (RefValue (List ℕ)) → List PivotRow → batch-Column → Table → Table
+pivot_columns [] _ _ out = out
+pivot_columns (name ∷ rest) rows values out =
+  let column = rows_at (map (pivot_offset name.now) rows) values in
+  pivot_columns rest rows values (out ++ [ (name.now, column) ])
+
+abbrev pub pivot_table : List ℕ → batch-Column → PivotLabels → batch-Column → ℕ → ℕ → Result Table batch-pivot-PivotError
+pivot_table key keys labels values width limit = elim (pivot_headers labels width []) [
+    Err error ↦ Err error
+  | Ok names ↦ elim (partitions key keys) [
+      Err error ↦ Err (batch-pivot-PivotError.Batch error)
+    | Ok groups ↦ cond (pivot_fits (length groups) (length names) limit)
+        (elim (pivot_index labels groups [] []) [
+            Err error ↦ Err error
+          | Ok grid ↦ elim (checked (pivot_columns names grid.1 values [ (key, rows_at grid.0 keys) ])) [
+                Ok table ↦ Ok table
+              | Err error ↦ Err (batch-pivot-PivotError.Batch error) ] ])
+        (Err batch-pivot-PivotError.CellLimitExceeded) ] ]
+
+abbrev pub pivoted : Table → List ℕ → List ℕ → List ℕ → ℕ → ℕ → Result Table batch-pivot-PivotError
+pivoted table key variable value width limit = elim (column_of key table) [
+    None ↦ unknown key
+  | Some keys ↦ elim (column_of variable table) [
+        None ↦ unknown variable
+      | Some column ↦ with_labels keys column ] ]
+  where
+    unknown : List ℕ → Result Table batch-pivot-PivotError
+    unknown name = Err (batch-pivot-PivotError.Batch (batch-BatchError.UnknownColumn name))
+    with_labels : batch-Column → batch-Column → Result Table batch-pivot-PivotError
+    with_labels keys (batch-Column.Utf8 labels) = elim (column_of value table) [
+        None ↦ unknown value
+      | Some values ↦ pivot_table key keys labels values width limit ]
+    with_labels _ _ = Err (batch-pivot-PivotError.Batch (batch-BatchError.TypeMismatch variable (record { now = utf8_label })))

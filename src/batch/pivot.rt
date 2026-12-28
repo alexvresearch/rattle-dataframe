@@ -1,0 +1,130 @@
+use super::{BatchError, Column, RecordBatch};
+use super::rank::partitions;
+use super::sort::cell;
+use crate::named_join::gather;
+use std::collections::{BTreeMap, BTreeSet};
+
+ghost { from std.List use [], map };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum PivotError {
+    WidthExceeded,
+    CellLimitExceeded,
+    NullLabel,
+    DuplicateCell { row: usize },
+    Batch(BatchError),
+}
+
+impl RecordBatch {
+    /// Widen Utf8 labels into columns, rejecting repeated coordinates even for nulls.
+    pub fn pivot(
+        &self, key: &str, variable: &str, value: &str, max_columns: usize, max_cells: usize,
+    ) -> Result<Self, PivotError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.pivoted self.now.columns key.now variable.now value.now max_columns max_cells
+        }
+    {
+        let keys = match self.require(key) {
+            Ok(column) => column,
+            Err(error) => return Err(PivotError::Batch(error)),
+        };
+        let labels = match self.require(variable) {
+            Ok(Column::Utf8(labels)) => labels,
+            Ok(_) => return Err(PivotError::Batch(BatchError::TypeMismatch {
+                name: variable.to_string(), expected: "Utf8",
+            })),
+            Err(error) => return Err(PivotError::Batch(error)),
+        };
+        let values = match self.require(value) {
+            Ok(column) => column,
+            Err(error) => return Err(PivotError::Batch(error)),
+        };
+        let names = headers(labels, max_columns)?;
+        let groups = match partitions(key, keys) {
+            Ok(groups) => groups,
+            Err(error) => return Err(PivotError::Batch(error)),
+        };
+        if !fits(groups.len(), names.len(), max_cells) { return Err(PivotError::CellLimitExceeded); }
+        let (first, rows) = index_rows(labels, &groups)?;
+        let ids = gather(keys, &first);
+        let columns = wide_columns(&names, &rows, values, vec![(key.to_string(), ids)]);
+        match Self::new(columns) {
+            Ok(batch) => Ok(batch),
+            Err(error) => Err(PivotError::Batch(error)),
+        }
+    }
+}
+
+fn fits(rows: usize, names: usize, max_cells: usize) -> bool
+    ensures { result ≡ specs.pivot_fits rows names max_cells }
+{
+    let Some(width) = names.checked_add(1) else { return false; };
+    let Some(cells) = rows.checked_mul(width) else { return false; };
+    cells <= max_cells
+}
+
+fn headers(labels: &[Option<String>], limit: usize) -> Result<Vec<&str>, PivotError>
+    ensures { result ≡ specs.pivot_headers labels.now limit [] }
+{
+    if limit == 0 { return Err(PivotError::WidthExceeded); }
+    let mut names = BTreeSet::new();
+    for label in labels {
+        let Some(name) = label else { return Err(PivotError::NullLabel); };
+        names.insert(name.as_str());
+        if names.len() >= limit { return Err(PivotError::WidthExceeded); }
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names { out.push(name); }
+    Ok(out)
+}
+
+// Each row stores source positions for observed coordinates only.
+fn positions<'a>(labels: &'a [Option<String>], group: &[usize]) -> Result<BTreeMap<&'a str, usize>, PivotError>
+    ensures { result ≡ specs.pivot_positions labels.now group.now [] }
+{
+    let mut places = BTreeMap::new();
+    for &row in group {
+        let Some(label) = cell(labels, row) else { return Err(PivotError::NullLabel); };
+        if places.insert(label.as_str(), row).is_some() {
+            return Err(PivotError::DuplicateCell { row });
+        }
+    }
+    Ok(places)
+}
+
+fn index_rows<'a>(
+    labels: &'a [Option<String>], groups: &[Vec<usize>],
+) -> Result<(Vec<usize>, Vec<BTreeMap<&'a str, usize>>), PivotError>
+    ensures { result ≡ specs.pivot_index labels.now groups.now [] [] }
+{
+    let mut first = Vec::with_capacity(groups.len());
+    let mut rows = Vec::with_capacity(groups.len());
+    for group in groups {
+        first.push(match group.first() { Some(row) => *row, None => usize::MAX });
+        let places = positions(labels, group)?;
+        rows.push(places);
+    }
+    Ok((first, rows))
+}
+
+fn offsets(name: &str, rows: &[BTreeMap<&str, usize>]) -> Vec<usize>
+    ensures { result ≡ map (specs.pivot_offset name.now) rows.now }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(match row.get(name) { Some(place) => *place, None => usize::MAX });
+    }
+    out
+}
+
+fn wide_columns(
+    names: &[&str], rows: &[BTreeMap<&str, usize>], values: &Column, mut out: Vec<(String, Column)>,
+) -> Vec<(String, Column)>
+    ensures { result ≡ specs.pivot_columns names.now rows.now values.now out }
+{
+    for &name in names {
+        out.push((name.to_string(), gather(values, &offsets(name, rows))));
+    }
+    out
+}

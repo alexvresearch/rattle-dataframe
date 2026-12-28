@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Pivot named columns](API.md#pivot-named-columns) with `RecordBatch::pivot`.
+  Set column and cell limits, reject repeated coordinates and fill
+  missing combinations with typed nulls.
+
 - [Unpivot named columns](API.md#unpivot-named-columns) with
   `RecordBatch::unpivot`. Set a cell budget and keep each observation,
   including missing measurements.

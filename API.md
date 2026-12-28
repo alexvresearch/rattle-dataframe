@@ -305,6 +305,32 @@ assert_eq!(wide.unpivot().rows(), df.rows());
 
 Both axes are sorted by key. Each row contains the row key and one `Option<V>` per column. The table is dense, so memory grows with the product of the distinct key counts. `wide.unpivot()` consumes the table and emits observed cells in row-key then column-key order.
 
+### Pivot named columns
+
+`batch.pivot(key, variable, value, max_columns, max_cells)` borrows a
+`RecordBatch` and returns `Result<RecordBatch, PivotError>`. For example,
+the [meter log](examples/named_pivot.rt) uses
+`log.pivot("site", "month", "litres", 13, 13_000)` for a spreadsheet
+with one site column and up to twelve monthly columns.
+
+The first column contains each distinct key once in ascending order.
+Null keys form one group before other keys. Categorical keys follow
+dictionary code order. Floating keys are unsupported. Each distinct
+`Utf8` variable label becomes a column, sorted by label. Every output
+measure keeps the value type. Absent coordinates and observed nulls
+both give null cells. Empty input yields just the empty key column.
+
+- `WidthExceeded` counts the key column too. `CellLimitExceeded` covers
+  overflow or more than `max_cells` cells across all columns. Both
+  checks precede dense allocation. Grouping uses space proportional
+  to the input and variable-length values can use many bytes per cell.
+- `DuplicateCell { row }` identifies the zero-based source row of a
+  repeated coordinate, even when the earlier value is null. The check
+  follows key order and then input order within each key.
+- A null variable label gives `NullLabel`. `Batch` wraps lookup, type
+  and schema errors, including empty headers and collisions with the
+  key name.
+
 ### Unpivot named columns
 
 `batch.unpivot(ids, measures, variable, value, max_cells)` borrows a
@@ -1284,6 +1310,7 @@ also says when it fails and with which error.
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
+| [Named pivot](specs/Pivot.antt) | Header order and bounds, grouped keys, duplicate rejection, source cells and nulls for missing coordinates. |
 | [Named unpivot](specs/Unpivot.antt) | Checked shape limits, identifier projection, measure labels and values in block order, and the first failure. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |

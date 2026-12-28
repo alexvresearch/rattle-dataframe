@@ -1,0 +1,79 @@
+use dataframe::{Column, RecordBatch};
+
+fn main() {
+    let batch = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(vec![Some(2), Some(1), Some(2)])),
+        ("month".into(), Column::Utf8(vec![Some("mar".into()), Some("jan".into()), Some("jan".into())])),
+        ("litres".into(), Column::Int64(vec![Some(30), Some(10), None])),
+    ]).unwrap();
+    limits(&batch);
+    labels();
+    sparse();
+    let wide = batch.pivot("site", "month", "litres", 3, 6).unwrap();
+    assert_eq!(wide.columns(), &[
+        ("site".into(), Column::Int64(vec![Some(1), Some(2)])),
+        ("jan".into(), Column::Int64(vec![Some(10), None])),
+        ("mar".into(), Column::Int64(vec![None, Some(30)])),
+    ]);
+}
+
+fn limits(batch: &RecordBatch) {
+    use dataframe::PivotError::*;
+    assert_eq!(batch.pivot("site", "month", "litres", 2, 6), Err(WidthExceeded));
+    assert_eq!(batch.pivot("site", "month", "litres", 3, 5), Err(CellLimitExceeded));
+    let empty = batch.slice(0, 0);
+    assert_eq!(empty.pivot("site", "month", "litres", 0, 0), Err(WidthExceeded));
+    assert_eq!(empty.pivot("site", "month", "litres", 1, 0).unwrap().columns(),
+        &[("site".into(), Column::Int64(vec![]))]);
+    assert_eq!(batch.take(&[2, 2]).unwrap().pivot("site", "month", "litres", 2, 2),
+        Err(DuplicateCell { row: 1 }));
+    println!("ok width and cell limits, empty input, repeated null coordinates");
+}
+
+fn labels() {
+    use dataframe::{BatchError, PivotError};
+    let batch = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(vec![None, Some(2), Some(3), Some(4)])),
+        ("metric".into(), Column::Utf8(vec![Some("rate".into()), None, Some("site".into()), Some("".into())])),
+        ("active".into(), Column::Boolean(vec![Some(false), None, Some(true), Some(false)])),
+    ]).unwrap();
+    let wide = batch.slice(0, 1).pivot("site", "metric", "active", 2, 2).unwrap();
+    assert_eq!(wide.columns(), &[
+        ("site".into(), Column::Int64(vec![None])),
+        ("rate".into(), Column::Boolean(vec![Some(false)])),
+    ]);
+    assert_eq!(batch.pivot("site", "metric", "active", 3, 12), Err(PivotError::NullLabel));
+    assert_eq!(batch.slice(2, 1).pivot("site", "metric", "active", 2, 2),
+        Err(PivotError::Batch(BatchError::DuplicateName("site".into()))));
+    assert_eq!(batch.slice(3, 1).pivot("site", "metric", "active", 2, 2),
+        Err(PivotError::Batch(BatchError::EmptyName(1))));
+    assert_eq!(batch.pivot("site", "site", "active", 3, 12),
+        Err(PivotError::Batch(BatchError::TypeMismatch { name: "site".into(), expected: "Utf8" })));
+    assert_eq!(batch.pivot("site", "metric", "missing", 3, 12),
+        Err(PivotError::Batch(BatchError::UnknownColumn("missing".into()))));
+    println!("ok nullable keys, boolean values, missing and invalid labels");
+}
+
+fn sparse() {
+    let mut keys = Vec::new();
+    let mut headers = Vec::new();
+    for i in 0..128i64 {
+        keys.push(Some(i));
+        headers.push(Some(format!("m{i:03}")));
+    }
+    let batch = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(keys.clone())),
+        ("name".into(), Column::Utf8(headers)),
+        ("n".into(), Column::Int64(keys)),
+    ]).unwrap();
+    assert_eq!(batch.pivot("site", "name", "n", 129, 16511), Err(dataframe::PivotError::CellLimitExceeded));
+    let wide = batch.pivot("site", "name", "n", 129, 16512).unwrap();
+    for i in 0..128usize {
+        let (name, col) = &wide.columns()[i + 1];
+        assert_eq!(name, &format!("m{i:03}"));
+        let mut expected = vec![None; 128];
+        expected[i] = Some(i as i64);
+        assert_eq!(col, &Column::Int64(expected));
+    }
+    println!("ok 128 sparse headers in sorted order, full diagonal reference");
+}
