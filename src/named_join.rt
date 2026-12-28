@@ -72,7 +72,60 @@ pub enum JoinError {
     Batch(BatchError),
 }
 
+/// Projection errors identify which batch supplied the invalid keys.
+#[derive(Debug, PartialEq, Drop)]
+pub enum ReindexError {
+    Source(BatchError),
+    DuplicateSource,
+    Request(BatchError),
+    Join(JoinError),
+}
+
+fn label_error(error: JoinError) -> ReindexError
+    ensures { result ≡ specs.label_error error }
+{
+    match error {
+        JoinError::OutputLimit(_) => ReindexError::DuplicateSource,
+        other => ReindexError::Join(other),
+    }
+}
+
+fn label_options(rows: usize) -> JoinOptions
+    ensures { result ≡ specs.label_options rows }
+{
+    JoinOptions::new(NamedJoin::Left).nulls_equal(true).max_output_rows(rows)
+}
+
 impl RecordBatch {
+    /// Return the requested keys followed by the other source columns.
+    /// Nulls match nulls. A key containing NaN cannot match any key.
+    pub fn reindex(&self, requests: &Self, keys: &[&str]) -> Result<Self, ReindexError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ]
+              ≡ specs.reindexed self.now.columns requests.now.columns keys.now
+        }
+    {
+        let pairs = same_keys(keys);
+        let source = match self.project(keys) {
+            Ok(batch) => batch,
+            Err(error) => return Err(ReindexError::Source(error)),
+        };
+        // A left join emits at least one row per source key. Any duplicate
+        // exceeds this bound, even if no request mentions that key.
+        match source.join_view_with(&source, &pairs, label_options(source.len())) {
+            Ok(_) => {}
+            Err(error) => return Err(label_error(error)),
+        }
+        let wanted = match requests.project(keys) {
+            Ok(batch) => batch,
+            Err(error) => return Err(ReindexError::Request(error)),
+        };
+        match wanted.join_with(self, &pairs, label_options(wanted.len())) {
+            Ok(batch) => Ok(batch),
+            Err(error) => Err(ReindexError::Join(error)),
+        }
+    }
+
     /// Match equally named columns. A key appears once in the result.
     pub fn join_on(&self, right: &Self, keys: &[&str], kind: NamedJoin) -> Result<Self, JoinError>
         ensures {

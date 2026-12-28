@@ -1,0 +1,82 @@
+use dataframe::{BatchError, Column, JoinError, RecordBatch, ReindexError};
+
+fn data(keys: &[Option<i64>]) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("value".into(), Column::Int64((0..keys.len()).map(|i| Some(i as i64)).collect())),
+        ("id".into(), Column::Int64(keys.to_vec())),
+    ]).unwrap()
+}
+
+fn reference() {
+    let labels = [None, Some(-1), Some(0), Some(2)];
+    let wanted = [Some(2), None, Some(8), Some(-1), Some(2), Some(0)];
+    let requests = data(&wanted);
+    for &a in &labels {
+        for &b in &labels {
+            for &c in &labels {
+                let keys = [a, b, c];
+                let result = data(&keys).reindex(&requests, &["id"]);
+                if a == b || a == c || b == c {
+                    assert_eq!(result, Err(ReindexError::DuplicateSource));
+                } else {
+                    let mut expected = Vec::new();
+                    for request in &wanted {
+                        expected.push(keys.iter().position(|key| key == request).map(|i| i as i64));
+                    }
+                    let out = result.unwrap();
+                    assert_eq!(out.int64("id").unwrap(), &wanted);
+                    assert_eq!(out.int64("value").unwrap(), expected.as_slice());
+                }
+            }
+        }
+    }
+    println!("ok reindex matches a linear search for 64 nullable source layouts");
+}
+
+fn floats(ids: Vec<Option<f64>>) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".into(), Column::Float64(ids.clone())),
+        ("value".into(), Column::Int64((0..ids.len()).map(|i| Some(i as i64)).collect())),
+    ]).unwrap()
+}
+
+fn edges() {
+    let empty = data(&[]);
+    let mut repeated = vec![Some(2); 8192];
+    repeated[0] = Some(3);
+    assert_eq!(data(&repeated).reindex(&empty, &["id"]), Err(ReindexError::DuplicateSource));
+    let one = data(&[Some(1)]);
+    assert_eq!(one.reindex(&empty, &["id"]).unwrap().len(), 0);
+    assert_eq!(empty.reindex(&one, &["id"]).unwrap().int64("value").unwrap(), &[None]);
+    assert_eq!(one.reindex(&empty, &[]), Err(ReindexError::Source(BatchError::NoColumns)));
+    assert_eq!(one.reindex(&empty, &["id", "id"]),
+        Err(ReindexError::Source(BatchError::DuplicateName("id".into()))));
+    assert_eq!(one.reindex(&empty.project(&["value"]).unwrap(), &["id"]),
+        Err(ReindexError::Request(BatchError::UnknownColumn("id".into()))));
+    let nan = Some(f64::NAN);
+    let source = floats(vec![nan, Some(-0.0), None, nan]);
+    let request = floats(vec![nan, None, Some(0.0)]);
+    let out = source.reindex(&request, &["id"]).unwrap();
+    assert!(out.float64("id").unwrap()[0].unwrap().is_nan());
+    assert_eq!(out.int64("value").unwrap(), &[None, Some(2), Some(1)]);
+    assert_eq!(floats(vec![Some(-0.0), Some(0.0)]).reindex(&request, &["id"]),
+        Err(ReindexError::DuplicateSource));
+    assert_eq!(one.reindex(&request, &["id"]),
+        Err(ReindexError::Join(JoinError::TypeMismatch { left: "id".into(), right: "id".into() })));
+    println!("ok reindex handles empty inputs, schema errors, NaN and signed zero");
+}
+
+fn main() {
+    reference();
+    edges();
+    let source = data(&[Some(2), None, Some(5)]);
+    let requests = data(&[Some(5), Some(9), None, Some(5)]);
+    let out = source.reindex(&requests, &["id"]).unwrap();
+    assert_eq!(out.columns(), &[
+        ("id".into(), Column::Int64(vec![Some(5), Some(9), None, Some(5)])),
+        ("value".into(), Column::Int64(vec![Some(2), None, Some(1), Some(2)])),
+    ]);
+    let duplicate = data(&[Some(2), Some(5), Some(2)]);
+    assert_eq!(duplicate.reindex(&requests, &["id"]), Err(ReindexError::DuplicateSource));
+    println!("ok reindex keeps repeated requests and rejects unrequested source duplicates");
+}

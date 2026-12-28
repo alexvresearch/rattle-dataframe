@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Reindex a batch](API.md#reindex-by-named-keys) on one or more explicit
+  keys with `RecordBatch::reindex`. Repeat requests, fill missing matches
+  with nulls and reject duplicate source keys.
+
 - [Stack batches with different numeric widths](examples/meter_totals.rt)
   using `RecordBatch::concat_promoting`. The existing `concat` still
   requires exact types.

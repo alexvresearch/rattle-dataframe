@@ -401,6 +401,37 @@ its columns. Inspect `is_borrowed()`, `columns()`, `column(name)`,
 `int64(name)`, `len()` or `is_empty()`. `into_batch()` produces an
 independent batch, copying any borrowed columns.
 
+### Reindex by named keys
+
+`source.reindex(&requests, &["store", "month"])` borrows two
+`RecordBatch` values and returns `Result<RecordBatch, ReindexError>`.
+Pass one or more distinct names. Only those columns of `requests`
+participate. The output starts with the requested keys in the given
+column order and types, followed by all other source columns in source
+order. It has one row per request, including repetitions. Absent keys
+give nulls in every source value column.
+
+The [sales example](examples/reindex.rt) requests West in January,
+West in February, East in February, then West in January again. The
+units are `12, null, 21, 12`. [The reference test](tests/reindex.rt)
+compares nullable lookups with a linear search.
+
+Null matches null in the same key position. Signed zeros match.
+A key containing NaN never matches, even another NaN, so repeated NaNs
+do not count as duplicates. Text and categories compare by label.
+Other key types must agree.
+
+Validation runs in this order, even if there are no requests.
+
+1. Project the source keys. Invalid names or an empty key list give
+   `ReindexError::Source(BatchError)`.
+2. Reject any repeated matching source key with `DuplicateSource`,
+   even when absent from the requests. The check joins the source keys
+   to themselves with an output cap of one row per source row in total.
+3. Project the request keys, reporting `Request(BatchError)` on failure.
+4. Match requests to the source. Join failures, including incompatible
+   key types, give `Join(JoinError)`. The output cap is the request count.
+
 ### Grouped as-of joins
 
 [Match by key and time](docs/asof.md) with
@@ -1231,7 +1262,7 @@ also says when it fails and with which error.
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |
 | [Expressions and selectors](src/expr.rt) | The value of each row, null rules and the first row that fails. Packed evaluation gives the same result as the plain one. |
-| [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index and as-of joins. |
+| [Named joins](src/named_join.rt) | The matching rows, their order, the output columns and the row limit. This includes joins with a saved index, reindexing with a bounded duplicate check and as-of joins. |
 | [In-memory batch reports](specs/Grouping.antt) | Name validation, the rows retained by each filter, the first filter or report error and the final grouped table over all retained rows. |
 | [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
 | [Temporal columns](src/temporal.rt) | Preserve nulls and row order, apply the ISO parser to every present value and report the first invalid row, target type and cause. |

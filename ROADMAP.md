@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Reindex a sales table](examples/reindex.rt) by store and month.
+Requested labels keep their order, missing combinations give nulls
+and duplicate source labels raise an error.
+
 The [meter report](examples/meter_totals.rt) combines batches whose
 counters changed from 32 to 64 bits. [Batch concatenation](API.md#editing-batches-and-handling-nulls)
 can widen integer or floating-point columns on request.
@@ -127,7 +131,7 @@ columns. A method with a similar name can have different ordering, type and erro
 
 | Workflow | pandas | Polars | Rattle today | Remaining work |
 | --- | --- | --- | --- | --- |
-| Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md) and [named expressions](docs/expressions.md) | Explicit keyed alignment and index labels |
+| Select and align | Label and position indexing | Expressions and selectors | [Column selectors](docs/selectors.md), [named expressions](docs/expressions.md) and [reindexing](API.md#reindex-by-named-keys) | Two-sided keyed alignment |
 | Clean data | [Missing values](https://pandas.pydata.org/docs/user_guide/missing_data.html) and interpolation | [Null and NaN expressions](https://docs.pola.rs/user-guide/expressions/missing-data/) | [Conditional fills](docs/selectors.md) and [directional fills](API.md#editing-batches-and-handling-nulls) | Interpolation and limited fills |
 | Edit tables | Assign, rename and [concatenate](https://pandas.pydata.org/docs/user_guide/merging.html) | Add columns and [concatenate](https://docs.pola.rs/user-guide/transformations/concatenation/) | [Batch editing](API.md#editing-batches-and-handling-nulls) and [schema unions](docs/files.md) | Numeric text conversions and promotion across numeric families |
 | Rank and count | [Largest rows](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.nlargest.html), ranks and frequencies | [Top-k](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.top_k.html), ranks and frequencies | [Stable top-k, ranks and counts](API.md#ranking-and-frequency) | Percentile ranks and average tie ranks for typed rows |
