@@ -752,7 +752,7 @@ multiple batches. See the [station report](docs/expressions.md).
 | `cast(target)` | Convert to `NumericType::Int32`, `Int64`, `Float32` or `Float64`. |
 | `bucket(period)` | Convert a date or timestamp to the first epoch day of its calendar period as `Int64`. |
 
-Nulls propagate through operators. Floating-point operands must be finite
+Nulls propagate through arithmetic and comparisons. Floating-point operands must be finite
 even if the other operand is null. Converting to an integer truncates toward
 zero and checks the truncated value. A floating-point target can round.
 Empty batches still check names and types.
@@ -768,7 +768,14 @@ Both signs of floating-point zero count as zero divisors.
 | --- | --- |
 | `value.is_null()`, `value.is_not_null()` | A Boolean mask with no null entries |
 | `value.fill_null(replacement)` | Replace missing values from the corresponding row of the replacement |
+| `a.and(b)` | False if either operand is false, true if both are true, otherwise null |
+| `a.or(b)` | True if either operand is true, false if both are false, otherwise null |
+| `a.not()` | Reverse true and false, preserving null |
 | `condition.if_else(yes, no)` | Take `yes` for true and `no` for false or null |
+
+On `main`, [compound predicates](docs/expressions.md#combine-conditions)
+accept Boolean operands. Both sides of `and` and `or` evaluate in order.
+A filter keeps only true results.
 
 [Conditional expressions](docs/selectors.md#fill-gaps-from-a-backup-column)
 broadcast literals. The condition must be Boolean. Both value operands
@@ -1221,7 +1228,7 @@ and Boolean data. Null payloads and unused high bits are ignored.
 | `sum_i64()`, `filter(&mask)` | Checked integer sum with `SumOverflow(row)` or `None` for no values. A Boolean mask retains only true rows. |
 | `CompactBatch::new(columns)` | Accept named packed columns with the same length and nonempty, unique names. At least one column is required. |
 | `CompactBatch::pack(&batch)`, `to_batch()` | Convert all columns. Access them with `column(name)`, `columns()` or `into_columns()`. |
-| `eval(&expr)`, `filter_expr(&expr)`, `with_expr(name, &expr)` | Checked fixed-width expressions returning a column or batch. `with_expr` consumes the input batch. Text literals can cause temporary expansion. |
+| `eval(&expr)`, `filter_expr(&expr)`, `with_expr(name, &expr)` | Checked fixed-width expressions returning a column or batch. `with_expr` consumes the input batch. Text literals, `and` and `or` can cause temporary expansion. |
 
 Both types provide `len()`, `is_empty()` and `buffer_bytes()`. The byte
 count excludes unused capacity and metadata. Constructors and numeric

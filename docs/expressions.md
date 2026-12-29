@@ -43,6 +43,40 @@ the expression before replacing anything. `filter_expr` copies matching rows
 in order. `group_mean` returns the key and result in first-seen key order.
 All three operations work directly on columns.
 
+## Combine conditions
+
+On `main`, use `and`, `or` and `not` with Boolean expressions. This scan keeps
+urgent shipments even when the delay is unknown. It also keeps shipments
+delayed by at least 15 minutes when cancellation is explicitly false.
+
+```rust
+use dataframe::{col, Column, Input, RecordBatch, Scan, Schema};
+use dataframe::expr::lit_i32;
+
+let shipments = RecordBatch::new(vec![
+    ("id".into(), Column::Int32(vec![Some(1), Some(2), Some(3), Some(4)])),
+    ("delay".into(), Column::Int32(vec![None, Some(20), Some(30), Some(40)])),
+    ("cancelled".into(), Column::Boolean(vec![None, Some(false), Some(true), None])),
+    ("urgent".into(), Column::Boolean(vec![Some(true), None, Some(false), Some(false)])),
+]).unwrap();
+let late = col("delay").ge(lit_i32(15)).and(col("cancelled").not());
+let report = Scan::new().filter(col("urgent").or(late)).select(&["id"]);
+let schema = Schema::union(&[&shipments]).unwrap();
+let out = report.collect_files(&schema, [Input::batch(shipments)]).unwrap();
+assert_eq!(out[0].int32("id").unwrap(), &[Some(1), Some(2)]);
+```
+
+False determines an `and` result and true determines an `or` result, even
+when the other operand is null. Otherwise a null operand gives null.
+Shipment 4 has unknown cancellation status, so its predicate is null and
+the filter drops it. Negating a null leaves it null.
+
+Both operands run in order. To guard a division, filter out zero divisors
+in an earlier scan step. Compound expressions run on candidate rows and
+do not supply Parquet pruning bounds. On `CompactBatch`, `and` and `or`
+temporarily expand the referenced columns and the first column that
+supplies the row count.
+
 ## Handle zero durations
 
 Integer division truncates toward zero. Cast both sides before division when

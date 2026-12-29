@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Combine Boolean expressions](docs/expressions.md#combine-conditions)
+  with `and`, `or` and `not`. Filters keep true rows and drop false or
+  unknown results.
+
 - [Roll over local days and months](docs/time-windows.md#roll-by-local-day-or-month)
   with `temporal::local_window_clock` and grouped `TimeWindow`. Empty
   periods count toward the width even when no rows arrive.

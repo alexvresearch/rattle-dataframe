@@ -38,8 +38,10 @@ assert_eq!(doubled.sum_i64().unwrap(), Some(30));
 
 Use `with_expr` to append or replace a named column. Packed arithmetic,
 casts and comparisons preserve the [expression error rules](expressions.md).
-A null predicate drops the row. Expressions with text literals may expand
-their referenced columns. Results must have a supported fixed-width type.
+A null predicate drops the row. Expressions with text literals or
+[Boolean combinations](expressions.md#combine-conditions) using `and` or
+`or` may expand their referenced columns and the first column for the row
+count. Results must have a supported fixed-width type.
 
 ## Interchange with record batches
 

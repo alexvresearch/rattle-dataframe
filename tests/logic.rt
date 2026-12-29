@@ -1,0 +1,68 @@
+use dataframe::{col, Column, CompactBatch, CompactColumn, Expr, ExprError, RecordBatch, Scan, parquet};
+use dataframe::expr::{lit_bool, lit_i32};
+
+fn check(batch: &RecordBatch, expr: Expr, flags: Vec<Option<bool>>) {
+    let expected = Column::Boolean(flags);
+    assert_eq!(batch.eval(&expr), Ok(expected.clone()));
+    let compact = CompactBatch::pack(batch).unwrap();
+    assert_eq!(compact.eval(&expr), Ok(CompactColumn::pack(&expected).unwrap()));
+}
+
+fn error(batch: &RecordBatch, expr: Expr, expected: ExprError) {
+    assert_eq!(batch.eval(&expr).unwrap_err(), expected);
+    assert_eq!(CompactBatch::pack(batch).unwrap().eval(&expr).unwrap_err(), expected);
+}
+
+fn main() {
+    let (f, t, u) = (Some(false), Some(true), None);
+    let batch = RecordBatch::new(vec![
+        ("a".into(), Column::Boolean(vec![f, f, f, t, t, t, u, u, u])),
+        ("b".into(), Column::Boolean(vec![f, t, u, f, t, u, f, t, u])),
+    ]).unwrap();
+    check(&batch, col("a").and(col("b")), vec![f, f, f, f, t, u, f, u, u]);
+    check(&batch, col("a").or(col("b")), vec![f, t, u, t, t, t, u, t, u]);
+    check(&batch, col("a").not(), vec![t, t, t, f, f, f, u, u, u]);
+    check(&batch, col("a").if_else(lit_bool(true), lit_bool(false)), vec![f, f, f, t, t, t, f, f, f]);
+    check(&batch, col("a").and(lit_bool(false)), vec![f; 9]);
+    check(&batch, lit_bool(true).or(col("a")), vec![t; 9]);
+    check(&batch.slice(0, 0), col("a").or(col("b")).not(), vec![]);
+    check(&batch.slice(6, 1), col("a").and(col("b")), vec![f]);
+
+    let keep = col("a").or(col("b").not());
+    let expected = batch.take(&[0, 3, 4, 5, 6]).unwrap();
+    assert_eq!(batch.filter_expr(&keep).unwrap(), expected);
+    let packed = CompactBatch::pack(&batch).unwrap();
+    assert_eq!(packed.filter_expr(&keep).unwrap().to_batch(), expected);
+
+    error(&batch, lit_i32(1).not(), ExprError::TypeMismatch);
+    error(&batch, col("a").and(lit_i32(1)), ExprError::TypeMismatch);
+    error(&batch.slice(0, 0), lit_i32(1).or(col("b")), ExprError::TypeMismatch);
+    let bad = lit_i32(1).div(lit_i32(0)).gt(lit_i32(2));
+    error(&batch, lit_bool(false).and(bad.clone()), ExprError::DivisionByZero(0));
+    error(&batch, lit_bool(true).or(bad.clone()), ExprError::DivisionByZero(0));
+    error(&batch, bad.clone().or(col("missing")), ExprError::DivisionByZero(0));
+    error(&batch, col("missing").and(bad), ExprError::UnknownColumn("missing".into()));
+    error(&batch, lit_bool(true).if_else(lit_bool(true), col("missing")),
+          ExprError::UnknownColumn("missing".into()));
+    scan();
+}
+
+fn scan() {
+    let events = RecordBatch::new(vec![
+        ("id".into(), Column::Int32(vec![Some(0), Some(1), Some(2), Some(3), Some(4)])),
+        ("delay".into(), Column::Int32(vec![Some(0), None, Some(18), Some(30), Some(60)])),
+        ("urgent".into(), Column::Boolean(vec![None, Some(true), None, Some(false), None])),
+        ("extra".into(), Column::Int32(vec![None; 5])),
+    ]).unwrap();
+    let late = col("delay").ge(lit_i32(15)).and(col("delay").lt(lit_i32(60)));
+    let predicate = late.or(col("urgent"));
+    check(&events, predicate.clone(), vec![None, Some(true), Some(true), Some(true), None]);
+    let mut file = std::io::Cursor::new(parquet::write_file(&[events.slice(0, 2), events.slice(2, 3)]).unwrap());
+    let scan = Scan::new().filter(predicate).select(&["id"]).limit(2);
+    let plan = scan.explain_parquet(&mut file).unwrap();
+    assert_eq!(plan.read_columns, vec!["id".to_string(), "delay".to_string(), "urgent".to_string()]);
+    let out = scan.collect_parquet(&mut file).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].int32("id").unwrap(), &[Some(1)]);
+    assert_eq!(out[1].int32("id").unwrap(), &[Some(2)]);
+}
