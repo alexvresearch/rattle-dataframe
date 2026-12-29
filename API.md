@@ -1018,6 +1018,21 @@ errors report the first failed row in this batch. To combine files,
 use the same zone rules and period for every batch, then pass the
 keys to one [grouped report](docs/dates.md#group-utc-events-by-local-day).
 
+### Calendar grid (unreleased)
+
+`temporal::calendar_grid(first: i32, stop: i32, unit: CalendarUnit, limit: usize)`
+returns `(Vec<Option<i64>>, i64)`. The first value goes directly into
+`Column::Int64`. It holds up to `limit` present keys in chronological order,
+one per period intersecting the local epoch days `[first, stop)`. The
+first key can precede `first`. Each key uses the same period start as
+`date_bucket` and `local_buckets`. No timestamp or time zone is required.
+
+The second value is the first day after the last returned period. It may
+exceed `i32::MAX`. If it is less than `stop`, cast it to `i32` and use it
+as `first` for the next page. An empty or reversed interval or a zero
+limit returns no keys and leaves the cursor at `first`. Use a positive
+limit when paging. See [resampling with empty periods](docs/dates.md#resample-with-empty-periods).
+
 ## Joining a file query
 
 [File joins](docs/file-joins.md) accept a resident right `RecordBatch`.

@@ -1,0 +1,115 @@
+use dataframe::{Agg, Column, GroupReport, RecordBatch, TimeUnit, TimeZone, ZoneName, parquet};
+use dataframe::temporal::{CalendarUnit, calendar_grid, date_bucket, local_buckets, parse_date};
+
+fn day(date: &str) -> i32 { parse_date(date).unwrap() }
+
+fn pages() {
+    let feb = day("2024-02-28");
+    let mar = day("2024-03-01");
+    let (days, next) = calendar_grid(feb, mar, CalendarUnit::Day, 2);
+    assert_eq!(days, vec![Some(feb as i64), Some(mar as i64 - 1)]);
+    assert_eq!(next, mar as i64);
+    let dec = day("2023-12-31");
+    let (months, cursor) = calendar_grid(dec, mar, CalendarUnit::Month, 2);
+    assert_eq!(months, vec![Some(day("2023-12-01") as i64), Some(day("2024-01-01") as i64)]);
+    assert_eq!(cursor, day("2024-02-01") as i64);
+    let (last, end) = calendar_grid(cursor as i32, mar, CalendarUnit::Month, 2);
+    assert_eq!(last, vec![Some(day("2024-02-01") as i64)]);
+    assert_eq!(end, mar as i64);
+
+    for unit in [CalendarUnit::Day, CalendarUnit::Week, CalendarUnit::Month, CalendarUnit::Quarter, CalendarUnit::Year] {
+        for (first, stop) in [(mar, mar), (mar, feb), (i32::MIN, i32::MIN + 421),
+                              (-400, 400), (dec, mar + 1), (i32::MAX - 421, i32::MAX)] {
+            let (empty, still) = calendar_grid(first, stop, unit, 0);
+            assert!(empty.is_empty());
+            assert_eq!(still, first as i64);
+            let mut expected = Vec::new();
+            for date in first..stop {
+                let key = Some(date_bucket(date, unit));
+                if expected.last() != Some(&key) { expected.push(key); }
+            }
+            let (all, end) = calendar_grid(first, stop, unit, usize::MAX);
+            assert_eq!(all, expected);
+            assert!(end >= stop as i64);
+            let mut resumed = Vec::new();
+            let mut cursor = first as i64;
+            while cursor < stop as i64 {
+                let (page, next) = calendar_grid(cursor as i32, stop, unit, 3);
+                assert!(next > cursor);
+                assert!(page.len() <= 3);
+                if next < stop as i64 { assert_eq!(page.len(), 3); }
+                resumed.extend(page);
+                cursor = next;
+            }
+            assert_eq!(resumed, all);
+            assert_eq!(cursor, end);
+        }
+    }
+}
+
+// Synthetic New York offsets around one transition. The files split at
+// the change, separating the two occurrences of 01:00 in November.
+fn grouped(date: &str, before: i64, after: i64, hours: i64) {
+    let start = day(date);
+    let midnight = start as i64 * 86_400;
+    let first = midnight + before * 3600;
+    let stop = first + hours * 3600;
+    let switch = midnight + (before + 2) * 3600;
+    let mut times = vec![Some((first - 1) * 1000)];
+    let mut t = first;
+    while t < stop {
+        times.push(Some(t * 1000));
+        t += 3600;
+    }
+    times.push(Some(stop * 1000));
+    times.push(None);
+    let mut sites = vec![Some(1); times.len()];
+    sites[0] = Some(2);
+    let input = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(sites)),
+        ("utc".into(), Column::Timestamp(TimeUnit::Millisecond, TimeZone::Utc, times)),
+    ]).unwrap();
+    let split = 1 + ((switch - first) / 3600) as usize;
+    let mut report = GroupReport::new(&["site", "day"], &[Agg::size("events")]).unwrap();
+    for part in [input.slice(0, split), input.slice(split, input.len())] {
+        let file = parquet::write_file(&[part]).unwrap();
+        for batch in parquet::read_file(&file).unwrap() {
+            let keys = local_buckets(batch.column("utc").unwrap(), CalendarUnit::Day, |_, time| {
+                let shift = if time < switch * 1000 { before } else { after };
+                time.checked_sub(shift * 3_600_000).ok_or("range")
+            }).unwrap();
+            report.update(&batch.with_column("day".into(), keys).unwrap()).unwrap();
+        }
+    }
+    let (mut dates, end) = calendar_grid(start - 1, start + 1, CalendarUnit::Day, 2);
+    assert_eq!(end, start as i64 + 1);
+    let second = dates.clone();
+    dates.extend(second);
+    let requests = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(vec![Some(1), Some(1), Some(2), Some(2)])),
+        ("day".into(), Column::Int64(dates.clone())),
+    ]).unwrap();
+    let dense = report.finish().unwrap().reindex(&requests, &["site", "day"]).unwrap();
+    assert_eq!(dense.int64("day").unwrap(), dates.as_slice());
+    assert_eq!(dense.int64("events").unwrap(), &[None, Some(hours), Some(1), None]);
+}
+
+fn monthly() {
+    let zone = TimeZone::Named(ZoneName::new("America/New_York").unwrap());
+    let first = day("2024-02-01");
+    let march = day("2024-03-01") as i64 * 86_400 + 18_000;
+    let ticks = Column::Timestamp(TimeUnit::Second, zone, vec![Some(march - 1), Some(march), None]);
+    let labels = local_buckets(&ticks, CalendarUnit::Month, |_, t| t.checked_sub(18_000).ok_or("range")).unwrap();
+    let (mut expected, next) = calendar_grid(first, day("2024-03-02"), CalendarUnit::Month, 2);
+    assert_eq!(next, day("2024-04-01") as i64);
+    expected.push(None);
+    assert_eq!(labels, Column::Int64(expected));
+}
+
+fn main() {
+    monthly();
+    pages();
+    grouped("2026-03-08", 5, 4, 23);
+    grouped("2026-11-01", 4, 5, 25);
+    println!("ok paged calendar grids and empty local days across two Parquet files");
+}

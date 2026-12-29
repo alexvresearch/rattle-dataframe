@@ -129,6 +129,28 @@ With one event per UTC hour the example checks these totals.
 Local calendar keys identify dates. Keep the UTC timestamps for
 elapsed-time calculations and [fixed-width windows](time-windows.md).
 
+## Resample with empty periods
+
+On main, [`calendar_grid`](../API.md#calendar-grid-unreleased) supplies
+the local dates for a report even when an entire month has no readings.
+For example, request February through April with
+`calendar_grid(feb_1, may_1, CalendarUnit::Month, 3)` using dates from
+`parse_date`. The keys are February 1, March 1 and April 1. The cursor
+is May 1.
+
+1. Finish the grouped report above with a site and a local period key.
+2. Build a request batch with one copy of the grid per requested site.
+   Repeat each site label for the length of its grid. The limit applies
+   to one grid, so budget for the number of sites as well.
+3. Call `totals.reindex(&requests, &["site", "local_start"])`. The result
+   follows request order. Missing groups have null aggregates, including
+   counts. Add a null key explicitly to include a missing-timestamp group.
+
+The grid selects whole periods. If the report must exclude events outside
+a partial first or last period, filter those events before grouping.
+The [two-file test](../tests/calendar_grid.rt) checks that an empty day
+stays visible beside a day with 23 or 25 hourly readings.
+
 ## Preserve precision across formats
 
 | Column | Arrow IPC | Parquet |

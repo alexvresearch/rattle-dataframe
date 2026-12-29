@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Include empty calendar periods](docs/dates.md#resample-with-empty-periods)
+  with `temporal::calendar_grid`. Page through local dates and reindex
+  grouped results on the requested period starts.
+
 - [Name a time zone](API.md#names-of-zones) in a timestamp column with
   `TimeZone::Named(ZoneName)`. Arrow and Parquet files keep the name, and
   PyArrow reads it. `temporal::with_zone` renames the zone and leaves the
