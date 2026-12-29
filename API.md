@@ -609,6 +609,43 @@ Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical
 - `describe_i32`, `describe_i64`, `describe_f32` and `describe_f64` compact non-null values before computing the same summaries as `DataFrame`. Empty and all-null columns yield `Ok(None)`. Integer totals use `i128`. Float32 values widen to `f64` before aggregation. Float errors propagate through `BatchError::Float`.
 - `Column::from` moves a single nullable frame's vector into a column. `to_frame` calls the row constructor once for each valid index. Borrow text with `names[i].as_deref()` to avoid cloning strings.
 
+### Fixed-scale decimals
+
+Available on `main` after 0.4.0. Use `DecimalType::new(precision, scale)`
+to declare the total number of digits (1 to 18) and the number of
+fractional digits (0 to precision). At scale two, 125 minor units mean
+1.25. Both signs allow magnitudes strictly below ten to the power of
+the precision. The sign takes no digit.
+
+```rust
+use dataframe::{DecimalColumn, DecimalError, DecimalType};
+
+let cents = DecimalType::new(5, 2).unwrap();
+let mut prices = DecimalColumn::new(cents);
+prices.push_units(Some(125)).unwrap();
+prices.push_units(None).unwrap();
+assert_eq!(prices.push_units(Some(100000)), Err(DecimalError::Overflow));
+assert_eq!(prices.units(), &[Some(125), None]);
+
+let price = cents.amount(125).unwrap();
+let discount = cents.amount(-30).unwrap();
+assert_eq!(price.checked_add(discount).unwrap().units(), 95);
+```
+
+`DecimalColumn` stores nullable `i64` minor units. Its `dtype()` preserves
+precision and scale even when every row is null. `push_units` checks
+each coefficient before appending it. `checked_add` requires equal
+precision and scale and returns `DecimalError::TypeMismatch` if either
+differs. An out-of-range sum returns `DecimalError::Overflow`.
+
+To import an integer ledger, pass each entry from
+`batch.int64("cents")?` to `push_units` with the source's declared
+scale. This keeps every digit without converting through floating
+point. Keep the declaration alongside the data when exporting the
+coefficients. `DecimalColumn` is a standalone type. `RecordBatch`,
+compact columns and file schemas have no decimal variant. See the
+[ledger example](tests/decimal.rt) for a transaction above 2⁵³ minor units.
+
 ### Sorting a batch
 
 On `main` after 0.4.0, use `batch.sort_by("customer")` for ascending

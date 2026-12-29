@@ -3,6 +3,7 @@ crates='lz4
 dataframe_codecs
 zstd
 dataframe_calendar
+dataframe_decimals
 dataframe_floats
 dataframe_texts
 dataframe_frame dataframe_floats'

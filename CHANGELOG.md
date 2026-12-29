@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- [Fixed-scale decimals](API.md#fixed-scale-decimals) support checked
+  addition and nullable columns of integer minor units with up to 18 digits.
+
 - [Combine Boolean expressions](docs/expressions.md#combine-conditions)
   with `and`, `or` and `not`. Filters keep true rows and drop false or
   unknown results.

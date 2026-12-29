@@ -1,0 +1,136 @@
+//! Exact amounts in integer minor units, with one declared scale per column.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from std.List use [] };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum DecimalError {
+    /// Precision must be from 1 to 18.
+    Precision,
+    /// Fractional digits cannot exceed precision.
+    Scale,
+    /// Minor units do not fit the declared precision.
+    Overflow,
+    /// Arithmetic needs equal precision and scale.
+    TypeMismatch,
+}
+
+/// A declaration of total and fractional digits.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct DecimalType {
+    precision: u8,
+    scale: u8,
+    maximum: u64,
+}
+
+impl DecimalType {
+    /// Declare a type even for an empty or entirely null column.
+    pub fn new(precision: u8, scale: u8) -> Result<Self, DecimalError>
+        ensures { result ≡ specs.declare precision scale }
+    {
+        if precision == 0 || precision > 18 { return Err(DecimalError::Precision); }
+        if scale > precision { return Err(DecimalError::Scale); }
+        let limits = [
+            0u64, 9, 99, 999, 9999, 99999, 999999, 9999999, 99999999, 999999999,
+            9999999999, 99999999999, 999999999999, 9999999999999, 99999999999999,
+            999999999999999, 9999999999999999, 99999999999999999, 999999999999999999,
+        ];
+        Ok(Self { precision, scale, maximum: limits[precision as usize] })
+    }
+
+    pub fn precision(self) -> u8
+        ensures { result ≡ self.precision }
+    {
+        self.precision
+    }
+
+    pub fn scale(self) -> u8
+        ensures { result ≡ self.scale }
+    {
+        self.scale
+    }
+}
+
+/// A signed integer times ten to the negative scale.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct Decimal {
+    dtype: DecimalType,
+    units: i64,
+}
+
+impl DecimalType {
+    /// Supply minor units directly. At scale two, -125 means -1.25.
+    pub fn amount(self, units: i64) -> Result<Decimal, DecimalError>
+        ensures { result ≡ specs.amount self units }
+    {
+        if units.unsigned_abs() > self.maximum { return Err(DecimalError::Overflow); }
+        Ok(Decimal { dtype: self, units })
+    }
+}
+
+impl Decimal {
+    pub fn dtype(self) -> DecimalType
+        ensures { result ≡ self.dtype }
+    {
+        self.dtype
+    }
+
+    pub fn units(self) -> i64
+        ensures { result ≡ self.units }
+    {
+        self.units
+    }
+
+    /// Add without rounding, changing scale or widening precision.
+    pub fn checked_add(self, other: Self) -> Result<Self, DecimalError>
+        ensures { result ≡ specs.add self other }
+    {
+        if self.dtype.precision != other.dtype.precision || self.dtype.scale != other.dtype.scale {
+            return Err(DecimalError::TypeMismatch);
+        }
+        let Some(sum) = self.units.checked_add(other.units) else { return Err(DecimalError::Overflow); };
+        self.dtype.amount(sum)
+    }
+}
+
+/// Nullable minor units with shared precision and scale.
+#[derive(Debug, Drop)]
+pub struct DecimalColumn {
+    dtype: DecimalType,
+    units: Vec<Option<i64>>,
+}
+
+impl DecimalColumn {
+    pub fn new(dtype: DecimalType) -> Self
+        ensures { result ≡ record { dtype = dtype; units = [] } }
+    {
+        Self { dtype, units: Vec::new() }
+    }
+
+    pub fn dtype(&self) -> DecimalType
+        ensures { result ≡ self.now.dtype }
+    {
+        self.dtype
+    }
+
+    /// Borrow the exact coefficients in row order.
+    pub fn units(&self) -> &[Option<i64>]
+        ensures { result.now ≡ self.now.units }
+    {
+        &self.units
+    }
+
+    /// Append a nullable coefficient. On overflow the column is unchanged.
+    pub fn push_units(&mut self, units: Option<i64>) -> Result<(), DecimalError>
+        ensures { (self.new, result) ≡ specs.append self.old units }
+    {
+        if let Some(n) = units {
+            if n.unsigned_abs() > self.dtype.maximum { return Err(DecimalError::Overflow); }
+        }
+        self.units.push(units);
+        Ok(())
+    }
+}
