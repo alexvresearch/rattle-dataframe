@@ -1,4 +1,4 @@
-use dataframe::DataFrame;
+use dataframe::{Column, DataFrame, RecordBatch};
 
 fn main() {
     let scores = DataFrame::new(vec![Some(20), None, Some(10), None, Some(20)]);
@@ -12,6 +12,18 @@ fn main() {
     assert_eq!(same.percentile_rank_by(|x| *x).rows(), &[0.625; 4]);
     println!("ok nulls first, singleton, all tied, percentile denominator");
     compare_scans();
+}
+
+// The count of earlier ties gives each row its offset within the tied interval
+// in both directions. Keep the row id so exchanging two equal keys is visible.
+fn check_order(keys: &[Option<i64>], ascending: &[usize], descending: &[usize]) {
+    let ids = (0..keys.len()).map(|i| Some(i as i64)).collect();
+    let rows = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(ids)),
+        ("score".to_string(), Column::Int64(keys.to_vec())),
+    ]).unwrap();
+    assert_eq!(rows.sort_by("score").unwrap(), rows.take(ascending).unwrap());
+    assert_eq!(rows.sort_by_descending("score").unwrap(), rows.take(descending).unwrap());
 }
 
 // Scan the original keys directly for the endpoints of each tied interval.
@@ -29,19 +41,25 @@ fn compare_scans() {
             let data = DataFrame::new(values);
             let mut averages = Vec::new();
             let mut percentiles = Vec::new();
-            for key in data.rows() {
+            let mut ascending = vec![0; data.len()];
+            let mut descending = vec![0; data.len()];
+            for (row, key) in data.rows().iter().enumerate() {
                 let first = 1 + data.rows().iter().filter(|v| *v < key).count();
                 let last = data.rows().iter().filter(|v| *v <= key).count();
+                let earlier = data.rows()[..row].iter().filter(|v| *v == key).count();
+                ascending[first - 1 + earlier] = row;
+                descending[data.len() - last + earlier] = row;
                 let midpoint = (first + last) as f64 / 2.0;
                 averages.push(midpoint);
                 percentiles.push(midpoint / data.len() as f64);
             }
             assert_eq!(data.average_rank_by(|x| *x).rows(), averages.as_slice());
             assert_eq!(data.percentile_rank_by(|x| *x).rows(), percentiles.as_slice());
+            check_order(data.rows(), &ascending, &descending);
             cases += 1;
         }
         combinations *= keys.len();
     }
     assert_eq!(cases, 5461);
-    println!("ok {cases} nullable layouts match independent scans in input order");
+    println!("ok {cases} nullable layouts match rank scans and stable sort positions in both directions");
 }
