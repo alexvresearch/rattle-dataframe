@@ -1,11 +1,11 @@
 pub use dataframe_calendar::{
     date_bucket, date_parts, parse_date, parse_timestamp, timestamp_bucket, timestamp_parts,
-    CalendarUnit, TemporalError, TimeUnit, TimeZone,
+    CalendarUnit, TemporalError, TimeUnit, TimeZone, ZoneName,
 };
 
 use crate::{Column, DataType};
 
-ghost { from RattleGenerated.Prelude use [] };
+ghost { from RattleGenerated.Prelude use [], None, Some };
 
 /// The first invalid present value in a text column. Rows start at zero.
 #[derive(Debug, PartialEq, Drop)]
@@ -61,13 +61,39 @@ pub(crate) fn same_zone(one: TimeZone, other: TimeZone) -> bool
     match one {
         TimeZone::Naive => matches!(other, TimeZone::Naive),
         TimeZone::Utc => matches!(other, TimeZone::Utc),
+        TimeZone::Named(one) => match other { TimeZone::Named(other) => one.same(&other), _ => false },
     }
+}
+
+fn is_local(zone: TimeZone) -> bool
+    ensures { result ≡ specs.is_local zone }
+{
+    matches!(zone, TimeZone::Naive)
+}
+
+fn same_clock(one: TimeZone, other: TimeZone) -> bool
+    ensures { result ≡ specs.same_clock one other }
+{
+    is_local(one) == is_local(other)
+}
+
+/// Say which zone to show UTC instants in, or that it is UTC. The ticks stay
+/// as they are. `None` for other columns and between instants and local
+/// readings, which need `convert_zone` and a choice.
+pub fn with_zone(column: &Column, zone: TimeZone) -> Option<Column>
+    ensures { result ≡ specs.with_zone column.now zone }
+{
+    let Column::Timestamp(unit, source, cells) = column else { return None; };
+    if !same_clock(*source, zone) { return None; }
+    Some(Column::Timestamp(*unit, zone, cells.to_vec()))
 }
 
 /// A conversion failure. Only present cells reach the resolver.
 #[derive(Debug, PartialEq, Drop)]
 pub enum ZoneError<E> {
     ExpectedTimestamp,
+    /// Both are local readings, or both are UTC instants. `with_zone` changes
+    /// the zone that instants are shown in.
     AlreadyInZone,
     ResolveFailed { row: usize, error: E },
 }
@@ -102,7 +128,7 @@ fn map_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
     ensures { specs.MappedZone (F-Fn.post resolve) column.now target period result }
 {
     let Column::Timestamp(unit, source, cells) = column else { return Err(ZoneError::ExpectedTimestamp); };
-    if same_zone(*source, target) { return Err(ZoneError::AlreadyInZone); }
+    if same_clock(*source, target) { return Err(ZoneError::AlreadyInZone); }
     convert_ticks(cells, *unit, target, period, resolve)
 }
 

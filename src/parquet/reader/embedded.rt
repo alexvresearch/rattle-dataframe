@@ -7,7 +7,7 @@ use crate::arrow;
 use crate::batch::{same_type, DataType};
 use crate::parquet::compact::Value;
 use crate::parquet::Error::{self, InvalidSchema, Limit, UnsupportedType};
-use crate::TimeUnit;
+use crate::{TimeUnit, TimeZone};
 use crate::temporal::same_zone;
 
 ghost { from Prim.Native.Nat use ◌<◌ };
@@ -125,16 +125,46 @@ fn coarsened(from: DataType, to: DataType) -> bool
     same_zone(one, other) && finer(from, to)
 }
 
+/// Parquet says only that ticks count in UTC. The Arrow schema has the name of the zone.
+fn unnamed(kind: DataType) -> DataType
+    ensures { result ≡ specs.unnamed kind }
+{
+    match kind { DataType::Timestamp(unit, TimeZone::Named(_)) => DataType::Timestamp(unit, TimeZone::Utc), it => it }
+}
+
+fn named(original: Option<DataType>, kind: DataType) -> DataType
+    ensures { result ≡ specs.kept_zone original kind }
+{
+    let Some(DataType::Timestamp(_, TimeZone::Named(zone))) = original else { return kind };
+    let DataType::Timestamp(unit, _) = kind else { return kind };
+    DataType::Timestamp(unit, TimeZone::Named(zone))
+}
+
+fn names<'a>(original: &[(&str, Option<DataType>)], fields: &[(&'a str, DataType)]) -> Vec<(&'a str, DataType)>
+    requires level { length original.now ≡ length fields.now }
+    ensures { specs.read result ≡ specs.all_named (map specs.temporal_shown original.now) (specs.read fields.now) }
+{
+    let mut out = Vec::with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        out.push((fields[i].0, named(original[i].1, fields[i].1)));
+        i += 1;
+    }
+    out
+}
+
 fn agrees(original: Option<DataType>, kind: DataType) -> bool
     ensures { result ≡ specs.agrees original kind }
 {
     if !is_temporal(kind) { return original.is_none(); }
     let Some(it) = original else { return false };
+    let it = unnamed(it);
     same_type(it, kind) || coarsened(it, kind)
 }
 
 fn compare(original: &[(&str, Option<DataType>)], fields: &[(&str, DataType)]) -> Result<(), Error>
     ensures { result ≡ specs.as_embedded (map specs.temporal_shown original.now) (specs.read fields.now) }
+    ensures level { result ≡ Ok tt → length original.now ≡ length fields.now }
 {
     if original.len() != fields.len() { return Err(InvalidSchema); }
     let mut i = 0;
@@ -156,15 +186,19 @@ fn reason(error: arrow::Error) -> Error
     }
 }
 
-pub(super) fn check(file: &Value<'_>, fields: &[(&str, DataType)]) -> Result<(), Error>
-    ensures { result ≡ specs.embedded_fits file.now (specs.read fields.now) }
+/// The fields with the zones that the Arrow schema names, if the file has one that fits.
+pub(super) fn labelled<'a>(file: &Value<'_>, fields: Vec<(&'a str, DataType)>) -> Result<Vec<(&'a str, DataType)>, Error>
+    ensures { elim result [ Ok it ↦ Ok (specs.read it) | Err error ↦ Err error ] ≡ specs.embedded_fits file.now (specs.read fields) }
 {
-    let Some(notes) = file.get(5) else { return Ok(()) };
-    if !any_temporal(fields) { return Ok(()); }
-    let Some(encoded) = note(notes.items(12)?, b"ARROW:schema")? else { return Ok(()) };
+    let Some(notes) = file.get(5) else { return Ok(fields) };
+    if !any_temporal(&fields) { return Ok(fields); }
+    let Some(encoded) = note(notes.items(12)?, b"ARROW:schema")? else { return Ok(fields) };
     let bytes = base64(encoded)?;
     match arrow::embedded_temporal(&bytes) {
-        Ok(original) => compare(&original, fields),
+        Ok(original) => {
+            compare(&original, &fields)?;
+            Ok(names(&original, &fields))
+        }
         Err(error) => Err(reason(error)),
     }
 }

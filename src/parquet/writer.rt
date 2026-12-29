@@ -2,6 +2,7 @@
 
 mod dictionary;
 mod message;
+mod notes;
 mod values;
 
 use crate::{Column, RecordBatch, TimeUnit, TimeZone};
@@ -9,6 +10,7 @@ use crate::arrow::same_shape;
 use ::dataframe_codecs::{crc::crc32, gzip, snappy};
 use super::{DATE, MAX_CELLS, MAX_TEXT, PLAIN, RLE, TIMESTAMP_MICROS, TIMESTAMP_MILLIS};
 use super::{low32, physical, Compression, DataPageVersion, Error, WriteOptions};
+use notes::zone_note;
 use message::{signed, string, Message};
 use values::{column_levels, statistics, values};
 
@@ -60,7 +62,7 @@ fn logical(leaf: &mut Message, column: &Column)
 fn is_utc(zone: TimeZone) -> bool
     ensures { result ≡ specs.is_utc zone }
 {
-    match zone { TimeZone::Utc => true, TimeZone::Naive => false }
+    match zone { TimeZone::Utc | TimeZone::Named(_) => true, TimeZone::Naive => false }
 }
 
 /// The root and then every column.
@@ -350,15 +352,16 @@ fn orders(count: usize) -> Vec<u8>
 }
 
 /// The metadata of the whole file.
-fn footer(columns: &[(String, Column)], rows: usize, batches: usize, groups: &[u8]) -> Vec<u8>
+fn footer(columns: &[(String, Column)], rows: usize, batches: usize, groups: &[u8], note: Option<Vec<u8>>) -> Vec<u8>
     requires few { length columns.now ≤ 4096 }
-    ensures { result ≡ specs.file_metadata columns.now rows batches groups.now }
+    ensures { result ≡ specs.file_metadata columns.now rows batches groups.now note }
 {
     let mut file = Message::new();
     file.small(1, 1);
     file.list(2, 12, columns.len() + 1, &schema(columns));
     file.large(3, rows);
     file.list(4, 12, batches, groups);
+    if let Some(note) = note { file.list(5, 12, 1, &note); }
     file.text(6, b"rattle-dataframe");
     file.list(7, 12, columns.len(), &orders(columns.len()));
     let mut out = Vec::new();
@@ -395,7 +398,8 @@ pub fn write_file_with_options(
     let rows = count_rows(batches, columns, MAX_CELLS / width)?;
     let mut out = b"PAR1".to_vec();
     let groups = write_groups(&mut out, batches, options)?;
-    let metadata = footer(columns, rows, batches.len(), &groups);
+    let note = zone_note(columns)?;
+    let metadata = footer(columns, rows, batches.len(), &groups, note);
     out.extend_from_slice(&metadata);
     out.extend_from_slice(&low32(metadata.len()));
     out.extend_from_slice(b"PAR1");

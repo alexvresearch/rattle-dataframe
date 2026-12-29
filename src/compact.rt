@@ -1,3 +1,4 @@
+use crate::batch::same_type;
 use crate::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
 use std::collections::BTreeSet;
 
@@ -152,7 +153,7 @@ fn code(ty: DataType) -> u8
                 TimeUnit::Microsecond => 30,
                 TimeUnit::Nanosecond => 40,
             };
-            match zone { TimeZone::Naive => unit, TimeZone::Utc => unit + 1 }
+            match zone { TimeZone::Naive => unit, TimeZone::Utc => unit + 1, TimeZone::Named(_) => unit + 2 }
         }
     }
 }
@@ -185,7 +186,7 @@ fn same_value(left: Option<Value>, right: Option<Value>) -> bool
 // logical effect. Compare typed values with the same semantics as Column.
 impl PartialEq for CompactColumn {
     fn eq(&self, other: &Self) -> bool {
-        if code(self.ty) != code(other.ty) || self.len != other.len { return false; }
+        if !same_type(self.ty, other.ty) || self.len != other.len { return false; }
         for row in 0..self.len {
             if !same_value(self.cell(row), other.cell(row)) { return false; }
         }
@@ -523,14 +524,14 @@ pub(crate) fn is_present(validity: &[u8], row: usize) -> bool
 pub(crate) fn unpack_parts(ty: DataType, len: usize, validity: &[u8], values: &[u8], column: &mut Column) -> Result<(), CompactError>
     requires sized { specs.Sized ty len validity.now values.now }
     ensures returns {
-        result ≡ cond (eqb (specs.type_code ty) (specs.type_code (specs.type_of column.old))) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
+        result ≡ cond (specs.same_type ty (specs.type_of column.old)) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
     }
     ensures cells {
-        column.new ≡ cond (eqb (specs.type_code ty) (specs.type_code (specs.type_of column.old)))
+        column.new ≡ cond (specs.same_type ty (specs.type_of column.old))
           (specs.unpacked column.old (specs.buffers_of ty len validity.now values.now)) column.old
     }
 {
-    if code(ty) != code(column.data_type()) { return Err(CompactError::TypeMismatch); }
+    if !same_type(ty, column.data_type()) { return Err(CompactError::TypeMismatch); }
     match column {
         Column::Int32(v) | Column::Date32(v) => decode(validity, values, len, v, i32::from_le_bytes),
         Column::Int64(v) | Column::Timestamp(_, _, v) => decode(validity, values, len, v, i64::from_le_bytes),
@@ -618,10 +619,10 @@ impl CompactColumn {
     /// Replace a column of the same logical type. Retain capacity across batches.
     pub fn unpack_into(&self, column: &mut Column) -> Result<(), CompactError>
         ensures returns {
-            result ≡ cond (eqb (specs.type_code self.now.ty) (specs.type_code (specs.type_of column.old))) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
+            result ≡ cond (specs.same_type self.now.ty (specs.type_of column.old)) (Ok tt) (Err types.compact-CompactError.TypeMismatch)
         }
         ensures cells {
-            column.new ≡ cond (eqb (specs.type_code self.now.ty) (specs.type_code (specs.type_of column.old)))
+            column.new ≡ cond (specs.same_type self.now.ty (specs.type_of column.old))
               (specs.unpacked column.old self.now) column.old
         }
     {

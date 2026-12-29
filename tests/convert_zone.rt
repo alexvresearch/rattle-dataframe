@@ -1,7 +1,44 @@
-use dataframe::{Column, TimeUnit, TimeZone};
-use dataframe::temporal::{convert_zone, ZoneError};
+use dataframe::{Column, DataType, TimeUnit, TimeZone, ZoneName};
+use dataframe::temporal::{convert_zone, local_buckets, parse_timestamp, with_zone, CalendarUnit, ZoneError};
+
+fn names() {
+    for good in ["Europe/Berlin", "+05:30", "Etc/GMT+1", "GMT", "utc", "UT", "UTC1", &"z".repeat(40)] {
+        let name = ZoneName::new(good).unwrap();
+        assert_eq!((name.as_str(), name.as_bytes()), (good, good.as_bytes()));
+        assert!(name.same(&ZoneName::new(good).unwrap()) && name == ZoneName::new(good).unwrap());
+        assert_eq!(format!("{name:?}"), good);
+    }
+    for bad in ["", "UTC", "New York", "a\0b", "a\n", "Zürich", &"z".repeat(41)] { assert!(ZoneName::new(bad).is_none(), "{bad:?}"); }
+    let berlin = ZoneName::new("Europe/Berlin").unwrap();
+    assert!(!berlin.same(&ZoneName::new("Europe/berlin").unwrap()) && !berlin.same(&ZoneName::new("Europe/Berli").unwrap()));
+
+    let zone = TimeZone::Named(berlin);
+    let tokyo = TimeZone::Named(ZoneName::new("Asia/Tokyo").unwrap());
+    let ticks = vec![Some(i64::MIN), None, Some(-1), Some(i64::MAX)];
+    for unit in [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+        let of = |zone| Column::Timestamp(unit, zone, ticks.clone());
+        for (from, to) in [(TimeZone::Utc, zone), (zone, tokyo), (zone, zone), (tokyo, TimeZone::Utc)] {
+            assert_eq!(with_zone(&of(from), to), Some(of(to)));
+            assert_eq!(convert_zone(&of(from), to, |_, it| Ok::<i64, &str>(it)), Err(ZoneError::AlreadyInZone));
+        }
+        // A local reading isn't an instant until someone chooses which.
+        assert_eq!(with_zone(&of(TimeZone::Naive), zone), None);
+        assert_eq!(with_zone(&of(zone), TimeZone::Naive), None);
+        let local = Column::Timestamp(unit, TimeZone::Naive, vec![None, Some(5)]);
+        assert_eq!(convert_zone(&local, zone, |_, it| Ok::<i64, &str>(it - 2)), Ok(Column::Timestamp(unit, zone, vec![None, Some(3)])));
+        assert_eq!(of(zone).data_type(), DataType::Timestamp(unit, zone));
+        assert!(of(zone).data_type() != of(tokyo).data_type());
+    }
+    assert_eq!(with_zone(&Column::Int64(vec![Some(1)]), zone), None);
+    let day = Column::Timestamp(TimeUnit::Second, zone, vec![Some(86_399), None]);
+    assert_eq!(local_buckets(&day, CalendarUnit::Day, |_, it| Ok::<i64, &str>(it + 3600)), Ok(Column::Int64(vec![Some(1), None])));
+    assert_eq!(parse_timestamp("1970-01-01T01:00:00+01:00", TimeUnit::Second, zone), Ok(0));
+    assert!(parse_timestamp("1970-01-01T01:00:00", TimeUnit::Second, zone).is_err());
+    println!("ok names of zones, the same instants in another zone");
+}
 
 fn main() {
+    names();
     let utc = Column::Timestamp(TimeUnit::Millisecond, TimeZone::Utc, vec![None, Some(-1), Some(0)]);
     let local = convert_zone(&utc, TimeZone::Naive, |unit, ticks| {
         assert_eq!(unit, TimeUnit::Millisecond);

@@ -266,10 +266,23 @@ abbrev pub coarsened : (from to : batch-DataType) → Bool
 coarsened (batch-DataType.Timestamp from one) (batch-DataType.Timestamp to other) = same_zone one other && finer from to
 coarsened _ _ = false
 
+-- Parquet says only that ticks count in UTC. The Arrow schema has the name of the zone.
+abbrev pub unnamed : batch-DataType → batch-DataType
+unnamed (batch-DataType.Timestamp unit (TimeZone.Named _)) = batch-DataType.Timestamp unit TimeZone.Utc
+unnamed it = it
+
+abbrev pub kept_zone : Option batch-DataType → batch-DataType → batch-DataType
+kept_zone (Some (batch-DataType.Timestamp _ (TimeZone.Named zone))) (batch-DataType.Timestamp unit _) = batch-DataType.Timestamp unit (TimeZone.Named zone)
+kept_zone _ type = type
+
+abbrev pub all_named : List TemporalField → Fields → Fields
+all_named (one ∷ rest) (field ∷ more) = (field.0, kept_zone one.1 field.1) ∷ all_named rest more
+all_named _ _ = []
+
 -- The Arrow schema was only read for dates and timestamps.
 abbrev pub agrees : Option batch-DataType → batch-DataType → Bool
 agrees None type = not (is_temporal type)
-agrees (Some it) type = is_temporal type && (same_type it type || coarsened it type)
+agrees (Some it) type = is_temporal type && (same_type (unnamed it) type || coarsened (unnamed it) type)
 
 abbrev pub compared_from : List TemporalField → Fields → Result ⊤ parquet-Error
 compared_from (one ∷ rest) (field ∷ more) = cond (same_name one.0 field.0) (cond (agrees one.1 field.1) (compared_from rest more) bad_type) bad_schema
@@ -283,27 +296,27 @@ embedded_error arrow-Error.UnsupportedType = parquet-Error.UnsupportedType
 embedded_error arrow-Error.LimitExceeded = parquet-Error.Limit
 embedded_error _ = parquet-Error.InvalidSchema
 
-abbrev pub compared_to : Fields → Result (List TemporalField) arrow-Error → Result ⊤ parquet-Error
-compared_to fields (Ok original) = as_embedded original fields
+abbrev pub compared_to : Fields → Result (List TemporalField) arrow-Error → Result Fields parquet-Error
+compared_to fields (Ok original) = on_thrift (as_embedded original fields) (λ _. Ok (all_named original fields))
 compared_to _ (Err error) = Err (embedded_error error)
 
 -- "ARROW:schema"
 abbrev pub schema_key : List ℕ
 schema_key = 65 ∷ (82 ∷ (82 ∷ (79 ∷ (87 ∷ (58 ∷ (115 ∷ (99 ∷ (104 ∷ (101 ∷ (109 ∷ (97 ∷ [])))))))))))
 
-abbrev pub embedded_in : Fields → Option (List ℕ) → Result ⊤ parquet-Error
-embedded_in _ None = Ok tt
+abbrev pub embedded_in : Fields → Option (List ℕ) → Result Fields parquet-Error
+embedded_in fields None = Ok fields
 embedded_in fields (Some encoded) = on_thrift (base64_in encoded) (λ bytes. compared_to fields (temporal_fields bytes))
 
-abbrev pub embedded_fits : Thrift → Fields → Result ⊤ parquet-Error
-embedded_fits file fields = elim (member (pos 5) file) as (λ _. Result ⊤ parquet-Error) [
-    None ↦ Ok tt
-  | Some notes ↦ cond (any_temporal fields) (on_thrift (items_of 12 notes) (λ notes. on_thrift (note_in schema_key None notes) (embedded_in fields))) (Ok tt)
+abbrev pub embedded_fits : Thrift → Fields → Result Fields parquet-Error
+embedded_fits file fields = elim (member (pos 5) file) as (λ _. Result Fields parquet-Error) [
+    None ↦ Ok fields
+  | Some notes ↦ cond (any_temporal fields) (on_thrift (items_of 12 notes) (λ notes. on_thrift (note_in schema_key None notes) (embedded_in fields))) (Ok fields)
   ]
 
 abbrev pub file_columns : Thrift → Result ColumnsNow parquet-Error
 file_columns file = on_thrift (on_thrift (on_thrift (member_needed (pos 2) file) (items_of 12)) below_root) (λ nodes.
-  on_thrift (leaves_in [] [] nodes) (λ it. on_thrift (or_bad_schema (and_some (merged false it.0 []))) (λ fields. on_thrift (embedded_fits file it.0) (λ _. Ok (fields, it.1)))))
+  on_thrift (leaves_in [] [] nodes) (λ it. on_thrift (embedded_fits file it.0) (λ named. on_thrift (or_bad_schema (and_some (merged false named []))) (λ fields. Ok (fields, it.1)))))
 
 -- ---- Choosing columns
 

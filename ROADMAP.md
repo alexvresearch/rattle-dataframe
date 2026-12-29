@@ -14,6 +14,9 @@ both observations fall within the chosen [span limit](API.md#linear-interpolatio
 [limited fills by group](API.md#limited-fills-by-group). Forward
 and backward fills retain each group's state across batches.
 
+[Name a column's time zone](API.md#names-of-zones) and keep the name in
+Arrow and Parquet files.
+
 [Convert named zones](docs/dates.md#convert-a-named-zone) with an
 optional Time Zones checkout. Keep UTC instants alongside local
 readings through a repeated hour.
@@ -66,7 +69,7 @@ unassigned priorities first within a deadline.
 
 1. SQL queries over the files and tables that the library already reads.
 2. Nested columns in Arrow and Parquet.
-3. Named-zone metadata and rolling local calendar windows.
+3. Rolling local calendar windows.
 
 ## New in 0.3
 

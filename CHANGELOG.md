@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- [Name a time zone](API.md#names-of-zones) in a timestamp column with
+  `TimeZone::Named(ZoneName)`. Arrow and Parquet files keep the name, and
+  PyArrow reads it. `temporal::with_zone` renames the zone and leaves the
+  instants alone. Exhaustive matches on `TimeZone` need the new case, and
+  `convert_zone` returns `AlreadyInZone` between two kinds of instant.
+
 - [Group UTC events by local calendar periods](docs/dates.md#group-utc-events-by-local-day)
   with `temporal::local_buckets`. Use a zone resolver to account for
   clock changes and keep null timestamps in their own group.

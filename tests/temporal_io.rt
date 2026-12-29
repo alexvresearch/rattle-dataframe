@@ -1,4 +1,4 @@
-use dataframe::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, arrow, parquet};
+use dataframe::{BatchError, Column, RecordBatch, TimeUnit, TimeZone, ZoneName, arrow, parquet};
 use parquet::{Compression, DataPageVersion, WriteOptions};
 
 fn sample(unit: TimeUnit, zone: TimeZone) -> RecordBatch {
@@ -9,6 +9,8 @@ fn sample(unit: TimeUnit, zone: TimeZone) -> RecordBatch {
         ("id".to_string(), Column::Int32(vec![Some(7), None, None, None, Some(9)])),
     ]).unwrap()
 }
+
+fn named(name: &str) -> TimeZone { TimeZone::Named(ZoneName::new(name).unwrap()) }
 
 fn operations() {
     let b = sample(TimeUnit::Microsecond, TimeZone::Utc);
@@ -27,7 +29,7 @@ fn operations() {
     assert_eq!(a.column("day").unwrap().backward_fill(),
         Column::Date32(vec![Some(-1), Some(0), Some(0)]));
     assert_eq!(a.concat(b.slice(3, 2)).unwrap(), b);
-    for changed in [sample(TimeUnit::Millisecond, zone), sample(unit, TimeZone::Naive)] {
+    for changed in [sample(TimeUnit::Millisecond, zone), sample(unit, TimeZone::Naive), sample(unit, named("Asia/Tokyo"))] {
         assert_eq!(b.clone().concat(changed.clone()).unwrap_err(), BatchError::SchemaMismatch);
         let batches = [b.clone(), changed];
         assert_eq!(arrow::write_stream(&batches).unwrap_err(), arrow::Error::SchemaMismatch);
@@ -68,6 +70,8 @@ fn annotations() {
     let mut stream = arrow::write_stream(&[utc.clone()]).unwrap();
     let at = stream.windows(4).position(|w| w == b"UTC\0").unwrap();
     stream[at..at+3].copy_from_slice(b"PST");
+    assert_eq!(arrow::read_stream(&stream).unwrap(), vec![sample(TimeUnit::Millisecond, named("PST"))]);
+    stream[at..at+3].copy_from_slice(b"P T");
     assert_eq!(arrow::read_stream(&stream).unwrap_err(), arrow::Error::UnsupportedType);
 
     // Clear the single unit slot in each flatbuffer vtable. The defaults
@@ -96,12 +100,48 @@ fn annotations() {
     println!("ok Arrow temporal defaults, unsupported zones and Parquet annotation conflicts");
 }
 
+// Parquet keeps the name in a note with the Arrow schema. Without it only UTC is left.
+fn names() {
+    let unit = TimeUnit::Microsecond;
+    let zones = ["Europe/Berlin", "Asia/Tokyo", "+05:30", "E", "America/Argentina/ComodRivadavia", &"x".repeat(40)];
+    for zone in zones {
+        let columns = |zones: [TimeZone; 3]| RecordBatch::new(vec![
+            ("id".to_string(), Column::Int32(vec![Some(1), Some(2), None])),
+            ("one".to_string(), Column::Timestamp(unit, zones[0], vec![Some(-1), None, Some(i64::MAX)])),
+            ("two".to_string(), Column::Timestamp(TimeUnit::Nanosecond, zones[1], vec![None, Some(0), Some(i64::MIN)])),
+            ("three".to_string(), Column::Timestamp(TimeUnit::Millisecond, zones[2], vec![None; 3])),
+        ]).unwrap();
+        let batch = columns([named(zone), TimeZone::Utc, TimeZone::Naive]);
+        let both = columns([named(zone), named("America/New_York"), named(zone)]);
+        for batch in [batch, both] {
+            assert_eq!(arrow::read_file(&arrow::write_file(&[batch.clone()]).unwrap()).unwrap(), vec![batch.clone()]);
+            let file = parquet::write_file(&[batch.clone()]).unwrap();
+            assert_eq!(parquet::read_file(&file).unwrap(), vec![batch.clone()]);
+            assert_eq!(parquet::read_columns(&file, &["three", "one"]).unwrap(), vec![batch.project(&["three", "one"]).unwrap()]);
+            let at = file.windows(12).position(|w| w == b"ARROW:schema").unwrap();
+            let mut lost = file;
+            lost[at] = b'X';
+            let bare = |zone| if zone == TimeZone::Naive { zone } else { TimeZone::Utc };
+            let kept = parquet::read_file(&lost).unwrap();
+            for name in ["one", "two", "three"] {
+                let (unit, zone, ticks) = batch.timestamp(name).unwrap();
+                assert_eq!(kept[0].timestamp(name).unwrap(), (unit, bare(zone), ticks));
+            }
+        }
+    }
+    let plain = parquet::write_file(&[sample(unit, TimeZone::Utc)]).unwrap();
+    assert!(!plain.windows(12).any(|w| w == b"ARROW:schema"));
+    println!("ok names of zones in Arrow and Parquet");
+}
+
 fn main() {
+    names();
     annotations();
     operations();
     for unit in [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond] {
         formats(unit, TimeZone::Naive);
         formats(unit, TimeZone::Utc);
+        formats(unit, named("America/New_York"));
     }
     println!("ok Date32 and Timestamp in Arrow files, streams and Parquet V1/V2");
 }

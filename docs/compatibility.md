@@ -46,7 +46,7 @@ check these choices against a small known answer.
   dimension before joining if each input row should appear once. Check
   [null equality and output limits](named-joins.md) explicitly.
 - **Time.** Choose a [time unit and zone](dates.md). Use naive or UTC
-  timestamps. Named time zones and daylight-saving rules are outside
+  timestamps, or name a zone to show instants in. Daylight-saving rules are outside
   this release.
 - **Files.** [Arrow IPC and Parquet](columnar.md) support a flat subset.
   Both read and write [Zstandard](columnar.md#zstandard-compression). Nested columns still need preprocessing.

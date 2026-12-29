@@ -8,13 +8,14 @@ from Rattle.core.specs.Numbers.F64 use to_bits
 from Rattle.core.specs.Numbers.Int use unsigned
 from Rattle.dataframe.specs.ArrowBodies use Rows, label_rows, rows_long
 from Rattle.dataframe.specs.ArrowBuilding use evened
-from Rattle.dataframe.specs.ArrowWriting use Batches, same_shape
+from Rattle.dataframe.specs.ArrowWriting use Batches, same_shape, schema_message
 from Rattle.dataframe.specs.Columns use Table, cells, height, nulls, of_cells, same_name, type_of
 from Rattle.dataframe.specs.Compact use bitmap_len, capped
 from Rattle.dataframe.specs.Numbering use name_number
 from Rattle.dataframe.specs.Packing use bitmap, true_rows
+from Rattle.dataframe.specs.ParquetSchemas use schema_key
 from Rattle.dataframe.specs.ParquetPages use codec_id, physical_type
-from Rattle.dataframe.types use batch-Column, keys-names-Names, parquet-Compression, parquet-DataPageVersion, parquet-Error, parquet-WriteOptions, parquet-writer-dictionary-Dictionary, parquet-writer-message-Message, parquet-writer-values-Values
+from Rattle.dataframe.types use arrow-Error, batch-Column, keys-names-Names, parquet-Compression, parquet-DataPageVersion, parquet-Error, parquet-WriteOptions, parquet-writer-dictionary-Dictionary, parquet-writer-message-Message, parquet-writer-values-Values
 from Rattle.lz4.specs use IsBlock
 from Rattle.zstd.specs use IsFrame
 from RattleIntegers.Integer use ℤ, leb_ℤ
@@ -258,6 +259,7 @@ empty_struct = struct_bytes []
 abbrev pub is_utc : TimeZone → Bool
 is_utc TimeZone.Utc = true
 is_utc TimeZone.Naive = false
+is_utc (TimeZone.Named _) = true
 
 -- A time's unit is the only field of a struct that has one for each unit.
 abbrev pub time_kind : TimeZone → (unit : ℕ) → FieldOut
@@ -479,9 +481,45 @@ order_items (suc count) = struct_bytes (struct_field 1 empty_struct ∷ []) ++ o
 abbrev pub created_by : List ℕ
 created_by = 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 45 ∷ 100 ∷ 97 ∷ 116 ∷ 97 ∷ 102 ∷ 114 ∷ 97 ∷ 109 ∷ 101 ∷ []
 
-abbrev pub file_metadata : Table → (rows batches : ℕ) → (groups : List ℕ) → List ℕ
-file_metadata columns rows batches groups = struct_bytes (small_field 1 1 ∷ (items_field 2 12 (length columns + 1) (schema_items columns) ∷ (large_field 3 rows
-  ∷ (items_field 4 12 batches groups ∷ (string_field 6 created_by ∷ (items_field 7 12 (length columns) (order_items (length columns)) ∷ []))))))
+-- ---- The Arrow schema in base 64, for the names of zones
+
+abbrev pub letter64 : ℕ → ℕ
+letter64 n = cond (ltb n 26) (65 + n) (cond (ltb n 52) (97 + (n - 26)) (cond (ltb n 62) (48 + (n - 52)) (cond (eqb n 62) 43 47)))
+
+abbrev pub four_letters : (a b c : ℕ) → List ℕ
+four_letters a b c = letter64 (a / 4) ∷ letter64 (a % 4 * 16 + b / 16) ∷ letter64 (b % 16 * 4 + c / 64) ∷ letter64 (c % 64) ∷ []
+
+abbrev pub base64_of : List ℕ → List ℕ
+base64_of [] = []
+base64_of (a ∷ []) = letter64 (a / 4) ∷ letter64 (a % 4 * 16) ∷ 61 ∷ 61 ∷ []
+base64_of (a ∷ b ∷ []) = letter64 (a / 4) ∷ letter64 (a % 4 * 16 + b / 16) ∷ letter64 (b % 16 * 4) ∷ 61 ∷ []
+base64_of (a ∷ b ∷ c ∷ rest) = four_letters a b c ++ base64_of rest
+
+abbrev pub in_named_zone : batch-Column → Bool
+in_named_zone (batch-Column.Timestamp _ (TimeZone.Named _) _) = true
+in_named_zone _ = false
+
+abbrev pub names_zone : Table → Bool
+names_zone [] = false
+names_zone (first ∷ rest) = in_named_zone first.1 || names_zone rest
+
+abbrev pub note_bytes : (schema : List ℕ) → List ℕ
+note_bytes schema = struct_bytes (string_field 1 schema_key ∷ (string_field 2 (base64_of schema) ∷ []))
+
+abbrev pub note_from : Result (List ℕ) arrow-Error → Result (Option (List ℕ)) parquet-Error
+note_from (Err _) = Err parquet-Error.Limit
+note_from (Ok schema) = cond (ltb 6291456 (length schema)) (Err parquet-Error.Limit) (Ok (Some (note_bytes schema)))
+
+abbrev pub zone_note : Table → Result (Option (List ℕ)) parquet-Error
+zone_note columns = cond (names_zone columns) (note_from (schema_message columns)) (Ok None)
+
+abbrev pub notes_then : Option (List ℕ) → List FieldOut → List FieldOut
+notes_then None rest = rest
+notes_then (Some note) rest = items_field 5 12 1 note ∷ rest
+
+abbrev pub file_metadata : Table → (rows batches : ℕ) → (groups : List ℕ) → (note : Option (List ℕ)) → List ℕ
+file_metadata columns rows batches groups note = struct_bytes (small_field 1 1 ∷ (items_field 2 12 (length columns + 1) (schema_items columns) ∷ (large_field 3 rows
+  ∷ (items_field 4 12 batches groups ∷ notes_then note (string_field 6 created_by ∷ (items_field 7 12 (length columns) (order_items (length columns)) ∷ []))))))
 
 abbrev pub parquet_magic : List ℕ
 parquet_magic = 80 ∷ 65 ∷ 82 ∷ 49 ∷ []
@@ -492,9 +530,13 @@ whole_file body metadata = ((body ++ metadata) ++ length_word (length metadata))
 abbrev pub default_options : parquet-WriteOptions
 default_options = record { version = parquet-DataPageVersion.V1; compression = parquet-Compression.Uncompressed; checksum = false }
 
+abbrev pub noted_file : Table → (rows batches : ℕ) → (groups body : List ℕ) → Result (Option (List ℕ)) parquet-Error → Bytes
+noted_file _ _ _ _ _ (Err error) = Err error
+noted_file columns rows batches groups body (Ok note) = Ok (whole_file body (file_metadata columns rows batches groups note))
+
 abbrev pub FileGoes : parquet-WriteOptions → Table → Batches → (rows : ℕ) → Bytes → Type 0
 FileGoes options columns batches rows result = (groups : Bytes) × ((body : List ℕ) × (GroupsGo options parquet_magic batches [] groups body
-  × elim groups as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok it ↦ result ≡ Ok (whole_file body (file_metadata columns rows (length batches) it)) ]))
+  × elim groups as (λ _. Type 0) [ Err error ↦ result ≡ Err error | Ok it ↦ result ≡ noted_file columns rows (length batches) it body (zone_note columns) ]))
 
 abbrev pub ParquetWritten : parquet-WriteOptions → Batches → Bytes → Type 0
 ParquetWritten _ [] result = result ≡ Err parquet-Error.MissingSchema

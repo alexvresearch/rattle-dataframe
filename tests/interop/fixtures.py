@@ -48,12 +48,15 @@ def tables():
         yield pa.table([pa.nulls(0, type=f.type) for f in dates], schema=dates)
         yield pa.table([pa.nulls(9, type=f.type) for f in dates], schema=dates)
         yield pa.table([v * 7 for v in values], schema=dates)
+        zones = pa.schema([("day", pa.date32()), ("local", pa.timestamp(unit, tz="Asia/Tokyo")),
+                           ("there", pa.timestamp(unit, tz="+01:00")), ("time", pa.timestamp(unit, tz="America/New_York"))])
+        yield pa.table([v * 7 for v in values + values[1:2]], schema=zones)
         required = pa.schema([pa.field(f.name, f.type, nullable=False) for f in dates])
         yield pa.table([[n for n in v if n is not None] for v in values], schema=required)
 
 
 def temporal_cases():
-    for unit, zone in product(("s", "ms", "us", "ns"), (None, "UTC")):
+    for unit, zone in product(("s", "ms", "us", "ns"), (None, "UTC", "Europe/Berlin")):
         table = pa.table({"day": pa.array([-1, None, 0, 11016, 0], type=pa.date32()),
                           "time": pa.array([1, 1, -1, 0, None], type=pa.timestamp(unit, zone))})
         # IPC can carry seconds. Parquet cannot express seconds natively.
@@ -64,7 +67,8 @@ def temporal_cases():
                 writer.write_table(encoded, max_chunksize=3)
             yield table, 2, buf.getvalue()
         buf = io.BytesIO()
-        pq.write_table(table, buf, row_group_size=3, store_schema=unit == "s")
+        # Only the stored Arrow schema has the name of a zone.
+        pq.write_table(table, buf, row_group_size=3, store_schema=unit == "s" or zone == "Europe/Berlin")
         if unit == "s":
             yield None, 0, b"TYPE" + buf.getvalue()
         else:
@@ -74,7 +78,7 @@ def temporal_cases():
     # Writers can coerce a finer original Arrow unit to the physical ticks
     # on disk. Check negative and null values in both local and UTC columns.
     for source, target, scale in [("ns", "us", 1000), ("ns", "ms", 1000000), ("us", "ms", 1000)]:
-        for zone in (None, "UTC"):
+        for zone in (None, "UTC", "Australia/Lord_Howe"):
             ticks = [-120, None, 0, 7]
             original = pa.table({"time": pa.array(
                 [v * scale if v is not None else None for v in ticks], pa.timestamp(source, zone))})
@@ -114,7 +118,7 @@ def dictionary_cases():
 def unsupported_types():
     # These have similar physical layouts to supported fields but different semantics.
     for ty in (pa.uint32(), pa.uint64(), pa.date64(), pa.int16(),
-               pa.timestamp("us", tz="Asia/Tokyo"), pa.timestamp("ms", tz="+01:00")):
+               pa.timestamp("us", tz="Mars/Olympus Mons"), pa.timestamp("ms", tz="x" * 41)):
         table = pa.table({"x": pa.array([1, 2, None], type=ty)})
         buf = io.BytesIO()
         pq.write_table(table, buf)
@@ -236,7 +240,7 @@ def check(data, expected, groups, codec="GZIP"):
     actual.validate(full=True)
     # RecordBatch represents every field as nullable, including required inputs.
     nullable = pa.schema([pa.field(f.name, f.type) for f in expected.schema])
-    assert actual.schema.equals(nullable)
+    assert actual.schema.equals(nullable), (actual.schema, nullable)
     assert actual.num_rows == expected.num_rows
     # Compare the bit patterns of valid floats, including signed zeros and NaN payloads.
     for field, a, b in zip(nullable, actual.columns, expected.columns):

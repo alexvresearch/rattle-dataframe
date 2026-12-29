@@ -67,8 +67,24 @@ epoch falls on December 31.
 Keep the UTC column as the event identifier. Two instants an hour
 apart can show the same local time when clocks move back. Use
 [`temporal::convert_zone`](../API.md#convert-a-timestamp-column)
-to add a local display column with `with_column`. Store the zone name
-separately if you need it later.
+to add a local display column with `with_column`.
+
+To say where the instants should be shown, keep the name in the
+column's type. No tick changes.
+
+```rust
+use dataframe::{Column, TimeUnit, TimeZone, ZoneName};
+use dataframe::temporal::with_zone;
+
+let utc = Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![Some(1793511000), None]);
+let york = TimeZone::Named(ZoneName::new("America/New_York").unwrap());
+let shown = with_zone(&utc, york).unwrap();
+assert_eq!(shown, Column::Timestamp(TimeUnit::Second, york, vec![Some(1793511000), None]));
+```
+
+`with_zone` refuses a local reading. Use `convert_zone` with
+`TimeZone::Named(name)` as its target and a policy for repeated and
+skipped readings.
 
 The [New York example](../examples/timezones/main.rt) uses an optional
 local checkout of [Time Zones](https://github.com/alexvresearch/rattle-timezones)
@@ -119,13 +135,15 @@ elapsed-time calculations and [fixed-width windows](time-windows.md).
 | --- | --- | --- |
 | `Date32` | Date with day precision | INT32 with DATE |
 | `Timestamp` | Seconds, milliseconds, microseconds or nanoseconds | INT64 with TIMESTAMP in milliseconds, microseconds or nanoseconds |
-| Zone | No zone or UTC | Local clock or UTC-adjusted instant |
+| Zone | No zone, UTC or a name | Local clock or UTC-adjusted instant, with a name in the embedded Arrow schema |
 
 A numeric offset in a string is applied during parsing. The UTC value
 retains the instant, and the original offset is discarded. The column stores
-no named-zone or daylight-saving rules. Parquet stores only an adjustment
-flag. If the file also carries an embedded Arrow schema, the reader checks
-that its zone agrees with the Parquet annotations.
+the [name of a zone](../API.md#names-of-zones) and no daylight-saving rules.
+Parquet stores only an adjustment flag. If the file also carries an embedded
+Arrow schema, the reader checks that it agrees with the Parquet annotations
+and takes the names of zones from it. The writer adds that schema when a
+column names a zone. PyArrow reads and writes the same note.
 
 A writer can [coerce timestamps on write](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html)
 and preserve a finer unit in the embedded Arrow schema. The reader accepts
@@ -134,7 +152,7 @@ stored as milliseconds. The result uses the unit and signed ticks from
 the Parquet column. Discarded precision cannot be recovered.
 
 Parquet writes reject seconds. Choose a supported unit at ingestion if you
-plan to write Parquet. Date64, INT96 and other zone labels are unsupported.
+plan to write Parquet. Date64, INT96 and zone names beyond 40 visible ASCII characters are unsupported.
 
 See the [Arrow schema](https://github.com/apache/arrow/blob/main/format/Schema.fbs)
 and [Parquet logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#timestamp)

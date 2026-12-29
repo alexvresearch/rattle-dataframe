@@ -923,7 +923,10 @@ Pass a typed empty batch to bind an empty resampling result.
 
 `Column::Date32(values)` counts days since 1970-01-01.
 `Column::Timestamp(unit, zone, values)` counts ticks since midnight on that
-day. `batch.timestamp(name)` returns the `TimeUnit`, `TimeZone` and a borrowed
+day. Ticks with `TimeZone::Naive` follow a local clock. Ticks with
+`TimeZone::Utc` or `TimeZone::Named(zone)` are UTC instants. A
+[`ZoneName`](#names-of-zones) only says where to show them.
+`batch.timestamp(name)` returns the `TimeUnit`, `TimeZone` and a borrowed
 slice of nullable ticks. The units are `Second`, `Millisecond`, `Microsecond`
 and `Nanosecond`. Both unit and zone participate in schema matching.
 
@@ -936,15 +939,37 @@ The following functions are in `dataframe::temporal`.
 | `parse_dates(cells)` | Parse a borrowed text column into `Column::Date32`. |
 | `parse_timestamps(cells, unit, zone)` | Parse a borrowed text column into `Column::Timestamp` in the requested unit and zone. |
 | `convert_zone(column, target, resolve)` | Convert a borrowed timestamp column to the other clock using a resolver. |
+| `with_zone(column, zone)` | The same instants under another zone's name, or under `Utc`. `None` for other columns and for local readings. |
 | `local_buckets(column, period, resolve)` | Return local calendar keys for UTC timestamps, preserving nulls. |
 | `date_parts(days)`, `timestamp_parts(ticks, unit)` | Year, month and day. The year is `i32` for dates and `i64` for timestamps. |
 | `date_bucket(days, period)`, `timestamp_bucket(ticks, unit, period)` | First epoch day as `i64` for `CalendarUnit::Day`, `Week` (Monday), `Month`, `Quarter` or `Year`. |
 
-`TimeZone::Utc` requires `Z` or a signed `HH:MM` offset and normalizes to UTC.
+`TimeZone::Utc` and `TimeZone::Named` require `Z` or a signed `HH:MM` offset and normalizes to UTC.
 `TimeZone::Naive` forbids a suffix. Use uppercase `T` and `Z`. Leap seconds
 are rejected. Excess fractional digits must be zero. The scalar parsers return
 `Result` with `TemporalError` variants `InvalidDate`, `InvalidTime`, `InvalidOffset`,
 `ZoneMismatch`, `PrecisionLoss` and `Overflow`. See [calendar examples and format support](docs/dates.md).
+
+### Names of zones
+
+`ZoneName::new(text)` returns `Option<ZoneName>`. A name has 1 to 40
+visible ASCII characters, such as `Europe/Berlin` or `+05:30`. `UTC` gives
+`None` because `TimeZone::Utc` stands for it. DataFrame doesn't check
+that a zone exists and holds no transition rules.
+
+| Method | Result |
+| --- | --- |
+| `as_str()`, `as_bytes()` | The name. |
+| `same(&other)` | Whether both have the same characters. Capitals matter. |
+
+Columns with different names have different types, like columns with
+different units. `temporal::with_zone(&column, zone)` changes the name and
+leaves every tick alone. It returns `None` between a local reading and an
+instant, because that takes a [choice](#convert-a-timestamp-column).
+
+Arrow stores the name. Parquet stores that ticks are in UTC, and the writer
+adds an `ARROW:schema` note with the name, as PyArrow does. A file
+without a named zone gets no note. JSON Lines output is in UTC with `Z`.
 
 ### Convert a text column
 
@@ -964,23 +989,24 @@ to add the parsed dates alongside the raw text.
 
 `temporal::convert_zone(&column, target, resolve)` returns
 `Result<Column, temporal::ZoneError<E>>`. Target `TimeZone::Naive`
-displays UTC instants on a local clock. Target `TimeZone::Utc` resolves
-local readings to instants. The input stays available. Its unit and
+displays instants on a local clock. Targets `TimeZone::Utc` and
+`TimeZone::Named(zone)` resolve local readings to instants. The input stays available. Its unit and
 null positions carry over to the new column.
 
 The resolver takes `(TimeUnit, i64)` and returns `Result<i64, E>` in
 the same unit. It runs on present values in row order and supplies
 the zone and transition policy. A non-timestamp gives
-`ZoneError::ExpectedTimestamp`. A column already in the target zone
-gives `ZoneError::AlreadyInZone`. On the first resolver failure,
+`ZoneError::ExpectedTimestamp`. Two local clocks, or two kinds of
+instant, give `ZoneError::AlreadyInZone`. Use `with_zone` to rename
+the zone of instants. On the first resolver failure,
 `ZoneError::ResolveFailed { row, error }` carries the zero-based input row and
 the original error. See [converting named zones](docs/dates.md#convert-a-named-zone).
 
 ### Local calendar keys
 
 `temporal::local_buckets(&column, period, resolve)` returns
-`Result<Column, temporal::ZoneError<E>>`. For each present UTC
-timestamp the resolver supplies local ticks in the same unit.
+`Result<Column, temporal::ZoneError<E>>`. For each present
+instant the resolver supplies local ticks in the same unit.
 The resulting `Int64` column gives the signed epoch day of the start
 of the containing `CalendarUnit` period. Each period includes its
 start and excludes the start of the next period. Null timestamps
@@ -1406,7 +1432,7 @@ also says when it fails and with which error.
 | [Limited grouped fills](dataframe_frame/specs/Fills.antt) | A present value resets its key's allowance. Each filled null consumes one copy. The output and remaining state follow the selected direction across batches. |
 | [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |
-| [Zone conversion](specs/TypedCells.antt) | Source and target checks, preserved unit and null positions, resolver results in order and the first failed row. Local keys use the half-open calendar period containing each resolved tick. The resolver supplies transition rules. |
+| [Zone conversion](specs/TypedCells.antt) | Source and target checks, preserved unit and null positions, resolver results in order and the first failed row. Local keys use the half-open calendar period containing each resolved tick. The resolver supplies transition rules. `with_zone` changes the zone and no tick. |
 | [Named pivot](specs/Pivot.antt) | Header order and bounds, grouped keys, duplicate rejection, source cells and nulls for missing coordinates. |
 | [Named unpivot](specs/Unpivot.antt) | Checked shape limits, identifier projection, measure labels and values in block order, and the first failure. |
 | [Named columns](src/batch.rt) | The columns, types and cells after each edit, and which check fails first. |

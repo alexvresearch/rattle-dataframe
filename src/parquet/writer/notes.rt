@@ -1,0 +1,100 @@
+//! A note with the Arrow schema, for columns that name a time zone.
+//!
+//! Parquet says only that ticks count in UTC. PyArrow and others keep the zone's name in this note.
+
+use crate::{Column, TimeZone};
+use crate::arrow::schema_message;
+use crate::parquet::Error;
+use super::message::Message;
+
+ghost { from Prim.Native.Nat use zero, ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Ok };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+/// The most bytes whose base 64 a reader here takes.
+const MAX_NOTE: usize = 6_291_456;
+
+/// The character for a digit of base 64.
+fn letter(digit: u8) -> u8
+    requires { digit < 64 }
+    ensures { result ≡ specs.letter64 digit }
+{
+    if digit < 26 { return b'A' + digit; }
+    if digit < 52 { return b'a' + (digit - 26); }
+    if digit < 62 { return b'0' + (digit - 52); }
+    if digit == 62 { b'+' } else { b'/' }
+}
+
+/// Three bytes are four digits.
+fn four(out: &mut Vec<u8>, a: u8, b: u8, c: u8)
+    ensures { out.new ≡ out.old ++ specs.four_letters a b c }
+{
+    out.push(letter(a / 4));
+    out.push(letter(a % 4 * 16 + b / 16));
+    out.push(letter(b % 16 * 4 + c / 64));
+    out.push(letter(c % 64));
+}
+
+/// The bytes in base 64, padded with `=`.
+fn letters(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.base64_of bytes.now }
+{
+    let mut out = Vec::with_capacity(bytes.len() / 3 * 4 + 4);
+    let mut rest = bytes;
+    while rest.len() > 2 {
+        four(&mut out, rest[0], rest[1], rest[2]);
+        rest = &rest[3..];
+    }
+    if rest.len() == 2 {
+        out.push(letter(rest[0] / 4));
+        out.push(letter(rest[0] % 4 * 16 + rest[1] / 16));
+        out.push(letter(rest[1] % 16 * 4));
+        out.push(b'=');
+        return out;
+    }
+    if rest.len() == 1 {
+        out.push(letter(rest[0] / 4));
+        out.push(letter(rest[0] % 4 * 16));
+        out.push(b'=');
+        out.push(b'=');
+        return out;
+    }
+    out
+}
+
+/// The bytes in base 64, which the reader reads back.
+fn base64(bytes: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.base64_of bytes.now }
+    ensures back { zero < length bytes.now → length bytes.now ≤ 6291456 → specs.base64_in result ≡ Ok bytes.now }
+{
+    letters(bytes)
+}
+
+/// Whether a column names a zone.
+fn names_zone(columns: &[(String, Column)]) -> bool
+    ensures { result ≡ specs.names_zone columns.now }
+{
+    let mut rest = columns;
+    while !rest.is_empty() {
+        if matches!(rest[0].1, Column::Timestamp(_, TimeZone::Named(_), _)) { return true; }
+        rest = &rest[1..];
+    }
+    false
+}
+
+/// The note, if a column names a zone.
+pub(super) fn zone_note(columns: &[(String, Column)]) -> Result<Option<Vec<u8>>, Error>
+    requires few { length columns.now ≤ 65536 }
+    ensures { result ≡ specs.zone_note columns.now }
+{
+    if !names_zone(columns) { return Ok(None); }
+    let Ok(schema) = schema_message(columns) else { return Err(Error::Limit) };
+    if schema.len() > MAX_NOTE { return Err(Error::Limit); }
+    let mut note = Message::new();
+    note.text(1, b"ARROW:schema");
+    note.text(2, &base64(&schema));
+    let mut out = Vec::new();
+    note.finish(&mut out);
+    Ok(Some(out))
+}

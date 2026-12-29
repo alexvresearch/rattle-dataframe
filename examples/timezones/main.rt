@@ -1,6 +1,6 @@
 //! Keep UTC for event identity, and derive a display column for New York.
-use dataframe::{Agg, Column, GroupReport, RecordBatch, TimeUnit, TimeZone, parquet};
-use dataframe::temporal::{CalendarUnit, convert_zone, local_buckets, parse_date, parse_timestamp, ZoneError};
+use dataframe::{Agg, Column, GroupReport, RecordBatch, TimeUnit, TimeZone, ZoneName, arrow, parquet};
+use dataframe::temporal::{CalendarUnit, convert_zone, local_buckets, parse_date, parse_timestamp, with_zone, ZoneError};
 use timezones::{Choice, Instant, LocalError, LocalTime, TickUnit, Zone};
 
 fn fraction(unit: TimeUnit) -> Option<TickUnit> {
@@ -30,6 +30,28 @@ fn resolve(local: &Column, zone: &Zone, choice: Choice) -> Result<Column, ZoneEr
     })
 }
 
+/// The zone that a column names, from the Time Zones library.
+fn zone_of(column: &Column) -> Option<Zone> {
+    let Column::Timestamp(_, TimeZone::Named(name), _) = column else { return None };
+    Zone::named(name.as_str())
+}
+
+// Both files keep the instants, the nulls and the name, which is enough to show local readings later.
+fn keep_name(utc: &Column, york: &Zone) {
+    let name = TimeZone::Named(ZoneName::new("America/New_York").unwrap());
+    let shown = with_zone(utc, name).unwrap();
+    let batch = RecordBatch::new(vec![("when".into(), shown.clone())]).unwrap();
+    let from_arrow = arrow::read_file(&arrow::write_file(&[batch.clone()]).unwrap()).unwrap();
+    let from_parquet = parquet::read_file(&parquet::write_file(&[batch]).unwrap()).unwrap();
+    for read in [from_arrow, from_parquet] {
+        let column = read[0].column("when").unwrap();
+        assert_eq!(column, &shown);
+        let zone = zone_of(column).unwrap();
+        assert_eq!(display(column, &zone), display(utc, york));
+    }
+    println!("Arrow and Parquet kept the zone's name");
+}
+
 fn main() {
     let york = Zone::named("America/New_York").unwrap();
     hourly_report(&york, CalendarUnit::Day, "2026-03-08", "2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z", 23);
@@ -51,6 +73,7 @@ fn main() {
         assert_eq!(resolve(&shown, &york, choice).unwrap(),
             Column::Timestamp(ns, TimeZone::Utc, vec![Some(expected), None, Some(expected)]));
     }
+    keep_name(log.column("utc").unwrap(), &york);
     let report = log.with_column("new_york".into(), shown).unwrap();
     println!("{} rows retain UTC beside local readings", report.len());
 
