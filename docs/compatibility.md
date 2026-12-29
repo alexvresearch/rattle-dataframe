@@ -28,6 +28,35 @@ across compiler revisions. Rebuild from source when changing either pin.
 | A report larger than one input batch | [Scan](scans.md) and [GroupReport](reports.md) | Aggregation state grows with the number of distinct keys. The right side of a lookup join stays in memory. |
 | Dense storage for nullable numbers, dates or Booleans | [CompactBatch](compact.md) | Fixed-width fields only. Packing an existing table allocates a new set of buffers. |
 
+## Check a migration from v0.4.0
+
+Run the same [consumer](../tests/representations.rt) with each checkout.
+It uses only public imports. From the newer checkout, with the
+[v0.4.0 source](https://github.com/alexvresearch/rattle-dataframe/tree/aafc03bde613f8493f01a4a024314c98a634fe70)
+in a sibling directory named `frame-0.4.0`, run
+
+```sh
+../frame-0.4.0/run "$PWD/tests/representations.rt"
+./run tests/representations.rt
+```
+
+The input has five station readings in order, `6, null, 0, 9, -1`.
+The two positive readings come from station 7 in different Parquet row
+groups. Each representation must return 6 then 9. The fixture also gives
+each error case two possible failures so a change in priority is visible.
+
+| Representation | What the consumer checks | First failure on invalid input |
+| --- | --- | --- |
+| Typed rows | The predicate treats a missing reading as zero. Filtering preserves row order. | Joining a directory with keys `2, 7, 7, 2` reports `DuplicateKey(7)`, the first repeated key. |
+| Named batch | Only a true comparison passes. Both selected fields retain their `Int64` type. | Projecting `station, missing, also_missing` reports `BatchError::UnknownColumn("missing")`. |
+| Compact batch | Packing and unpacking preserve the null at index 1. Filtering returns the same batch as the named query. | Packing text followed by binary reports `CompactError::UnsupportedType(DataType::Utf8)`, even for all-null columns. |
+| Parquet scan | Each row group produces one match. The projection puts `value` before `station`. | Dividing by the readings first reports `ScanError::Expr(ExprError::DivisionByZero(0))`. Index 0 starts the second group, the third row of the file. |
+
+For a single-thread performance baseline, see the [CSV and Parquet
+reports](../benches/fieldwork.md#december-2026-replay). Those measurements
+use revision `2b30ab6` on one logical CPU under x86-64 translation. The
+five-row consumer above checks behavior only.
+
 ## Port a workflow
 
 When translating a [pandas analysis](https://pandas.pydata.org/docs/getting_started/intro_tutorials/index.html)

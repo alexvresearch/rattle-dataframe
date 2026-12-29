@@ -1,0 +1,61 @@
+// Run this consumer unchanged against the pinned release and a newer checkout.
+use dataframe::{
+    BatchError, Column, CompactBatch, CompactError, DataFrame, DataType, DuplicateKey,
+    ExprError, RecordBatch, Scan, ScanError, col, parquet,
+};
+use dataframe::expr::lit_i64;
+use std::io::Cursor;
+
+fn main() {
+    // The station repeats across row groups. Its readings must stay in input order.
+    let readings = DataFrame::new(vec![
+        (7i64, Some(6i64)), (2, None), (5, Some(0)), (7, Some(9)), (0, Some(-1)),
+    ]);
+    let positive = readings.filter(|row| row.1.unwrap_or(0) > 0);
+    assert_eq!(positive.rows(), &[(7, Some(6)), (7, Some(9))]);
+
+    let batch = RecordBatch::new(vec![
+        ("station".into(), Column::Int64(readings.select(|row| Some(row.0)).into_rows())),
+        ("value".into(), Column::Int64(readings.select(|row| row.1).into_rows())),
+    ]).unwrap();
+    let keep = col("value").gt(lit_i64(0));
+    let selected = batch.filter_expr(&keep).unwrap();
+    assert_eq!(selected.int64("station").unwrap(), &[Some(7), Some(7)]);
+    assert_eq!(selected.int64("value").unwrap(), &[Some(6), Some(9)]);
+
+    let compact = CompactBatch::pack(&batch).unwrap();
+    assert_eq!(compact.to_batch(), batch);
+    assert_eq!(compact.column("value").unwrap().int64(1), Ok(None));
+    assert_eq!(compact.filter_expr(&keep).unwrap().to_batch(), selected);
+
+    let groups = [batch.slice(0, 2), batch.slice(2, 3)];
+    let bytes = parquet::write_file(&groups).unwrap();
+    let mut file = Cursor::new(bytes);
+    let out = Scan::new().filter(keep).select(&["value", "station"])
+        .collect_parquet(&mut file).unwrap();
+    assert_eq!(out.len(), 2);
+    for (group, reading) in out.iter().zip([6i64, 9]) {
+        assert_eq!(group.columns().len(), 2);
+        assert_eq!(group.columns()[0].0, "value");
+        assert_eq!(group.columns()[1].0, "station");
+        assert_eq!(group.int64("value").unwrap(), &[Some(reading)]);
+        assert_eq!(group.int64("station").unwrap(), &[Some(7)]);
+    }
+
+    // Use two faults in each input so a change in error priority is visible.
+    let stations = DataFrame::new(vec![2i64, 7, 7, 2]);
+    assert_eq!(readings.left_join(&stations, |row| row.0, |s| *s).unwrap_err(),
+        DuplicateKey(7));
+    assert_eq!(batch.project(&["station", "missing", "also_missing"]).unwrap_err(),
+        BatchError::UnknownColumn("missing".into()));
+    let variable = RecordBatch::new(vec![
+        ("name".into(), Column::Utf8(vec![None])),
+        ("packet".into(), Column::Binary(vec![None])),
+    ]).unwrap();
+    assert_eq!(CompactBatch::pack(&variable).unwrap_err(), CompactError::UnsupportedType(DataType::Utf8));
+    let divide = Scan::new().with_expr("ratio", lit_i64(60).div(col("value")))
+        .with_expr("other", lit_i64(10).div(col("station")));
+    assert_eq!(divide.collect_parquet(&mut file).unwrap_err(),
+        ScanError::Expr(ExprError::DivisionByZero(0)));
+    println!("ok positive readings, nulls, projected order and first errors across four representations");
+}
