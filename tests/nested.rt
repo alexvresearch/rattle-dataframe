@@ -1,0 +1,129 @@
+use dataframe::{BatchError, Column, NestedColumn, NestedError, RecordBatch};
+
+fn readings() {
+    let mut series = NestedColumn::flat(Column::Int64(vec![Some(7), None, Some(-9), Some(4)]));
+    assert_eq!(series.len(), 4);
+    assert_eq!(series.depth(), 0);
+    series.wrap_list(vec![0, 2, 2, 3, 4], vec![true, true, false, true]).unwrap();
+    let days = &series.levels()[0];
+    assert_eq!(days.range(0), Ok(Some((0, 2))));
+    assert_eq!(days.range(1), Ok(Some((2, 2))));
+    assert_eq!(days.range(2), Ok(None));
+    assert_eq!(days.range(3), Ok(Some((3, 4))));
+    assert_eq!(days.range(usize::MAX), Err(NestedError::Row(usize::MAX)));
+    assert_eq!(days.offsets(), &[0, 2, 2, 3, 4]);
+    assert_eq!(days.validity(), &[true, true, false, true]);
+    series.wrap_list(vec![0, 3, 4], vec![true, true]).unwrap();
+    assert_eq!(series.depth(), 2);
+    assert_eq!(series.len(), 2);
+    assert_eq!(series.levels()[1].range(0), Ok(Some((0, 3))));
+    assert_eq!(series.flat_values(), Some(&Column::Int64(vec![Some(7), None, Some(-9), Some(4)])));
+    assert!(series.struct_values().is_none());
+}
+
+// Each shipment owns a list of optional records. Some scans have a missing
+// unit count. Keep raw data even for cancelled shipments and masked records.
+fn shipments() {
+    let scans = RecordBatch::new(vec![
+        ("sku".to_string(), Column::Utf8(vec![
+            Some("tea".to_string()), Some("masked".to_string()), Some("coffee".to_string()),
+            Some("cancelled".to_string()), Some("milk".to_string()), Some("bread".to_string()),
+        ])),
+        ("units".to_string(), Column::Int64(vec![Some(4), Some(77), None, Some(80), Some(6), Some(3)])),
+    ]).unwrap();
+    let mut orders = NestedColumn::structure(scans, vec![true, false, true, true, true, true]).unwrap();
+    orders.wrap_list(vec![0, 3, 3, 4, 6], vec![true, true, false, true]).unwrap();
+    assert_eq!(orders.depth(), 2);
+    assert_eq!(orders.len(), 4);
+    assert!(orders.flat_values().is_none());
+    let lists = &orders.levels()[0];
+    let (children, present) = orders.struct_values().unwrap();
+    let units = children.int64("units").unwrap();
+    let names = children.utf8("sku").unwrap();
+    assert_eq!(names[1].as_deref(), Some("masked"));
+    assert_eq!(names[3].as_deref(), Some("cancelled"));
+    assert_eq!(units, &[Some(4), Some(77), None, Some(80), Some(6), Some(3)]);
+    assert_eq!(present, &[true, false, true, true, true, true]);
+    let mut totals = Vec::new();
+    for row in 0..orders.len() {
+        let Some((start, end)) = lists.range(row).unwrap() else {
+            totals.push(None);
+            continue;
+        };
+        let mut total = 0i64;
+        for i in start..end {
+            if present[i] { total += units[i].unwrap_or(0); }
+        }
+        totals.push(Some(total));
+    }
+    assert_eq!(totals, vec![Some(4), Some(0), None, Some(9)]);
+}
+
+fn bad_structs() {
+    assert_eq!(RecordBatch::new(vec![]).unwrap_err(), BatchError::NoColumns);
+    assert_eq!(RecordBatch::new(vec![
+        ("".to_string(), Column::Int64(vec![])),
+    ]).unwrap_err(), BatchError::EmptyName(0));
+    assert_eq!(RecordBatch::new(vec![
+        ("x".to_string(), Column::Int64(vec![])),
+        ("x".to_string(), Column::Boolean(vec![])),
+    ]).unwrap_err(), BatchError::DuplicateName("x".to_string()));
+    assert_eq!(RecordBatch::new(vec![
+        ("x".to_string(), Column::Int64(vec![Some(1)])),
+        ("y".to_string(), Column::Boolean(vec![])),
+    ]).unwrap_err(), BatchError::LengthMismatch { name: "y".to_string(), expected: 1, actual: 0 });
+    let fields = RecordBatch::new(vec![("x".to_string(), Column::Int64(vec![None]))]).unwrap();
+    assert_eq!(NestedColumn::structure(fields, vec![]).unwrap_err(),
+        NestedError::Validity { rows: 1, flags: 0 });
+}
+
+fn bad_lists() {
+    let mut column = NestedColumn::flat(Column::Boolean(vec![None, Some(false), Some(true)]));
+    assert_eq!(column.wrap_list(vec![], vec![]), Err(NestedError::Start));
+    assert_eq!(column.wrap_list(vec![1, 3], vec![true]), Err(NestedError::Start));
+    assert_eq!(column.wrap_list(vec![0, 3], vec![]), Err(NestedError::Validity { rows: 1, flags: 0 }));
+    assert_eq!(column.wrap_list(vec![0], vec![true]), Err(NestedError::Validity { rows: 0, flags: 1 }));
+    assert_eq!(column.wrap_list(vec![0, 2, 1, 3], vec![true, false, true]),
+        Err(NestedError::Decreasing { previous: 2, end: 1 }));
+    assert_eq!(column.wrap_list(vec![0, 2], vec![true]), Err(NestedError::ChildLength { end: 2, rows: 3 }));
+    assert_eq!(column.wrap_list(vec![0, usize::MAX], vec![false]),
+        Err(NestedError::ChildLength { end: usize::MAX, rows: 3 }));
+    assert!(column.levels().is_empty());
+    assert_eq!(column.len(), 3);
+    assert_eq!(column.depth(), 0);
+    column.wrap_list(vec![0, 3], vec![false]).unwrap();
+    assert_eq!(column.levels()[0].range(0), Ok(None));
+    assert_eq!(column.wrap_list(vec![0, 3], vec![true]), Err(NestedError::ChildLength { end: 3, rows: 1 }));
+    assert_eq!(column.levels().len(), 1);
+    assert_eq!(column.flat_values(), Some(&Column::Boolean(vec![None, Some(false), Some(true)])));
+}
+
+fn limits() {
+    let mut empty = NestedColumn::flat(Column::Int32(vec![]));
+    for _ in 0..16 {
+        empty.wrap_list(vec![0], vec![]).unwrap();
+    }
+    assert_eq!(empty.depth(), 16);
+    assert_eq!(empty.levels()[15].range(0), Err(NestedError::Row(0)));
+    assert_eq!(empty.wrap_list(vec![0, 0], vec![true]), Err(NestedError::Depth));
+    assert!(empty.is_empty());
+    assert_eq!(empty.levels().len(), 16);
+
+    let fields = RecordBatch::new(vec![("count".to_string(), Column::Int32(vec![Some(0)]))]).unwrap();
+    let mut records = NestedColumn::structure(fields, vec![false]).unwrap();
+    for _ in 0..15 {
+        records.wrap_list(vec![0, 1], vec![true]).unwrap();
+    }
+    assert_eq!(records.depth(), 16);
+    assert_eq!(records.wrap_list(vec![0, 1], vec![true]), Err(NestedError::Depth));
+    assert_eq!(records.struct_values().unwrap().1, &[false]);
+}
+
+fn main() {
+    readings();
+    shipments();
+    bad_structs();
+    bad_lists();
+    limits();
+    println!("ok nested columns");
+}

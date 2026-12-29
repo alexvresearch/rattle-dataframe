@@ -1,0 +1,170 @@
+//! Checked list layers, ordered from their values to the outermost rows.
+use crate::{Column, RecordBatch};
+
+ghost { from Prim.Native.Nat use ◌+◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum NestedError {
+    /// Every list needs an initial zero offset, including a list of zero rows.
+    Start,
+    /// There must be one parent flag per row.
+    Validity { rows: usize, flags: usize },
+    /// An end offset precedes the previous one.
+    Decreasing { previous: usize, end: usize },
+    /// The final offset must equal the number of child rows.
+    ChildLength { end: usize, rows: usize },
+    /// At most sixteen list and struct levels together.
+    Depth,
+    /// The requested list row is outside its parent.
+    Row(usize),
+}
+
+/// A checked parent layout. A null row can have a nonempty physical span.
+#[derive(Debug, Drop)]
+pub struct ListLevel {
+    offsets: Vec<usize>,
+    validity: Vec<bool>,
+    ghost aligned: { length offsets ≡ length validity + 1 },
+}
+
+impl ListLevel {
+    /// All boundaries, including the last and those around null rows.
+    pub fn offsets(&self) -> &[usize]
+        ensures { result.now ≡ self.now.offsets }
+    {
+        &self.offsets
+    }
+
+    pub fn validity(&self) -> &[bool]
+        ensures { result.now ≡ self.now.validity }
+    {
+        &self.validity
+    }
+
+    /// Half-open child range for a present row. An empty range differs from null.
+    pub fn range(&self, row: usize) -> Result<Option<(usize, usize)>, NestedError>
+        ensures { result ≡ specs.list_range self.now row }
+    {
+        if row >= self.validity.len() { return Err(NestedError::Row(row)); }
+        if !self.validity[row] { return Ok(None); }
+        Ok(Some((self.offsets[row], self.offsets[row + 1])))
+    }
+}
+
+fn check_ends(ends: &[usize], rows: usize) -> Result<(), NestedError>
+    ensures { result ≡ specs.list_ends 0 rows ends.now }
+{
+    let mut previous = 0usize;
+    for end in ends {
+        if *end < previous { return Err(NestedError::Decreasing { previous, end: *end }); }
+        previous = *end;
+    }
+    if previous != rows { return Err(NestedError::ChildLength { end: previous, rows }); }
+    Ok(())
+}
+
+#[derive(Debug, Drop)]
+enum Values {
+    Flat(Column),
+    Struct(RecordBatch, Vec<bool>),
+}
+
+/// Flat values or a record per row, optionally wrapped in list layers.
+#[derive(Debug, Drop)]
+pub struct NestedColumn {
+    values: Values,
+    levels: Vec<ListLevel>,
+    rows: usize,
+    depth: u8,
+}
+
+impl NestedColumn {
+    /// Start with any expanded column, preserving its nulls and type.
+    pub fn flat(values: Column) -> Self
+        ensures { result ≡ specs.nested_flat values }
+    {
+        let rows = values.len();
+        Self { values: Values::Flat(values), levels: Vec::new(), rows, depth: 0 }
+    }
+
+    /// Take ordered, named flat fields from a checked batch. Its rows stay
+    /// intact even where the struct itself is absent.
+    pub fn structure(fields: RecordBatch, validity: Vec<bool>) -> Result<Self, NestedError>
+        ensures { result ≡ specs.nested_struct fields validity }
+    {
+        let rows = fields.len();
+        if rows != validity.len() {
+            return Err(NestedError::Validity { rows, flags: validity.len() });
+        }
+        Ok(Self { values: Values::Struct(fields, validity), levels: Vec::new(), rows, depth: 1 })
+    }
+
+    /// Rows at the outside of the column.
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.rows }
+    {
+        self.rows
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.rows 0 }
+    {
+        self.rows == 0
+    }
+
+    /// Number of list and struct layers together. A flat column has depth zero.
+    pub fn depth(&self) -> u8
+        ensures { result ≡ self.now.depth }
+    {
+        self.depth
+    }
+
+    /// Innermost list first. The last level indexes the outer rows.
+    pub fn levels(&self) -> &[ListLevel]
+        ensures { result.now ≡ self.now.levels }
+    {
+        &self.levels
+    }
+
+    /// Physical values, including those masked by a null list.
+    pub fn flat_values(&self) -> Option<&Column>
+        ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.nested_cells self.now.values }
+    {
+        match &self.values {
+            Values::Flat(values) => Some(values),
+            Values::Struct(_, _) => None,
+        }
+    }
+
+    /// Physical fields and their shared struct validity. Check both parent
+    /// and field validity when reading a logical cell.
+    pub fn struct_values(&self) -> Option<(&RecordBatch, &[bool])>
+        ensures { elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ] ≡ specs.nested_fields self.now.values }
+    {
+        match &self.values {
+            Values::Flat(_) => None,
+            Values::Struct(fields, validity) => Some((fields, validity.as_slice())),
+        }
+    }
+
+    /// Enclose all current rows in one list layer. A failed check leaves them unchanged.
+    pub fn wrap_list(&mut self, offsets: Vec<usize>, validity: Vec<bool>) -> Result<(), NestedError>
+        ensures { (self.new, result) ≡ specs.nested_list self.old offsets validity }
+    {
+        if self.depth >= 16 { return Err(NestedError::Depth); }
+        let Some((first, ends)) = offsets.split_first() else { return Err(NestedError::Start); };
+        if *first != 0 { return Err(NestedError::Start); }
+        if ends.len() != validity.len() {
+            return Err(NestedError::Validity { rows: ends.len(), flags: validity.len() });
+        }
+        check_ends(ends, self.rows)?;
+        self.rows = validity.len();
+        self.depth += 1;
+        self.levels.push(ListLevel { offsets, validity });
+        Ok(())
+    }
+}

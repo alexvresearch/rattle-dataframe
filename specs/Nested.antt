@@ -1,0 +1,63 @@
+from Prim.Native.Nat use ◌+◌
+from Rattle.dataframe.specs.Columns use cells, height
+from Rattle.dataframe.types use batch-Column, batch-RecordBatch, nested-ListLevel, nested-NestedColumn, nested-NestedError, nested-Values
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, length, ℕ, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+-- One endpoint per parent, including absent parents. Consecutive equal
+-- endpoints are allowed. The last endpoint accounts for every child.
+abbrev pub list_ends : (previous rows : ℕ) → List ℕ → Result ⊤ nested-NestedError
+list_ends previous rows [] =
+  cond (eqb previous rows) (Ok tt) (Err (nested-NestedError.ChildLength previous rows))
+list_ends previous rows (end ∷ rest) =
+  cond (ltb end previous) (Err (nested-NestedError.Decreasing previous end)) (list_ends end rows rest)
+
+abbrev pub list_shape : (rows flags : ℕ) → List ℕ → Result ⊤ nested-NestedError
+list_shape rows flags [] = Err nested-NestedError.Start
+list_shape rows flags (first ∷ ends) =
+  cond (eqb first 0)
+    (cond (eqb (length ends) flags) (list_ends 0 rows ends) (Err (nested-NestedError.Validity (length ends) flags)))
+    (Err nested-NestedError.Start)
+
+abbrev pub list_range : nested-ListLevel → ℕ → Result (Option (ℕ × ℕ)) nested-NestedError
+list_range level row = cond (leb (length level.validity) row) (Err (nested-NestedError.Row row))
+  (cond (elim (get_elem? level.validity row) as (λ _. Bool) [ Some flag ↦ flag | None ↦ false ])
+    (Ok (Some (
+      elim (get_elem? level.offsets row) as (λ _. ℕ) [ Some start ↦ start | None ↦ 0 ],
+      elim (get_elem? level.offsets (row + 1)) as (λ _. ℕ) [ Some end ↦ end | None ↦ 0 ]
+    ))) (Ok None))
+
+abbrev pub nested_flat : batch-Column → nested-NestedColumn
+nested_flat values = record { values = nested-Values.Flat values; levels = []; rows = cells values; depth = 0 }
+
+abbrev pub nested_cells : nested-Values → Option batch-Column
+nested_cells (nested-Values.Flat values) = Some values
+nested_cells (nested-Values.Struct _ _) = None
+
+-- On any refusal the entire prior column survives. On success the new
+-- level keeps both raw buffers, without compacting masked child rows.
+abbrev pub nested_list : nested-NestedColumn → List ℕ → List Bool → nested-NestedColumn × Result ⊤ nested-NestedError
+nested_list old offsets validity = cond (leb 16 old.depth) (old, Err nested-NestedError.Depth)
+  (elim (list_shape old.rows (length validity) offsets) [
+    Err error ↦ (old, Err error)
+  | Ok _ ↦ (record {
+      values = old.values;
+      levels = old.levels ++ [ record { offsets = offsets; validity = validity } ];
+      rows = length validity;
+      depth = old.depth + 1
+    }, Ok tt)
+  ])
+
+-- Field names and equal child lengths come from the checked batch.
+abbrev pub nested_struct : batch-RecordBatch → List Bool → Result nested-NestedColumn nested-NestedError
+nested_struct fields validity = let rows = height fields.columns in
+  cond (eqb rows (length validity))
+    (Ok (record { values = nested-Values.Struct fields validity; levels = []; rows = rows; depth = 1 }))
+    (Err (nested-NestedError.Validity rows (length validity)))
+
+abbrev pub nested_fields : nested-Values → Option (batch-RecordBatch × List Bool)
+nested_fields (nested-Values.Flat _) = None
+nested_fields (nested-Values.Struct fields validity) = Some (fields, validity)

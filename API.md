@@ -695,6 +695,56 @@ coefficients. `DecimalColumn` is a standalone type. `RecordBatch`,
 compact columns and file schemas have no decimal variant. See the
 [ledger example](tests/decimal.rt) for a transaction above 2⁵³ minor units.
 
+### Lists and structs
+
+Available on `main` after 0.4.0. Use `NestedColumn` alongside a batch when
+each row holds a list or a record. Start with `NestedColumn::flat(column)`
+for one expanded `Column`, or `NestedColumn::structure(fields, validity)`
+for a struct. Build the fields with `RecordBatch::new` so names are
+nonempty and unique, and every field has the same row count. Each
+struct row takes one validity flag, independent of nulls in its fields.
+
+This example groups four line items into three orders. The second
+order is empty. The third is null and still owns one stored item.
+
+```rust
+use dataframe::{Column, NestedColumn, RecordBatch};
+
+let items = RecordBatch::new(vec![
+    ("sku".to_string(), Column::Int64(vec![Some(8), Some(3), Some(2), Some(9)])),
+    ("qty".to_string(), Column::Int32(vec![Some(4), None, Some(1), Some(5)])),
+]).unwrap();
+let mut orders = NestedColumn::structure(items, vec![true, true, false, true]).unwrap();
+orders.wrap_list(vec![0, 3, 3, 4], vec![true, true, false]).unwrap();
+
+let lists = &orders.levels()[0];
+assert_eq!(lists.range(0), Ok(Some((0, 3))));
+assert_eq!(lists.range(1), Ok(Some((3, 3))));
+assert_eq!(lists.range(2), Ok(None));
+let (fields, present) = orders.struct_values().unwrap();
+assert!(!present[2]);
+assert_eq!(fields.int64("sku").unwrap()[3], Some(9));
+```
+
+Each `wrap_list(offsets, validity)` adds one outer level. Start at zero,
+supply one nondecreasing end offset per flag and finish at the current
+`len()`. For zero rows use `[0]` and no flags. A failed call leaves the
+column unchanged. A struct counts as one level toward the depth limit
+of 16. Nesting a list checks only the new level.
+
+`levels()` runs from innermost to outermost. To read a row, start at
+the last level and follow each half-open `range` inward. A null stops
+the traversal, while an out-of-bounds row returns `NestedError::Row`.
+`offsets()`, `validity()`, `flat_values()` and `struct_values()` expose
+physical storage, including values beneath null parents. Apply every
+ancestor flag before using a field. The [shipment totals](tests/nested.rt)
+example shows how to skip masked items.
+
+Struct fields are flat. Lists may contain lists, structs or flat values.
+This standalone representation has no nested `Column` variant, compact
+layout or file conversion. Supply only flat fields to existing file
+readers and writers.
+
 ### Sorting a batch
 
 On `main` after 0.4.0, use `batch.sort_by("customer")` for ascending

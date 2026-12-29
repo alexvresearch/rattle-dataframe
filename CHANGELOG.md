@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- [Standalone lists and structs](API.md#lists-and-structs) preserve nullable
+  items, empty lists and physical child rows beneath null parents.
+
 - [Interpolate across batches](API.md#interpolate-across-batches) with
   `GroupInterpolation`. Validate coordinates in input order, then resolve
   one batch at a time from last to first.
