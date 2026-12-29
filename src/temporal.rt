@@ -1,6 +1,6 @@
 pub use dataframe_calendar::{
     calendar_grid, date_bucket, date_parts, parse_date, parse_timestamp, timestamp_bucket, timestamp_parts,
-    CalendarUnit, TemporalError, TimeUnit, TimeZone, ZoneName,
+    CalendarStep, CalendarUnit, TemporalError, TimeUnit, TimeZone, ZoneName,
 };
 
 use crate::{Column, DataType};
@@ -107,7 +107,7 @@ pub fn convert_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
     ensures { specs.ConvertedZone (F-Fn.post resolve) column.now target result }
 {
-    map_zone(column, target, None, resolve)
+    map_zone(column, target, ZoneMap::Reading, resolve)
 }
 
 /// Group UTC instants by the local calendar. Each key is the signed epoch
@@ -118,11 +118,25 @@ pub fn local_buckets<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
     ensures { specs.LocalBuckets (F-Fn.post resolve) column.now period result }
 {
-    map_zone(column, TimeZone::Naive, Some(period), resolve)
+    map_zone(column, TimeZone::Naive, ZoneMap::Bucket(period), resolve)
 }
 
+/// Build a temporary TimeWindow clock with one tick per local day or month.
+/// The naive seconds are ordinal labels, unsuitable for elapsed-time arithmetic.
+pub fn local_window_clock<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
+    column: &Column, step: CalendarStep, resolve: F,
+) -> Result<Column, ZoneError<E>>
+    requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
+    ensures { specs.LocalWindowClock (F-Fn.post resolve) column.now step result }
+{
+    map_zone(column, TimeZone::Naive, ZoneMap::Window(step), resolve)
+}
+
+#[derive(Clone, Copy, Drop)]
+enum ZoneMap { Reading, Bucket(CalendarUnit), Window(CalendarStep) }
+
 fn map_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
-    column: &Column, target: TimeZone, period: Option<CalendarUnit>, resolve: F,
+    column: &Column, target: TimeZone, period: ZoneMap, resolve: F,
 ) -> Result<Column, ZoneError<E>>
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
     ensures { specs.MappedZone (F-Fn.post resolve) column.now target period result }
@@ -133,7 +147,7 @@ fn map_zone<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
 }
 
 fn convert_ticks<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
-    cells: &[Option<i64>], unit: TimeUnit, target: TimeZone, period: Option<CalendarUnit>, resolve: F,
+    cells: &[Option<i64>], unit: TimeUnit, target: TimeZone, period: ZoneMap, resolve: F,
 ) -> Result<Column, ZoneError<E>>
     requires resolver_fits { (arguments : _) → F-Fn.pre resolve arguments }
     ensures { specs.ZoneRows (F-Fn.post resolve) unit target period cells.now [] result }
@@ -149,7 +163,9 @@ fn convert_ticks<E: Drop, F: Drop + Fn<0>(TimeUnit, i64) -> Result<i64, E>>(
         }
     }
     match period {
-        None => Ok(Column::Timestamp(unit, target, out)),
-        Some(period) => Ok(Column::Int64(dataframe_calendar::timestamp_buckets(&out, unit, period))),
+        ZoneMap::Reading => Ok(Column::Timestamp(unit, target, out)),
+        ZoneMap::Bucket(period) => Ok(Column::Int64(dataframe_calendar::timestamp_buckets(&out, unit, period))),
+        ZoneMap::Window(step) => Ok(Column::Timestamp(TimeUnit::Second, TimeZone::Naive,
+            dataframe_calendar::window_ticks(&out, unit, step))),
     }
 }

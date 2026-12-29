@@ -1,14 +1,14 @@
 from RattleGenerated.Prelude use List, Option, Some, None, [], true, false, ◌∷◌, ◌≡◌, ◌≢◌, Result, Err, Ok, length, ℕ
 from Prim.Native.Nat use suc, zero, ◌-◌, ◌^◌
-from Rattle.dataframe_calendar.specs use date_of_text, timestamp_in, EachPresent, StartsPeriodOfTick
-from Rattle.dataframe_calendar.types use TimeUnit, TimeZone, TemporalError, CalendarUnit
+from Rattle.dataframe_calendar.specs use date_of_text, timestamp_in, EachPresent, StartsPeriodOfTick, WindowTick
+from Rattle.dataframe_calendar.types use TimeUnit, TimeZone, TemporalError, CalendarUnit, CalendarStep
 from Rattle.core.specs.Numbers.Decimal use ReadsAsInteger
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from Rattle.core.specs.Numbers.FloatText use float_of
 from Rattle.dataframe.specs.Columns use Table
 from Rattle.dataframe.specs.Schemas use same_clock
 from std.Logic use ◌⊎◌
-from Rattle.dataframe.types use batch-Column, batch-DataType, temporal-TemporalColumnError, temporal-ZoneError
+from Rattle.dataframe.types use batch-Column, batch-DataType, temporal-TemporalColumnError, temporal-ZoneError, temporal-ZoneMap
 from RattleIntegers.Integer use ℤ
 from RattleIeee.Float use Float, Format, binary32, binary64
 from std.Bool use Bool, cond
@@ -130,16 +130,20 @@ with_zone _ _ = None
 
 -- A local key is the first epoch day of the half-open calendar period
 -- containing the resolved tick. Missing readings retain their positions.
-abbrev pub ZoneOutput : {E : Type 0} → TimeUnit → TimeZone → Option CalendarUnit → List (Option ℤ)
+abbrev pub ZoneOutput : {E : Type 0} → TimeUnit → TimeZone → temporal-ZoneMap → List (Option ℤ)
   → Result batch-Column (temporal-ZoneError E) → Type 0
-ZoneOutput unit target None out answer = answer ≡ Ok (batch-Column.Timestamp unit target out)
-ZoneOutput unit _ (Some period) out answer =
+ZoneOutput unit target temporal-ZoneMap.Reading out answer = answer ≡ Ok (batch-Column.Timestamp unit target out)
+ZoneOutput unit _ (temporal-ZoneMap.Bucket period) out answer =
   (keys : _) × EachPresent (StartsPeriodOfTick unit period) out keys × (answer ≡ Ok (batch-Column.Int64 keys))
+
+ZoneOutput unit _ (temporal-ZoneMap.Window step) out answer =
+  (keys : _) × EachPresent (WindowTick unit step) out keys
+    × (answer ≡ Ok (batch-Column.Timestamp TimeUnit.Second TimeZone.Naive keys))
 
 -- A resolver supplies each converted reading in the source unit or fails
 -- at that position. Nulls occupy a position without invoking the resolver.
 mod _ {E : Type 0} (resolve : TimeUnit × ℤ → Result ℤ E → Type 0) where
-  abbrev pub ZoneRows : TimeUnit → TimeZone → Option CalendarUnit → List (Option ℤ) → List (Option ℤ)
+  abbrev pub ZoneRows : TimeUnit → TimeZone → temporal-ZoneMap → List (Option ℤ) → List (Option ℤ)
     → Result batch-Column (temporal-ZoneError E) → Type 0
   ZoneRows unit target period [] out answer = ZoneOutput unit target period out answer
   ZoneRows unit target period (None ∷ rest) out answer = ZoneRows unit target period rest (out ++ [ None ]) answer
@@ -147,14 +151,17 @@ mod _ {E : Type 0} (resolve : TimeUnit × ℤ → Result ℤ E → Type 0) where
     ((value : ℤ) × resolve (unit, ticks) (Ok value) × ZoneRows unit target period rest (out ++ [ Some value ]) answer)
     ⊎ ((error : E) × resolve (unit, ticks) (Err error) × (answer ≡ Err (temporal-ZoneError.ResolveFailed (length out) error)))
 
-  abbrev pub MappedZone : batch-Column → TimeZone → Option CalendarUnit → Result batch-Column (temporal-ZoneError E) → Type 0
+  abbrev pub MappedZone : batch-Column → TimeZone → temporal-ZoneMap → Result batch-Column (temporal-ZoneError E) → Type 0
   MappedZone (batch-Column.Timestamp unit source cells) target period answer = elim (same_clock source target) [
       true ↦ answer ≡ Err temporal-ZoneError.AlreadyInZone
     | false ↦ ZoneRows unit target period cells [] answer ]
   MappedZone _ _ _ answer = answer ≡ Err temporal-ZoneError.ExpectedTimestamp
 
   abbrev pub ConvertedZone : batch-Column → TimeZone → Result batch-Column (temporal-ZoneError E) → Type 0
-  ConvertedZone column target = MappedZone column target None
+  ConvertedZone column target = MappedZone column target temporal-ZoneMap.Reading
 
   abbrev pub LocalBuckets : batch-Column → CalendarUnit → Result batch-Column (temporal-ZoneError E) → Type 0
-  LocalBuckets column period = MappedZone column TimeZone.Naive (Some period)
+  LocalBuckets column period = MappedZone column TimeZone.Naive (temporal-ZoneMap.Bucket period)
+
+  abbrev pub LocalWindowClock : batch-Column → CalendarStep → Result batch-Column (temporal-ZoneError E) → Type 0
+  LocalWindowClock column step = MappedZone column TimeZone.Naive (temporal-ZoneMap.Window step)

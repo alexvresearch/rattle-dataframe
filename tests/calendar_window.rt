@@ -1,0 +1,98 @@
+use dataframe::{Agg, Closed, Column, RecordBatch, TimeUnit, TimeZone, TimeWindow, TimeWindowError, ZoneName, parquet};
+use dataframe::temporal::{CalendarStep, ZoneError, local_window_clock, parse_timestamp};
+
+fn main() {
+    months();
+    transition("2026-03-08T05:00:00Z", 5, 4, 23);
+    transition("2026-11-01T04:00:00Z", 4, 5, 25);
+    faults();
+    println!("ok grouped calendar windows and fixed UTC control");
+    let t = Column::Timestamp(TimeUnit::Second, TimeZone::Utc, vec![Some(-1), Some(0), None]);
+    for step in [CalendarStep::Day, CalendarStep::Month] {
+        assert_eq!(local_window_clock(&t, step, |_, x| Ok::<i64, &str>(x)).unwrap(),
+            Column::Timestamp(TimeUnit::Second, TimeZone::Naive, vec![Some(-1), Some(0), None]));
+    }
+}
+
+fn months() {
+    let unit = TimeUnit::Second;
+    let dates = ["2023-12-31T23:59:59Z", "2024-01-01T00:00:00Z", "2024-01-31T23:59:59Z",
+        "2024-02-29T23:59:59Z", "2024-03-01T00:00:00Z", "2024-05-31T00:00:00Z", "2024-05-31T00:00:00Z"];
+    let mut ticks = Vec::new();
+    for date in dates { ticks.push(Some(parse_timestamp(date, unit, TimeZone::Utc).unwrap())); }
+    let input = RecordBatch::new(vec![
+        ("site".into(), Column::Int64(vec![Some(1), None, Some(1), Some(1), Some(1), Some(1), None])),
+        ("t".into(), Column::Timestamp(unit, TimeZone::Utc, ticks)),
+        ("v".into(), Column::Int64(vec![Some(1), Some(2), Some(4), Some(8), Some(16), Some(32), Some(64)])),
+    ]).unwrap();
+    for split in 0..=input.len() {
+        let mut recent = TimeWindow::new(&["site"], "month", 2, &[Agg::sum("v", "total")]).unwrap();
+        let mut prior = TimeWindow::new(&["site"], "month", 2, &[Agg::sum("v", "past")]).unwrap().closed(Closed::Left);
+        let mut totals = Vec::new();
+        let mut past = Vec::new();
+        for batch in [input.slice(0, split), input.slice(split, input.len())] {
+            let clock = local_window_clock(batch.column("t").unwrap(), CalendarStep::Month,
+                |_, t| Ok::<i64, &str>(t)).unwrap();
+            let timed = batch.with_column("month".into(), clock).unwrap();
+            let a = recent.update(timed.clone()).unwrap();
+            let b = prior.update(timed).unwrap();
+            totals.extend(a.int64("total").unwrap().to_vec());
+            past.extend(b.int64("past").unwrap().to_vec());
+        }
+        assert_eq!(totals, vec![Some(1), Some(2), Some(5), Some(12), Some(24), Some(32), Some(64)]);
+        assert_eq!(past, vec![None, None, Some(1), Some(5), Some(12), Some(16), None]);
+    }
+}
+
+// One observation per UTC hour from midnight to the following midnight inclusive.
+fn transition(start: &str, before: i64, after: i64, hours: i64) {
+    let unit = TimeUnit::Millisecond;
+    let hour = 3_600_000i64;
+    let first = parse_timestamp(start, unit, TimeZone::Utc).unwrap();
+    let mut ticks = Vec::new();
+    for i in 0..=hours { ticks.push(Some(first + i * hour)); }
+    let zone = TimeZone::Named(ZoneName::new("America/New_York").unwrap());
+    let input = RecordBatch::new(vec![("utc".into(), Column::Timestamp(unit, zone, ticks))]).unwrap();
+    let mut local = TimeWindow::new(&[], "day", 1, &[Agg::size("daily")]).unwrap();
+    let mut fixed = TimeWindow::new(&[], "utc", 24 * hour, &[Agg::size("elapsed")]).unwrap();
+    let mut row = 0i64;
+    for part in [input.slice(0, 2), input.slice(2, input.len())] {
+        let file = parquet::write_file(&[part]).unwrap();
+        for batch in parquet::read_file(&file).unwrap() {
+            let day = local_window_clock(batch.column("utc").unwrap(), CalendarStep::Day, |u, t| {
+                assert_eq!(u, unit);
+                let offset = if t < first + 2 * hour { before } else { after };
+                t.checked_sub(offset * hour).ok_or("range")
+            }).unwrap();
+            let timed = batch.with_column("day".into(), day).unwrap();
+            let out = fixed.update(local.update(timed).unwrap()).unwrap();
+            for i in 0..out.len() {
+                assert_eq!(out.int64("daily").unwrap()[i], Some(if row == hours { 1 } else { row + 1 }));
+                assert_eq!(out.int64("elapsed").unwrap()[i], Some((row + 1).min(24)));
+                row += 1;
+            }
+        }
+    }
+    assert_eq!(row, hours + 1);
+}
+
+fn faults() {
+    let step = CalendarStep::Month;
+    let unit = TimeUnit::Second;
+    let naive = Column::Timestamp(unit, TimeZone::Naive, vec![]);
+    assert_eq!(local_window_clock(&naive, step, |_, _| Err("unexpected")), Err(ZoneError::AlreadyInZone));
+    assert_eq!(local_window_clock(&Column::Int64(vec![]), step, |_, _| Err("unexpected")),
+        Err(ZoneError::ExpectedTimestamp));
+    let input = Column::Timestamp(unit, TimeZone::Utc, vec![Some(i64::MIN), Some(i64::MAX), None, Some(-1)]);
+    assert_eq!(local_window_clock(&input, step, |_, t| t.checked_add(1).ok_or("overflow")),
+        Err(ZoneError::ResolveFailed { row: 1, error: "overflow" }));
+    let clock = local_window_clock(&input, step, |_, t| Ok::<i64, &str>(t)).unwrap();
+    let batch = RecordBatch::new(vec![("month".into(), clock)]).unwrap();
+    let mut w = TimeWindow::new(&[], "month", 1, &[Agg::size("rows")]).unwrap();
+    let mut late = TimeWindow::new(&[], "month", 1, &[Agg::size("rows")]).unwrap();
+    let out = w.update(batch.slice(0, 2)).unwrap();
+    assert_eq!(out.int64("rows").unwrap(), &[Some(1), Some(1)]);
+    late.update(batch.slice(0, 2)).unwrap();
+    assert_eq!(w.update(batch.slice(2, 1)).unwrap_err(), TimeWindowError::NullTimestamp(2));
+    assert_eq!(late.update(batch.slice(3, 1)).unwrap_err(), TimeWindowError::Unsorted(2));
+}

@@ -139,6 +139,7 @@ For example, request February through April with
 is May 1.
 
 1. Finish the grouped report above with a site and a local period key.
+   If no files yielded batches, first update the report with a typed empty batch.
 2. Build a request batch with one copy of the grid per requested site.
    Repeat each site label for the length of its grid. The limit applies
    to one grid, so budget for the number of sites as well.

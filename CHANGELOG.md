@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Roll over local days and months](docs/time-windows.md#roll-by-local-day-or-month)
+  with `temporal::local_window_clock` and grouped `TimeWindow`. Empty
+  periods count toward the width even when no rows arrive.
+
 - [Include empty calendar periods](docs/dates.md#resample-with-empty-periods)
   with `temporal::calendar_grid`. Page through local dates and reindex
   grouped results on the requested period starts.

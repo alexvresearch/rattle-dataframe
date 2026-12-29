@@ -53,6 +53,40 @@ let rows = prior.update(batch).unwrap();
 assert_eq!(rows.int64("prior").unwrap(), &[None, None, Some(10)]);
 ```
 
+## Roll by local day or month
+
+On main, use [`local_window_clock`](../API.md#local-window-clock) to count
+civil periods across files. For each batch, convert the original timestamp
+column using your zone resolver. Add the clock under a fresh name such as
+`month` with `with_column` and pass the batch to one shared
+`TimeWindow::new(&["site"], "month", 2, &[Agg::sum("v", "total")])`.
+Use `CalendarStep::Month` for this example. In 2024, February 1 and
+February 29 both have clock value 649. March 1 advances to 650.
+The temporary column uses the naive seconds type to carry one tick
+per month. These values count months since January 1970. Keep the
+original timestamps for display or storage and discard the temporary
+clock after each update.
+
+For a March event, this two-month window includes all of February and
+March through the current row. With `Closed::Left`, the same width includes
+January and February and excludes all March rows. Missing months still
+count toward the width. If the next event falls in May, the default
+window has already dropped March. There is one answer per input row.
+To request output for empty months, [reindex a grouped report](dates.md#resample-with-empty-periods).
+
+With `CalendarStep::Day` and width one, the default counts from local
+midnight through each event. Both occurrences of a repeated hour count,
+and a skipped hour contributes no synthetic rows. The [two-file
+test](../tests/calendar_window.rt) compares 23- and 25-hour days with a
+fixed 24-hour window on the original instants. No intervening dates are
+materialized, even for long gaps.
+
+The temporary clock must be nondecreasing per group. Events in the same
+period tie, so preserve input order within each period. The resolver sees
+only present ticks. A resolver failure reports the zero-based row in the
+current batch before the window updates. A null or decreasing clock fails
+the update and reports the zero-based row across all batches.
+
 ## Shift the interval grid
 
 `Resample` divides time into left-closed bins. The first bin in this

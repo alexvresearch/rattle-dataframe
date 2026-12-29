@@ -941,6 +941,7 @@ The following functions are in `dataframe::temporal`.
 | `convert_zone(column, target, resolve)` | Convert a borrowed timestamp column to the other clock using a resolver. |
 | `with_zone(column, zone)` | The same instants under another zone's name, or under `Utc`. `None` for other columns and for local readings. |
 | `local_buckets(column, period, resolve)` | Return local calendar keys for UTC timestamps, preserving nulls. |
+| `local_window_clock(column, step, resolve)` | Temporary [rolling calendar clock](#local-window-clock) for a grouped `TimeWindow`. |
 | `date_parts(days)`, `timestamp_parts(ticks, unit)` | Year, month and day. The year is `i32` for dates and `i64` for timestamps. |
 | `date_bucket(days, period)`, `timestamp_bucket(ticks, unit, period)` | First epoch day as `i64` for `CalendarUnit::Day`, `Week` (Monday), `Month`, `Quarter` or `Year`. |
 
@@ -1017,6 +1018,22 @@ local reading. Other input types return `ExpectedTimestamp`. Resolver
 errors report the first failed row in this batch. To combine files,
 use the same zone rules and period for every batch, then pass the
 keys to one [grouped report](docs/dates.md#group-utc-events-by-local-day).
+
+### Local window clock
+
+On main, `temporal::local_window_clock(&column, step, resolve)` returns
+`Result<Column, temporal::ZoneError<E>>`. Supply `CalendarStep::Day` or
+`CalendarStep::Month` from `dataframe::temporal`. It takes the same UTC or
+named inputs and resolver as `local_buckets`, with the same null positions,
+type checks and first resolver error in the current batch. Each resolved
+reading maps to a signed count of days since 1970-01-01 or months since
+January 1970.
+
+The result is a temporary `Timestamp(Second, Naive, ...)` column for
+[`TimeWindow`](docs/time-windows.md#roll-by-local-day-or-month). Each tick
+represents one calendar period. Keep the original timestamps for output,
+file storage and elapsed-time calculations. Use the same step and zone rules
+across every batch. The temporary column does not record either choice.
 
 ### Calendar grid (unreleased)
 
@@ -1456,6 +1473,7 @@ also says when it fails and with which error.
 | [In-memory batch reports](specs/Grouping.antt) | Name validation, the rows retained by each filter, the first filter or report error and the final grouped table over all retained rows. |
 | [Reports and time windows](src/report.rt) | Each group's results across any number of batches, for grouped reports, grouped windows, time windows and resampling. |
 | [Temporal columns](src/temporal.rt) | Preserve nulls and row order, apply the ISO parser to every present value and report the first invalid row, target type and cause. |
+| [Calendar grids and window clocks](dataframe_calendar/specs/Lib.antt) | Each grid step advances to the excluded end of its period. A page stops at its row limit or after covering the range. Window ticks identify the resolved local day or the consecutive month number of its Gregorian date. |
 | [Text, dates and categories](dataframe_calendar/src/lib.rt) | Case mapping, searching and slicing of text, parsing and printing of dates and timestamps, calendar arithmetic and dictionary codes. |
 | [CSV and JSON Lines](src/csv.rt) | The table that a text means, the text that a table gives, and the record and reason of the first error. The streaming readers give the same rows in blocks of the size that you ask for. |
 | [Arrow and Parquet](src/parquet.rt) | The bytes that the writers produce, where a compressed part is one that decodes to the right data. The batches that the readers return for the bytes that the source gave, or the error. |
