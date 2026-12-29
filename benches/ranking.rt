@@ -1,0 +1,87 @@
+use dataframe::{Column, RecordBatch};
+use std::io::{self, Write};
+use std::time::Instant;
+
+// Reserved by the fixture generator for null team and score cells.
+const NULL: i64 = -2147483648;
+
+fn cell(bytes: &[u8]) -> Option<i64> {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    let value = i64::from_le_bytes(word);
+    if value == NULL { None } else { Some(value) }
+}
+
+fn input() -> RecordBatch {
+    let data = std::fs::read("rows.bin").unwrap();
+    assert_eq!(data.len() % 24, 0);
+    let mut ids = Vec::new();
+    let mut teams = Vec::new();
+    let mut scores = Vec::new();
+    for row in data.chunks_exact(24) {
+        ids.push(cell(&row[..8]));
+        teams.push(cell(&row[8..16]));
+        scores.push(cell(&row[16..]));
+    }
+    RecordBatch::new(vec![
+        ("id".into(), Column::Int64(ids)),
+        ("team".into(), Column::Int64(teams)),
+        ("score".into(), Column::Int64(scores)),
+    ]).unwrap()
+}
+
+fn reply(ns: u128, bytes: &[u8]) {
+    println!("{} {}", ns, bytes.len());
+    io::stdout().write_all(bytes).unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn sorted(ns: u128, result: &RecordBatch) {
+    assert_eq!(result.columns().len(), 3);
+    let ids = result.int64("id").unwrap();
+    let teams = result.int64("team").unwrap();
+    let scores = result.int64("score").unwrap();
+    let mut bytes = Vec::with_capacity(24 * result.len());
+    for i in 0..result.len() {
+        bytes.extend_from_slice(&ids[i].unwrap().to_le_bytes());
+        bytes.extend_from_slice(&teams[i].unwrap_or(NULL).to_le_bytes());
+        bytes.extend_from_slice(&scores[i].unwrap_or(NULL).to_le_bytes());
+    }
+    reply(ns, &bytes);
+}
+
+fn main() {
+    let batch = input();
+    for line in io::stdin().lines() {
+        let command = line.unwrap();
+        match command.as_str() {
+            "sort" => {
+                let start = Instant::now();
+                let result = batch.sort_by("score").unwrap();
+                sorted(start.elapsed().as_nanos(), &result);
+            }
+            "min" | "dense" => {
+                let dense = command == "dense";
+                let start = Instant::now();
+                let result = if dense {
+                    batch.group_dense_rank("team", "score").unwrap()
+                } else {
+                    batch.group_min_rank("team", "score").unwrap()
+                };
+                let ns = start.elapsed().as_nanos();
+                let mut bytes = Vec::with_capacity(8 * result.len());
+                for rank in result { bytes.extend_from_slice(&(rank as i64).to_le_bytes()); }
+                reply(ns, &bytes);
+            }
+            "average" => {
+                let start = Instant::now();
+                let result = batch.group_average_rank("team", "score").unwrap();
+                let ns = start.elapsed().as_nanos();
+                let mut bytes = Vec::with_capacity(8 * result.len());
+                for rank in result { bytes.extend_from_slice(&rank.to_bits().to_le_bytes()); }
+                reply(ns, &bytes);
+            }
+            _ => panic!("unknown benchmark request"),
+        }
+    }
+}

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 binary=query
 driver=compare
 case "${1-}" in
+    --ranking) binary=ranking; driver=ranking; shift; "$PWD/run" build-ranking ;;
     --workflows|--scan|--queries|--shapes|--pipelines|--series|--fieldwork)
         binary=${1#--}
         driver=$binary
@@ -64,7 +65,7 @@ fi
 if [ "$binary" = series ] || [ "$binary" = fieldwork ]; then
     set -- -v "$PWD/benches:/bench:ro" "$@"
 fi
-if [ "$binary" != query ]; then
+if [ "$binary" != query ] && [ "$binary" != ranking ]; then
     set -- -e PYTHONPATH=/deps:/arrow:/bench -v "$arrow_deps:/arrow:ro" "$@"
 else
     set -- -e PYTHONPATH=/deps "$@"
