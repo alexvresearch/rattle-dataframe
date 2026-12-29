@@ -1,0 +1,69 @@
+use crate::{BridgeError, table};
+use dataframe::{RecordBatch, ScanError, Schema};
+
+/// Failures encountered before running SQL.
+#[derive(Debug, PartialEq, Drop)]
+pub enum FileError {
+    Bridge(BridgeError),
+    Scan(ScanError),
+    OverBudget(usize),
+}
+
+/// A sink for Scan::visit_files. Its row cap applies to the entire collection.
+#[derive(Drop)]
+pub struct Collection {
+    limit: usize,
+    state: Result<RecordBatch, FileError>,
+}
+
+impl Collection {
+    /// Check the declared types before opening the first file.
+    pub fn new(schema: &Schema, max_rows: usize) -> Result<Self, FileError>
+        ensures {
+            elim result [ Ok rows ↦ Ok (rows.limit, specs.contents rows.state) | Err error ↦ Err error ]
+              ≡ specs.started max_rows (specs.blank_table 0 schema.now.fields)
+                  (specs.as_table [] (specs.blank_table 0 schema.now.fields))
+        }
+    {
+        let empty = schema.empty_batch();
+        match table("", &empty) {
+            Ok(_) => Ok(Self { limit: max_rows, state: Ok(empty) }),
+            Err(error) => Err(FileError::Bridge(error)),
+        }
+    }
+
+    /// Accept the entire batch or discard the prefix and stop. The first error persists.
+    pub fn push(&mut self, next: RecordBatch) -> bool
+        ensures {
+            (self.new.limit ≡ self.old.limit)
+              × (specs.contents self.new.state ≡ specs.add self.old.limit (specs.contents self.old.state) next.columns)
+              × (result ≡ specs.accepted self.new.state)
+        }
+    {
+        let limit = self.limit;
+        let before = std::mem::replace(&mut self.state, Err(FileError::OverBudget(limit)));
+        let held = match before {
+            Ok(batch) => batch,
+            Err(error) => { self.state = Err(error); return false; }
+        };
+        let used = held.len();
+        if used > limit || next.len() > limit - used { return false; }
+        match held.concat(next) {
+            Ok(all) => { self.state = Ok(all); true }
+            Err(error) => { self.state = Err(FileError::Bridge(BridgeError::InvalidBatch(error))); false }
+        }
+    }
+
+    /// Supply the result of visit_files so a late reader error cannot yield a partial table.
+    pub fn finish(self, scanned: Result<usize, ScanError>) -> Result<RecordBatch, FileError>
+        ensures { result ≡ specs.finished self.state scanned }
+    {
+        match self.state {
+            Err(error) => Err(error),
+            Ok(all) => match scanned {
+                Err(error) => Err(FileError::Scan(error)),
+                Ok(_) => Ok(all),
+            }
+        }
+    }
+}

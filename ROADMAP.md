@@ -62,8 +62,9 @@ keeping the start list in order.
 
 The [shipment example](examples/shipments.rt) uses
 [`GroupReport::aggregate_batches`](docs/reports.md#group-in-memory-batches)
-to filter and group two in-memory batches, then sort the totals. SQL
-input is still planned.
+to filter and group two in-memory batches, then sort the totals. The
+[optional Query adapter](examples/query/README.md) runs prepared SQL on a
+record batch or a collection of files that fits a caller-supplied row budget.
 
 The [ticket queue](examples/tickets.rt) sets [null placement per
 key](API.md#sorting-a-batch) to put unscheduled tickets last and
@@ -71,7 +72,7 @@ unassigned priorities first within a deadline.
 
 ## Next
 
-1. SQL queries over the files and tables that the library already reads.
+1. Apply SQL filters and projections during file scans before materializing a table.
 2. Nested columns in Arrow and Parquet.
 
 ## New in 0.3

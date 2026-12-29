@@ -1,0 +1,133 @@
+//! Optional adapter for prepared Query statements on a single named batch.
+#![targets("x86_64-linux")]
+
+mod collection;
+pub use collection::{Collection, FileError};
+
+use dataframe::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
+use query::{Statement, Cell, Kind, Table};
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum BridgeError {
+    Unsupported(String, DataType),
+    Sql(query::Error),
+    NoColumn(String, Kind),
+    WrongCell(String, usize, Kind),
+    InvalidBatch(BatchError),
+}
+
+#[total]
+fn days(values: &[Option<i32>]) -> Vec<Option<i64>>
+    ensures { result ≡ values.now }
+{
+    let mut output = Vec::with_capacity(values.len());
+    for value in values {
+        output.push(match value { Some(day) => Some(*day as i64), None => None });
+    }
+    output
+}
+
+fn input(name: &str, column: &Column) -> Result<query::Column, BridgeError>
+    ensures { result ≡ specs.input name.now column.now }
+{
+    match column {
+        Column::Int64(v) => Ok(query::Column::ints(name, v.clone())),
+        Column::Float64(v) => Ok(query::Column::floats(name, v.clone())),
+        Column::Boolean(v) => Ok(query::Column::bools(name, v.clone())),
+        Column::Utf8(v) => Ok(query::Column::texts(name, v.clone())),
+        Column::Date32(v) => Ok(query::Column::dates(name, days(v))),
+        Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, v) => Ok(query::Column::timestamps(name, v.clone())),
+        _ => Err(BridgeError::Unsupported(name.to_string(), column.data_type())),
+    }
+}
+
+/// Preserve column order, names, nullable cells and units. Query validates its temporal ranges at execution.
+pub fn table(name: &str, batch: &RecordBatch) -> Result<Table, BridgeError>
+    ensures { result ≡ specs.as_table name.now batch.now.columns }
+{
+    let mut columns = Vec::new();
+    for (title, column) in batch.columns() {
+        columns.push(input(title.as_str(), column)?);
+    }
+    Ok(Table::new(name, columns))
+}
+
+/// Pass positional parameters and the join pair limit unchanged to the prepared statement.
+pub fn execute(sql: &Statement, name: &str, batch: &RecordBatch, params: &[Cell], max_pairs: usize) -> Result<Table, BridgeError>
+    ensures { result ≡ specs.execute sql.now name.now batch.now.columns params.now max_pairs }
+{
+    let source = table(name, batch)?;
+    match sql.run(&[source], params, max_pairs) {
+        Ok(result) => Ok(result),
+        Err(error) => Err(BridgeError::Sql(error)),
+    }
+}
+
+#[total]
+fn empty(kind: Kind) -> Option<Column>
+    ensures { result ≡ specs.empty kind }
+{
+    match kind {
+        Kind::Int => Some(Column::Int64(Vec::new())),
+        Kind::Float => Some(Column::Float64(Vec::new())),
+        Kind::Text => Some(Column::Utf8(Vec::new())),
+        Kind::Bool => Some(Column::Boolean(Vec::new())),
+        Kind::Date => Some(Column::Date32(Vec::new())),
+        Kind::Timestamp => Some(Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, Vec::new())),
+        Kind::Decimal(_) => None,
+    }
+}
+
+#[total]
+fn append(column: &mut Column, cell: &Cell) -> bool
+    ensures { elim result [ true ↦ Some column.new | false ↦ None ] ≡ specs.append column.old cell.now }
+{
+    match (column, cell) {
+        (Column::Int64(v), Cell::Int(it)) => v.push(Some(*it)),
+        (Column::Float64(v), Cell::Float(it)) => v.push(Some(*it)),
+        (Column::Utf8(v), Cell::Text(it)) => v.push(Some(it.clone())),
+        (Column::Boolean(v), Cell::Bool(it)) => v.push(Some(*it)),
+        (Column::Date32(v), Cell::Date(it)) if *it >= -719162 && *it <= 2932896 => v.push(Some(*it as i32)),
+        (Column::Timestamp(_, _, v), Cell::Timestamp(it))
+            if *it >= -62_135_596_800_000_000 && *it <= 253_402_300_799_999_999 => v.push(Some(*it)),
+        (Column::Int64(v), Cell::Null) => v.push(None),
+        (Column::Float64(v), Cell::Null) => v.push(None),
+        (Column::Utf8(v), Cell::Null) => v.push(None),
+        (Column::Boolean(v), Cell::Null) => v.push(None),
+        (Column::Date32(v), Cell::Null) => v.push(None),
+        (Column::Timestamp(_, _, v), Cell::Null) => v.push(None),
+        _ => return false,
+    }
+    true
+}
+
+#[total]
+fn output(column: &query::Column) -> Result<Column, BridgeError>
+    ensures { result ≡ specs.output column.now }
+{
+    let Some(mut values) = empty(column.kind) else {
+        return Err(BridgeError::NoColumn(column.name.clone(), column.kind));
+    };
+    for (row, cell) in column.cells.iter().enumerate() {
+        if !append(&mut values, cell) {
+            return Err(BridgeError::WrongCell(column.name.clone(), row, column.kind));
+        }
+    }
+    Ok(values)
+}
+
+/// Decode an entire result in order. Reject a wrong cell at its zero-based row.
+pub fn batch(table: &Table) -> Result<RecordBatch, BridgeError>
+    ensures {
+        elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.decoded table.now.columns []
+    }
+{
+    let mut columns = Vec::new();
+    for column in &table.columns {
+        columns.push((column.name.clone(), output(column)?));
+    }
+    match RecordBatch::new(columns) {
+        Ok(batch) => Ok(batch),
+        Err(error) => Err(BridgeError::InvalidBatch(error)),
+    }
+}

@@ -1,0 +1,88 @@
+//! Compare one prepared statement on an independent Query table and a batch.
+use dataframe::{BatchError, Column, DataType, RecordBatch, TimeUnit, TimeZone};
+use dataframe_query::{batch, BridgeError, execute, table};
+use query::{Cell, Kind, Problem, Statement, Table};
+
+mod files;
+
+fn main() {
+    files::check();
+    let readings = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(8), Some(2), Some(5)])),
+        ("site".to_string(), Column::Utf8(vec![None, Some("Québec".to_string()), Some("Lima".to_string())])),
+        ("temp".to_string(), Column::Float64(vec![Some(-1.5), None, Some(0.0)])),
+        ("ok".to_string(), Column::Boolean(vec![Some(true), Some(false), None])),
+        ("day".to_string(), Column::Date32(vec![None, Some(-1), Some(0)])),
+        ("seen".to_string(), Column::Timestamp(TimeUnit::Microsecond, TimeZone::Utc, vec![Some(-1), None, Some(1)])),
+    ]).unwrap();
+    let direct = Table::new("readings", vec![
+        query::Column::ints("id", vec![Some(8), Some(2), Some(5)]),
+        query::Column::texts("site", vec![None, Some("Québec".to_string()), Some("Lima".to_string())]),
+        query::Column::floats("temp", vec![Some(-1.5), None, Some(0.0)]),
+        query::Column::bools("ok", vec![Some(true), Some(false), None]),
+        query::Column::dates("day", vec![None, Some(-1), Some(0)]),
+        query::Column::timestamps("seen", vec![Some(-1), None, Some(1)]),
+    ]);
+    assert_eq!(table("readings", &readings).unwrap(), direct);
+    let sql = Statement::parse("SELECT site, temp, id FROM readings WHERE id >= ? AND id < ? ORDER BY id").unwrap();
+    assert_eq!(batch(&direct).unwrap(), readings);
+    let broken = Table::new("broken", vec![query::Column {
+        name: "site".to_string(), kind: Kind::Text, cells: vec![Cell::Null, Cell::Bool(false)],
+    }]);
+    assert_eq!(batch(&broken).unwrap_err(), BridgeError::WrongCell("site".to_string(), 1, Kind::Text));
+    let amount = Table::new("invoices", vec![query::Column::decimals("cost", 2, vec![Some(42)])]);
+    assert_eq!(batch(&amount).unwrap_err(), BridgeError::NoColumn("cost".to_string(), Kind::Decimal(2)));
+    let old = Table::new("dates", vec![query::Column::dates("day", vec![Some(-719163)])]);
+    assert_eq!(batch(&old).unwrap_err(), BridgeError::WrongCell("day".to_string(), 0, Kind::Date));
+    let duplicate = Table::new("twice", vec![
+        query::Column::ints("id", vec![None]), query::Column::ints("id", vec![Some(2)]),
+    ]);
+    assert_eq!(batch(&duplicate).unwrap_err(), BridgeError::InvalidBatch(BatchError::DuplicateName("id".to_string())));
+    let tables = [direct];
+    for low in [2, 5, 9] {
+        let params = [Cell::Int(low), Cell::Int(9)];
+        let expected = sql.run(&tables, &params, 30).unwrap();
+        let actual = execute(&sql, "readings", &readings, &params, 30).unwrap();
+        assert_eq!(actual, expected);
+        let result = batch(&actual).unwrap();
+        assert_eq!(table(&expected.name, &result).unwrap(), expected);
+        if low == 2 {
+            assert_eq!(result.int64("id").unwrap(), &[Some(2), Some(5), Some(8)]);
+            assert_eq!(result.utf8("site").unwrap(), &[Some("Québec".to_string()), Some("Lima".to_string()), None]);
+        }
+        if low == 9 { assert!(result.is_empty()); }
+    }
+    let missing = sql.run(&tables, &[], 30).unwrap_err();
+    assert_eq!(execute(&sql, "readings", &readings, &[], 30).unwrap_err(), BridgeError::Sql(missing));
+    let page = Statement::parse("SELECT id FROM readings ORDER BY id LIMIT ?").unwrap();
+    let negative = [Cell::Int(-1)];
+    let error = page.run(&tables, &negative, 30).unwrap_err();
+    assert_eq!(error.problem, Problem::Limit);
+    assert_eq!(execute(&page, "readings", &readings, &negative, 30).unwrap_err(), BridgeError::Sql(error));
+    for (bound, count) in [(Cell::Null, 3usize), (Cell::Int(0), 0usize)] {
+        let params = [bound];
+        let expected = page.run(&tables, &params, 30).unwrap();
+        assert_eq!(expected.len(), count);
+        assert_eq!(execute(&page, "readings", &readings, &params, 30).unwrap(), expected);
+    }
+
+    let pairs = Statement::parse("SELECT COUNT(*) FROM readings AS a CROSS JOIN readings AS b").unwrap();
+    let error = pairs.run(&tables, &[], 8).unwrap_err();
+    assert_eq!(error.problem, Problem::TooManyRows);
+    assert_eq!(execute(&pairs, "readings", &readings, &[], 8).unwrap_err(), BridgeError::Sql(error));
+    assert_eq!(execute(&pairs, "readings", &readings, &[], 9).unwrap(), pairs.run(&tables, &[], 9).unwrap());
+
+    let dates = Statement::parse("SELECT day FROM dates").unwrap();
+    let invalid = RecordBatch::new(vec![("day".to_string(), Column::Date32(vec![Some(-719163)]))]).unwrap();
+    let error = dates.run(&[old], &[], 30).unwrap_err();
+    assert_eq!(error.problem, Problem::BadTable);
+    assert_eq!(execute(&dates, "dates", &invalid, &[], 30).unwrap_err(), BridgeError::Sql(error));
+
+    let unsupported = RecordBatch::new(vec![
+        ("blob".to_string(), Column::Binary(Vec::new())),
+        ("small".to_string(), Column::Int32(Vec::new())),
+    ]).unwrap();
+    assert_eq!(table("readings", &unsupported).unwrap_err(),
+        BridgeError::Unsupported("blob".to_string(), DataType::Binary));
+    println!("Prepared query matched direct execution");
+}

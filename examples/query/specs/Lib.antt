@@ -1,0 +1,92 @@
+pub mod Collection
+pub from Rattle.dataframe_query.specs.Collection use *
+from RattleGenerated.Prelude use Option, Some, None, List, Result, Ok, Err, [], ◌∷◌, ℕ
+from Rattle.dataframe.types use batch-Column
+from Rattle.dataframe.specs.Columns use Table as Fields, type_of, checked
+from Rattle.dataframe_calendar.types use TimeUnit, TimeZone
+from Rattle.dataframe_query.types use BridgeError
+from Rattle.query.types use Cell, Kind, Column-Type, Statement, Table
+from Rattle.query.specs.Api use int_column, float_column, text_column, bool_column, date_column, time_column, new_table, run_statement
+from Rattle.query.specs.Lexing use Text
+from Rattle.query.specs.Dates use is_day, is_tick
+from Prim.Native.Nat use suc
+from std.Bool use cond
+from std.List use ◌++◌
+
+-- Each Query constructor maps Some to its own cell kind and None to Cell.Null.
+abbrev pub input : Text → batch-Column → Result Column-Type BridgeError
+input name (batch-Column.Int64 v) = Ok (int_column name v)
+input name (batch-Column.Float64 v) = Ok (float_column name v)
+input name (batch-Column.Boolean v) = Ok (bool_column name v)
+input name (batch-Column.Utf8 v) = Ok (text_column name v)
+input name (batch-Column.Date32 v) = Ok (date_column name v)
+input name (batch-Column.Timestamp TimeUnit.Microsecond TimeZone.Utc v) = Ok (time_column name v)
+input name column = Err (BridgeError.Unsupported name (type_of column))
+
+abbrev pub inputs : Text → Fields → List Column-Type → Result Table BridgeError
+inputs name [] done = Ok (new_table name done)
+inputs name (field ∷ more) done = elim (input field.0 field.1) [
+    Err error ↦ Err error
+  | Ok column ↦ inputs name more (done ++ [ column ])
+  ]
+
+abbrev pub as_table : Text → Fields → Result Table BridgeError
+as_table name fields = inputs name fields []
+
+abbrev pub execute : Statement → Text → Fields → List Cell → ℕ → Result Table BridgeError
+execute sql name fields params pairs = elim (as_table name fields) [
+    Err error ↦ Err error
+  | Ok source ↦ elim (run_statement sql [ source ] params pairs) [
+      Ok result ↦ Ok result
+    | Err error ↦ Err (BridgeError.Sql error)
+    ]
+  ]
+
+abbrev pub empty : Kind → Option batch-Column
+empty Kind.Int = Some (batch-Column.Int64 [])
+empty Kind.Float = Some (batch-Column.Float64 [])
+empty Kind.Text = Some (batch-Column.Utf8 [])
+empty Kind.Bool = Some (batch-Column.Boolean [])
+empty Kind.Date = Some (batch-Column.Date32 [])
+empty Kind.Timestamp = Some (batch-Column.Timestamp TimeUnit.Microsecond TimeZone.Utc [])
+empty (Kind.Decimal _) = None
+
+-- The outer option rejects a bad cell. A typed inner None represents only a SQL null.
+abbrev pub append : batch-Column → Cell → Option batch-Column
+append (batch-Column.Int64 v) (Cell.Int x) = Some (batch-Column.Int64 (v ++ [ Some x ]))
+append (batch-Column.Float64 v) (Cell.Float x) = Some (batch-Column.Float64 (v ++ [ Some x ]))
+append (batch-Column.Utf8 v) (Cell.Text x) = Some (batch-Column.Utf8 (v ++ [ Some x ]))
+append (batch-Column.Boolean v) (Cell.Bool x) = Some (batch-Column.Boolean (v ++ [ Some x ]))
+append (batch-Column.Date32 v) (Cell.Date x) = cond (is_day x) (Some (batch-Column.Date32 (v ++ [ Some x ]))) None
+append (batch-Column.Timestamp u z v) (Cell.Timestamp x) =
+  cond (is_tick x) (Some (batch-Column.Timestamp u z (v ++ [ Some x ]))) None
+append (batch-Column.Int64 v) Cell.Null = Some (batch-Column.Int64 (v ++ [ None ]))
+append (batch-Column.Float64 v) Cell.Null = Some (batch-Column.Float64 (v ++ [ None ]))
+append (batch-Column.Utf8 v) Cell.Null = Some (batch-Column.Utf8 (v ++ [ None ]))
+append (batch-Column.Boolean v) Cell.Null = Some (batch-Column.Boolean (v ++ [ None ]))
+append (batch-Column.Date32 v) Cell.Null = Some (batch-Column.Date32 (v ++ [ None ]))
+append (batch-Column.Timestamp u z v) Cell.Null = Some (batch-Column.Timestamp u z (v ++ [ None ]))
+append _ _ = None
+
+abbrev pub read_cells : Text → Kind → ℕ → List Cell → batch-Column → Result batch-Column BridgeError
+read_cells _ _ _ [] values = Ok values
+read_cells name kind row (cell ∷ rest) values = elim (append values cell) [
+    None ↦ Err (BridgeError.WrongCell name row kind)
+  | Some next ↦ read_cells name kind (suc row) rest next
+  ]
+
+abbrev pub output : Column-Type → Result batch-Column BridgeError
+output column = elim (empty column.kind) [
+    None ↦ Err (BridgeError.NoColumn column.name column.kind)
+  | Some values ↦ read_cells column.name column.kind 0 column.cells values
+  ]
+
+abbrev pub decoded : List Column-Type → Fields → Result Fields BridgeError
+decoded [] fields = elim (checked fields) [
+    Ok batch ↦ Ok batch
+  | Err error ↦ Err (BridgeError.InvalidBatch error)
+  ]
+decoded (column ∷ more) fields = elim (output column) [
+    Err error ↦ Err error
+  | Ok values ↦ decoded more (fields ++ [ (column.name, values) ])
+  ]

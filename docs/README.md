@@ -19,6 +19,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Enrich batches with one lookup table | [Joins in file queries](file-joins.md) |
 | Find the previous, next or nearest observation per key | [Grouped as-of joins](asof.md) |
 | Keep fixed-width Arrow and Parquet columns packed during calculations | [Compact nullable columns](compact.md) |
+| Run prepared SQL on a batch or a bounded collection of files (main) | [Optional Query adapter](../examples/query/README.md) |
 | Combine reordered and missing fields across files | [Multi-file scans](files.md) |
 | Calculate trailing means and resample irregular observations | [Time-based windows](time-windows.md) |
 | Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
