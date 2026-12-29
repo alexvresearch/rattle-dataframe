@@ -15,6 +15,8 @@ from Rattle.dataframe.crate.needs use scan-reads-impl-Executor-a-F-read_parquet-
 from Rattle.dataframe.crate.needs use scan-reads-impl-Executor-a-F-read_parquet-returns-in_err-begin_parquet-goal
 from Rattle.dataframe.crate.needs use scan-running-impl-Executor-a-F-announce-returns-goal
 from Prim.Native.Nat use ℕ
+from RattleIntegers.Integer use leb_ℤ, ℤ
+from Rattle.dataframe.specs use combined, envelope
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.dataframe.specs use AllRecall, BeginsParquet, ColumnsNow, Explained, History, Leaves, Passes, PlanNow, Range, RunsAs, ScanRun, Scanned, Shown, Table, Thrift, Unshown, all_read, blank_table, columns_now, contents_of, ended, explained, footer_known, fresh_run, group_indices, inputs, is_empty, is_impossible, is_nil, lent, names_in, no_history, on_thrift, plan_in, plan_now, planned_now, planned_only, range_now, range_of, range_shown, reads, rooms, scan_plan, spent, step_table
 from Rattle.dataframe.types use batch-RecordBatch, parquet-Error, parquet-reader-Budget, parquet-reader-plan-Metadata, parquet-reader-plan-Plan, parquet-visit-Footer, scan-ScanError, scan-ScanPlan, scan-steps-Memory, scan-steps-Operation
@@ -28,10 +30,164 @@ from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
 from RattleGenerated.Prelude use Err, Lift, None, Ok, Option, Result, Some, ⊤
 from native.Bool use eqb
 from native.List use length
-from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
+from Rattle.dataframe.types use batch-Column, batch-DataType, expr-Comparison, expr-Step
+from Rattle.dataframe.specs use Fields, on_two, between, within_bounds, bound_in, compared, filter_in, filter_with, group_wanted, masked, member, member_needed, ordered_in, seat, thrift_number, overlapping, overlapping_with
+from Rattle.core.specs.Traits.Cmp use int_cmp
+from RattleIntegers.Integer use eqb_ℤ, pos
+from native.List use get_elem?
+from native.Bool use ltb
 from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- If a present key passes the compound test and the group statistics
+-- bound that key, planning must not reject the group. Inverted operand
+-- intervals are allowed. Null keys cannot pass either direct comparison.
+abbrev inside-range : (low high x : ℤ) → Bool
+inside-range low high x = leb_ℤ low x && leb_ℤ x high
+
+abbrev touches-group : (least most : ℤ) → ℤ × ℤ → Bool
+touches-group least most bounds = leb_ℤ least bounds.1 && leb_ℤ bounds.0 most
+
+pub compound-overlap : (either : Bool) (a b c d x least most : ℤ)
+  → inside-range least most x ≡ true
+  → combined either (Some (inside-range a b x)) (Some (inside-range c d x)) ≡ Some true
+  → touches-group least most (envelope either a b c d) ≡ true
+compound-overlap false a b c d x least most bounded pass = grind (bounded, pass)
+compound-overlap true a b c d x least most bounded pass = grind (bounded, pass)
+
+-- One validated Int64 field: id = a OR b = id. Use the scan operation
+-- itself so either operand's orientation or a change in bounds_of matters.
+
+abbrev id-or : ℤ → ℤ → List scan-steps-Operation
+id-or a b = scan-steps-Operation.Filter (record { steps =
+    expr-Step.Name (105 ∷ 100 ∷ []) ∷ expr-Step.Literal (batch-Column.Int64 (Some a ∷ [])) ∷ expr-Step.Compare expr-Comparison.Eq ∷
+    expr-Step.Literal (batch-Column.Int64 (Some b ∷ [])) ∷ expr-Step.Name (105 ∷ 100 ∷ []) ∷ expr-Step.Compare expr-Comparison.Eq ∷
+    expr-Step.Logic true ∷ [] }) ∷ []
+
+abbrev id-range : ℤ → ℤ → ℤ × ℤ
+id-range a b = envelope true a a b b
+
+id-planned : (a b : ℤ) → range_of (id-or a b) None ≡ Some (105 ∷ 100 ∷ [], (batch-DataType.Int64, id-range a b))
+id-planned a b = refl
+
+-- Use the nullable cell operations of compared_columns and logical_columns.
+abbrev id-eq : Option ℤ → Option ℤ → Option Bool
+id-eq = compared expr-Comparison.Eq eqb_ℤ (λ x y. Some (int_cmp x y))
+
+abbrev id-bit : ℤ → ℤ → Option ℤ → Option Bool
+id-bit a b key = combined true (id-eq key (Some a)) (id-eq (Some b) key)
+
+-- Each bit agrees with the three binary steps evaluated on a single row.
+-- Both operands use the evaluator's own literal broadcast and null rules.
+abbrev id-one : Option ℤ → batch-Column
+id-one x = batch-Column.Int64 (x ∷ [])
+
+pub id-bit-steps : (a b : ℤ) (x : Option ℤ)
+  → (left right : batch-Column)
+  × (on_two (expr-Step.Compare expr-Comparison.Eq) 1 (id-one x) (id-one (Some a)) ≡ Ok left)
+  × (on_two (expr-Step.Compare expr-Comparison.Eq) 1 (id-one (Some b)) (id-one x) ≡ Ok right)
+  × (on_two (expr-Step.Logic true) 1 left right ≡ Ok (batch-Column.Boolean (id-bit a b x ∷ [])))
+id-bit-steps a b x =
+  (batch-Column.Boolean (id-eq x (Some a) ∷ []),
+   batch-Column.Boolean (id-eq (Some b) x ∷ []), refl, refl, refl)
+
+abbrev id-mask : ℤ → ℤ → List (Option ℤ) → List (Option Bool)
+id-mask _ _ [] = []
+id-mask a b (x ∷ xs) = id-bit a b x ∷ id-mask a b xs
+
+abbrev CoversKeys : ℤ → ℤ → List (Option ℤ) → Type 0
+CoversKeys _ _ [] = ⊤
+CoversKeys lo hi (None ∷ xs) = CoversKeys lo hi xs
+CoversKeys lo hi (Some x ∷ xs) = (inside-range lo hi x ≡ true) × CoversKeys lo hi xs
+
+id-hit : (a b x lo hi : ℤ)
+  → inside-range lo hi x ≡ true → id-bit a b (Some x) ≡ Some true
+  → touches-group lo hi (id-range a b) ≡ true
+id-hit a b x lo hi bounded pass =
+  let left : eqb_ℤ x a ≡ inside-range a a x = grind auto in
+  let right : eqb_ℤ b x ≡ inside-range b b x = grind auto in
+  let mask : combined true (Some (inside-range a a x)) (Some (inside-range b b x)) ≡ Some true =
+        sym (λ i. combined true (Some (left i)) (Some (right i))) ∙ pass in
+  compound-overlap true a a b b x lo hi bounded mask
+
+-- No key survives a negative group decision. The payload can carry every
+-- projected value, including a row ordinal, so duplicates are observable.
+id-skip : {A : Type 0} (a b lo hi : ℤ) (keys : List (Option ℤ)) (payload : List A)
+  → CoversKeys lo hi keys → touches-group lo hi (id-range a b) ≡ false
+  → masked (id-mask a b keys) payload ≡ []
+id-skip a b lo hi [] payload _ _ = refl
+id-skip a b lo hi (_ ∷ _) [] _ _ = refl
+id-skip a b lo hi (None ∷ xs) (_ ∷ rows) covered miss = id-skip a b lo hi xs rows covered miss
+id-skip a b lo hi (Some x ∷ xs) (row ∷ rows) (bounded, covered) miss =
+  check (id-bit a b (Some x)) refl (id-skip a b lo hi xs rows covered miss)
+  where
+    check : (flag : Option Bool) → id-bit a b (Some x) ≡ flag
+      → masked (id-mask a b xs) rows ≡ []
+      → masked (flag ∷ id-mask a b xs) (row ∷ rows) ≡ []
+    check None _ rest = rest
+    check (Some false) _ rest = rest
+    check (Some true) pass _ =
+      let hit = id-hit a b x lo hi bounded pass in absurd (grind only (hit, miss))
+
+id-parity : {A : Type 0} (a b lo hi : ℤ) (keys : List (Option ℤ)) (payload : List A)
+  → CoversKeys lo hi keys → (wanted : Bool) → touches-group lo hi (id-range a b) ≡ wanted
+  → cond wanted (masked (id-mask a b keys) payload) [] ≡ masked (id-mask a b keys) payload
+id-parity a b lo hi keys payload covered true _ = refl
+id-parity a b lo hi keys payload covered false miss = sym (id-skip a b lo hi keys payload covered miss)
+
+-- The exact expression-to-footer route taken before group_after.
+abbrev id-wanted : ℤ → ℤ → Thrift → Fields → List Thrift → ℕ → Result Bool parquet-Error
+id-wanted a b file fields chunks count =
+  let r = range_of (id-or a b) None in
+  on_thrift (filter_in file fields (cond (is_impossible r) None r)) (group_wanted chunks count)
+
+-- An ordered nonempty group, with decoded bounds and a present null
+-- count below the row count. The producer may supply conservative bounds.
+pub id-or-group-parity : {A : Type 0} (a b lo hi : ℤ)
+  (file : Thrift) (fields : Fields) (chunks : List Thrift) (place : ℕ)
+  (chunk meta stats low high nulls : Thrift) (n : ℕ)
+  (keys : List (Option ℤ)) (payload : List A)
+  → seat 0 (105 ∷ 100 ∷ []) fields ≡ Some (place, batch-DataType.Int64)
+  → ordered_in file place (length fields) ≡ Ok true
+  → get_elem? chunks place ≡ Some chunk
+  → member_needed (pos 3) chunk ≡ Ok meta
+  → member (pos 12) meta ≡ Some stats
+  → member (pos 3) stats ≡ Some nulls
+  → thrift_number 6 nulls ≡ Ok n
+  → ltb n (length keys) ≡ true
+  → member (pos 6) stats ≡ Some low → member (pos 5) stats ≡ Some high
+  → bound_in low batch-DataType.Int64 ≡ Ok lo → bound_in high batch-DataType.Int64 ≡ Ok hi
+  → leb_ℤ lo hi ≡ true → CoversKeys lo hi keys → length payload ≡ length keys
+  → on_thrift (id-wanted a b file fields chunks (length keys))
+      (λ wanted. Ok (cond wanted (masked (id-mask a b keys) payload) []))
+    ≡ Ok (masked (id-mask a b keys) payload)
+id-or-group-parity {A} a b lo hi file fields chunks place chunk meta stats low high nulls n keys payload
+    found ordered there header has count read few min-field max-field min-value max-value valid covered aligned =
+  let ends = id-range a b in
+  let fits : leb_ℤ ends.0 ends.1 ≡ true = grind auto in
+  let selected = filter_with place batch-DataType.Int64 true ends.0 ends.1 in
+  let r = range_of (id-or a b) None in
+  let plan : filter_in file fields (cond (is_impossible r) None r) ≡ Ok (Some selected) =
+        grind (id-planned a b, fits, found, ordered) in
+  let count-ok : ltb (length keys) n ≡ false = grind only few in
+  let present : eqb n (length keys) ≡ false = grind only few in
+  let nonempty : eqb (length keys) 0 ≡ false = grind only few in
+  let hit = touches-group lo hi ends in
+  let bounds : within_bounds selected lo hi ≡ Ok hit = grind only valid in
+  let overlap : between stats selected ≡ Ok hit =
+        grind only (min-field, max-field, min-value, max-value, bounds) in
+  let stats-hit : overlapping_with (length keys) selected stats ≡ Ok hit =
+        grind only (count, read, count-ok, present, overlap) in
+  let column-hit : overlapping meta (length keys) selected ≡ Ok hit =
+        grind only (has, stats-hit) in
+  let wanted : group_wanted chunks (length keys) (Some selected) ≡ Ok hit =
+        grind only (there, nonempty, header, column-hit) in
+  let chosen : id-wanted a b file fields chunks (length keys) ≡ Ok hit =
+        ap (λ p. on_thrift p (group_wanted chunks (length keys))) plan ∙ wanted in
+  ap (λ decision. on_thrift decision (λ keep. Ok (cond keep (masked (id-mask a b keys) payload) []))) chosen
+    ∙ ap (λ (rows : List A). Ok rows) (id-parity a b lo hi keys payload covered hit refl)
 
 abbrev PlanMade : Result parquet-reader-plan-Plan parquet-Error → Result PlanNow parquet-Error
 PlanMade it = elim it [ Ok it ↦ Ok (plan_now it) | Err error ↦ Err error ]

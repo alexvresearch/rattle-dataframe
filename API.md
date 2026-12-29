@@ -1115,7 +1115,10 @@ earlier rows on that window.
 `read_columns`, `output_columns`, zero-based `candidate_groups`, `limits`
 and an optional inclusive `range`. Parquet can project columns, prune
 groups for leading `eq`, `gt`, `ge`, `lt` and `le` comparisons on one
-integer column and stop at group boundaries. Arrow, CSV and JSON Lines apply the
+integer column and stop at group boundaries. On `main`, a pair of these
+comparisons on the same column can use `and` or `or`. The [scan guide](docs/scans.md#inspect-a-parquet-query)
+covers residual filtering and which errors skipped groups can hide.
+Arrow, CSV and JSON Lines apply the
 operations after decoding each batch.
 
 `group_by(keys, aggs)` returns `Result<GroupedScan, ReportError>`.

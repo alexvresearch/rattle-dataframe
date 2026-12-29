@@ -21,7 +21,7 @@ right table across batches and files.
 
 ## Inspect a Parquet query
 
-Find the first two readings from station IDs 20 through 29. The file has
+On `main`, find the first two readings from station IDs 20 through 29. The file has
 two row groups and three columns. Only the second group can contain a
 match. The query needs `id` to test the range, even though the result
 contains just `temp`.
@@ -40,8 +40,7 @@ let groups = [readings.slice(0, 2), readings.slice(2, 3)];
 let mut file = Cursor::new(parquet::write_file(&groups).unwrap());
 
 let query = Scan::new()
-    .filter(col("id").ge(lit_i64(20)))
-    .filter(col("id").lt(lit_i64(30)))
+    .filter(col("id").ge(lit_i64(20)).and(col("id").lt(lit_i64(30))))
     .select(&["temp"])
     .limit(2);
 let plan = query.explain_parquet(&mut file).unwrap();
@@ -67,9 +66,23 @@ last candidate.
 
 Leading comparisons between one `Int32` or `Int64` column and matching
 integer literals can prune groups. The planner intersects consecutive
-bounds on the same column. A calculation, projection, different predicate
-or limit ends that search. For example, pushing a later filter ahead of
-a division could hide a zero divisor.
+bounds on the same column. It also recognizes two direct comparisons
+joined by `and` or `or` in a single filter. Either operand can put the
+literal first. With `and`, both bounds must hold. With `or`, one range
+covers both alternatives. For example, checking for IDs 20 or 32
+can read a group containing only ID 24. The row filter removes it.
+
+A calculation, projection, unsupported predicate or limit ends the
+search. The planner never uses just one side of a compound filter.
+Both sides evaluate eagerly, so doing so could hide a division by zero.
+
+The planner relies on truthful producer statistics. A group with only
+null keys cannot match. Otherwise, absent bounds or an unrecognized
+column order leave the group eligible. Malformed metadata can still
+fail planning, including reversed bounds when the reader checks them.
+The reader validates chunk locations even for skipped groups. It skips
+payload decoding and checksum checks in those groups and in unselected
+columns. Within a candidate group it reads each selected chunk in full.
 
 ## Process results as they arrive
 

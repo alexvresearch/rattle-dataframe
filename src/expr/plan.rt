@@ -1,5 +1,5 @@
 use super::{Column, Comparison, Expr, Step};
-use crate::batch::DataType;
+use crate::batch::{DataType, same_name, same_type};
 
 ghost { from RattleGenerated.Prelude use None, Some };
 
@@ -55,6 +55,41 @@ fn bounded<'a>(name: &'a str, column: &Column, op: Comparison) -> Option<(&'a st
     Some((name, ty, low, high))
 }
 
+fn direct<'a>(a: &'a Step, b: &'a Step, op: Comparison) -> Option<(&'a str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ specs.direct_bounds a.now b.now op }
+{
+    match (a, b) {
+        (Step::Name(name), Step::Literal(column)) => bounded(name.as_str(), column, op),
+        (Step::Literal(column), Step::Name(name)) => bounded(name.as_str(), column, flipped(op)),
+        _ => None,
+    }
+}
+
+// OR needs a covering interval, including any gap between the alternatives.
+// An impossible comparison has inverted bounds and contributes no values.
+fn envelope(either: bool, low: i64, high: i64, least: i64, most: i64) -> (i64, i64)
+    ensures { result ≡ specs.envelope either low high least most }
+{
+    if either {
+        if !(low <= high) { return (least, most); }
+        if !(least <= most) { return (low, high); }
+        return (if low <= least { low } else { least }, if most <= high { high } else { most });
+    }
+    (if least <= low { low } else { least }, if high <= most { high } else { most })
+}
+
+fn compound<'a>(
+    left: Option<(&'a str, DataType, i64, i64)>, right: Option<(&'a str, DataType, i64, i64)>, either: bool,
+) -> Option<(&'a str, DataType, i64, i64)>
+    ensures { specs.range_now result ≡ specs.compound_bounds (specs.range_now left) (specs.range_now right) either }
+{
+    let Some((name, ty, low, high)) = left else { return None; };
+    let Some((key, kind, least, most)) = right else { return None; };
+    if !same_name(name, key) || !same_type(ty, kind) { return None; }
+    let (start, end) = envelope(either, low, high, least, most);
+    Some((name, ty, start, end))
+}
+
 impl Expr {
     pub(crate) fn input_names(&self) -> Vec<&str>
         ensures { specs.contents_of result ≡ specs.names_read self.now.steps }
@@ -66,14 +101,15 @@ impl Expr {
         out
     }
 
-    // Only a direct integer comparison is safe to prune. Casts and arithmetic
-    // can fail on rows that a later comparison would discard.
+    // Both operands run eagerly. Even for AND, never use just one side
+    // when the other could raise an error on rows we would skip.
     pub(crate) fn bounds(&self) -> Option<(&str, DataType, i64, i64)>
         ensures { specs.range_now result ≡ specs.bounds_of self.now.steps }
     {
         match self.steps.as_slice() {
-            [Step::Name(name), Step::Literal(column), Step::Compare(op)] => bounded(name.as_str(), column, *op),
-            [Step::Literal(column), Step::Name(name), Step::Compare(op)] => bounded(name.as_str(), column, flipped(*op)),
+            [a, b, Step::Compare(op)] => direct(a, b, *op),
+            [a, b, Step::Compare(first), c, d, Step::Compare(second), Step::Logic(either)] =>
+                compound(direct(a, b, *first), direct(c, d, *second), *either),
             _ => None,
         }
     }

@@ -163,6 +163,122 @@ fn empty_results() {
     assert_eq!(query.visit_parquet(&mut source, |_| false), Ok(0));
 }
 
+fn compare_pruning(predicate: dataframe::Expr, low: i64, high: i64) {
+    // Decode every selected chunk before filtering. Keep the same projection
+    // on both paths so that reading fewer bytes means skipping row groups.
+    let mut full = Source::new(file());
+    let mut expected = Vec::new();
+    parquet::visit_columns(&mut full, &["id", "score"], |batch| {
+        let kept = batch.filter_expr(&predicate).unwrap();
+        if !kept.is_empty() { expected.push(kept.project(&["score", "id"]).unwrap()); }
+        true
+    }).unwrap();
+    let query = Scan::new().filter(predicate).select(&["score", "id"]);
+    let plan = query.explain_parquet(&mut Source::new(file())).unwrap();
+    assert_eq!(plan.range, Some(("id".to_string(), low, high)));
+    assert_eq!(plan.candidate_groups, vec![1, 2]);
+    let mut input = Source::new(file());
+    assert_eq!(query.collect_parquet(&mut input).unwrap(), expected);
+    assert!(input.bytes < full.bytes);
+    println!("id {}..={} read {} of {} projected bytes", low, high, input.bytes, full.bytes);
+}
+
+fn compound_ranges() {
+    compare_pruning(lit_i64(14).le(col("id")).and(col("id").lt(lit_i64(25))), 14, 24);
+    // The hull includes 14, 17, 20 and 24. The residual must remove them.
+    compare_pruning(col("id").eq(lit_i64(27)).or(lit_i64(10).eq(col("id"))), 10, 27);
+    let impossible = col("id").gt(lit_i64(i64::MAX));
+    let equal = col("id").eq(lit_i64(20));
+    for predicate in [impossible.clone().or(equal.clone()), equal.clone().or(impossible.clone())] {
+        let query = Scan::new().filter(predicate);
+        let plan = query.explain_parquet(&mut Source::new(file())).unwrap();
+        assert_eq!(plan.range, Some(("id".to_string(), 20, 20)));
+        assert_eq!(plan.candidate_groups, vec![2]);
+    }
+    let mut source = Source::new(file());
+    let empty = Scan::new().filter(impossible.and(equal.clone()));
+    assert!(empty.collect_parquet(&mut source).unwrap().is_empty());
+    assert_eq!(source.bytes, framing(&file()));
+    for predicate in [
+        equal.clone().or(col("score").eq(lit_i32(2))),
+        equal.clone().and(col("id").ne(lit_i64(20))),
+        equal.clone().or(col("id").is_null()),
+        equal.clone().and(col("id").eq(lit_i64(10))).not(),
+    ] {
+        let query = Scan::new().filter(predicate);
+        assert_eq!(query.explain_parquet(&mut source).unwrap().range, None);
+    }
+    let wrong = Scan::new().filter(equal.clone().and(col("id").eq(lit_i32(3))));
+    assert_eq!(wrong.collect_parquet(&mut source), Err(ScanError::Expr(ExprError::TypeMismatch)));
+    let missing = Scan::new().filter(equal.or(col("absent").eq(lit_i64(3))));
+    assert_eq!(missing.collect_parquet(&mut source),
+        Err(ScanError::Expr(ExprError::UnknownColumn("absent".to_string()))));
+}
+
+fn compound_parity() {
+    // Compare to every fully decoded batch, including null keys, equal
+    // endpoints, impossible ranges, and both integer extremes.
+    let bytes = file();
+    let full = parquet::read_file(&bytes).unwrap();
+    let terms = [
+        col("id").lt(lit_i64(i64::MIN)),
+        col("id").le(lit_i64(10)),
+        lit_i64(10).eq(col("id")),
+        lit_i64(10).le(col("id")),
+        col("id").gt(lit_i64(27)),
+        col("id").gt(lit_i64(i64::MAX)),
+    ];
+    for a in &terms {
+        for b in &terms {
+            for expr in [a.clone().and(b.clone()), a.clone().or(b.clone())] {
+                let mut expected = Vec::new();
+                for batch in &full {
+                    let kept = batch.filter_expr(&expr).unwrap();
+                    if !kept.is_empty() { expected.push(kept); }
+                }
+                let query = Scan::new().filter(expr);
+                assert_eq!(query.collect_parquet(&mut Source::new(bytes.clone())).unwrap(), expected);
+            }
+        }
+    }
+}
+
+fn skipped_checksum() {
+    let marker = 0x0123456789abcdefi64;
+    let mut bytes = parquet::write_file_with_options(&[group(10), group(marker)], parquet::WriteOptions {
+        version: parquet::DataPageVersion::V2, compression: parquet::Compression::Uncompressed,
+        checksum: true,
+    }).unwrap();
+    let at = bytes.windows(8).position(|w| w == marker.to_le_bytes()).unwrap();
+    bytes[at] ^= 1;
+    let query = Scan::new().filter(col("id").eq(lit_i64(10)).or(col("id").eq(lit_i64(14))));
+    let out = query.collect_parquet(&mut Source::new(bytes.clone())).unwrap();
+    assert_eq!(out[0].int64("id").unwrap(), &[Some(10), Some(14)]);
+    let reads_both = Scan::new().filter(col("id").eq(lit_i64(10)).or(col("id").eq(lit_i64(marker))));
+    assert_eq!(reads_both.collect_parquet(&mut Source::new(bytes)),
+        Err(ScanError::Parquet(parquet::Error::InvalidPage)));
+}
+
+fn compound_statistics() {
+    let query = Scan::new().filter(col("id").ge(lit_i64(10)).and(col("id").lt(lit_i64(20))));
+    let expected = query.collect_parquet(&mut Source::new(file())).unwrap();
+    let mut bytes = file();
+    // Last Int64 minimum: field 6 follows field 5, with an eight-byte value.
+    let marker = [0x18u8, 8, 30, 0, 0, 0, 0, 0, 0, 0];
+    let at = bytes.windows(marker.len()).rposition(|w| w == marker).unwrap();
+    assert!(at > bytes.len() - framing(&bytes));
+    // Unknown optional field instead of the minimum. Keep group 3 for decoding.
+    bytes[at] = 0x58;
+    let mut source = Source::new(bytes.clone());
+    assert_eq!(query.explain_parquet(&mut source).unwrap().candidate_groups, vec![1, 3]);
+    assert_eq!(query.collect_parquet(&mut source).unwrap(), expected);
+    // Restore the minimum but make it larger than the maximum of 37.
+    bytes[at] = 0x18;
+    bytes[at + 2] = 38;
+    assert_eq!(query.collect_parquet(&mut Source::new(bytes)),
+        Err(ScanError::Parquet(parquet::Error::InvalidMetadata)));
+}
+
 fn int32_groups() {
     let scores = |values| group(1).with_column("score".to_string(), Column::Int32(values)).unwrap();
     let bytes = parquet::write_file(&[
@@ -178,6 +294,11 @@ fn int32_groups() {
     source.bytes = 0;
     let rows = query.collect_parquet(&mut source).unwrap();
     assert_eq!(rows[0].int64("id").unwrap(), &[Some(1), None]);
+    let mut compound_source = Source::new(bytes.clone());
+    let compound = Scan::new().filter(lit_i32(2).le(col("score")).and(lit_i32(6).gt(col("score"))))
+        .select(&["id"]);
+    assert_eq!(compound.explain_parquet(&mut compound_source).unwrap().candidate_groups, vec![2]);
+    assert_eq!(compound.collect_parquet(&mut compound_source).unwrap(), rows);
     let mut explicit = Source::new(bytes);
     parquet::visit_columns_i32_range(&mut explicit, &["id", "score"], "score", 2, 5, |_| true).unwrap();
     assert_eq!(source.bytes, explicit.bytes);
@@ -236,6 +357,10 @@ fn main() {
     ordered_limits();
     computed_columns();
     empty_results();
+    compound_ranges();
+    compound_statistics();
+    skipped_checksum();
+    compound_parity();
     int32_groups();
     invalid_metadata();
     println!("ok Parquet scan plans, ordered operations, projection, pruning and bounded reads");

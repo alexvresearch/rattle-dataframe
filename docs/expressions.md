@@ -72,9 +72,9 @@ Shipment 4 has unknown cancellation status, so its predicate is null and
 the filter drops it. Negating a null leaves it null.
 
 Both operands run in order. To guard a division, filter out zero divisors
-in an earlier scan step. Compound expressions run on candidate rows and
-do not supply Parquet pruning bounds. On `CompactBatch`, `and` and `or`
-temporarily expand the referenced columns and the first column that
+in an earlier scan step. [Parquet scans](scans.md#inspect-a-parquet-query)
+can prune groups for a pair of direct comparisons on one integer column.
+On `CompactBatch`, `and` and `or` temporarily expand the referenced columns and the first column that
 supplies the row count.
 
 ## Handle zero durations
