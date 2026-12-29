@@ -1,0 +1,142 @@
+//! Caller-owned cursor. The adapter does not open a connection or issue SQL.
+use dataframe::{Column, DataType, RecordBatch, Schema};
+use dataframe_database::{Cell, Error, Kind, Page, Reader};
+
+trait Cursor {
+    fn fetch(&mut self, max_rows: usize) -> Result<Option<Page>, String>;
+    fn close(&mut self);
+}
+
+fn stream<C: Drop + Cursor, F: Drop + FnMut(RecordBatch) -> bool>(
+    cursor: &mut C, schema: &Schema, max_rows: usize, mut visit: F,
+) -> Result<(), Error> {
+    let outcome = match Reader::new(schema, max_rows) {
+        Err(error) => Err(error),
+        Ok(reader) => consume(cursor, &reader, &mut visit),
+    };
+    cursor.close();
+    outcome
+}
+
+fn consume<C: Drop + Cursor, F: Drop + FnMut(RecordBatch) -> bool>(
+    cursor: &mut C, reader: &Reader<'_>, visit: &mut F,
+) -> Result<(), Error> {
+    loop {
+        let Some(batch) = reader.decode(cursor.fetch(reader.max_rows()))? else { return Ok(()); };
+        if !visit(batch) { return Ok(()); }
+    }
+}
+
+// A deterministic driver transcript. A fetch beyond the supplied replies fails the test.
+#[derive(Drop)]
+struct Script {
+    replies: Vec<Result<Option<Page>, String>>,
+    requests: Vec<usize>,
+    closes: usize,
+}
+
+impl Cursor for Script {
+    fn fetch(&mut self, max_rows: usize) -> Result<Option<Page>, String> {
+        assert_eq!(self.closes, 0);
+        self.requests.push(max_rows);
+        self.replies.remove(0)
+    }
+
+    fn close(&mut self) { self.closes += 1; }
+}
+
+fn cursor(replies: Vec<Result<Option<Page>, String>>) -> Script {
+    Script { replies, requests: Vec::new(), closes: 0 }
+}
+
+fn fields() -> Vec<(String, Kind)> {
+    vec![("id".to_string(), Kind::Integer), ("site".to_string(), Kind::Text),
+        ("value".to_string(), Kind::Float), ("valid".to_string(), Kind::Boolean)]
+}
+
+fn row(id: i64) -> Vec<Cell> {
+    vec![Cell::Integer(id), Cell::Text("Lima".to_string()), Cell::Float(2.5), Cell::Boolean(false)]
+}
+
+fn page(rows: Vec<Vec<Cell>>) -> Result<Option<Page>, String> {
+    Ok(Some(Page { fields: fields(), rows }))
+}
+
+fn main() {
+    let schema = Schema::new(&[("id", DataType::Int64), ("site", DataType::Utf8),
+        ("value", DataType::Float64), ("valid", DataType::Boolean)]).unwrap();
+    let mut all = cursor(vec![
+        page(vec![row(9), vec![Cell::Integer(2), Cell::Null, Cell::Null, Cell::Null]]),
+        page(vec![row(9)]), Ok(None),
+    ]);
+    let mut seen = Vec::new();
+    stream(&mut all, &schema, 2, |batch| { seen.push(batch); true }).unwrap();
+    assert_eq!(all.requests, vec![2, 2, 2]);
+    assert_eq!(all.closes, 1);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(9), Some(2)])),
+        ("site".to_string(), Column::Utf8(vec![Some("Lima".to_string()), None])),
+        ("value".to_string(), Column::Float64(vec![Some(2.5), None])),
+        ("valid".to_string(), Column::Boolean(vec![Some(false), None])),
+    ]).unwrap());
+    assert_eq!(seen[1].int64("id").unwrap(), &[Some(9)]);
+
+    let mut early = cursor(vec![page(vec![row(8)]), Err("unread".to_string())]);
+    stream(&mut early, &schema, 1, |_| false).unwrap();
+    assert_eq!(early.requests, vec![1]);
+    assert_eq!(early.closes, 1);
+    assert_eq!(early.replies.len(), 1);
+
+    let mut empty = cursor(vec![Ok(None)]);
+    stream(&mut empty, &schema, 2, |_| panic!("end of input must not yield a batch")).unwrap();
+    assert_eq!(empty.closes, 1);
+
+    let mut oversized = cursor(vec![page(vec![row(1), row(2)]), Ok(None)]);
+    let mut delivered = 0;
+    assert_eq!(stream(&mut oversized, &schema, 1, |_| { delivered += 1; true }), Err(Error::OverLimit(2)));
+    assert_eq!(delivered, 0);
+    assert_eq!(oversized.closes, 1);
+    assert_eq!(oversized.replies.len(), 1);
+
+    let mut zero = cursor(Vec::new());
+    assert_eq!(stream(&mut zero, &schema, 0, |_| true), Err(Error::ZeroLimit));
+    assert_eq!(zero.closes, 1);
+    assert!(zero.requests.is_empty());
+
+    let mut renamed = fields();
+    renamed[1] = ("station".to_string(), Kind::Text);
+    let mut drift = cursor(vec![page(vec![row(4)]), Ok(Some(Page { fields: renamed, rows: vec![row(5)] }))]);
+    let mut count = 0;
+    assert_eq!(stream(&mut drift, &schema, 2, |_| { count += 1; true }), Err(Error::Schema(1)));
+    assert_eq!(count, 1);
+    assert_eq!(drift.closes, 1);
+    let mut lost = cursor(vec![page(vec![row(4)]), Err("disconnect".to_string())]);
+    assert_eq!(stream(&mut lost, &schema, 2, |_| true), Err(Error::Driver("disconnect".to_string())));
+    assert_eq!(lost.closes, 1);
+
+    let reader = Reader::new(&schema, 2).unwrap();
+    assert_eq!(reader.decode(page(vec![row(1), row(2), row(3)])), Err(Error::OverLimit(3)));
+    assert_eq!(reader.decode(page(Vec::new())), Err(Error::EmptyPage));
+    assert_eq!(reader.decode(page(vec![row(4), vec![Cell::Null]])), Err(Error::Width(1, 1)));
+    let mut changed = fields();
+    changed[3] = ("valid".to_string(), Kind::Integer);
+    assert_eq!(reader.decode(Ok(Some(Page { fields: changed, rows: vec![row(4)] }))), Err(Error::Schema(3)));
+    assert_eq!(reader.decode(Ok(Some(Page { fields: Vec::new(), rows: vec![row(4)] }))), Err(Error::FieldCount(0)));
+    let mut unknown = fields();
+    unknown[3] = ("valid".to_string(), Kind::Other);
+    assert_eq!(reader.decode(Ok(Some(Page { fields: unknown, rows: vec![row(4)] }))), Err(Error::Unsupported(3)));
+    let mut decimal = fields();
+    decimal[2] = ("value".to_string(), Kind::Decimal(2));
+    assert_eq!(reader.decode(Ok(Some(Page { fields: decimal, rows: vec![row(4)] }))), Err(Error::Decimal(2, 2)));
+    let mut exact = row(7);
+    exact[2] = Cell::Decimal(125, 2);
+    assert_eq!(reader.decode(page(vec![exact])), Err(Error::Decimal(2, 2)));
+    let mut other = row(7);
+    other[3] = Cell::Other;
+    assert_eq!(reader.decode(page(vec![other])), Err(Error::Unsupported(3)));
+    let mut bad = row(8);
+    bad[1] = Cell::Integer(3);
+    assert_eq!(reader.decode(page(vec![row(2), bad])), Err(Error::WrongCell(1, 1)));
+    println!("Ordered cursor pages, limits, failures and early close passed");
+}

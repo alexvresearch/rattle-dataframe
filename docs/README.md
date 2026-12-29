@@ -12,6 +12,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Task | Guide |
 | --- | --- |
 | Set up Docker or add a Bazel dependency | [Getting started](getting-started.md) |
+| Read typed pages from a caller-owned database cursor (main) | [Database cursor example](../examples/database/README.md) |
 | Read quoted records, parse numbers and write a CSV file | [Reading and writing CSV](csv.md) |
 | Read, validate and write flat JSON objects | [JSON Lines](jsonl.md) |
 | Choose columns by name or type and fill missing values | [Selectors and conditions](selectors.md) |

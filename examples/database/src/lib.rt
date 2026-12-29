@@ -1,0 +1,133 @@
+//! Translate one bounded fetch from a driver-owned database cursor.
+#![targets("x86_64-linux")]
+
+use dataframe::{BatchError, Column, DataType, RecordBatch, Schema};
+
+#[derive(Debug, Drop)]
+pub enum Kind {
+    Integer, Float, Text, Boolean, Decimal(u8), Other,
+}
+
+#[derive(Debug, Drop)]
+pub enum Cell {
+    Null, Integer(i64), Float(f64), Text(String), Boolean(bool), Decimal(i64, u8), Other,
+}
+
+#[derive(Debug, Drop)]
+pub struct Page {
+    pub fields: Vec<(String, Kind)>,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum Error {
+    ZeroLimit,
+    Driver(String),
+    EmptyPage,
+    OverLimit(usize),
+    FieldCount(usize),
+    Schema(usize),
+    Decimal(usize, u8),
+    Unsupported(usize),
+    Width(usize, usize),
+    WrongCell(usize, usize),
+    Batch(BatchError),
+}
+
+#[derive(Drop)]
+pub struct Reader<'a> {
+    schema: &'a Schema,
+    max_rows: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Fix the expected field order, names, types and maximum rows per fetch.
+    pub fn new(schema: &'a Schema, max_rows: usize) -> Result<Self, Error>
+        ensures { result ≡ specs.opened schema max_rows }
+    {
+        if max_rows == 0 { return Err(Error::ZeroLimit); }
+        Ok(Self { schema, max_rows })
+    }
+
+    pub fn max_rows(&self) -> usize
+        ensures { result ≡ self.now.max_rows }
+    { self.max_rows }
+
+    /// None denotes end of input. A successful fetch must make progress.
+    pub fn decode(&self, reply: Result<Option<Page>, String>) -> Result<Option<RecordBatch>, Error>
+        ensures { specs.seen result ≡ specs.decoded self.now.schema.now.fields self.now.max_rows reply }
+    {
+        let page = match reply {
+            Err(message) => return Err(Error::Driver(message)),
+            Ok(None) => return Ok(None),
+            Ok(Some(page)) => page,
+        };
+        if page.rows.is_empty() { return Err(Error::EmptyPage); }
+        if page.rows.len() > self.max_rows { return Err(Error::OverLimit(page.rows.len())); }
+        let columns = convert(self.schema.fields(), &page)?;
+        match RecordBatch::new(columns) {
+            Ok(batch) => Ok(Some(batch)),
+            Err(error) => Err(Error::Batch(error)),
+        }
+    }
+}
+
+fn start(index: usize, actual: &Kind, expected: DataType) -> Result<Column, Error>
+    ensures { result ≡ specs.start index actual.now expected }
+{
+    match (actual, expected) {
+        (Kind::Integer, DataType::Int64) => Ok(Column::Int64(Vec::new())),
+        (Kind::Float, DataType::Float64) => Ok(Column::Float64(Vec::new())),
+        (Kind::Text, DataType::Utf8) => Ok(Column::Utf8(Vec::new())),
+        (Kind::Boolean, DataType::Boolean) => Ok(Column::Boolean(Vec::new())),
+        (Kind::Decimal(scale), _) => Err(Error::Decimal(index, *scale)),
+        (Kind::Other, _) => Err(Error::Unsupported(index)),
+        _ => Err(Error::Schema(index)),
+    }
+}
+
+fn append(column: &mut Column, cell: &Cell, index: usize) -> Result<(), Error>
+    ensures { elim result [ Ok _ ↦ Ok column.new | Err error ↦ Err error ] ≡ specs.append column.old cell.now index }
+{
+    let row = column.len();
+    match (column, cell) {
+        (Column::Int64(v), Cell::Integer(n)) => v.push(Some(*n)),
+        (Column::Float64(v), Cell::Float(n)) => v.push(Some(*n)),
+        (Column::Utf8(v), Cell::Text(text)) => v.push(Some(text.clone())),
+        (Column::Boolean(v), Cell::Boolean(b)) => v.push(Some(*b)),
+        (Column::Int64(v), Cell::Null) => v.push(None),
+        (Column::Float64(v), Cell::Null) => v.push(None),
+        (Column::Utf8(v), Cell::Null) => v.push(None),
+        (Column::Boolean(v), Cell::Null) => v.push(None),
+        (_, Cell::Decimal(_, scale)) => return Err(Error::Decimal(index, *scale)),
+        (_, Cell::Other) => return Err(Error::Unsupported(index)),
+        _ => return Err(Error::WrongCell(row, index)),
+    }
+    Ok(())
+}
+
+fn fill(mut column: Column, rows: &[Vec<Cell>], width: usize, index: usize) -> Result<Column, Error>
+    ensures { result ≡ specs.filled width index rows.now column }
+{
+    for row in rows {
+        if row.len() != width { return Err(Error::Width(column.len(), row.len())); }
+        let Some(cell) = row.get(index) else { return Err(Error::Width(column.len(), row.len())); };
+        append(&mut column, cell, index)?;
+    }
+    Ok(column)
+}
+
+fn convert(fields: &[(String, DataType)], page: &Page) -> Result<Vec<(String, Column)>, Error>
+    ensures { result ≡ specs.convert fields.now page.now }
+{
+    if page.fields.len() != fields.len() { return Err(Error::FieldCount(page.fields.len())); }
+    let mut columns = Vec::new();
+    for (name, actual) in &page.fields {
+        let index = columns.len();
+        let Some((expected, kind)) = fields.get(index) else { return Err(Error::Schema(index)); };
+        if !PartialEq::eq(&name.as_str(), &expected.as_str()) { return Err(Error::Schema(index)); }
+        let column = start(index, actual, *kind)?;
+        columns.push((name.clone(), fill(column, &page.rows, fields.len(), index)?));
+    }
+    Ok(columns)
+}

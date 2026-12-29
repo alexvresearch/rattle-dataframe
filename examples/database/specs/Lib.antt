@@ -1,0 +1,87 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, length, ℕ
+from Rattle.dataframe.types use batch-Column, batch-DataType, batch-RecordBatch, batch-schema-Schema
+from Rattle.dataframe.specs.Columns use Table, cells, checked, same_name
+from Rattle.dataframe.specs.Schemas use Fields
+from Rattle.dataframe_database.types use Cell, Error, Kind, Page, Reader
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use ◌++◌
+
+abbrev pub opened : RefValue batch-schema-Schema → ℕ → Result Reader Error
+opened schema limit = cond (eqb limit 0) (Err Error.ZeroLimit) (Ok (record { schema = schema; max_rows = limit }))
+
+abbrev pub start : ℕ → Kind → batch-DataType → Result batch-Column Error
+start _ Kind.Integer batch-DataType.Int64 = Ok (batch-Column.Int64 [])
+start _ Kind.Float batch-DataType.Float64 = Ok (batch-Column.Float64 [])
+start _ Kind.Text batch-DataType.Utf8 = Ok (batch-Column.Utf8 [])
+start _ Kind.Boolean batch-DataType.Boolean = Ok (batch-Column.Boolean [])
+start index (Kind.Decimal scale) _ = Err (Error.Decimal index scale)
+start index Kind.Other _ = Err (Error.Unsupported index)
+start index _ _ = Err (Error.Schema index)
+
+-- Only a database null adds a missing value. Each accepted cell extends the tail.
+abbrev pub append : batch-Column → Cell → ℕ → Result batch-Column Error
+append (batch-Column.Int64 v) (Cell.Integer x) _ = Ok (batch-Column.Int64 (v ++ [ Some x ]))
+append (batch-Column.Float64 v) (Cell.Float x) _ = Ok (batch-Column.Float64 (v ++ [ Some x ]))
+append (batch-Column.Utf8 v) (Cell.Text x) _ = Ok (batch-Column.Utf8 (v ++ [ Some x ]))
+append (batch-Column.Boolean v) (Cell.Boolean x) _ = Ok (batch-Column.Boolean (v ++ [ Some x ]))
+append (batch-Column.Int64 v) Cell.Null _ = Ok (batch-Column.Int64 (v ++ [ None ]))
+append (batch-Column.Float64 v) Cell.Null _ = Ok (batch-Column.Float64 (v ++ [ None ]))
+append (batch-Column.Utf8 v) Cell.Null _ = Ok (batch-Column.Utf8 (v ++ [ None ]))
+append (batch-Column.Boolean v) Cell.Null _ = Ok (batch-Column.Boolean (v ++ [ None ]))
+append _ (Cell.Decimal _ scale) index = Err (Error.Decimal index scale)
+append _ Cell.Other index = Err (Error.Unsupported index)
+append column _ index = Err (Error.WrongCell (cells column) index)
+
+abbrev pub filled : ℕ → ℕ → List (List Cell) → batch-Column → Result batch-Column Error
+filled _ _ [] column = Ok column
+filled width index (row ∷ rows) column =
+  let bad = Err (Error.Width (cells column) (length row)) in
+  cond (eqb (length row) width) (elim (get_elem? row index) [
+      None ↦ bad
+    | Some cell ↦ elim (append column cell index) [
+        Err error ↦ Err error
+      | Ok next ↦ filled width index rows next
+      ]
+    ]) bad
+
+abbrev pub columns : Fields → List (List Cell) → List (List ℕ × Kind) → Table → Result Table Error
+columns _ _ [] done = Ok done
+columns fields rows (field ∷ more) done =
+  let index = length done in
+  let bad = Err (Error.Schema index) in
+  elim (get_elem? fields index) [
+      None ↦ bad
+    | Some want ↦ cond (same_name field.0 want.0) (elim (start index field.1 want.1) [
+        Err error ↦ Err error
+      | Ok initial ↦ elim (filled (length fields) index rows initial) [
+          Err error ↦ Err error
+        | Ok values ↦ columns fields rows more (done ++ [ (field.0, values) ])
+        ]
+      ]) bad
+    ]
+
+abbrev pub convert : Fields → Page → Result Table Error
+convert fields page = cond (eqb (length page.fields) (length fields))
+  (columns fields page.rows page.fields []) (Err (Error.FieldCount (length page.fields)))
+
+abbrev pub seen : Result (Option batch-RecordBatch) Error → Result (Option Table) Error
+seen (Err e) = Err e
+seen (Ok None) = Ok None
+seen (Ok (Some batch)) = Ok (Some batch.columns)
+
+abbrev pub decoded : Fields → ℕ → Result (Option Page) (List ℕ) → Result (Option Table) Error
+decoded _ _ (Err message) = Err (Error.Driver message)
+decoded _ _ (Ok None) = Ok None
+decoded fields limit (Ok (Some page)) =
+  let n = length page.rows in
+  cond (eqb n 0) (Err Error.EmptyPage) (cond (ltb limit n) (Err (Error.OverLimit n))
+    (elim (convert fields page) [
+        Err error ↦ Err error
+      | Ok values ↦ elim (checked values) [
+          Err error ↦ Err (Error.Batch error)
+        | Ok table ↦ Ok (Some table)
+        ]
+      ]))
