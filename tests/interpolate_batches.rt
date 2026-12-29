@@ -1,0 +1,75 @@
+use dataframe::{DataFrame, GroupInterpolation, InterpolationBatchError};
+
+fn main() {
+    splits();
+    failures();
+    let first = DataFrame::new(vec![("a", 0, Some(20)), ("b", 1, None)]);
+    let gap = DataFrame::new(vec![("a", 1, None), ("b", 2, Some(11))]);
+    let last = DataFrame::new(vec![("a", 4, Some(10)), ("b", 5, None)]);
+    let state = GroupInterpolation::new(4).push(first).unwrap();
+    let state = state.push(gap).unwrap();
+    let mut back = state.push(last).unwrap().backward();
+    assert_eq!(back.resolve_next().unwrap().rows(), &[Some(10.0), None]);
+    assert_eq!(back.resolve_next().unwrap().rows(), &[Some(17.5), Some(11.0)]);
+    assert_eq!(back.resolve_next().unwrap().rows(), &[Some(20.0), None]);
+    assert!(back.resolve_next().is_none());
+    assert!(back.resolve_next().is_none());
+    println!("ok grouped interpolation across three-way splits and global coordinate errors");
+}
+
+// Compare every three-way split with the whole-frame implementation.
+// Empty pages, interleaved keys and gaps at either end are intentional.
+fn compare(rows: &[(u8, i32, Option<i32>)], span: u16) {
+    let expected = DataFrame::new(rows.to_vec()).interpolate_i32(span).unwrap();
+    for i in 0..=rows.len() {
+        for j in i..=rows.len() {
+            let mut state = GroupInterpolation::new(span);
+            for part in [&rows[..i], &rows[i..j], &rows[j..]] {
+                state = state.push(DataFrame::new(part.to_vec())).unwrap();
+            }
+            let mut back = state.backward();
+            let mut pages = Vec::new();
+            while let Some(page) = back.resolve_next() { pages.push(page); }
+            assert_eq!(pages.len(), 3);
+            pages.reverse();
+            assert_eq!(pages[0].rows(), &expected.rows()[..i]);
+            assert_eq!(pages[1].rows(), &expected.rows()[i..j]);
+            assert_eq!(pages[2].rows(), &expected.rows()[j..]);
+        }
+    }
+}
+
+fn splits() {
+    let mut layouts = 1usize;
+    for len in 0..=4usize {
+        for mut code in 0..layouts {
+            let mut rows = Vec::new();
+            for i in 0..len {
+                let x = i as i32;
+                let y = if code % 4 < 2 { None } else { Some(8 - 3 * x) };
+                rows.push(((code % 2) as u8, x * x - 4, y));
+                code /= 4;
+            }
+            for span in [0, 3, 4, 9] { compare(&rows, span); }
+        }
+        layouts *= 4;
+    }
+    let extremes = [
+        (0, i32::MIN, Some(i32::MIN)), (1, -2, Some(i32::MAX)), (2, 0, None),
+        (0, i32::MIN + 1, None), (1, 0, None), (0, i32::MIN + 2, Some(i32::MAX)),
+        (1, 65533, Some(i32::MIN)), (0, 0, None), (0, i32::MAX, Some(1)),
+    ];
+    for span in [0, 1, 2, 65534, u16::MAX] { compare(&extremes, span); }
+}
+
+fn failures() {
+    let mut empty = GroupInterpolation::<u8>::new(8).backward();
+    assert!(empty.resolve_next().is_none());
+    for tick in [3, 4] {
+        let first = DataFrame::new(vec![(0, 1, Some(7)), (1, 0, Some(3)), (0, 4, None)]);
+        let bad = DataFrame::new(vec![(1, 1, None), (0, tick, None), (1, -1, Some(2))]);
+        let state = GroupInterpolation::new(0).push(first).unwrap();
+        let state = state.push(DataFrame::new(vec![])).unwrap();
+        assert!(matches!(state.push(bad), Err(InterpolationBatchError::NonIncreasing { row: 4 })));
+    }
+}

@@ -88,8 +88,8 @@ Each present reading keeps its exact value. A missing reading needs
 an earlier and a later observation in its own group. The distance
 between those endpoints must be at most `max_span` coordinate ticks.
 Otherwise the result stays missing. Zero disables interpolation and
-still checks ordering. Supply the whole frame so both endpoints are
-available.
+still checks ordering. For observations split across batches, use
+[`GroupInterpolation`](#interpolate-across-batches).
 
 For observations `(a, u)` and `(b, v)` around coordinate `x`, the
 estimate is `((b - x) * u + (x - a) * v) / (b - a)`. The span is a
@@ -97,6 +97,55 @@ estimate is `((b - x) * u + (x - a) * v) / (b - a)`. The span is a
 their sum exactly representable in binary64 for every `i32` reading.
 Only the final division can round. See the [temperature example](examples/interpolate.rt)
 for irregular sample times and a two-minute limit.
+
+### Interpolate across batches
+
+On main, `GroupInterpolation::new(max_span)` accepts the same typed rows
+and span as `interpolate_i32`. Keys must implement `Ord` and clone without
+changing their value. Push each batch in source order. Each successful
+`push` takes ownership of that batch and returns the updated state.
+
+For example, site A reports 20 at tick 0 and 10 at tick 4. The missing
+reading at tick 1 is in a separate batch. It becomes 17.5 with a span
+limit of four. The missing readings before and after site B's only
+observation remain missing.
+
+```rust
+use dataframe::{DataFrame, GroupInterpolation};
+let first = DataFrame::new(vec![("a", 0, Some(20)), ("b", 1, None)]);
+let gap = DataFrame::new(vec![("a", 1, None), ("b", 2, Some(11))]);
+let last = DataFrame::new(vec![("a", 4, Some(10)), ("b", 5, None)]);
+let state = GroupInterpolation::new(4).push(first).unwrap();
+let state = state.push(gap).unwrap();
+let mut back = state.push(last).unwrap().backward();
+let mut pages = Vec::new();
+while let Some(page) = back.resolve_next() { pages.push(page); }
+pages.reverse();
+assert_eq!(pages[0].rows(), &[Some(20.0), None]);
+assert_eq!(pages[1].rows(), &[Some(17.5), Some(11.0)]);
+assert_eq!(pages[2].rows(), &[Some(10.0), None]);
+```
+
+`backward()` closes the input and returns `InterpolationResults<K>`.
+Each `resolve_next()` returns one `Some(DataFrame<Option<f64>>)`, last
+batch first, then `None` on exhaustion. Empty inputs retain their own
+empty output batches. Rows within each batch stay in order. To restore
+source order, reverse the list of batches once as above, or write each
+batch to its original position as it arrives.
+
+`InterpolationBatchError::NonIncreasing { row }` identifies the first
+repeated or decreasing coordinate within a key. Row numbers start at zero
+and span all batches, including missing readings.
+`InterpolationBatchError::TooManyRows` precedes coordinate checks if
+the cumulative count would exceed `usize::MAX`. A failed push consumes
+the state. Restart from the first batch with corrected input.
+
+The forward pass keeps the original batches and one optional preceding
+observation per row. Each pass also keeps an ordered index per group.
+Total retained space grows with rows, batches and groups. The reverse
+pass releases one input batch at a time and needs temporary space for
+that batch's following observations and answers. It never concatenates
+the batches. See the [split tests](tests/interpolate_batches.rt).
 
 ## Ranking and frequency
 
@@ -1507,7 +1556,7 @@ also says when it fails and with which error.
 | [Groups and statistics](dataframe_frame/src/group.rt) | The rows of each group, and the sums, means, extrema, quantiles, variance, covariance and correlation computed from them. `group_sum_i64` gives the same totals and overflows as the generic `group_sum`. |
 | [Windows](dataframe_frame/src/window.rt) | Every value of running totals, rolling sums and means, offsets and group transforms. |
 | [Named column sorting](src/batch/sort.rt) | One stable permutation of all input positions determines every output column. Missing and unsupported keys give the specified errors. |
-| [Linear interpolation](dataframe_frame/specs/Interpolation.antt) | Per-key order checks, preceding and following observations, span checks and binary64 estimates in input order. |
+| [Linear interpolation](dataframe_frame/specs/Interpolation.antt) | Per-key order checks, preceding and following observations, span checks and binary64 estimates. Batch contracts track global error positions, saved observations and reverse batch order. |
 | [Limited grouped fills](dataframe_frame/specs/Fills.antt) | A present value resets its key's allowance. Each filled null consumes one copy. The output and remaining state follow the selected direction across batches. |
 | [Typed average and percentile ranks](dataframe_frame/specs/Ranks.antt) | One result per input position, with each competition rank adjusted by half the number of other tied rows. Percentiles divide by the full rank count. |
 | [Grouped ranks](specs/GroupRanks.antt) | Competition ranks count smaller rows in the group. Dense ranks count distinct smaller values. Average ranks add half the number of other tied rows to the competition rank. Each rank returns to the corresponding input position. Missing and floating columns give the specified errors. |

@@ -9,6 +9,7 @@ across Parquet files. The example covers both 23-hour and 25-hour days.
 
 [Interpolate sensor readings](examples/interpolate.rt) only when
 both observations fall within the chosen [span limit](API.md#linear-interpolation-by-group).
+The endpoints can occur in [different batches](API.md#interpolate-across-batches).
 
 [Fill one missed sample per sensor](examples/sensor_fill.rt) using
 [limited fills by group](API.md#limited-fills-by-group). Forward

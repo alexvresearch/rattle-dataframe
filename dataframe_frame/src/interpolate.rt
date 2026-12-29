@@ -4,7 +4,10 @@ use dataframe_floats::{Float, exact};
 use std::collections::BTreeMap;
 use std::num::casts::FloatCast;
 
-ghost { from std.List use [] };
+ghost { from std.List use [], reverse, ◌++◌ };
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from native.List use length };
 
 /// First row whose coordinate does not strictly increase within its group.
 #[derive(Debug, PartialEq, Drop)]
@@ -93,4 +96,137 @@ fn between(tick: i32, before: Option<Point>, after: Option<Point>, max_span: u16
     let b: Float = FloatCast::cast(y1);
     let total: Float = FloatCast::cast(span);
     Some(exact((left * a + right * b) / total))
+}
+
+/// A failed forward pass consumes the stream. Row numbers span all batches.
+#[derive(Debug, PartialEq, Drop)]
+pub enum InterpolationBatchError {
+    NonIncreasing { row: usize },
+    TooManyRows,
+}
+
+type Page<K> = (DataFrame<(K, i32, Option<i32>)>, Vec<Option<Point>>);
+
+/// Forward scan of ordered coordinates. Retains each batch with its left anchors.
+#[derive(Drop)]
+#[keyed_by(Ord)]
+pub struct GroupInterpolation<K: Ord> {
+    max_span: u16,
+    rows: usize,
+    last: BTreeMap<K, (i32, Option<Point>)>,
+    pages: Vec<Page<K>>,
+}
+
+/// Resolve the right anchors from the last batch to the first.
+#[derive(Drop)]
+#[keyed_by(Ord)]
+pub struct InterpolationResults<K: Ord> {
+    max_span: u16,
+    next: BTreeMap<K, Point>,
+    pages: Vec<Page<K>>,
+}
+
+impl<K: Drop + Ord> GroupInterpolation<K> {
+    pub fn new(max_span: u16) -> Self
+        ensures { result ≡ record { max_span = max_span; rows = 0; last = []; pages = [] } }
+    {
+        Self { max_span, rows: 0, last: BTreeMap::new(), pages: Vec::new() }
+    }
+
+    /// Close the input stream. Its last-coordinate index is no longer needed.
+    pub fn backward(self) -> InterpolationResults<K>
+        ensures { result ≡ record { max_span = self.max_span; next = []; pages = self.pages } }
+    {
+        InterpolationResults { max_span: self.max_span, next: BTreeMap::new(), pages: self.pages }
+    }
+}
+
+impl<K: Drop + Ord + Clone> GroupInterpolation<K> {
+    /// Add a batch in source order. A missing reading still advances the coordinate.
+    pub fn push(self, batch: DataFrame<(K, i32, Option<i32>)>) -> Result<Self, InterpolationBatchError>
+        requires keys { IsEquality K-Clone.is_clone }
+        ensures {
+            elim result [
+                Err error ↦ specs.checked_batch K-Ord.cmp self.rows batch.rows self.last ≡ Err error
+              | Ok state ↦ (before : _) × (specs.checked_batch K-Ord.cmp self.rows batch.rows self.last ≡ Ok (state.last, before))
+                  × (state.max_span ≡ self.max_span) × (state.rows ≡ self.rows + length batch.rows)
+                  × (state.pages ≡ self.pages ++ [ (batch, before) ]) ]
+        }
+    {
+        let Self { max_span, rows, last, pages } = self;
+        let mut pages = pages;
+        if batch.len() > usize::MAX - rows { return Err(InterpolationBatchError::TooManyRows); }
+        let (last, before) = preceding(last, rows, batch.rows())?;
+        let rows = rows + batch.len();
+        pages.push((batch, before));
+        Ok(Self { max_span, rows, last, pages })
+    }
+}
+
+impl<K: Drop + Ord + Clone> InterpolationResults<K> {
+    /// Pop one batch in reverse batch order. Preserve row order within that batch.
+    pub fn resolve_next(&mut self) -> Option<DataFrame<Option<f64>>>
+        requires keys { IsEquality K-Clone.is_clone }
+        ensures {
+            elim result [
+                None ↦ (self.old.pages ≡ []) × (self.new ≡ self.old)
+              | Some frame ↦ (page : _) × (self.old.pages ≡ self.new.pages ++ [ page ])
+                  × (self.new.max_span ≡ self.old.max_span)
+                  × ((frame.rows, self.new.next) ≡ specs.finished_page K-Ord.cmp self.old.max_span page.0.rows page.1 self.old.next) ]
+        }
+    {
+        let (batch, before) = self.pages.pop()?;
+        let after = following(&mut self.next, batch.rows());
+        Some(DataFrame::new(estimates(batch.rows(), &before, &after, self.max_span)))
+    }
+}
+
+fn preceding<K: Drop + Ord + Clone>(
+    mut last: BTreeMap<K, (i32, Option<Point>)>, base: usize, rows: &[(K, i32, Option<i32>)],
+) -> Result<(BTreeMap<K, (i32, Option<Point>)>, Vec<Option<Point>>), InterpolationBatchError>
+    requires keys { IsEquality K-Clone.is_clone }
+    requires room { base + length rows.now ≤ 18446744073709551615 }
+    ensures { result ≡ specs.previous_points K-Ord.cmp base rows.now last [] }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for (key, tick, value) in rows {
+        let previous = match last.get(key) {
+            Some((old, anchor)) => {
+                if *tick <= *old { return Err(InterpolationBatchError::NonIncreasing { row: base + out.len() }); }
+                *anchor
+            },
+            None => None,
+        };
+        let point = match value { Some(y) => Some((*tick, *y)), None => previous };
+        last.insert(key.clone(), (*tick, point));
+        out.push(point);
+    }
+    Ok((last, out))
+}
+
+fn next_point<K: Drop + Ord + Clone>(
+    next: &mut BTreeMap<K, Point>, key: &K, tick: i32, value: Option<i32>,
+) -> Option<Point>
+    requires keys { IsEquality K-Clone.is_clone }
+    ensures { (result, next.new) ≡ specs.next_point K-Ord.cmp key.now tick value next.old }
+{
+    if let Some(y) = value {
+        next.insert(key.clone(), (tick, y));
+        return Some((tick, y));
+    }
+    next.get(key).copied()
+}
+
+fn following<K: Drop + Ord + Clone>(
+    next: &mut BTreeMap<K, Point>, rows: &[(K, i32, Option<i32>)],
+) -> Vec<Option<Point>>
+    requires keys { IsEquality K-Clone.is_clone }
+    ensures { (result, next.new) ≡ specs.future_points K-Ord.cmp (reverse rows.now) next.old [] }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for (key, tick, value) in rows.iter().rev() {
+        out.push(next_point(next, key, *tick, *value));
+    }
+    out.reverse();
+    out
 }

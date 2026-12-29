@@ -1,15 +1,17 @@
-from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌++◌, length, ℕ
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌++◌, length, ℕ, ◌+◌
 from Rattle.core.specs.Traits.Cmp use Ordering
 from Rattle.dataframe_frame.specs.Fills use group_fill
 from Rattle.dataframe_frame.specs.Joins use row_at
 from Rattle.dataframe_frame.specs.Moments use times
 from Rattle.dataframe_frame.specs.Reductions use plus, over
-from Rattle.dataframe_frame.types use interpolate-InterpolationError
+from Rattle.dataframe_frame.types use interpolate-InterpolationError, interpolate-InterpolationBatchError
 from Rattle.std.specs.Collections.BTree use altered, lookup
 from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, ℤ, ◌-ℤ◌
 from RattleIeee.Float use Float, binary64
 from RattleIeee.Convert use of_int
 from RattleOwnership.References use RefValue
+from std.List use reverse
+from native.Bool use ltb
 from std.Bool use Bool, cond, ◌||◌
 
 abbrev pub Observations : Type 0 → Type 0
@@ -57,3 +59,52 @@ interpolated {K} cmp limit rows = elim (observations cmp rows [] []) [
   | Ok points ↦
       let fill = group_fill (λ (a b : RefValue K). cmp a.now b.now) 18446744073709551615 in
       Ok (estimates limit (fill false points []).0 (fill true points []).0 rows []) ]
+
+-- Keep the previous coordinate even when it is missing a measurement.
+abbrev pub Anchors : Type 0
+Anchors = List (Option (ℤ × ℤ))
+
+abbrev pub Previous : Type 0 → Type 0
+Previous K = List (K × (ℤ × Option (ℤ × ℤ)))
+
+abbrev pub Following : Type 0 → Type 0
+Following K = List (K × (ℤ × ℤ))
+
+mod _ {K : Type 0} (cmp : K → K → Ordering) where
+  abbrev pub previous_points : ℕ → List (K × ℤ × Option ℤ) → Previous K → Anchors →
+      Result (Previous K × Anchors) interpolate-InterpolationBatchError
+  previous_points _ [] last out = Ok (last, out)
+  previous_points base (row ∷ rows) last out =
+    let order = cmp row.0 in
+    let old = lookup order last in
+    let bad : Bool = elim old [ None ↦ false | Some it ↦ leb_ℤ row.1 it.0 ] in
+    let anchor : Option (ℤ × ℤ) = elim row.2 [
+        Some y ↦ Some (row.1, y)
+      | None ↦ elim old [ None ↦ None | Some it ↦ it.1 ] ] in
+    let saved : ℤ × Option (ℤ × ℤ) = (row.1, anchor) in
+    cond bad (Err (interpolate-InterpolationBatchError.NonIncreasing (base + length out)))
+      (previous_points base rows (altered order (Some (row.0, saved)) (Some saved) last) (out ++ [ anchor ]))
+
+  abbrev pub checked_batch : ℕ → List (K × ℤ × Option ℤ) → Previous K →
+      Result (Previous K × Anchors) interpolate-InterpolationBatchError
+  checked_batch base rows last = cond (ltb 18446744073709551615 (base + length rows))
+    (Err interpolate-InterpolationBatchError.TooManyRows) (previous_points base rows last [])
+
+  abbrev pub next_point : K → ℤ → Option ℤ → Following K → Option (ℤ × ℤ) × Following K
+  next_point key _ None next = (lookup (cmp key) next, next)
+  next_point key tick (Some y) next =
+    let point : ℤ × ℤ = (tick, y) in
+    (Some point, altered (cmp key) (Some (key, point)) (Some point) next)
+
+  -- Traverse the original readings from right to left. An estimate can never
+  -- become an observation for a later estimate.
+  abbrev pub future_points : List (K × ℤ × Option ℤ) → Following K → Anchors → Anchors × Following K
+  future_points [] next out = (reverse out, next)
+  future_points (row ∷ rows) next out =
+    let step = next_point row.0 row.1 row.2 next in
+    future_points rows step.1 (out ++ [ step.0 ])
+
+  abbrev pub finished_page : ℕ → List (K × ℤ × Option ℤ) → Anchors → Following K → List (Option Float) × Following K
+  finished_page limit rows before next =
+    let after = future_points (reverse rows) next [] in
+    (estimates limit before after.0 rows [], after.1)

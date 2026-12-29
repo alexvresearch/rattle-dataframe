@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Interpolate across batches](API.md#interpolate-across-batches) with
+  `GroupInterpolation`. Validate coordinates in input order, then resolve
+  one batch at a time from last to first.
+
 - [Fixed-scale decimals](API.md#fixed-scale-decimals) support checked
   addition and nullable columns of integer minor units with up to 18 digits.
 
