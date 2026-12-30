@@ -14,6 +14,10 @@
   The optional source crate supports ASCII literals, a Unicode scalar
   wildcard, repetition and absolute anchors.
 
+- [Read integer pairs by key](docs/reading.md#read-integer-pairs-by-key)
+  with `parquet::visit_filtered_i64`. On eligible files it skips unmatched
+  payload data and the corresponding checksum checks.
+
 - [Standalone lists and structs](API.md#lists-and-structs) preserve nullable
   items, empty lists and physical child rows beneath null parents.
 
@@ -22,7 +26,8 @@
   one batch at a time from last to first.
 
 - [Fixed-scale decimals](API.md#fixed-scale-decimals) support checked
-  addition and nullable columns of integer minor units with up to 18 digits.
+  addition and nullable columns of up to 18 digits. Import minor units or
+  [parse decimal text from CSV](examples/sales_ledger.rt) without rounding.
 
 - [Combine Boolean expressions](docs/expressions.md#combine-conditions)
   with `and`, `or` and `not`. Filters keep true rows and drop false or

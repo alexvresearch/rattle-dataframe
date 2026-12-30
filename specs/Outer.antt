@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.dataframe.specs.Assembly use Keys, as_join, assembled, index_fault, layout, shared_names
+from Rattle.dataframe.specs.Columns use Table, height
+from Rattle.dataframe.specs.Joins use all_matches, code_of, found_in, is_membership, keeps_left, keeps_right, keys_match, left_matches, marked_all, missing, within
+from Rattle.dataframe.specs.Picks use same_fields
+from Rattle.dataframe.specs.Schemas use blank_table
+from Rattle.dataframe.types use batch-BatchError, batch-RecordBatch, batch-schema-Schema, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-index-lookup-outer-OuterJoin
+from native.Bool use ltb
+from native.List use replicate, take
+from std.Bool use Bool, cond
+from std.List use map
+
+-- During a right join only matching rows are emitted. A full join also
+-- emits the unmatched left rows. The right-only suffix waits until EOF.
+abbrev pub outer_options : named_join-JoinOptions → named_join-JoinOptions
+outer_options options = record {
+  kind = cond (keeps_left options.kind) named_join-NamedJoin.Left named_join-NamedJoin.Inner;
+  nulls_equal = options.nulls_equal; suffix = options.suffix; max_rows = options.max_rows }
+
+abbrev pub outer_fault : batch-schema-Schema → Table → Keys → named_join-JoinOptions → Option named_join-JoinError
+outer_fault schema right keys options =
+  let probe = outer_options options in
+  cond (keeps_right options.kind)
+    (elim (index_fault probe keys right) [
+        Some error ↦ Some error
+      | None ↦ elim (layout probe keys (blank_table 0 schema.fields) right) [ Err error ↦ Some error | Ok _ ↦ None ]
+    ])
+    (Some (named_join-JoinError.UnsupportedKind options.kind))
+
+abbrev pub StartsOuter : batch-schema-Schema → batch-RecordBatch → Keys → named_join-JoinOptions → Result named_join-index-lookup-outer-OuterJoin named_join-JoinError → Type 0
+StartsOuter schema right keys options (Err error) = outer_fault schema right.columns keys options ≡ Some error
+StartsOuter schema right keys options (Ok state) =
+  (outer_fault schema right.columns keys options ≡ None)
+  × (state.schema ≡ schema) × (state.index.right ≡ right) × (state.index.pairs ≡ keys)
+  × (state.index.options ≡ outer_options options)
+  × (state.used ≡ replicate (height right.columns) false) × (state.remaining ≡ options.max_rows)
+
+-- Use the ordered equality relation itself to specify both the output and
+-- the right positions observed. Repeated matches mark the same bit.
+abbrev pub outer_probe : named_join-index-lookup-outer-OuterJoin → Table → Result (Table × List ℕ) named_join-JoinError
+outer_probe state left =
+  let options = state.index.options in
+  let right = state.index.right.columns in
+  let keys = state.index.pairs in
+  cond (same_fields state.schema.fields left)
+    (elim (layout options keys left right) [
+        Err error ↦ Err error
+      | Ok it ↦
+        let hits = (λ (row : ℕ). found_in (keys_match options.nulls_equal it.0 row) 0 (height right)) in
+        elim (within state.remaining missing (all_matches options.kind hits (height left) (height right))) [
+            Err error ↦ Err error
+          | Ok rows ↦
+            let positions = cond (is_membership options.kind) [] (map (λ row. code_of row.1) rows) in
+            elim (assembled (record {
+              shared = shared_names keys []; payload = it.1;
+              pairs = Some (record {
+                left = map (λ row. code_of row.0) rows; right = positions;
+                tail = length (take missing (left_matches options.kind hits 0 (height left))) }) }) left right) [
+                Err error ↦ Err (named_join-JoinError.Batch error)
+              | Ok table ↦ Ok (table, positions)
+            ]
+        ]
+    ]) (Err (named_join-JoinError.Batch batch-BatchError.SchemaMismatch))
+
+abbrev pub outer_error : ℕ → named_join-JoinError → named_join-JoinError
+outer_error max (named_join-JoinError.OutputLimit _) = named_join-JoinError.OutputLimit max
+outer_error _ error = error
+
+abbrev pub outer_step : named_join-index-lookup-outer-OuterJoin → Table → Result (Table × List Bool) named_join-JoinError
+outer_step state left = elim (outer_probe state left) [
+    Err error ↦ Err (outer_error state.index.options.max_rows error)
+  | Ok it ↦ cond (ltb state.remaining (height it.0))
+      (Err (named_join-JoinError.OutputLimit state.index.options.max_rows))
+      (Ok (it.0, marked_all it.1 state.used))
+  ]
+
+abbrev pub PushesOuter : named_join-index-lookup-outer-OuterJoin → Table → named_join-index-lookup-outer-OuterJoin → Result batch-RecordBatch named_join-JoinError → Type 0
+PushesOuter before left after (Err error) = (after ≡ before) × (outer_step before left ≡ Err error)
+PushesOuter before left after (Ok batch) =
+  (after.index ≡ before.index) × (after.schema ≡ before.schema)
+  × (after.remaining ≡ before.remaining - height batch.columns)
+  × (outer_step before left ≡ Ok (batch.columns, after.used))
+
+-- Each unmarked ordinal appears once, in the directory's original order.
+abbrev pub unseen_rows : ℕ → List Bool → List ℕ
+unseen_rows _ [] = []
+unseen_rows i (true ∷ rest) = unseen_rows (i + 1) rest
+unseen_rows i (false ∷ rest) = i ∷ unseen_rows (i + 1) rest
+
+abbrev pub outer_tail : named_join-index-lookup-outer-OuterJoin → Result Table named_join-JoinError
+outer_tail state =
+  let left = blank_table 0 state.schema.fields in
+  let right = state.index.right.columns in
+  let keys = state.index.pairs in
+  let rows = unseen_rows 0 state.used in
+  let over = named_join-JoinError.OutputLimit state.index.options.max_rows in
+  elim (layout state.index.options keys left right) [
+      Err error ↦ Err error
+    | Ok it ↦ cond (ltb state.remaining (length rows)) (Err over)
+        (elim (as_join (assembled (record {
+          shared = shared_names keys []; payload = it.1;
+          pairs = Some (record { left = replicate (length rows) missing; right = rows; tail = 0 }) }) left right)) [
+            Err error ↦ Err error
+          | Ok table ↦ cond (ltb state.remaining (height table)) (Err over) (Ok table)
+        ])
+  ]

@@ -131,3 +131,45 @@ remain. To publish a result only on success, wait for the reader to return
 `Ok` before using your accumulator. An early stop leaves later records
 and skipped page checksums unexamined. Indexed readers still validate
 file metadata before the first callback.
+
+## Read integer pairs by key
+
+On `main`, use `parquet::visit_filtered_i64` to fetch readings by time
+without retaining the whole file. Both column names must identify distinct
+`Int64` fields. This example keeps timestamps 10 through 12, including a
+missing measurement at time 12.
+
+```rust
+use dataframe::{Column, RecordBatch, parquet};
+use std::io::Cursor;
+
+let readings = RecordBatch::new(vec![
+    ("time".into(), Column::Int64(vec![Some(9), Some(10), None, Some(12)])),
+    ("watts".into(), Column::Int64(vec![Some(19), Some(21), Some(28), None])),
+]).unwrap();
+let mut file = Cursor::new(parquet::write_file(&[readings]).unwrap());
+let count = parquet::visit_filtered_i64(&mut file, "time", 10, 12, "watts", |rows| {
+    assert_eq!(rows, vec![(10, Some(21)), (12, None)]);
+    true
+}).unwrap();
+assert_eq!(count, 1);
+```
+
+The visitor receives matching pairs in input order, one vector per group
+with matches. Return `false` to stop. The count includes the last callback.
+A later error leaves earlier callbacks in effect.
+
+The reader decodes every key in a visited group. It uses these positions
+directly, so key and payload page boundaries can differ. It does not use
+statistics or page indexes. On required uncompressed PLAIN V1 integer
+payloads, a 64-byte header probe can rule out the rest of a page. The
+reader checks page sizes and row counts and decodes retained pages with
+the usual checksum checks. Errors in omitted bytes, including checksum
+failures, can go unnoticed. Read the whole file to check every page.
+
+Optional payloads like the example above use the ordinary chunk decoder,
+as do compressed and dictionary chunks. If a header does not fit the probe,
+the layout is unsupported by this optimization or the chunk needs more
+than 16,384 probes, the reader can reread the whole payload chunk. Keep
+the file unchanged during the visit. The extra seeks can cost more than
+a full read when most rows match.

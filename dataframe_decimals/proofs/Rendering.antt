@@ -1,0 +1,159 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Rendering {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe_decimals.crate.needs use render-render-returns-goal
+from Rattle.dataframe_decimals.specs use advance, decimal_ascii, digit_after, empty_prefix, is_digit, last_digit, parsed, read, rendered, scaled_digits, scanned, whole_digits
+from Rattle.dataframe_decimals.types use Decimal, DecimalType, parse-Prefix
+from RattleGenerated.Prelude use Ok
+from RattleIntegers.Integer use pos, negsuc, magnitude, ℤ, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-add-mod, div-lt_iff_lt-mul, mul_comm, mod-lt
+from std.Bool use Bool, cond, true, false, not
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, reverse, reverse-append
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev start : Bool → parse-Prefix
+start sign = record { negative = sign; whole = false; point = false; places = 0; value = 0 }
+
+abbrev seen : Bool → ℕ → ℕ → parse-Prefix
+seen sign places n = record {
+  negative = sign; whole = true; point = not (eqb places 0); places = places; value = n
+}
+
+-- The generated character always takes the digit branch. Reattaching the
+-- remainder restores the quotient's source without hitting the sentinel.
+digit : (n : ℕ) → is_digit (last_digit n) ≡ true
+digit n =
+  let small : n % 10 < 10 = mod-lt n omega in
+  grind (auto, small)
+
+restore : (n : ℕ) → n < 1000000000000000000 → digit_after (n / 10) (last_digit n - 48) ≡ n
+restore n fits = omega (fits, div-add-mod n 10)
+
+abbrev room : ℕ → ℕ
+room zero = 10
+room (suc width) = 10 * room width
+
+-- Keep an arbitrary suffix so the induction applies before a point or
+-- another digit, as well as at the end of an integer.
+leading : (scale : ℕ) (initial sign : Bool) (n : ℕ) (rest : List ℕ) → n < 10 →
+  scanned scale initial (start sign) (last_digit n ∷ rest) ≡ scanned scale false (seen sign 0 n) rest
+leading scale initial sign n rest small =
+  let same : digit_after 0 (last_digit n - 48) ≡ n = omega small in
+  let take : advance scale initial (start sign) (last_digit n) ≡ Ok (seen sign 0 n) = grind (auto, digit n, same) in
+  grind only take
+
+whole : (width scale : ℕ) (initial sign : Bool) (n : ℕ) (rest : List ℕ)
+  → n < room width → n < 1000000000000000000 →
+  scanned scale initial (start sign) (whole_digits width n ++ rest) ≡ scanned scale false (seen sign 0 n) rest
+whole zero scale initial sign n rest small _ = leading scale initial sign n rest small
+whole (suc width) scale initial sign n rest small fits =
+  let less : n / 10 < room width = (div-lt_iff_lt-mul {k = 10} omega).1 (subst (λ it. n < it) (mul_comm 10 (room width)) small) in
+  by-size (ltb n 10) refl
+    (whole width scale initial sign (n / 10) (last_digit n ∷ rest) less (omega fits))
+  where
+    by-size : (b : Bool) → ltb n 10 ≡ b
+      → scanned scale initial (start sign) (whole_digits width (n / 10) ++ (last_digit n ∷ rest))
+          ≡ scanned scale false (seen sign 0 (n / 10)) (last_digit n ∷ rest) →
+      scanned scale initial (start sign) (cond b [ last_digit n ] (whole_digits width (n / 10) ++ [ last_digit n ]) ++ rest)
+        ≡ scanned scale false (seen sign 0 n) rest
+    by-size true short _ = leading scale initial sign n rest (grind only short)
+    by-size false _ earlier =
+      let take : advance scale false (seen sign 0 (n / 10)) (last_digit n) ≡ Ok (seen sign 0 n) =
+            grind (auto, digit n, restore n fits) in
+      let last : scanned scale false (seen sign 0 (n / 10)) (last_digit n ∷ rest) ≡ scanned scale false (seen sign 0 n) rest =
+            grind only take in
+      ap (scanned scale initial (start sign)) (append_assoc (whole_digits width (n / 10)) [ last_digit n ] rest)
+        ∙ earlier
+        ∙ last
+
+-- Only the first fractional digit carries a point. Every following digit
+-- advances the places counter once and restores the next remainder.
+fraction : (places scale : ℕ) (sign : Bool) (n : ℕ) (rest : List ℕ)
+  → places < scale → n < 1000000000000000000 →
+  scanned scale false (seen sign places (n / 10))
+    (cond (eqb places 0) [ 46, last_digit n ] [ last_digit n ] ++ rest)
+    ≡ scanned scale false (seen sign (suc places) n) rest
+fraction zero scale sign n rest room-left fits =
+  let point : parse-Prefix = record { negative = sign; whole = true; point = true; places = 0; value = n / 10 } in
+  let take : advance scale false point (last_digit n) ≡ Ok (seen sign 1 n) =
+        grind (auto, digit n, restore n fits, room-left) in
+  grind only take
+fraction (suc k) scale sign n rest room-left fits =
+  let take : advance scale false (seen sign (suc k) (n / 10)) (last_digit n) ≡ Ok (seen sign (suc (suc k)) n) =
+        grind (auto, digit n, restore n fits, room-left) in
+  grind only take
+
+scaled : (places scale : ℕ) (initial sign : Bool) (n : ℕ) (rest : List ℕ)
+  → places ≤ scale → n < 1000000000000000000 →
+  scanned scale initial (start sign) (scaled_digits places n ++ rest) ≡ scanned scale false (seen sign places n) rest
+scaled zero scale initial sign n rest _ fits = whole 19 scale initial sign n rest (omega fits) fits
+scaled (suc places) scale initial sign n rest allowed fits =
+  let suffix = cond (eqb places 0) [ 46, last_digit n ] [ last_digit n ] in
+  ap (scanned scale initial (start sign)) (append_assoc (scaled_digits places (n / 10)) suffix rest)
+    ∙ scaled places scale initial sign (n / 10) (suffix ++ rest) (omega allowed) (omega fits)
+    ∙ fraction places scale sign n rest (omega allowed) fits
+
+complete : (scale : ℕ) (sign : Bool) (n : ℕ) →
+  scanned scale false (seen sign scale n) [] ≡ Ok (seen sign scale n)
+complete zero sign n = refl
+complete (suc k) sign n = grind auto
+
+pub read-rendered : (scale : ℕ) (sign : Bool) (n : ℕ) → n < 1000000000000000000 →
+  read scale (rendered sign scale n) ≡ Ok (seen sign scale n)
+read-rendered scale sign n fits = signed sign
+  where
+    body : (initial neg : Bool) →
+      scanned scale initial (start neg) (scaled_digits scale n) ≡ Ok (seen neg scale n)
+    body initial neg = ap (scanned scale initial (start neg)) (sym (append-nil (scaled_digits scale n)))
+      ∙ scaled scale scale initial neg n [] omega fits ∙ complete scale neg n
+    signed : (neg : Bool) → read scale (rendered neg scale n) ≡ Ok (seen neg scale n)
+    signed false = body true false
+    signed true = body false true
+
+-- The bound is the constructor's checked range. The parser recovers the
+-- original declaration as well as the signed coefficient.
+pub round-trip : (dtype : DecimalType) (units : ℤ) → magnitude units ≤ dtype.maximum → dtype.maximum < 1000000000000000000 →
+  parsed dtype (decimal_ascii (record { dtype = dtype; units = units })) ≡ Ok (record { dtype = dtype; units = units })
+round-trip dtype (pos n) fits small =
+  let got = read-rendered dtype.scale false n (omega (fits, small)) in
+  let padded-by : dtype.scale - dtype.scale ≡ 0 = omega in
+  grind (auto, got, fits, padded-by)
+round-trip dtype (negsuc n) fits small =
+  let got = read-rendered dtype.scale true (suc n) (omega (fits, small)) in
+  let padded-by : dtype.scale - dtype.scale ≡ 0 = omega in
+  let signed : pos 0 -ℤ pos (suc n) ≡ negsuc n = grind auto in
+  grind (auto, got, fits, padded-by, signed)
+
+-- At either exit the remaining whole part contributes exactly one digit.
+single-digit : (width n : ℕ) → n < 10 → whole_digits width n ≡ [ last_digit n ]
+single-digit zero n _ = refl
+single-digit (suc width) n small =
+  let short : ltb n 10 ≡ true = grind only small in
+  grind only short
+
+pub render-render-returns : render-render-returns-goal {𝓁}
+render-render-returns known =
+  let value = known.loop-width.value in
+  let width = known.loop-width.width in
+  let bytes = known.loop-width.bytes in
+  let one : whole_digits width value ≡ [ last_digit value ] = elim known.not-then-width-ne0.branch [
+      inl way ↦ ap (λ k. whole_digits k value) way.if-width-ne0.is
+    | inr way ↦ single-digit width value way.if-value-ge10.is
+    ] in
+  let digits : reverse known.borrow-push-2.new ≡ scaled_digits known.args.scale known.args.n =
+        ap reverse known.push-2.ensures.value ∙ reverse-append bytes [ last_digit value ]
+          ∙ ap (λ it. it ++ reverse bytes) (sym one) ∙ known.loop-width.invariant in
+  let text : Bool → List ℕ = λ sign. rendered sign known.args.scale known.args.n in
+  let signed : reverse known.if-negative.bytes ≡ text known.args.negative = elim known.if-negative.branch [
+      inl way ↦ ap reverse (way.bytes-is ∙ way.push-then-negative.ensures.value)
+        ∙ reverse-append known.borrow-push-2.new [ 45 ]
+        ∙ ap (λ it. 45 ∷ it) digits ∙ ap text (sym way.if-negative.is)
+    | inr way ↦ ap reverse way.bytes-is ∙ digits ∙ ap text (sym way.if-negative.is)
+    ] in
+  let flipped : known.borrow-deref_mut.new ≡ reverse known.if-negative.bytes =
+        grind (auto, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.reverse.ensures.value) in
+  flipped ∙ signed

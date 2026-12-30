@@ -1,0 +1,124 @@
+use crate::{Decimal, DecimalColumn, DecimalType};
+
+ghost { use Rattle.dataframe_decimals.specs as specs };
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, ⊤ };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum DecimalParseError {
+    /// A missing digit or an unexpected byte.
+    Syntax,
+    /// More digits after the point than the declared scale.
+    Fraction,
+    /// The scaled magnitude exceeds the declared precision.
+    Overflow,
+}
+
+// One larger than any admitted magnitude. Keep scanning after a numeric
+// overflow so malformed trailing input still fails syntax validation.
+const LIMIT: u64 = 1000000000000000000;
+
+fn digit_after(n: u64, digit: u8) -> u64
+    requires { n ≤ 1000000000000000000 }
+    requires { digit ≤ 9 }
+    ensures { result ≡ specs.digit_after n digit }
+    ensures small { result ≤ 1000000000000000000 }
+{
+    (n * 10 + digit as u64).min(LIMIT)
+}
+
+// A completed prefix has a digit before its point, if any. Negative zero
+// normalizes only when the final magnitude is signed.
+#[derive(Drop)]
+struct Prefix {
+    negative: bool,
+    whole: bool,
+    point: bool,
+    places: u8,
+    value: u64,
+}
+
+// Consume one byte. Error order depends on the input position, even
+// after the coefficient has exceeded the storage range.
+fn advance(scale: u8, initial: bool, mut prefix: Prefix, byte: u8) -> Result<Prefix, DecimalParseError>
+    requires { (prefix.places ≤ scale) × (prefix.value ≤ 1000000000000000000) }
+    ensures { result ≡ specs.advance scale initial prefix byte }
+    ensures fits { elim result [ Ok p ↦ (p.places ≤ scale) × (p.value ≤ 1000000000000000000) | Err _ ↦ ⊤ ] }
+{
+    if byte >= b'0' && byte <= b'9' {
+        if prefix.point {
+            if prefix.places >= scale { return Err(DecimalParseError::Fraction); }
+            prefix.places += 1;
+        }
+        prefix.whole = true;
+        prefix.value = digit_after(prefix.value, byte - b'0');
+    } else if initial && (byte == b'+' || byte == b'-') {
+        prefix.negative = byte == b'-';
+    } else if byte == b'.' && prefix.whole && !prefix.point {
+        prefix.point = true;
+    } else {
+        return Err(DecimalParseError::Syntax);
+    }
+    Ok(prefix)
+}
+
+fn read(bytes: &[u8], scale: u8) -> Result<Prefix, DecimalParseError>
+    ensures { result ≡ specs.read scale bytes.now }
+    ensures fits { elim result [ Ok p ↦ (p.places ≤ scale) × (p.value ≤ 1000000000000000000) | Err _ ↦ ⊤ ] }
+{
+    let mut prefix = Prefix { negative: false, whole: false, point: false, places: 0, value: 0 };
+    let mut initial = true;
+    for item in bytes {
+        prefix = advance(scale, initial, prefix, *item)?;
+        initial = false;
+    }
+    if !prefix.whole || (prefix.point && prefix.places == 0) {
+        return Err(DecimalParseError::Syntax);
+    }
+    Ok(prefix)
+}
+
+fn padded(value: u64, zeros: u8) -> u64
+    requires { value ≤ 1000000000000000000 }
+    ensures { result ≡ specs.padded value zeros }
+    ensures small { result ≤ 1000000000000000000 }
+{
+    let mut n = value;
+    let mut left = zeros;
+    while left != 0 {
+        n = digit_after(n, 0);
+        left -= 1;
+    }
+    n
+}
+
+impl DecimalType {
+    /// Parse an optional sign, ASCII digits and an optional decimal fraction.
+    /// Missing places are zero. Extra places, even zeros, are refused.
+    /// Report the first syntax or fraction error before checking magnitude.
+    pub fn parse(self, text: &str) -> Result<Decimal, DecimalParseError>
+        ensures { result ≡ specs.parsed self text.now }
+    {
+        let prefix = read(text.as_bytes(), self.scale)?;
+        let value = padded(prefix.value, self.scale - prefix.places);
+        if value > self.maximum { return Err(DecimalParseError::Overflow); }
+        let units = if prefix.negative { -(value as i64) } else { value as i64 };
+        Ok(Decimal { dtype: self, units })
+    }
+}
+
+impl DecimalColumn {
+    /// Append one nullable amount. Only None denotes a missing amount.
+    /// A rejected string leaves all rows and the declaration unchanged.
+    pub fn push_text(&mut self, text: Option<&str>) -> Result<(), DecimalParseError>
+        ensures { (self.new, result) ≡ specs.append_text self.old (elim text [ None ↦ None | Some t ↦ Some t.now ]) }
+    {
+        let units = match text {
+            Some(t) => Some(self.dtype.parse(t)?.units),
+            None => None,
+        };
+        self.units.push(units);
+        Ok(())
+    }
+}

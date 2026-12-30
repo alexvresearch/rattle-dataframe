@@ -4,6 +4,7 @@ mod Running ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.contracts use option-Option-impl-Clone-members
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.core.specs.Traits.Clone use IsEquality, all_equal
 from Rattle.dataframe.crate.needs use
     batch-copy_cells-returns-goal, expr-run-first_bad-returns-then-not-any_bad-goal, expr-run-fused-returns-goal, expr-run-pop-returns-in-Some-goal,
@@ -11,7 +12,7 @@ from Rattle.dataframe.crate.needs use
     expr-run-run-returns-in_err-value-2-goal, expr-run-run-returns-then-len-len-goal
 from Rattle.dataframe.crate.proofs.Places use from-here, one-longer
 from Rattle.dataframe.specs use
-    Fused, Gives, OnOne, Outcome, Popped, Runs, Stack, Table, calculated_cell, calculated_columns, calculated_rows, any_bad, cast_cell,
+    Fused, Gives, OnOne, Outcome, Popped, Runs, Stack, Table, cells, loaded, placed, reused_difference, same_name, calculated_cell, calculated_columns, calculated_rows, any_bad, cast_cell,
     cast_column, cell, column_of, first_bad, fitted, float_result, fresh, height, held, held_result, last_of, on_two, promoted_columns, takes, try_rows,
     wide_cell, wide_rows
 from Rattle.dataframe.types use
@@ -22,7 +23,7 @@ from RattleIeee.Float use Float, binary64
 from RattleIntegers.Integer use ℤ
 from native.Bool use eqb
 from native.List use drop, drop-drop, drop_of_length-le, get_elem?, length, length-append, take, take_of_length-le
-from std.Bool use Bool, cond, false
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌, ◌++◌
 from std.Option use Option
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -319,3 +320,69 @@ pub expr-run-first_bad-returns-then-not-any_bad {𝓁} : expr-run-first_bad-retu
 expr-run-first_bad-returns-then-not-any_bad generics known =
   let clean : any_bad generics.T-Real.finite known.args.cells.now ≡ false = grind auto in
   sym (none-bad generics.T-Real.finite 0 known.args.cells.now clean)
+
+-- Placement can replace an unrelated existing output or append a new one.
+stored-here : (name : List ℕ) (value : batch-Column) (table : Table)
+  → column_of name (placed name value table) ≡ Some value
+stored-here name value [] = grind (auto, (text_eq-eq name name).1 refl)
+stored-here name value (first ∷ more) =
+  grind (auto, stored-here name value more)
+
+stored-elsewhere : (name key : List ℕ) (value : batch-Column) (table : Table)
+  → same_name key name ≡ false → column_of key (placed name value table) ≡ column_of key table
+stored-elsewhere name key value [] apart = grind (auto, apart, text_eq-eq name key, text_eq-eq key name)
+stored-elsewhere name key value (first ∷ more) apart =
+  let distinct : same_name first.0 name ≡ true → same_name first.0 key ≡ false =
+        λ hit. grind (auto, (text_eq-eq first.0 name).0 hit, text_eq-eq name key, text_eq-eq key name, apart) in
+  grind (auto, distinct, stored-elsewhere name key value more apart)
+
+stored-height : (name : List ℕ) (value : batch-Column) (table : Table)
+  → cells value ≡ height table → height (placed name value table) ≡ height table
+stored-height name value [] size = size
+stored-height name value (first ∷ more) size = grind (auto, size)
+
+-- Remove one successful name load from the front of a run. The rest can
+-- end in an error, including a failure before the filter obtains a mask.
+after-load : (table : Table) (name : List ℕ) (value : batch-Column) (rest : List expr-Step) (result : Outcome)
+  → fresh table (expr-Step.Name name) ≡ Ok value
+  → Runs table (expr-Step.Name name ∷ rest) [] result → Runs table rest [ value ] result
+after-load table name value rest result ok (stack, seen, (empty, read), next) =
+  let run : Runs table rest (stack ++ [ value ]) result =
+        subst (λ it. elim it [ Err error ↦ result ≡ Err error | Ok column ↦ Runs table rest (stack ++ [ column ]) result ])
+          (read ∙ ok) next in
+  subst (λ before. Runs table rest (before ++ [ value ]) result) empty run
+
+abbrev difference : List ℕ → List ℕ → List expr-Step → List expr-Step
+difference x y rest = expr-Step.Name x ∷ expr-Step.Name y ∷ expr-Step.Calculate expr-Arithmetic.Sub ∷ rest
+
+-- Every result of the reused predicate is a result of the original one
+-- after a successful, row-aligned subtraction whose output can be loaded.
+-- No restriction on the suffix or the final result (Ok or Err).
+pub reused-difference-sound : (table : Table) (name x y : List ℕ) (left right value : batch-Column)
+  (rest : List expr-Step) (result : Outcome)
+  → same_name x name ≡ false → same_name y name ≡ false
+  → fresh table (expr-Step.Name x) ≡ Ok left → fresh table (expr-Step.Name y) ≡ Ok right
+  → calculated_columns expr-Arithmetic.Sub left right (height table) ≡ Ok value
+  → cells value ≡ height table → loaded value ≡ Ok value
+  → Runs (placed name value table) (reused_difference name (difference x y []) (difference x y rest)) [] result
+  → Runs (placed name value table) (difference x y rest) [] result
+reused-difference-sound table name x y left right value rest result apart-x apart-y read-x read-y calculated size valid reused =
+  let updated = placed name value table in
+  let first = expr-Step.Name x in
+  let second = expr-Step.Name y in
+  let sub = expr-Step.Calculate expr-Arithmetic.Sub in
+  let load-x : fresh updated first ≡ Ok left = grind (auto, stored-elsewhere name x value table apart-x, read-x) in
+  let load-y : fresh updated second ≡ Ok right = grind (auto, stored-elsewhere name y value table apart-y, read-y) in
+  let load-value : fresh updated (expr-Step.Name name) ≡ Ok value = grind (auto, stored-here name value table, valid) in
+  let same : on_two sub (height updated) left right ≡ Ok value =
+        ap (calculated_columns expr-Arithmetic.Sub left right) (stored-height name value table size) ∙ calculated in
+  let shorter : reused_difference name (difference x y []) (difference x y rest) ≡ expr-Step.Name name ∷ rest =
+        grind (auto, (text_eq-eq x x).1 refl, (text_eq-eq y y).1 refl, apart-x, apart-y) in
+  let tail = after-load updated name value rest result load-value
+        (subst (λ steps. Runs updated steps [] result) shorter reused) in
+  let finish = one-step updated sub rest [ left, right ] [] (on_two sub (height updated) left right) (Ok value) result
+        (gives-two updated sub [] left right refl) same tail in
+  let next = one-step updated second (sub ∷ rest) [ left ] [ left ] (fresh updated second) (Ok right) result
+        (gives-none updated second [ left ] refl) load-y finish in
+  one-step updated first (second ∷ sub ∷ rest) [] [] (fresh updated first) (Ok left) result
+        (gives-none updated first [] refl) load-x next

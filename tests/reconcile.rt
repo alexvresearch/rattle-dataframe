@@ -1,0 +1,108 @@
+use dataframe::{BatchError, Column, Input, JoinError, JoinOptions, NamedJoin, OuterJoin, RecordBatch, Scan, Schema, arrow, parquet};
+use std::io::Cursor;
+
+fn table(keys: &[Option<i64>], values: &[i64]) -> RecordBatch {
+    RecordBatch::new(vec![
+        ("id".into(), Column::Int64(keys.to_vec())),
+        ("v".into(), Column::Int64(values.iter().copied().map(Some).collect())),
+    ]).unwrap()
+}
+
+fn main() {
+    let left = table(&[Some(1), Some(2), None, Some(1)], &[10, 20, 30, 40]);
+    let right = table(&[Some(3), Some(1), None, Some(1), Some(3)], &[50, 60, 70, 80, 90]);
+    let schema = Schema::union(&[&left]).unwrap();
+    let keys = &[("id", "id")];
+    for kind in [NamedJoin::Right, NamedJoin::Full] {
+        for equal in [false, true] {
+            let opts = JoinOptions::new(kind).suffix("_ref").nulls_equal(equal);
+            let expected = left.join_with(&right, keys, opts.clone()).unwrap();
+            let start = |n| OuterJoin::new(schema.clone(), right.clone(), keys, opts.clone().max_output_rows(n)).unwrap();
+            for split in 0..=left.len() {
+                let mut join = start(expected.len());
+                let a = join.push(left.slice(0, split)).unwrap();
+                let b = join.push(left.slice(split, left.len() - split)).unwrap();
+                let tail = join.finish().unwrap();
+                assert_eq!(a.concat(b).unwrap().concat(tail).unwrap(), expected);
+            }
+            let mut no_files = start(right.len());
+            let files: Vec<Input<'_>> = Vec::new();
+            let count = Scan::new().visit_files(&schema, files, |batch| {
+                assert_eq!(no_files.push(batch).unwrap().len(), 0);
+                true
+            }).unwrap();
+            assert_eq!(count, 0);
+            let empty = no_files.finish().unwrap();
+            assert_eq!(empty, schema.empty_batch().join_with(&right, keys, opts.clone()).unwrap());
+            assert_eq!(start(0).finish(), Err(JoinError::OutputLimit(0)));
+            let mut capped = start(expected.len() - 1);
+            capped.push(left.clone()).unwrap();
+            assert_eq!(capped.finish(), Err(JoinError::OutputLimit(expected.len() - 1)));
+            let mut join = start(expected.len());
+            let mut one = Cursor::new(parquet::write_file(&[left.slice(0, 2)]).unwrap());
+            let mut two = Cursor::new(arrow::write_file(&[left.slice(2, 2)]).unwrap());
+            let mut pieces = Vec::new();
+            Scan::new().visit_files(&schema, [Input::parquet(&mut one), Input::arrow_file(&mut two)], |batch| {
+                pieces.push(join.push(batch).unwrap());
+                true
+            }).unwrap();
+            pieces.push(join.finish().unwrap());
+            let mut iter = pieces.into_iter();
+            let mut all = iter.next().unwrap();
+            for batch in iter { all = all.concat(batch).unwrap(); }
+            assert_eq!(all, expected);
+        }
+    }
+    let opts = JoinOptions::new(NamedJoin::Right).max_output_rows(3);
+    let mut join = OuterJoin::new(schema.clone(), right.clone(), keys, opts.clone()).unwrap();
+    assert_eq!(join.push(left.slice(0, 1)).unwrap().len(), 2);
+    assert_eq!(join.push(left.slice(3, 1)), Err(JoinError::OutputLimit(3)));
+    assert_eq!(join.push(left.project(&["id"]).unwrap()), Err(JoinError::Batch(BatchError::SchemaMismatch)));
+    assert_eq!(join.push(left.slice(1, 1)).unwrap().len(), 0);
+    assert_eq!(join.finish(), Err(JoinError::OutputLimit(3)));
+
+    let mut join = OuterJoin::new(schema.clone(), right.clone(), keys, opts).unwrap();
+    let mut calls = 0;
+    Scan::new().visit_files(&schema, [Input::batch(left.slice(0, 1)),
+        Input::parquet_path(std::path::Path::new("must-not-open"))], |batch| {
+        calls += 1;
+        assert_eq!(join.push(batch).unwrap().len(), 2);
+        false
+    }).unwrap();
+    assert_eq!(calls, 1);
+    drop(join);
+
+    // A failed duplicate expansion must not mark key 2 or spend the final row.
+    let three = table(&[Some(1), Some(1), Some(2)], &[7, 8, 9]);
+    let mut retry = OuterJoin::new(schema.clone(), three, keys,
+        JoinOptions::new(NamedJoin::Full).max_output_rows(3)).unwrap();
+    assert_eq!(retry.push(left.slice(0, 1)).unwrap().len(), 2);
+    assert_eq!(retry.push(table(&[Some(2), Some(2)], &[1, 2])), Err(JoinError::OutputLimit(3)));
+    assert_eq!(retry.finish().unwrap().int64("id").unwrap(), &[Some(2)]);
+
+    // Composite keys use the encoded index. Match the second component too.
+    let both = &[("id", "id"), ("v", "v")];
+    let dim = table(&[Some(1), Some(1), None], &[10, 99, 30]);
+    let full = JoinOptions::new(NamedJoin::Full).nulls_equal(true);
+    let mut composite = OuterJoin::new(schema.clone(), dim.clone(), both, full.clone()).unwrap();
+    let a = composite.push(left.slice(0, 2)).unwrap();
+    let b = composite.push(left.slice(2, 2)).unwrap();
+    assert_eq!(a.concat(b).unwrap().concat(composite.finish().unwrap()).unwrap(),
+        left.join_with(&dim, both, full).unwrap());
+
+    let mut none = OuterJoin::new(schema.clone(), schema.empty_batch(), keys,
+        JoinOptions::new(NamedJoin::Right).max_output_rows(0)).unwrap();
+    assert_eq!(none.push(left.clone()).unwrap().len(), 0);
+    assert_eq!(none.finish().unwrap().len(), 0);
+    let other = RecordBatch::new(vec![("code".into(), Column::Int64(vec![Some(1), Some(9)]))]).unwrap();
+    let pair = &[("id", "code")];
+    let full = JoinOptions::new(NamedJoin::Full);
+    let mut join = OuterJoin::new(schema.clone(), other.clone(), pair, full.clone()).unwrap();
+    let a = join.push(left.clone()).unwrap();
+    assert_eq!(a.concat(join.finish().unwrap()).unwrap(), left.join_with(&other, pair, full).unwrap());
+    assert!(matches!(OuterJoin::new(schema.clone(), right.clone(), keys, JoinOptions::new(NamedJoin::Inner)),
+        Err(JoinError::UnsupportedKind(NamedJoin::Inner))));
+    assert!(matches!(OuterJoin::new(schema, right, &[("absent", "id")], JoinOptions::new(NamedJoin::Full)),
+        Err(JoinError::MissingLeft(_))));
+    println!("ok right and full reconciliation across files and all splits");
+}

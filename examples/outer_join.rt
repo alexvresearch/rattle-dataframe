@@ -1,0 +1,37 @@
+// Match two deliveries to an order book and report missing deliveries
+// only after the second file has been read.
+use dataframe::{Column, DataType, Input, JoinOptions, NamedJoin, OuterJoin, RecordBatch,
+    Scan, ScanError, Schema, jsonl};
+use dataframe::csv::CsvType;
+
+fn reconcile() -> Result<(), ScanError> {
+    let orders = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(1), Some(2), Some(3)])),
+        ("ordered".into(), Column::Int64(vec![Some(8), Some(3), Some(5)])),
+    ]).unwrap();
+    let schema = Schema::new(&[("id", DataType::Int64), ("received", DataType::Int64)]).unwrap();
+    let fields = [("id", CsvType::Int64), ("received", CsvType::Int64)];
+    let mut first = &b"id,received\n1,8\n4,2\n"[..];
+    let mut second = &b"id,received\n3,4\n"[..];
+    let files = [Input::csv(&mut first, &fields, 1), Input::csv(&mut second, &fields, 1)];
+    let mut join = OuterJoin::new(schema.clone(), orders, &[("id", "id")],
+        JoinOptions::new(NamedJoin::Full).max_output_rows(100)).map_err(ScanError::Join)?;
+    let mut out = std::io::stdout();
+    let mut failure = None;
+    Scan::new().visit_files(&schema, files, |batch| {
+        match join.push(batch) {
+            Ok(rows) => {
+                jsonl::write_batch(&mut out, &rows).unwrap();
+                true
+            }
+            Err(error) => { failure = Some(error); false }
+        }
+    })?;
+    if let Some(error) = failure { return Err(ScanError::Join(error)); }
+    let missing = join.finish().map_err(ScanError::Join)?;
+    assert_eq!(missing.int64("id").unwrap(), &[Some(2)]);
+    jsonl::write_batch(&mut out, &missing).unwrap();
+    Ok(())
+}
+
+fn main() { reconcile().unwrap(); }

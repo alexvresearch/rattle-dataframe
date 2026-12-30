@@ -1,0 +1,67 @@
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌
+from Rattle.dataframe_decimals.types use Decimal, DecimalColumn, DecimalType, parse-Prefix, parse-DecimalParseError
+from RattleGenerated.Prelude use List, [], ◌∷◌, Err, Ok, Result, Option, None, Some, ⊤
+from std.List use ◌++◌
+from native.Bool use eqb, leb, ltb
+from RattleIntegers.Integer use pos, ◌-ℤ◌
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
+
+abbrev pub digit_after : ℕ → ℕ → ℕ
+digit_after n digit = min (n * 10 + digit) 1000000000000000000
+
+abbrev pub empty_prefix : parse-Prefix
+empty_prefix = record { negative = false; whole = false; point = false; places = 0; value = 0 }
+
+abbrev pub is_digit : ℕ → Bool
+is_digit c = leb 48 c && leb c 57
+
+abbrev pub advance : ℕ → Bool → parse-Prefix → ℕ → Result parse-Prefix parse-DecimalParseError
+advance scale initial p c =
+  cond (is_digit c)
+    (cond (p.point && leb scale p.places) (Err parse-DecimalParseError.Fraction)
+      (Ok (record {
+        negative = p.negative; whole = true; point = p.point;
+        places = cond p.point (p.places + 1) p.places;
+        value = digit_after p.value (c - 48)
+      })))
+  (cond (initial && (eqb c 43 || eqb c 45))
+    (Ok (record { negative = eqb c 45; whole = p.whole; point = p.point; places = p.places; value = p.value }))
+  (cond (eqb c 46 && p.whole && not p.point)
+    (Ok (record { negative = p.negative; whole = p.whole; point = true; places = p.places; value = p.value }))
+    (Err parse-DecimalParseError.Syntax)))
+
+abbrev pub scanned : ℕ → Bool → parse-Prefix → List ℕ → Result parse-Prefix parse-DecimalParseError
+scanned scale initial p [] =
+  cond (not p.whole || (p.point && eqb p.places 0)) (Err parse-DecimalParseError.Syntax) (Ok p)
+scanned scale initial p (c ∷ cs) = elim (advance scale initial p c) [
+    Err error ↦ Err error
+  | Ok next ↦ scanned scale false next cs
+  ]
+
+abbrev pub read : ℕ → List ℕ → Result parse-Prefix parse-DecimalParseError
+read scale bytes = scanned scale true empty_prefix bytes
+
+abbrev pub padded : ℕ → ℕ → ℕ
+padded n zero = n
+padded n (suc more) = padded (digit_after n 0) more
+
+abbrev pub parsed : DecimalType → List ℕ → Result Decimal parse-DecimalParseError
+parsed dtype text = elim (read dtype.scale text) [
+    Err e ↦ Err e
+  | Ok p ↦ let n = padded p.value (dtype.scale - p.places) in
+      cond (ltb dtype.maximum n) (Err parse-DecimalParseError.Overflow)
+        (Ok (record { dtype = dtype; units = cond p.negative (pos 0 -ℤ pos n) (pos n) }))
+  ]
+
+abbrev pub append_text : DecimalColumn → Option (List ℕ) → DecimalColumn × Result ⊤ parse-DecimalParseError
+append_text column None = (record { dtype = column.dtype; units = column.units ++ [ None ] }, Ok tt)
+append_text column (Some text) = elim (parsed column.dtype text) [
+    Err error ↦ (column, Err error)
+  | Ok amount ↦ (record { dtype = column.dtype; units = column.units ++ [ Some amount.units ] }, Ok tt)
+  ]
+
+-- The mathematical magnitude spelled by a syntactically accepted input,
+-- before padding. Only digits contribute, with no machine-width bound.
+abbrev pub numeral : ℕ → List ℕ → ℕ
+numeral n [] = n
+numeral n (c ∷ rest) = numeral (cond (is_digit c) (n * 10 + (c - 48)) n) rest

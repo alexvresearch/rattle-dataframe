@@ -3,6 +3,10 @@ mod Planning ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Clone use all_equal, same as same_clone
+from Rattle.dataframe.crate.needs use named_join-index-lookup-outer-impl-OuterJoin-probe_rows-returns-goal
+from Rattle.dataframe.specs.Outer use outer_probe
+from Rattle.dataframe.types use batch-RecordBatch
 from Rattle.dataframe.crate.needs use named_join-impl-RecordBatch-join_plan-returns-then-len-max_rows-goal
 from Rattle.dataframe.crate.needs use named_join-impl-RecordBatch-join_plan-returns-goal
 from Rattle.dataframe.crate.needs use named_join-impl-RecordBatch-join_plan-returns-in_err-join-goal
@@ -390,3 +394,82 @@ named_join-impl-RecordBatch-join_plan-returns known =
            ∙ sym (ap (λ it. elim it [ Ok pairs ↦ as_join (assembled (plan-of shared names (some pairs)) left right) | Err error ↦ Err error ]) way.in_ok-join.is)
            ∙ from-join options columns names shared left right way.join.result open-is joined ∙ sym whole)
     ]
+
+-- ---- Indexed probes that also return the matched right positions
+
+abbrev tracked : List ℕ → Result Table batch-BatchError → Result (Table × List ℕ) named_join-JoinError
+tracked positions result = elim result [
+    Err error ↦ Err (named_join-JoinError.Batch error)
+  | Ok table ↦ Ok (table, positions)
+  ]
+
+abbrev tracked-plan : Names → List (Option (List ℕ)) → Table → Table → named_join-Pairs → Result (Table × List ℕ) named_join-JoinError
+tracked-plan shared names left right pairs =
+  tracked pairs.right (assembled (plan-of shared names (some pairs)) left right)
+
+-- The same positions specify both the gathered rows and the bitmap update.
+tracked-pairs : (membership : Bool) (tail : ℕ) (wanted : Result (List Match) named_join-JoinError)
+  (pairs : named_join-Pairs) (observe : named_join-Pairs → Result (Table × List ℕ) named_join-JoinError)
+  → IsPairs membership tail wanted (Ok pairs)
+  → observe pairs ≡ elim wanted [ Err error ↦ Err error | Ok rows ↦ observe (pairs-of membership tail rows) ]
+tracked-pairs _ _ (Err _) _ _ bad = absurd bad
+tracked-pairs membership tail (Ok rows) pairs observe (left-is, right-is, tail-is) =
+  ap observe (λ i. record { left = left-is i; right = right-is i; tail = tail-is i })
+
+abbrev tracked-layout : (options : named_join-JoinOptions) (max : ℕ) (shared : Names) (left right : Table)
+  → Result (KeyColumns × List (Option (List ℕ))) named_join-JoinError → Result (Table × List ℕ) named_join-JoinError
+tracked-layout options max shared left right result = elim result [
+    Err error ↦ Err error
+  | Ok it ↦
+      let hits = (λ (row : ℕ). found_in (keys_match options.nulls_equal it.0 row) 0 (height right)) in
+      let tail = length (take missing (left_matches options.kind hits 0 (height left))) in
+      elim (within max missing (all_matches options.kind hits (height left) (height right))) [
+          Err error ↦ Err error
+        | Ok rows ↦ tracked-plan shared it.1 left right (pairs-of (is_membership options.kind) tail rows)
+        ]
+  ]
+
+pub named_join-index-lookup-outer-impl-OuterJoin-probe_rows-returns {𝓁} : named_join-index-lookup-outer-impl-OuterJoin-probe_rows-returns-goal {𝓁}
+named_join-index-lookup-outer-impl-OuterJoin-probe_rows-returns known =
+  let state = known.args.self.now in
+  let options = state.index.options in
+  let keys = state.index.pairs in
+  let left = known.args.left.columns in
+  let right = state.index.right.columns in
+  let plan = known.in_ok-plan.field-0.0 in
+  let pairs = known.in_ok-pairs.field-0 in
+  let columns = known.deref-2.result.now in
+  let shared = shared_names keys [] in
+  let fits = sym known.matches_batch.ensures.value ∙ known.if-not-matches_batch.is in
+  let labels = ap plain_keys known.deref.ensures.value ∙ known.pairs.ensures.value in
+  let (_, share, found, named) = laid-out options (plain_keys known.deref.result.now) left right known.join_layout-plan.ensures.value known.in_ok-plan.is in
+  let share-is : plan.shared ≡ shared = share ∙ ap (λ names. shared_names names []) labels in
+  let cols : key_columns left right keys ≡ Ok columns =
+    sym (ap (key_columns left right) labels) ∙ found ∙ sym (ap Ok known.deref-2.ensures.value) in
+  let names : output_names options shared left right ≡ Ok plan.payload =
+    sym (ap (λ it. output_names options it left right) share-is) ∙ named in
+  let laid : layout options keys left right ≡ Ok (columns, plan.payload) =
+    ap (λ it. elim it [ Err error ↦ Err error | Ok cs ↦ elim (output_names options shared left right) [ Err error ↦ Err error | Ok ns ↦ Ok (cs, ns) ] ]) cols
+      ∙ ap (λ it. elim it [ Err error ↦ Err error | Ok ns ↦ Ok (columns, ns) ]) names in
+  let hits = (λ (row : ℕ). found_in (keys_match options.nulls_equal columns row) 0 (height right)) in
+  let wanted = within state.remaining missing (all_matches options.kind hits (height left) (height right)) in
+  let tail = length (take missing (left_matches options.kind hits 0 (height left))) in
+  let pairs-are = subst (IsPairs (is_membership options.kind) tail wanted) known.in_ok-pairs.is (known.matched-pairs.ensures.value cols) in
+  let by-layout = tracked-layout options state.remaining shared left right in
+  let exact : tracked-plan plan.shared plan.payload left right pairs ≡ outer_probe state left =
+    ap (λ it. tracked-plan it plan.payload left right pairs) share-is
+      ∙ tracked-pairs (is_membership options.kind) tail wanted pairs (tracked-plan shared plan.payload left right) pairs-are
+      ∙ sym (ap by-layout laid)
+      ∙ sym (ap (λ it. cond it (by-layout (layout options keys left right)) (Err (named_join-JoinError.Batch batch-BatchError.SchemaMismatch))) fits) in
+  let copied : known.clone-positions.result ≡ pairs.right = all_equal same_clone _ _ known.clone-positions.ensures.value in
+  let assembled-is = known.materialize.ensures.value known.ranges.left-invariant.level known.ranges.self-index-right-invariant.level in
+  let made = ap (tracked pairs.right) assembled-is ∙ exact in
+  let view : Result (batch-RecordBatch × List ℕ) named_join-JoinError → Result (Table × List ℕ) named_join-JoinError = (λ out. elim out [
+      Ok it ↦ Ok (it.0.columns, it.1) | Err error ↦ Err error ]) in
+  let gathered = (λ (out : Result batch-RecordBatch batch-BatchError). tracked pairs.right
+      (elim out [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ])) in
+  elim known.match-materialize.branch [
+    inl way ↦ ap view way.value-is ∙ ap (λ it. Ok (way.in-Ok.field-0.columns, it)) copied
+      ∙ sym (ap gathered way.in-Ok.is) ∙ made
+  | inr way ↦ ap view way.value-is ∙ sym (ap gathered way.in-Err.is) ∙ made
+  ]

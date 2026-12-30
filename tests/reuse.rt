@@ -1,0 +1,117 @@
+use dataframe::{col, Agg, Column, Expr, ExprError, Input, RecordBatch, Scan, ScanError, Schema};
+use dataframe::expr::lit_i64;
+
+fn margin() -> Expr { col("sales").sub(col("cost")) }
+
+fn plan(reuse: bool, name: &str, value: Expr, predicate: Expr) -> Scan {
+    if reuse { Scan::new().with_expr_filtered(name, value, predicate) }
+    else { Scan::new().with_expr(name, value).filter(predicate) }
+}
+
+fn ledger() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("team".into(), Column::Int64(vec![Some(2), Some(1), Some(2), Some(1), None, Some(1)])),
+        ("sales".into(), Column::Int64(vec![Some(9), None, Some(5), Some(8), Some(8), Some(4)])),
+        ("cost".into(), Column::Int64(vec![Some(2), Some(1), Some(5), Some(5), Some(3), None])),
+    ]).unwrap()
+}
+
+fn main() {
+    aliases();
+    failures();
+    parquet_report();
+    let data = ledger();
+    let schema = Schema::union(&[&data]).unwrap();
+    for reuse in [false, true] {
+        let query = plan(reuse, "net", margin(), margin().gt(lit_i64(0)));
+        let report = query.group_by(&["team"], &[Agg::sum("net", "profit")]).unwrap();
+        let out = report.collect_files(&schema, [Input::batch(data.clone())]).unwrap();
+        assert_eq!(out.int64("team").unwrap(), &[Some(2), Some(1), None]);
+        assert_eq!(out.int64("profit").unwrap(), &[Some(7), Some(3), Some(5)]);
+    }
+    println!("ok repeated differences, shadowing, first errors, group sums and limits");
+}
+
+fn compare(data: &RecordBatch, name: &str, value: Expr, predicate: Expr) {
+    let schema = Schema::union(&[data]).unwrap();
+    let direct = plan(false, name, value.clone(), predicate.clone());
+    let shared = plan(true, name, value, predicate);
+    for cut in 0..=data.len() {
+        for limit in [0usize, 1, 3, usize::MAX] {
+            let left = data.slice(0, cut);
+            let right = data.slice(cut, data.len() - cut);
+            let expected = direct.clone().limit(limit).collect_files(&schema,
+                [Input::batch(left.clone()), Input::batch(right.clone())]);
+            assert_eq!(shared.clone().limit(limit).collect_files(&schema,
+                [Input::batch(left), Input::batch(right)]), expected);
+        }
+    }
+}
+
+fn aliases() {
+    let data = ledger();
+    // Overwriting either input changes the meaning of the repeated subtraction.
+    for name in ["sales", "cost", "team", "net", ""] {
+        compare(&data, name, margin(), margin().gt(lit_i64(4)));
+    }
+    compare(&data, "net", margin(), col("cost").sub(col("sales")).gt(lit_i64(0)));
+    compare(&data, "net", margin(), col("sales").sub(col("team")).gt(lit_i64(2)));
+    compare(&data, "net", margin(), col("sales").add(col("cost")).gt(lit_i64(8)));
+    compare(&data, "net", col("sales").add(col("cost")), margin().gt(lit_i64(8)));
+    compare(&data, "net", margin().add(lit_i64(1)), margin().gt(lit_i64(5)));
+    compare(&data, "net", margin(), margin().is_null().or(col("team").is_null()));
+    compare(&data, "net", margin(), margin().gt(col("net")));
+    compare(&data, "net", margin(), margin());
+    compare(&data, "net", margin(), margin().gt(col("missing")));
+    compare(&data, "net", col("missing").sub(col("cost")), margin().gt(lit_i64(0)));
+    let repeated = col("sales").sub(col("sales"));
+    compare(&data, "net", repeated.clone(), repeated.is_not_null());
+    let fractional = RecordBatch::new(vec![
+        ("sales".into(), Column::Float64(vec![Some(1.25), None, Some(f64::MAX)])),
+        ("cost".into(), Column::Float64(vec![Some(0.5), Some(0.25), Some(-f64::MAX)])),
+    ]).unwrap();
+    compare(&fractional, "net", margin(), margin().is_not_null());
+}
+
+fn failures() {
+    let data = RecordBatch::new(vec![
+        ("sales".into(), Column::Int64(vec![Some(7), Some(i64::MIN), Some(3)])),
+        ("cost".into(), Column::Int64(vec![Some(1), Some(1), None])),
+    ]).unwrap();
+    let schema = Schema::union(&[&data]).unwrap();
+    let bad = margin().gt(lit_i64(1).div(lit_i64(0)));
+    compare(&data, "net", margin(), bad.clone());
+    for reuse in [true, false] {
+        let q = plan(reuse, "net", margin(), bad.clone());
+        // A projection finishes the whole batch before the predicate starts.
+        match q.clone().limit(1).collect_files(&schema, [Input::batch(data.clone())]) {
+            Err(ScanError::File { index: 0, error }) => assert_eq!(*error, ScanError::Expr(ExprError::Overflow(1))),
+            _ => panic!("projection error must precede the filter"),
+        }
+        match q.collect_files(&schema, [Input::batch(data.slice(0, 1)), Input::batch(data.slice(1, 2))]) {
+            Err(ScanError::File { index: 0, error }) => assert_eq!(*error, ScanError::Expr(ExprError::DivisionByZero(0))),
+            _ => panic!("the first batch must fail before the second"),
+        }
+        let good = plan(reuse, "net", margin(), margin().gt(lit_i64(0))).limit(1);
+        let got = good.collect_files(&schema, [Input::batch(data.slice(0, 1)), Input::batch(data.slice(1, 2))]).unwrap();
+        assert_eq!(got[0].int64("net").unwrap(), &[Some(6)]);
+    }
+}
+
+fn parquet_report() {
+    use dataframe::parquet;
+    use std::io::Cursor;
+    let data = ledger();
+    let file = parquet::write_file(&[data.slice(0, 2), data.slice(2, 4)]).unwrap();
+    let query = |reuse| plan(reuse, "net", margin(), margin().gt(lit_i64(0))).select(&["team", "net"]).limit(2);
+    let a = query(true);
+    let b = query(false);
+    let mut bytes = Cursor::new(file);
+    let explained = a.explain_parquet(&mut bytes).unwrap();
+    assert_eq!(explained, b.explain_parquet(&mut bytes).unwrap());
+    assert_eq!(explained.range, None);
+    let projected = a.collect_parquet(&mut bytes).unwrap();
+    assert_eq!(projected, b.collect_parquet(&mut bytes).unwrap());
+    assert_eq!(projected[0].int64("net").unwrap(), &[Some(7)]);
+    assert_eq!(projected[1].int64("net").unwrap(), &[Some(3)]);
+}

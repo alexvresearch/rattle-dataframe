@@ -1,0 +1,124 @@
+use super::{gather, Input, JoinError, JoinIndex, JoinOptions, NamedJoin, Pairs, RecordBatch, MISSING};
+use super::super::put;
+use crate::{BatchError, Schema};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+
+/// One execution of a right or full join. Push the left batches in scan
+/// order, then finish once at EOF. Drop the state on an interrupted scan.
+#[derive(Drop)]
+pub struct OuterJoin {
+    schema: Schema,
+    index: JoinIndex,
+    used: Vec<bool>,
+    remaining: usize,
+}
+
+// A missing right cell has position usize::MAX, outside every valid bitmap.
+fn remember(used: &mut [bool], positions: Vec<usize>)
+    ensures { used.new ≡ specs.marked_all positions used.old }
+{
+    for row in positions { put(used, row, true); }
+}
+
+fn unseen(used: Vec<bool>) -> Vec<usize>
+    ensures { result ≡ specs.unseen_rows 0 used }
+{
+    let mut rows = Vec::new();
+    for (i, hit) in used.into_iter().enumerate() {
+        if !hit { rows.push(i); }
+    }
+    rows
+}
+
+impl OuterJoin {
+    /// The schema describes the batches delivered by the scan, including
+    /// any projections. Validate it now, even if no left row ever arrives.
+    pub fn new(
+        schema: Schema, right: RecordBatch, keys: &[(&str, &str)], mut options: JoinOptions,
+    ) -> Result<Self, JoinError>
+        ensures {
+            specs.StartsOuter schema right (specs.plain_keys keys.now) options result
+        }
+    {
+        options.kind = match options.kind {
+            NamedJoin::Right => NamedJoin::Inner,
+            NamedJoin::Full => NamedJoin::Left,
+            kind => return Err(JoinError::UnsupportedKind(kind)),
+        };
+        let remaining = options.max_rows;
+        let index = JoinIndex::new(right, keys, options)?;
+        index.output_names(&schema.empty_batch())?;
+        let used = vec![false; index.right.len()];
+        Ok(Self { schema, index, used, remaining })
+    }
+
+    // Keep the matched positions until materialization succeeds. A failed
+    // batch must neither mark a row nor spend any of the caller's budget.
+    fn probe_rows(&self, left: RecordBatch) -> Result<(RecordBatch, Vec<usize>), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1) | Err error ↦ Err error ]
+              ≡ specs.outer_probe self.now left.columns
+        }
+    {
+        if !self.schema.matches_batch(&left) { return Err(JoinError::Batch(BatchError::SchemaMismatch)); }
+        let index = &self.index;
+        let (mut plan, columns) = left.join_layout(&index.right, &index.pairs(), &index.options)?;
+        let pairs = index.matched(&left, &columns, self.remaining, usize::MAX)?;
+        let positions = pairs.right.clone();
+        plan.pairs = Some(pairs);
+        match gather::materialize(Input::Owned(left), Input::Borrowed(&index.right), plan) {
+            Ok(batch) => Ok((batch, positions)),
+            Err(error) => Err(JoinError::Batch(error)),
+        }
+    }
+
+    /// Emit this batch's left-major matches, including unmatched left
+    /// rows for Full. The cap is shared with all other batches and finish.
+    pub fn push(&mut self, left: RecordBatch) -> Result<RecordBatch, JoinError>
+        ensures {
+            specs.PushesOuter self.old left.columns self.new result
+        }
+        ensures budget {
+            elim result [
+                Ok batch ↦ specs.height batch.columns + self.new.remaining ≡ self.old.remaining
+              | Err _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        let max = self.index.max_output_rows();
+        let (batch, positions) = match self.probe_rows(left) {
+            Ok(it) => it,
+            Err(JoinError::OutputLimit(_)) => return Err(JoinError::OutputLimit(max)),
+            Err(error) => return Err(error),
+        };
+        if batch.len() > self.remaining { return Err(JoinError::OutputLimit(max)); }
+        self.remaining -= batch.len();
+        remember(&mut self.used, positions);
+        Ok(batch)
+    }
+
+    /// Emit all still-unmatched right rows in their original order.
+    pub fn finish(self) -> Result<RecordBatch, JoinError>
+        ensures {
+            elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ] ≡ specs.outer_tail self
+        }
+        ensures budget {
+            elim result [ Ok batch ↦ specs.height batch.columns ≤ self.remaining | Err _ ↦ ⊤ ]
+        }
+    {
+        let Self { schema, index, used, remaining } = self;
+        let left = schema.empty_batch();
+        let (mut plan, _) = left.join_layout(&index.right, &index.pairs(), &index.options)?;
+        let right = unseen(used);
+        if right.len() > remaining { return Err(JoinError::OutputLimit(index.max_output_rows())); }
+        plan.pairs = Some(Pairs { left: vec![MISSING; right.len()], right, tail: 0 });
+        match gather::materialize(Input::Owned(left), Input::Borrowed(&index.right), plan) {
+            Ok(batch) => {
+                if batch.len() > remaining { return Err(JoinError::OutputLimit(index.max_output_rows())); }
+                Ok(batch)
+            }
+            Err(error) => Err(JoinError::Batch(error)),
+        }
+    }
+}

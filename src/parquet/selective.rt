@@ -1,0 +1,203 @@
+//! Read a range of integer key/payload pairs, one group at a time.
+use super::{Compression, Error, MAX_TEXT, PLAIN, RLE, pages};
+use super::compact::{Cursor, Value};
+use super::reader::{Group, Plan};
+use super::visit::{content, open};
+use crate::{Column, DataType};
+use std::io::{Read, Seek};
+
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌+◌, ◌*◌, ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Ok, Err, Some, None, ⊤ };
+ghost { from RattleIntegers.Integer use leb_ℤ };
+ghost { from std.Bool use false };
+ghost { from std.Path use ◌≡◌ };
+
+fn accepts(key: Option<i64>, low: i64, high: i64) -> bool
+    ensures { result ≡ specs.range_key low high key }
+{
+    match key {
+        Some(value) => low <= value && value <= high,
+        None => false,
+    }
+}
+
+fn wanted(keys: &[Option<i64>], low: i64, high: i64) -> bool
+    ensures { result ≡ specs.matched_page low high keys.now (length keys.now) }
+{
+    let mut found = false;
+    for i in 0..keys.len() { found = found || accepts(keys[i], low, high); }
+    found
+}
+
+fn pairs(keys: &[Option<i64>], values: &[Option<i64>], low: i64, high: i64) -> Vec<(i64, Option<i64>)>
+    requires { length keys.now ≡ length values.now }
+    ensures { result ≡ specs.range_pairs low high keys.now values.now (length keys.now) }
+{
+    let mut out = Vec::new();
+    for i in 0..keys.len() {
+        if let Some(key) = keys[i] {
+            if low <= key && key <= high { out.push((key, values[i])); }
+        }
+    }
+    out
+}
+
+// The same V1 detail and encoding checks as the full decoder. A CRC is
+// optional, but if present its Thrift type must be i32 even on a skipped page.
+fn plain_rows(header: &Value<'_>) -> Result<usize, Error>
+    ensures { elim result as (λ _. Type 0) [ Ok rows ↦ specs.RequiredPlain header.now rows | Err _ ↦ ⊤ ] }
+{
+    if pages::page_kind(header)? != 0 { return Err(Error::UnsupportedFeature); }
+    match header.get(4) {
+        None | Some(Value::Num(5, _)) => (),
+        _ => return Err(Error::InvalidPage),
+    }
+    let detail = header.field(5)?;
+    if detail.small(2)? != PLAIN || detail.small(3)? != RLE || detail.small(4)? != RLE {
+        return Err(Error::UnsupportedEncoding);
+    }
+    detail.small(1)
+}
+
+fn extent(head: usize, raw: usize, stored: usize, rows: usize, remaining: usize, room: usize) -> Option<(usize, usize)>
+    ensures { result ≡ specs.page_extent head raw stored rows remaining room }
+    ensures fits {
+        elim result [ None ↦ ⊤ | Some it ↦ (0 < it.0) × (it.0 ≤ remaining) × (it.1 ≡ head + 8 * it.0) × (it.1 ≤ room) ]
+    }
+{
+    if rows == 0 || rows > remaining || head > room || stored > room - head { return None; }
+    if raw != stored || rows > usize::MAX / 8 || 8 * rows != stored { return None; }
+    Some((rows, head + stored))
+}
+
+fn inspect(prefix: &[u8], remaining: usize, room: usize) -> Result<(usize, usize), Error>
+    ensures {
+        elim result [ Err _ ↦ ⊤ | Ok it ↦ (0 < it.0) × (it.0 ≤ remaining) × (length prefix.now ≤ it.1) × (it.1 ≤ room) ]
+    }
+{
+    let mut source = Cursor { rest: prefix };
+    let header = source.object(512)?;
+    let rows = plain_rows(&header)?;
+    let head = prefix.len().saturating_sub(source.rest.len());
+    let Some(span) = extent(head, header.small(2)?, header.small(3)?, rows, remaining, room) else {
+        return Err(Error::InvalidPage);
+    };
+    if span.1 < prefix.len() { return Err(Error::UnsupportedFeature); }
+    Ok(span)
+}
+
+// Probe one bounded prefix per page. None requests an ordinary decode of
+// the original chunk, including any preceding pages. No tentative output
+// reaches the visitor. Seek and read failures always propagate.
+fn sparse<R: Drop + Read + Seek>(
+    reader: &mut R, start: usize, end: usize, keys: &[Option<i64>], low: i64, high: i64,
+) -> Result<Option<Vec<Option<i64>>>, Error>
+    ensures {
+        elim result as (λ _. Type 0) [ Ok (Some values) ↦ length values ≡ length keys.now | _ ↦ ⊤ ]
+    }
+{
+    let mut out = Vec::with_capacity(keys.len());
+    let mut page = Vec::new();
+    let mut tail = Vec::new();
+    let mut at = start;
+    let mut probes = 0usize;
+    while at < end {
+        let room = end - at;
+        if room < 64 || probes >= 16384 { return Ok(None); }
+        probes += 1;
+        content(reader, &mut page, at, at + 64)?;
+        let first = out.len();
+        if first > keys.len() { return Err(Error::InvalidPage); }
+        let Ok((n, size)) = inspect(&page, keys.len() - first, room) else { return Ok(None); };
+        if size < 64 { return Ok(None); }
+        let next = at + size;
+        let past = first + n;
+        if wanted(&keys[first..past], low, high) {
+            content(reader, &mut tail, at + 64, next)?;
+            page.append(&mut tail);
+            let mut budget = MAX_TEXT;
+            let decoded = pages::decode(&page, DataType::Int64, false, n, 0,
+                Compression::Uncompressed, size, &mut budget)?;
+            let Column::Int64(mut cells) = decoded else { return Err(Error::InvalidPage); };
+            if cells.len() != n { return Err(Error::InvalidPage); }
+            out.append(&mut cells);
+        } else {
+            // Preserve positions. The exact predicate discards this entire span.
+            out.resize(past, None);
+        }
+        at = next;
+    }
+    if at != end || out.len() != keys.len() { return Err(Error::InvalidPage); }
+    Ok(Some(out))
+}
+
+fn whole<R: Drop + Read + Seek>(
+    reader: &mut R, plan: &Plan, group: &Group, place: usize,
+) -> Result<Vec<Option<i64>>, Error>
+    ensures { elim result as (λ _. Type 0) [ Ok cells ↦ length cells ≡ group.now.rows | Err _ ↦ ⊤ ] }
+{
+    let (start, end) = plan.span(group, place)?;
+    let mut bytes = Vec::new();
+    content(reader, &mut bytes, start, end)?;
+    let mut budget = MAX_TEXT;
+    let Column::Int64(values) = plan.column(group, place, &bytes, &mut budget)? else {
+        return Err(Error::UnsupportedType);
+    };
+    if values.len() != group.rows { return Err(Error::InvalidPage); }
+    Ok(values)
+}
+
+fn payload<R: Drop + Read + Seek>(
+    reader: &mut R, plan: &Plan, group: &Group, place: usize, keys: &[Option<i64>], low: i64, high: i64,
+) -> Result<Vec<Option<i64>>, Error>
+    requires { length keys.now ≡ group.now.rows }
+    ensures { elim result as (λ _. Type 0) [ Ok cells ↦ length cells ≡ group.now.rows | Err _ ↦ ⊤ ] }
+{
+    let Some(chunk) = group.chunks.get(place) else { return Err(Error::InvalidSchema); };
+    let Some(&optional) = plan.columns.optional.get(place) else { return Err(Error::InvalidSchema); };
+    if !optional && chunk.dictionary_bytes == 0 && matches!(chunk.compression, Compression::Uncompressed) {
+        if let Some(values) = sparse(reader, chunk.start, chunk.end, keys, low, high)? {
+            return Ok(values);
+        }
+    }
+    whole(reader, plan, group, place)
+}
+
+/// Visit nonempty groups of (key, payload) pairs for an inclusive Int64 range.
+/// Both columns must be distinct Int64 columns. Null keys never match.
+/// Read every key, but omit unmatched required PLAIN V1 payload page bodies
+/// when possible. Omitted bodies are not checksum checked. Use a stable file.
+/// Returning false stops after this group. The result counts callbacks.
+pub fn visit_filtered_i64<R: Drop + Read + Seek, F: Drop + FnMut(Vec<(i64, Option<i64>)>) -> bool>(
+    reader: &mut R, key: &str, low: i64, high: i64, value: &str, mut visit: F,
+) -> Result<usize, Error>
+    requires visit_fits {
+        (state : _) (keys values : _) → length keys ≡ length values →
+          F-FnMut.pre state (specs.range_pairs low high keys values (length keys))
+    }
+    ensures inverted { leb_ℤ low high ≡ false → result ≡ Err types.parquet-Error.InvalidMetadata }
+    ensures bound { elim result as (λ _. Type 0) [ Ok count ↦ count ≤ 16384 | Err _ ↦ ⊤ ] }
+{
+    if high < low { return Err(Error::InvalidMetadata); }
+    let footer = open(reader)?;
+    let plan = footer.parse()?.plan(Some(&[key, value]), None)?;
+    let [left, right] = plan.selected.as_slice() else { return Err(Error::InvalidSchema); };
+    let fields = plan.columns.names.fields();
+    if !matches!(fields.get(*left), Some((_, DataType::Int64))) ||
+       !matches!(fields.get(*right), Some((_, DataType::Int64))) {
+        return Err(Error::UnsupportedType);
+    }
+    let mut delivered = 0usize;
+    for group in &plan.groups {
+        let keys = whole(reader, &plan, group, *left)?;
+        let values = payload(reader, &plan, group, *right, &keys, low, high)?;
+        let rows = pairs(&keys, &values, low, high);
+        if !rows.is_empty() {
+            if delivered >= 16384 { return Err(Error::Limit); }
+            delivered += 1;
+            if !visit(rows) { return Ok(delivered); }
+        }
+    }
+    Ok(delivered)
+}

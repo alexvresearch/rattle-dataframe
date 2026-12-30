@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Parsing {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe_decimals.specs use advance, digit_after, is_digit, numeral, padded, read, scanned
+from Rattle.dataframe_decimals.types use parse-Prefix, parse-DecimalParseError
+from RattleGenerated.Prelude use Result, Ok, Err
+from native.Nat use mul_assoc, pow-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The sentinel is strictly above every supported coefficient. Once
+-- reached, another digit cannot turn an overflow into a valid amount.
+abbrev cap : ℕ → ℕ
+cap n = min n 1000000000000000000
+
+one-digit : (n digit : ℕ) → digit_after (cap n) digit ≡ cap (n * 10 + digit)
+one-digit n digit = omega
+
+next-value : (scale : ℕ) (initial : Bool) (p next : parse-Prefix) (n c : ℕ)
+  → p.value ≡ cap n → advance scale initial p c ≡ Ok next
+  → next.value ≡ cap (cond (is_digit c) (n * 10 + (c - 48)) n)
+next-value scale initial p next n c small read-one = by-digit (is_digit c) refl
+  where
+    by-digit : (digit : Bool) → is_digit c ≡ digit → next.value ≡ cap (cond digit (n * 10 + (c - 48)) n)
+    by-digit true numeric =
+      let put : next.value ≡ digit_after p.value (c - 48) = grind (auto, read-one, numeric) in
+      put ∙ ap (λ it. digit_after it (c - 48)) small ∙ one-digit n (c - 48)
+    by-digit false other = grind (auto, read-one, other, small)
+
+-- A successful scan represents the unbounded integer formed by dropping
+-- the sign and decimal point, capped only at the rejection sentinel.
+scan-value : (scale : ℕ) (initial : Bool) (p : parse-Prefix) (n : ℕ) (bytes : List ℕ) (out : parse-Prefix)
+  → p.value ≡ cap n → scanned scale initial p bytes ≡ Ok out → out.value ≡ cap (numeral n bytes)
+scan-value scale initial p n [] out small done = grind (auto, done, small)
+scan-value scale initial p n (c ∷ rest) out small done =
+  step (advance scale initial p c) refl
+    (λ next more tail. scan-value scale false next (cond (is_digit c) (n * 10 + (c - 48)) n) rest out
+      (next-value scale initial p next n c small more) tail)
+  where
+    step : (answer : Result parse-Prefix parse-DecimalParseError) → advance scale initial p c ≡ answer
+      → ((next : parse-Prefix) → advance scale initial p c ≡ Ok next → scanned scale false next rest ≡ Ok out
+          → out.value ≡ cap (numeral n (c ∷ rest)))
+      → out.value ≡ cap (numeral n (c ∷ rest))
+    step (Err error) refused _ = absurd (grind (auto, refused, done))
+    step (Ok next) more later = later next more (grind (auto, more, done))
+
+padding : (n k : ℕ) → padded (cap n) k ≡ cap (n * 10 ^ k)
+padding n zero = omega
+padding n (suc k) =
+  let digit : digit_after (cap n) 0 ≡ cap (n * 10) = one-digit n 0 ∙ ap cap (omega) in
+  let power : 10 * 10 ^ k ≡ 10 ^ suc k = sym (pow-add 10 1 k) ∙ ap (λ i. 10 ^ i) (omega) in
+  ap (λ it. padded it k) digit ∙ padding (n * 10) k
+    ∙ ap cap (mul_assoc n 10 (10 ^ k) ∙ ap (λ it. n * it) power)
+
+pub exact-coefficient : (scale : ℕ) (bytes : List ℕ) (out : parse-Prefix) (maximum : ℕ)
+  → read scale bytes ≡ Ok out → maximum < 1000000000000000000 → padded out.value (scale - out.places) ≤ maximum
+  → padded out.value (scale - out.places) ≡ numeral 0 bytes * 10 ^ (scale - out.places)
+exact-coefficient scale bytes out maximum done below fits =
+  let zeros = scale - out.places in
+  let read-back = scan-value scale true (record { negative = false; whole = false; point = false; places = 0; value = 0 }) 0 bytes out refl done in
+  let is = ap (λ n. padded n zeros) read-back ∙ padding (numeral 0 bytes) zeros in
+  omega (is, below, fits)

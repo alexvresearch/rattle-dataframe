@@ -19,6 +19,43 @@ you group or filter the data. A [grouped as-of join](asof.md) can add
 the latest value known at the time of each reading. Both reuse the
 right table across batches and files.
 
+## Reuse a difference
+
+On main, compute each sale's margin, retain profitable sales and sum
+their margins by team. The filter and the aggregate read the same
+projected column.
+
+```rust
+use dataframe::{col, Agg, Column, Input, RecordBatch, Scan, Schema};
+use dataframe::expr::lit_i64;
+
+let sales = RecordBatch::new(vec![
+    ("team".into(), Column::Int64(vec![Some(2), Some(1), Some(2), Some(1)])),
+    ("price".into(), Column::Int64(vec![Some(9), None, Some(8), Some(2)])),
+    ("cost".into(), Column::Int64(vec![Some(2), Some(3), Some(5), Some(6)])),
+]).unwrap();
+let schema = Schema::union(&[&sales]).unwrap();
+let margin = col("price").sub(col("cost"));
+let keep = margin.clone().gt(lit_i64(0));
+let report = Scan::new().with_expr_filtered("margin", margin, keep)
+    .group_by(&["team"], &[Agg::sum("margin", "profit")]).unwrap();
+let out = report.collect_files(&schema, [Input::batch(sales)]).unwrap();
+assert_eq!(out.int64("team").unwrap(), &[Some(2)]);
+assert_eq!(out.int64("profit").unwrap(), &[Some(10)]);
+```
+
+Use this when two parts of a query supply expressions independently.
+The projection must subtract two named columns. The predicate must
+start with that same subtraction in the same order, and the output name
+must differ from both inputs. Otherwise the scan runs the original
+predicate against the updated batch, just like `with_expr` followed by
+`filter`. You can also name the result directly with `col("margin")`.
+
+Each batch finishes the projection before evaluating the predicate.
+A later limit cannot hide an overflow in that projection. A missing
+margin fails the positive test. The scan keeps no values between batches
+for reuse. This local substitution adds no SQL pushdown or Parquet range.
+
 ## Inspect a Parquet query
 
 On `main`, find the first two readings from station IDs 20 through 29. The file has

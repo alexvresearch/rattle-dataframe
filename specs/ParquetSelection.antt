@@ -1,0 +1,49 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌
+from Rattle.dataframe.specs.ParquetChunks use PageHeader, page_kind
+from Rattle.dataframe.specs.ThriftBytes use member, small_at
+from Rattle.dataframe.types use parquet-compact-Value
+from RattleGenerated.Prelude use None, Some, Ok, Option, List, [], ◌∷◌, true, false, length, ◌≡◌
+from RattleIntegers.Integer use leb_ℤ, pos, ℤ
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Keys in the closed interval, in input order, paired with the corresponding
+-- nullable payload. A missing key never passes.
+abbrev pub range_key : ℤ → ℤ → Option ℤ → Bool
+range_key _ _ None = false
+range_key low high (Some key) = leb_ℤ low key && leb_ℤ key high
+
+abbrev pub matched_page : ℤ → ℤ → List (Option ℤ) → ℕ → Bool
+matched_page _ _ _ zero = false
+matched_page low high keys (suc n) = matched_page low high keys n || range_key low high (get_or keys n None)
+
+abbrev pub range_pairs : ℤ → ℤ → List (Option ℤ) → List (Option ℤ) → ℕ → List (ℤ × Option ℤ)
+range_pairs _ _ _ _ zero = []
+range_pairs low high keys values (suc n) =
+  let earlier = range_pairs low high keys values n in
+  elim (get_or keys n None) [
+    None ↦ earlier
+  | Some key ↦ cond (leb_ℤ low key && leb_ℤ key high) (earlier ++ [ (key, get_or values n None) ]) earlier
+  ]
+
+-- No payload bytes are examined to decide the extent of a required PLAIN
+-- Int64 page. Its header is followed by exactly eight bytes per row.
+abbrev pub page_extent : (head raw stored rows remaining room : ℕ) → Option (ℕ × ℕ)
+page_extent head raw stored rows remaining room =
+  cond (leb 1 rows && leb rows remaining && leb head room && leb stored (room - head)
+        && eqb raw stored && eqb (8 * rows) stored)
+    (Some (rows, head + stored)) None
+
+abbrev pub valid_page_crc : Option PageHeader → Bool
+valid_page_crc None = true
+valid_page_crc (Some (parquet-compact-Value.Num kind _)) = eqb kind 5
+valid_page_crc _ = false
+
+abbrev pub RequiredPlain : PageHeader → ℕ → Type 0
+RequiredPlain header rows =
+  (page_kind header ≡ Ok 0) × (valid_page_crc (member (pos 4) header) ≡ true) ×
+  (detail : PageHeader) × (member (pos 5) header ≡ Some detail) ×
+  (small_at (pos 1) detail ≡ Ok rows) × (small_at (pos 2) detail ≡ Ok 0) ×
+  (small_at (pos 3) detail ≡ Ok 3) × (small_at (pos 4) detail ≡ Ok 3)

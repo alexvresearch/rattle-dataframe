@@ -714,18 +714,20 @@ fractional digits (0 to precision). At scale two, 125 minor units mean
 the precision. The sign takes no digit.
 
 ```rust
-use dataframe::{DecimalColumn, DecimalError, DecimalType};
+use dataframe::{DecimalColumn, DecimalError, DecimalParseError, DecimalType};
 
 let cents = DecimalType::new(5, 2).unwrap();
 let mut prices = DecimalColumn::new(cents);
-prices.push_units(Some(125)).unwrap();
-prices.push_units(None).unwrap();
+prices.push_text(Some("1.25")).unwrap();
+prices.push_text(None).unwrap();
+assert_eq!(prices.push_text(Some("1.250")), Err(DecimalParseError::Fraction));
 assert_eq!(prices.push_units(Some(100000)), Err(DecimalError::Overflow));
 assert_eq!(prices.units(), &[Some(125), None]);
 
 let price = cents.amount(125).unwrap();
-let discount = cents.amount(-30).unwrap();
+let discount = cents.parse("-0.3").unwrap();
 assert_eq!(price.checked_add(discount).unwrap().units(), 95);
+assert_eq!(String::from_utf8(discount.to_ascii()).unwrap(), "-0.30");
 ```
 
 `DecimalColumn` stores nullable `i64` minor units. Its `dtype()` preserves
@@ -733,6 +735,25 @@ precision and scale even when every row is null. `push_units` checks
 each coefficient before appending it. `checked_add` requires equal
 precision and scale and returns `DecimalError::TypeMismatch` if either
 differs. An out-of-range sum returns `DecimalError::Overflow`.
+
+For decimal text, use `parse` for one amount or `push_text` for a column.
+Write an optional `+` or `-`, one or more ASCII digits and optionally a
+point followed by one or more digits. Leading zeros are allowed. Missing
+fractional places are padded with zeros. Signed zero becomes zero.
+
+Reading left to right, the first malformed byte or missing digit gives
+`Syntax`. The first excess fractional digit gives `Fraction`, even for
+a zero. The parser checks `Overflow` last. It never rounds, trims spaces
+or accepts exponents. On error the column stays unchanged. Pass `None`
+for a null. An empty string gives `Syntax`. The
+[CSV sales ledger](examples/sales_ledger.rt) maps blank amounts to
+pending sales and reports fractional cents with the CSV record number.
+
+`Decimal::to_ascii()` returns a byte vector with exactly the declared
+number of fractional digits. A scale of zero omits the point. Parsing
+those bytes as text with the same declaration recovers the amount.
+The ledger example writes these amounts with `CsvTable::to_csv` and
+checks the receipt names, null rows and coefficients on reimport.
 
 To import an integer ledger, pass each entry from
 `batch.int64("cents")?` to `push_units` with the source's declared
@@ -1296,6 +1317,12 @@ limit when paging. See [resampling with empty periods](docs/dates.md#resample-wi
 
 ## Joining a file query
 
+For a [right or full join across files](docs/file-joins.md#reconcile-deliveries),
+`OuterJoin::new(schema, right, pairs, options)` returns `Result<OuterJoin, JoinError>`.
+Pass each scan result to `join.push(batch)`, then call `join.finish()` once
+on success. Both return `Result<RecordBatch, JoinError>` and share the
+same output cap. Drop the state on cancellation.
+
 [File joins](docs/file-joins.md) accept a resident right `RecordBatch`.
 All methods consume the plan. Each execution shares immutable lookup
 data and starts with fresh cursors and output budgets.
@@ -1329,6 +1356,11 @@ consumes the plan and returns the next one. `filter(expr)` keeps true
 rows, `with_expr(name, expr)` appends or replaces a column, `select(names)`
 projects in order and `limit(n)` counts rows at that point across batches.
 Cloning a plan lets you create independent branches.
+
+On main, [`with_expr_filtered(name, expr, predicate)`](docs/scans.md#reuse-a-difference)
+projects a column and then filters. A matching subtraction at the start of
+the predicate can read the projected column. The projection still runs
+on the entire batch before the filter starts.
 
 | Input | Visit or collect | Reader |
 | --- | --- | --- |
@@ -1416,6 +1448,7 @@ including the last one. Errors leave completed callbacks in effect.
 | `parquet::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
 | `parquet::visit_columns(reader, names, visit)` | `Read + Seek` | Projected row group |
 | `parquet::visit_columns_i32_range(reader, names, column, low, high, visit)` or `visit_columns_i64_range` | `Read + Seek` | Projected candidate group using inclusive integer bounds |
+| `parquet::visit_filtered_i64(reader, key, low, high, payload, visit)` (on `main`) | `Read + Seek` | Matching `Vec<(i64, Option<i64>)>` pairs from one nonempty result group |
 
 - **JSON Lines** accepts up to 1 MiB per line with 8 KiB of read-ahead. See [JSON Lines](#json-lines).
 - **CSV** with `visit_with` uses the same converter as `parse_with`. The 8 KiB buffer can read ahead. `MAX_RECORD_BYTES` is 1 MiB per encoded record including the header, excluding its final line terminator. `VisitError<E>` distinguishes `ZeroBatchSize`, `Io`, `InvalidUtf8`, `RecordTooLarge`, `Csv` and `Conversion`. Record numbers start at 1 for the header. Errors discard a partial block.
@@ -1562,12 +1595,21 @@ The reader validates the whole schema, chunk metadata and size limits.
 It skips decoding and checksum checks for pages it does not need.
 For these slice functions the input is a complete file in memory. Use [bounded reads](#bounded-reads) to fetch only the selected chunks.
 
+On `main`, [visit matching pairs](docs/reading.md#read-integer-pairs-by-key)
+with `visit_filtered_i64`. Give two distinct `Int64` columns and an inclusive
+key range. Missing keys never match. Missing payload values remain null.
+Reversed bounds give `InvalidMetadata`, missing or repeated names give
+`InvalidSchema`, and the wrong type gives `UnsupportedType`. The reader
+checks every key in each visited group. It can skip the unread part of a
+required, uncompressed PLAIN V1 payload page when no key in that span
+matches. **Skipped bodies receive no checksum check.** Use a stable source.
+
 Use `write_file(&batches)` for uncompressed V1 pages without checksums. `write_file_with_compression` changes the codec. With `write_file_with_options`, choose the data page version and set `checksum: true` to add CRC32 checksums to data and dictionary pages.
 
 - **Types** include the nine flat [column types](#typed-columns), required or optional. Categorical inputs are written as `Utf8`. Timestamps support milliseconds, microseconds and nanoseconds. Second precision returns `UnsupportedType`. Nested fields are unsupported.
 - **Encodings** include PLAIN, dictionary indices and RLE booleans. Repeated Int32, Float32, Date32, Timestamp, Binary and Utf8 values use a dictionary when the chunk contains at most 256 distinct values and the estimated savings cover the header.
 - **Compression** is detected per column chunk. The codecs are `Uncompressed`, `Snappy`, `Gzip`, `Zstd` and `Lz4Raw` (Parquet LZ4_RAW). V2 pages leave definition levels uncompressed and may store values uncompressed when compression would increase their size.
-- **Integrity** checks cover every page read that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
+- **Integrity** checks cover every fully decoded page that carries a CRC32, including dictionary pages. A checksum mismatch returns `parquet::Error::InvalidPage`. Skipped row groups are not checked.
 
 Files are limited to 4,096 columns and 16,384 column chunks. Slice reads and writes allow 8,388,608 cells. The slice reader caps the total uncompressed column chunks at 512 MiB. Text, binary values and repeated field names share a 256 MiB budget.
 
