@@ -17,6 +17,9 @@ set [`RATTLE_SOURCE`](docs/getting-started.md#use-a-compiler-that-you-built).
 
 The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples, documentation examples and the AnTT build. To check only the proofs, run `./run prove`.
 
+Run `./run test-optimized` to repeat the runtime tests with `-O3`.
+This executes the same programs as `./run test`. Use `./run prove` for proofs.
+
 For changes to grouped scans, joins or scratch files, also run the
 [Linux short-write checks](tests/spill_fault/README.md). They force
 every shorter file length in two small queries and check cleanup.
