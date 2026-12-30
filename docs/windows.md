@@ -70,8 +70,11 @@ visitor to process output one batch at a time.
 ## Rank lap times within each heat
 
 On `main` after 0.4.0, use [group ranks](../API.md#group-ranks-within-a-batch)
-to assign race places or rank distinct lap times. Collect all entries for
-each heat in one batch since a later lap can change an earlier runner's rank.
+to assign race places or rank distinct lap times. A later lap can change an earlier
+runner's rank. For laps split across files, use
+[GroupRanks](../API.md#group-ranks-across-batches) with a total row
+limit and finish after the last file. Run `./run examples/rank_stream.rt`
+for a CSV example that averages a tie across files.
 
 ```rust
 use dataframe::{Column, RecordBatch};

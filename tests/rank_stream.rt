@@ -1,0 +1,116 @@
+use dataframe::{BatchError, Categorical, Column, GroupRanks, Input, RankError, RecordBatch, Scan, Schema, arrow, parquet};
+use std::io::Cursor;
+
+// Count smaller and equal cells directly without sorting or using the ranker.
+fn oracle(keys: &[Option<i64>], values: &[Option<i64>]) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let mut dense = Vec::new();
+    let mut minimum = Vec::new();
+    let mut average = Vec::new();
+    for i in 0..keys.len() {
+        let mut lower = Vec::new();
+        let mut smaller = 0;
+        let mut tied = 0;
+        for j in 0..keys.len() {
+            if keys[i] != keys[j] { continue; }
+            if values[j] == values[i] { tied += 1; }
+            if values[j] < values[i] {
+                smaller += 1;
+                if !lower.contains(&values[j]) { lower.push(values[j]); }
+            }
+        }
+        dense.push(lower.len() + 1);
+        minimum.push(smaller + 1);
+        average.push(smaller as f64 + (tied as f64 + 1.0) / 2.0);
+    }
+    (dense, minimum, average)
+}
+
+fn every_split(data: &RecordBatch, key: &str, order: &str) {
+    let n = data.len();
+    let (dense, minimum, average) = oracle(data.int64(key).unwrap(), data.int64(order).unwrap());
+    assert_eq!(dense, data.group_dense_rank(key, order).unwrap());
+    assert_eq!(minimum, data.group_min_rank(key, order).unwrap());
+    assert_eq!(average, data.group_average_rank(key, order).unwrap());
+    for i in 0..=n {
+        for j in i..=n {
+            let run = || {
+                let mut state = GroupRanks::new(key, order, n);
+                for batch in [data.slice(0, i), data.slice(i, j - i), data.slice(j, n - j)] {
+                    state.update(batch).unwrap();
+                }
+                assert_eq!(state.buffered_rows(), n);
+                state
+            };
+            assert_eq!(run().finish_dense().unwrap(), dense);
+            assert_eq!(run().finish_min().unwrap(), minimum);
+            assert_eq!(run().finish_average().unwrap(), average);
+        }
+    }
+}
+
+fn main() {
+    let data = RecordBatch::new(vec![
+        ("heat".into(), Column::Int64(vec![None, Some(2), None, Some(2), None, Some(2), None, None])),
+        ("seconds".into(), Column::Int64(vec![Some(2), Some(4), None, Some(1), None, Some(1), Some(2), Some(3)])),
+        ("memo".into(), Column::Float64(vec![None; 8])),
+    ]).unwrap();
+    every_split(&data, "heat", "seconds");
+    every_split(&data, "heat", "heat");
+    every_split(&data.slice(0, 0), "heat", "seconds");
+    assert!(GroupRanks::new("heat", "seconds", 0).finish_average().unwrap().is_empty());
+    println!("ok dense, minimum and average at every split, including empty batches");
+
+    let schema = Schema::union(&[&data]).unwrap();
+    let mut a = Cursor::new(parquet::write_file(&[data.slice(0, 2), data.slice(2, 2)]).unwrap());
+    let mut b = Cursor::new(arrow::write_file(&[data.slice(4, 4)]).unwrap());
+    let mut stream = GroupRanks::new("heat", "seconds", 8);
+    Scan::new().visit_files(&schema, [Input::parquet(&mut a), Input::arrow_file(&mut b)], |batch| {
+        stream.update(batch).unwrap();
+        true
+    }).unwrap();
+    assert_eq!(stream.finish_average().unwrap(), vec![3.5, 3.0, 1.5, 1.5, 1.5, 1.5, 3.5, 5.0]);
+
+    // The second batch reverses dictionary codes and changes unrelated fields.
+    let part = |a: &str, b: &str| RecordBatch::new(vec![
+        ("name".into(), Column::Categorical(Categorical::from_codes(
+            vec![a.to_string(), b.to_string()], vec![Some(0), Some(1)]).unwrap())),
+        ("team".into(), Column::Utf8(vec![None, None])),
+    ]).unwrap();
+    let mut labels = GroupRanks::new("team", "name", 4);
+    labels.update(part("unused", "labels").slice(0, 0)).unwrap();
+    labels.update(part("z", "a")).unwrap();
+    labels.update(part("a", "z").with_column("extra".into(), Column::Boolean(vec![Some(true), None])).unwrap()).unwrap();
+    assert_eq!(labels.finish_min().unwrap(), vec![3, 1, 1, 3]);
+    println!("ok file visitor and remapped categorical ties");
+
+    let mut small = GroupRanks::new("heat", "seconds", 7);
+    small.update(data.slice(0, 5)).unwrap();
+    assert_eq!(small.update(data.slice(5, 3)), Err(RankError::RowLimit(7)));
+    assert_eq!(small.buffered_rows(), 0);
+    assert_eq!(small.update(data.slice(0, 0)), Err(RankError::Failed));
+    assert_eq!(small.finish_dense(), Err(RankError::Failed));
+    let mut zero = GroupRanks::new("heat", "seconds", 0);
+    assert_eq!(zero.update(data.slice(0, 1)), Err(RankError::RowLimit(0)));
+    let mut missing = GroupRanks::new("memo", "absent", 8);
+    assert_eq!(missing.update(data.clone()), Err(RankError::Batch(BatchError::UnknownColumn("absent".into()))));
+    let mut floating = GroupRanks::new("heat", "memo", 8);
+    assert!(matches!(floating.update(data.slice(0, 0)), Err(RankError::Batch(BatchError::TypeMismatch { .. }))));
+    let mut changed = GroupRanks::new("heat", "seconds", 8);
+    changed.update(data.slice(0, 1)).unwrap();
+    let other = data.slice(1, 0).with_column("heat".into(), Column::Int32(Vec::new())).unwrap();
+    assert_eq!(changed.update(other), Err(RankError::Batch(BatchError::SchemaMismatch)));
+    assert_eq!(changed.finish_min(), Err(RankError::Failed));
+
+    let mut stopped = GroupRanks::new("heat", "seconds", 1);
+    let mut error = None;
+    Scan::new().visit_files(&schema, [Input::batch(data),
+        Input::parquet_path(std::path::Path::new("should-not-open"))], |batch| {
+        match stopped.update(batch) {
+            Ok(()) => true,
+            Err(reason) => { error = Some(reason); false }
+        }
+    }).unwrap();
+    assert_eq!(error, Some(RankError::RowLimit(1)));
+    assert_eq!(stopped.finish_average(), Err(RankError::Failed));
+    println!("ok row caps, error order, schema changes and early stop");
+}

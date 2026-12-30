@@ -1,0 +1,158 @@
+//! End-of-input grouped ranks for an arbitrary sequence of file batches.
+use crate::batch::same_name;
+use crate::{BatchError, Categorical, Column, RecordBatch};
+
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { from native.List use length };
+ghost { from std.Bool use true, false };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum RankError {
+    RowLimit(usize),
+    Batch(BatchError),
+    Failed,
+}
+
+/// Retain only the grouping and ordering columns. A later batch can
+/// change any earlier rank, so no result is published before finish.
+#[derive(Drop)]
+pub struct GroupRanks {
+    key: String,
+    order: String,
+    limit: usize,
+    held: Option<RecordBatch>,
+    failed: bool,
+}
+
+// A dictionary may include millions of unused labels even for zero rows.
+// Do not accumulate more labels than incoming cells across batches.
+fn prepare(batch: RecordBatch, name: &str) -> Result<RecordBatch, BatchError>
+    ensures {
+        elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ] ≡ specs.rank_check batch.columns name.now
+    }
+{
+    let Some(column) = batch.column(name) else { return Err(BatchError::UnknownColumn(name.to_string())); };
+    match column {
+        Column::Float32(_) | Column::Float64(_) =>
+            return Err(BatchError::TypeMismatch { name: name.to_string(), expected: "non-floating key" }),
+        Column::Categorical(data) => {
+            if data.labels().len() > data.len() {
+                let used = Categorical::try_encode(&data.decode())?;
+                return batch.with_column(name.to_string(), Column::Categorical(used));
+            }
+        }
+        _ => {}
+    }
+    Ok(batch)
+}
+
+// Project first so both names resolve before either type is rejected.
+// A repeated name needs only one stored column.
+fn append(
+    held: Option<RecordBatch>, batch: RecordBatch, key: &str, order: &str,
+) -> Result<RecordBatch, BatchError>
+    ensures {
+        elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]
+          ≡ specs.rank_append (specs.rank_held held) batch.columns key.now order.now
+    }
+{
+    let part = if same_name(key, order) {
+        batch.into_project(&[key])?
+    } else {
+        batch.into_project(&[key, order])?
+    };
+    let part = prepare(part, key)?;
+    let part = prepare(part, order)?;
+    match held {
+        Some(previous) => previous.concat(part),
+        None => Ok(part),
+    }
+}
+
+#[total]
+fn output<T: Drop>(ranks: Result<Vec<T>, BatchError>, limit: usize) -> Result<Vec<T>, RankError>
+    ensures { result ≡ specs.rank_output ranks limit }
+    ensures bounded { elim result [ Ok values ↦ length values ≤ limit | Err _ ↦ ⊤ ] }
+{
+    match ranks {
+        Err(error) => Err(RankError::Batch(error)),
+        Ok(values) => {
+            if values.len() > limit { return Err(RankError::RowLimit(limit)); }
+            Ok(values)
+        }
+    }
+}
+
+impl GroupRanks {
+    #[total]
+    pub fn new(key: &str, order: &str, limit: usize) -> Self
+        ensures { result ≡ record { key = key.now; order = order.now; limit = limit; held = None; failed = false } }
+    {
+        Self { key: key.to_string(), order: order.to_string(), limit, held: None, failed: false }
+    }
+
+    pub fn buffered_rows(&self) -> usize
+        ensures { result ≡ specs.rank_size (specs.rank_held self.now.held) }
+    {
+        match &self.held { Some(batch) => batch.len(), None => 0 }
+    }
+
+    /// Consume one batch. The row cap applies to the entire input.
+    /// A rejected update discards the prefix and invalidates the state.
+    pub fn update(&mut self, batch: RecordBatch) -> Result<(), RankError>
+        ensures { specs.RankUpdate self.old batch.columns self.new result }
+        ensures bounded { specs.rank_size (specs.rank_held self.new.held) ≤ self.old.limit }
+        ensures count {
+            elim result [
+                Ok _ ↦ specs.rank_size (specs.rank_held self.new.held)
+                  ≡ specs.rank_size (specs.rank_held self.old.held) + specs.height batch.columns
+              | Err _ ↦ (self.new.held ≡ None) × (self.new.failed ≡ true)
+            ]
+        }
+    {
+        let prior = self.buffered_rows();
+        let held = self.held.take();
+        if self.failed { return Err(RankError::Failed); }
+        self.failed = true;
+        let rows = batch.len();
+        if prior > self.limit || rows > self.limit - prior { return Err(RankError::RowLimit(self.limit)); }
+        let all = append(held, batch, &self.key, &self.order).map_err(|e| RankError::Batch(e))?;
+        if all.len() != prior + rows { return Err(RankError::Batch(BatchError::SchemaMismatch)); }
+        self.held = Some(all);
+        self.failed = false;
+        Ok(())
+    }
+
+    /// One plus the number of distinct smaller values in each group.
+    pub fn finish_dense(self) -> Result<Vec<usize>, RankError>
+        ensures { result ≡ specs.rank_finish specs.group_dense_rank self }
+        ensures bounded { elim result [ Ok values ↦ length values ≤ self.limit | Err _ ↦ ⊤ ] }
+    {
+        let Self { key, order, limit, held, failed } = self;
+        if failed { return Err(RankError::Failed); }
+        let Some(batch) = held else { return Ok(Vec::new()); };
+        output(batch.group_dense_rank(&key, &order), limit)
+    }
+
+    /// One plus the number of smaller rows in each group.
+    pub fn finish_min(self) -> Result<Vec<usize>, RankError>
+        ensures { result ≡ specs.rank_finish specs.group_min_rank self }
+        ensures bounded { elim result [ Ok values ↦ length values ≤ self.limit | Err _ ↦ ⊤ ] }
+    {
+        let Self { key, order, limit, held, failed } = self;
+        if failed { return Err(RankError::Failed); }
+        let Some(batch) = held else { return Ok(Vec::new()); };
+        output(batch.group_min_rank(&key, &order), limit)
+    }
+
+    /// Mean of each tie's one-based positions, in input row order.
+    pub fn finish_average(self) -> Result<Vec<f64>, RankError>
+        ensures { result ≡ specs.rank_finish specs.group_average_rank self }
+        ensures bounded { elim result [ Ok values ↦ length values ≤ self.limit | Err _ ↦ ⊤ ] }
+    {
+        let Self { key, order, limit, held, failed } = self;
+        if failed { return Err(RankError::Failed); }
+        let Some(batch) = held else { return Ok(Vec::new()); };
+        output(batch.group_average_rank(&key, &order), limit)
+    }
+}

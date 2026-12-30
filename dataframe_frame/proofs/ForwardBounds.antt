@@ -1,0 +1,132 @@
+-- Each accepted position is either in the unresolved suffix or already
+-- emitted. Splitting a stream cannot change the order of its outputs.
+mod ForwardBounds where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.dataframe_frame.specs.Forward use Reading, Ready, ForwardBatch, forward_flush, forward_output, forward_release, forward_advance, forward_checked, forward_transition, forward_step, forward_then, forward_run
+from Rattle.dataframe_frame.types use forward-ForwardWindow, forward-ForwardError
+from RattleGenerated.Prelude use Ok, Err, Option, None, Result
+from RattleIntegers.Integer use ℤ
+from native.List use length, length-append
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Path use ◌≡◌, ap, refl, subst, sym, ◌∙◌
+
+abbrev State : Type 0
+State = forward-ForwardWindow
+
+abbrev Page : Type 0
+Page = State × Ready
+
+pub flush-count : (rows : List Reading) (done : Ready)
+  → length (forward_flush rows done) ≡ length rows + length done
+flush-count [] done = omega
+flush-count (x ∷ xs) done =
+  let item = forward_output x (x ∷ xs) None in
+  omega only (flush-count xs (done ++ [ item ]), length-append done [ item ])
+
+release-count : (ahead : ℕ) (rows : List Reading) (lead : Option ℤ) (done : Ready)
+  → length rows ≤ ahead + 1
+  → let result = forward_release ahead rows lead done in
+    (length result.0 ≤ ahead) × (length result.0 + length result.1 ≡ length rows + length done)
+release-count ahead [] lead done fits = (grind, grind)
+release-count ahead (x ∷ xs) lead done fits =
+  let grown = length-append done [ forward_output x (x ∷ xs) lead ] in
+  (grind only fits, grind only grown)
+
+abbrev Balanced : State → Page → Type 0
+Balanced s page =
+  (length page.0.waiting ≤ page.0.ahead) ×
+  (length page.0.waiting + length page.1 ≡ length s.waiting + 1)
+
+advance-count : (s : State) (row : Reading) (changed : Bool)
+  → length s.waiting ≤ s.ahead → Balanced s (forward_advance s row changed)
+advance-count s row false fits =
+  let grown = length-append s.waiting [ row ] in
+  let bound = release-count s.ahead (s.waiting ++ [ row ]) row.2 [] (omega only (grown, fits)) in
+  (bound.0, omega only (bound.1, grown))
+advance-count s row true fits =
+  let bound = release-count s.ahead [ row ] row.2 (forward_flush s.waiting []) omega in
+  (bound.0, omega only (bound.1, flush-count s.waiting []))
+
+checked-count : (s : State) (row : Reading) (check : Result Bool forward-ForwardError) (page : Page)
+  → length s.waiting ≤ s.ahead → forward_checked s row check ≡ Ok page → Balanced s page
+checked-count s row (Err e) page fits ok = grind only ok
+checked-count s row (Ok changed) page fits ok =
+  let equal : forward_advance s row changed ≡ page = grind only ok in
+  subst (Balanced s) equal (advance-count s row changed fits)
+
+step-count : (s : State) (row : Reading) (page : Page)
+  → length s.waiting ≤ s.ahead → forward_step s row ≡ Ok page → Balanced s page
+step-count s row page fits ok =
+  let check = forward_transition s.last row s.seen in
+  let good : forward_checked s row check ≡ Ok page = grind only ok in
+  checked-count s row check page fits good
+
+accepted : (step : ForwardBatch) (next : Page → ForwardBatch) (out : Page) (P : Type 0)
+  → forward_then step next ≡ Ok out → ((page : Page) → step ≡ Ok page → next page ≡ Ok out → P) → P
+accepted (Err e) next out P ok each = grind only ok
+accepted (Ok page) next out P ok each = each page refl ok
+
+pub run-count : (s : State) (rows : List Reading) (done : Ready) (out : Page)
+  → length s.waiting ≤ s.ahead → forward_run s rows done ≡ Ok out
+  → (length out.0.waiting ≤ out.0.ahead) ×
+    (length out.0.waiting + length out.1 ≡ length s.waiting + length rows + length done)
+run-count s [] done out fits ok = (grind only (fits, ok), grind only ok)
+run-count s (x ∷ xs) done out fits ok =
+  accepted (forward_step s x) (λ next. forward_run next.0 xs (done ++ next.1)) out
+    ((length out.0.waiting ≤ out.0.ahead) ×
+     (length out.0.waiting + length out.1 ≡ length s.waiting + length (x ∷ xs) + length done))
+    ok λ page added rest.
+    let first = step-count s x page fits added in
+    let more = run-count page.0 xs (done ++ page.1) out first.0 rest in
+    (more.0, omega only (more.1, first.1, length-append done page.1))
+
+-- Finishing the last suffix accounts for every accepted input exactly once.
+pub whole-count : (s : State) (rows : List Reading) (out : Page)
+  → s.waiting ≡ [] → forward_run s rows [] ≡ Ok out
+  → length out.1 + length (forward_flush out.0.waiting []) ≡ length rows
+whole-count s rows out start ok =
+  let counts = run-count s rows [] out (grind only start) ok in
+  let empty : length s.waiting ≡ 0 = grind only start in
+  omega only (counts.1, empty, flush-count out.0.waiting [])
+
+abbrev prepend : Ready → ForwardBatch → ForwardBatch
+prepend prefix (Err e) = Err e
+prepend prefix (Ok it) = Ok (it.0, prefix ++ it.1)
+
+abbrev pub resume : ForwardBatch → List Reading → ForwardBatch
+resume (Err e) right = Err e
+resume (Ok it) right = prepend it.1 (forward_run it.0 right [])
+
+through : (step : ForwardBatch) (left right : Page → ForwardBatch)
+  (finish : ForwardBatch → ForwardBatch) → ((e : forward-ForwardError) → finish (Err e) ≡ Err e)
+  → ((it : Page) → left it ≡ finish (right it))
+  → forward_then step left ≡ finish (forward_then step right)
+through (Err e) left right finish failed each = sym (failed e)
+through (Ok it) left right finish failed each = each it
+
+prefix-run : (s : State) (rows : List Reading) (prefix done : Ready)
+  → forward_run s rows (prefix ++ done) ≡ prepend prefix (forward_run s rows done)
+prefix-run s [] prefix done = refl
+prefix-run s (x ∷ xs) prefix done =
+  through (forward_step s x)
+    (λ it. forward_run it.0 xs ((prefix ++ done) ++ it.1))
+    (λ it. forward_run it.0 xs (done ++ it.1))
+    (prepend prefix) (λ e. refl) λ it.
+      ap (forward_run it.0 xs) (append_assoc prefix done it.1)
+      ∙ prefix-run it.0 xs prefix (done ++ it.1)
+
+run-both : (s : State) (left right : List Reading) (done : Ready)
+  → forward_run s (left ++ right) done ≡ resume (forward_run s left done) right
+run-both s [] right done =
+  ap (forward_run s right) (sym (append-nil done)) ∙ prefix-run s right done []
+run-both s (x ∷ xs) right done =
+  through (forward_step s x)
+    (λ it. forward_run it.0 (xs ++ right) (done ++ it.1))
+    (λ it. forward_run it.0 xs (done ++ it.1))
+    (λ batch. resume batch right) (λ e. refl) λ it.
+      run-both it.0 xs right (done ++ it.1)
+
+pub batch-equivalence : (s : State) (left right : List Reading)
+  → forward_run s (left ++ right) [] ≡ resume (forward_run s left []) right
+batch-equivalence s left right = run-both s left right []

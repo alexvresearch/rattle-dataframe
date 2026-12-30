@@ -938,6 +938,34 @@ checking their types in the same order. A missing name gives
 `BatchError::TypeMismatch` with the expected type `"non-floating key"`.
 A valid empty batch returns an empty vector.
 
+### Group ranks across batches
+
+On main after 0.4.0, use `GroupRanks::new(key, order, max_rows)` when
+a group can recur in later batches. Pass each owned `RecordBatch` to
+`update` in input order. The state keeps the two named columns, or one
+when they coincide. Other columns can change. The selected types must
+stay the same, even for empty batches. Categorical codes may differ.
+
+| Call | Result |
+| --- | --- |
+| `state.update(batch)` | `Result<(), RankError>` |
+| `state.buffered_rows()` | Number of rows retained across all batches |
+| `state.finish_dense()` | `Result<Vec<usize>, RankError>` |
+| `state.finish_min()` | `Result<Vec<usize>, RankError>` |
+| `state.finish_average()` | `Result<Vec<f64>, RankError>` |
+
+Each finish consumes the state and returns one rank per row in arrival
+order. The [batch ranking rules](#group-ranks-within-a-batch) apply to
+the complete input. Finishing without an update gives an empty vector.
+With no batch there are no column names to validate.
+
+The row limit is checked before resolving names or appending a batch.
+Exceeding it gives `RankError::RowLimit(max_rows)`. Other batch failures
+give `RankError::Batch(error)`. A failed update releases all held rows.
+Later updates and finish return `RankError::Failed`. The row limit does
+not bound bytes in strings or binary values. See the
+[two-file visitor](examples/rank_stream.rt) for error handling.
+
 ### Editing batches and handling nulls
 
 | Call | Behavior |

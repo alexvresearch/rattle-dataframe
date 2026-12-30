@@ -1,0 +1,65 @@
+use dataframe::{DataFrame, ForwardError, ForwardRow, ForwardWindow};
+
+fn main() {
+    // Ties use arrival order. The null occupies a position, even as a lead.
+    let rows: [(i64, i64, Option<i64>); 7] = [
+        (1, 4, Some(3)), (1, 4, None), (1, 4, Some(8)), (1, 6, Some(-2)),
+        (2, 1, None), (2, 9, None), (3, 0, Some(99)),
+    ];
+    let expected = [
+        (Some(8), Some(8), 3usize), (Some(-2), Some(8), 3),
+        (None, Some(8), 2), (None, Some(-2), 1),
+        (None, None, 2), (None, None, 1), (None, Some(99), 1),
+    ];
+    for a in 0usize..8 {
+        for b in a..8 {
+            let mut state = ForwardWindow::new(2, 2, 7).unwrap();
+            let mut output: Vec<ForwardRow> = Vec::new();
+            for part in [&rows[0..a], &rows[a..b], &rows[b..7]] {
+                let (next, ready) = state.push(&DataFrame::new(part.to_vec())).unwrap();
+                output.extend_from_slice(&ready);
+                assert!(next.pending() <= 2);
+                assert_eq!(output.len() + next.pending(), next.count());
+                state = next;
+            }
+            output.extend_from_slice(&state.finish());
+            assert_eq!(output.len(), rows.len());
+            for i in 0usize..7 {
+                let result = output[i];
+                assert_eq!((result.group, result.order, result.value), rows[i]);
+                assert_eq!((result.lead, result.maximum, result.rows), expected[i]);
+            }
+        }
+    }
+    let all = DataFrame::new(rows.to_vec());
+    let (now, same) = ForwardWindow::new(0, 0, 7).unwrap().push(&all).unwrap();
+    assert_eq!(now.pending(), 0);
+    assert_eq!(same.len(), 7);
+    assert_eq!(now.finish().len(), 0);
+    for row in &same {
+        assert_eq!((row.lead, row.maximum, row.rows), (row.value, row.value, 1usize));
+    }
+
+    let (next, ready) = ForwardWindow::new(1, 2, 7).unwrap().push(&all).unwrap();
+    assert_eq!(ready[0].lead, None);
+    assert_eq!(ready[0].rows, 2);
+    assert_eq!(ready[3].lead, None);
+    assert_eq!(ready[3].rows, 1);
+    assert_eq!(next.finish().len(), 1);
+
+    assert_eq!(ForwardWindow::new(3, 2, 7).unwrap_err(), ForwardError::LookaheadLimit);
+    let (full, _) = ForwardWindow::new(2, 2, 3).unwrap()
+        .push(&DataFrame::new(rows[0..3].to_vec())).unwrap();
+    assert_eq!(full.push(&DataFrame::new(rows[3..4].to_vec())).unwrap_err(), ForwardError::RowLimit);
+    let (empty, initial) = ForwardWindow::new(2, 2, 0).unwrap().push(&DataFrame::new(vec![])).unwrap();
+    assert_eq!(initial.len(), 0);
+    assert_eq!(empty.push(&all).unwrap_err(), ForwardError::RowLimit);
+    for bad in [(1i64, 3i64, None), (0, 10, Some(5))] {
+        let (start, _) = ForwardWindow::new(2, 2, 7).unwrap().push(&DataFrame::new(rows[0..2].to_vec())).unwrap();
+        assert_eq!(start.push(&DataFrame::new(vec![bad])).unwrap_err(), ForwardError::Unsorted(2));
+    }
+    // A closed group may not appear again, even with a larger order key.
+    let reopened = DataFrame::new(vec![rows[0], rows[4], rows[3]]);
+    assert_eq!(ForwardWindow::new(2, 2, 7).unwrap().push(&reopened).unwrap_err(), ForwardError::Unsorted(2));
+    println!("ok grouped forward windows across 36 batch splits, caps and order errors");
+}

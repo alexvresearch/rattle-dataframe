@@ -1,0 +1,155 @@
+//! Forward maxima and leads over consecutive, ordered groups.
+use crate::DataFrame;
+
+ghost { from std.List use [] };
+ghost { from RattleGenerated.Prelude use None };
+
+type Reading = (i64, i64, Option<i64>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum ForwardError {
+    LookaheadLimit,
+    RowLimit,
+    Unsorted(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct ForwardRow {
+    pub group: i64,
+    pub order: i64,
+    pub value: Option<i64>,
+    pub lead: Option<i64>,
+    pub maximum: Option<i64>,
+    pub rows: usize,
+}
+
+/// Only the unresolved suffix of the most recent group crosses a batch boundary.
+/// Carry is O(ahead) rows. Each output scans at most ahead + 1 readings.
+/// A push can return the entire previous suffix as well as rows from the batch.
+#[derive(Debug, Drop)]
+pub struct ForwardWindow {
+    ahead: usize,
+    limit: usize,
+    seen: usize,
+    last: Option<(i64, i64)>,
+    waiting: Vec<Reading>,
+}
+
+fn larger(current: Option<i64>, value: Option<i64>) -> Option<i64>
+    ensures { result ≡ specs.forward_larger current value }
+{
+    let Some(x) = value else { return current; };
+    let Some(y) = current else { return Some(x); };
+    if x > y { Some(x) } else { Some(y) }
+}
+
+fn maximum(rows: &[Reading]) -> Option<i64>
+    ensures { result ≡ specs.forward_max rows.now None }
+{
+    let mut best = None;
+    for row in rows {
+        best = larger(best, row.2);
+    }
+    best
+}
+
+fn emit(first: Reading, rows: &[Reading], lead: Option<i64>) -> ForwardRow
+    ensures { result ≡ specs.forward_output first rows.now lead }
+{
+    ForwardRow {
+        group: first.0, order: first.1, value: first.2, lead,
+        maximum: maximum(rows), rows: rows.len(),
+    }
+}
+
+// The current group has ended. Its remaining leads are outside the group.
+fn flush(rows: &[Reading], output: Vec<ForwardRow>) -> Vec<ForwardRow>
+    ensures { result ≡ specs.forward_flush rows.now output }
+{
+    let mut remaining = rows;
+    let mut done = output;
+    while let Some((first, tail)) = remaining.split_first() {
+        done.push(emit(*first, remaining, None));
+        remaining = tail;
+    }
+    done
+}
+
+fn release(ahead: usize, rows: Vec<Reading>, lead: Option<i64>, output: Vec<ForwardRow>) -> (Vec<Reading>, Vec<ForwardRow>)
+    ensures { result ≡ specs.forward_release ahead rows lead output }
+{
+    if rows.len() <= ahead { return (rows, output); }
+    let mut done = output;
+    let Some((first, _)) = rows.split_first() else { return (Vec::new(), done); };
+    done.push(emit(*first, &rows, lead));
+    let mut waiting = rows;
+    (waiting.split_off(1), done)
+}
+
+fn transition(last: Option<(i64, i64)>, row: Reading, index: usize) -> Result<bool, ForwardError>
+    ensures { result ≡ specs.forward_transition last row index }
+{
+    let Some((key, order)) = last else { return Ok(false); };
+    if row.0 < key || (row.0 == key && row.1 < order) { return Err(ForwardError::Unsorted(index)); }
+    Ok(row.0 != key)
+}
+
+impl ForwardWindow {
+    /// Bound the requested number of later positions and total accepted rows.
+    pub fn new(ahead: usize, max_lookahead: usize, max_rows: usize) -> Result<Self, ForwardError>
+        ensures { result ≡ specs.forward_new ahead max_lookahead max_rows }
+    {
+        if ahead > max_lookahead { return Err(ForwardError::LookaheadLimit); }
+        Ok(Self { ahead, limit: max_rows, seen: 0, last: None, waiting: Vec::new() })
+    }
+
+    pub fn count(&self) -> usize
+        ensures { result ≡ self.now.seen }
+    { self.seen }
+
+    pub fn pending(&self) -> usize
+        ensures { result ≡ length self.now.waiting }
+    { self.waiting.len() }
+
+    fn step(self, row: Reading) -> Result<(Self, Vec<ForwardRow>), ForwardError>
+        ensures { result ≡ specs.forward_step self row }
+    {
+        if self.seen >= self.limit { return Err(ForwardError::RowLimit); }
+        let changed = transition(self.last, row, self.seen)?;
+        let Self { ahead, limit, seen, last: _, waiting } = self;
+        let (mut rows, ready) = if changed {
+            (Vec::new(), flush(&waiting, Vec::new()))
+        } else {
+            (waiting, Vec::new())
+        };
+        rows.push(row);
+        let (waiting, done) = release(ahead, rows, row.2, ready);
+        Ok((Self { ahead, limit, seen: seen + 1, last: Some((row.0, row.1)), waiting }, done))
+    }
+
+    /// Accept nondecreasing (group, order) pairs. Ties retain input order.
+    /// Null measurements occupy positions. The maximum ignores them, while
+    /// the lead reads exactly ahead positions later. A shorter window has no
+    /// lead. A zero lookahead returns the current measurement immediately.
+    /// RowLimit precedes the order check. Unsorted carries the zero-based
+    /// stream index. An error consumes this stream without a partial batch.
+    pub fn push(self, batch: &DataFrame<Reading>) -> Result<(Self, Vec<ForwardRow>), ForwardError>
+        ensures { result ≡ specs.forward_run self batch.now.rows [] }
+    {
+        let mut state = self;
+        let mut output = Vec::new();
+        for row in batch.rows() {
+            let (next, ready) = state.step(*row)?;
+            output.extend_from_slice(&ready);
+            state = next;
+        }
+        Ok((state, output))
+    }
+
+    /// Resolve the final group's partial windows and close the stream.
+    pub fn finish(self) -> Vec<ForwardRow>
+        ensures { result ≡ specs.forward_flush self.waiting [] }
+    {
+        flush(&self.waiting, Vec::new())
+    }
+}

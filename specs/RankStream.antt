@@ -1,0 +1,102 @@
+from RattleGenerated.Prelude use List, Option, Some, None, Result, Ok, Err, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use ◌+◌
+from Rattle.dataframe.specs.Changes use concatenated
+from Rattle.dataframe.specs.Columns use Table, column_of, height, placement, same_name
+from Rattle.dataframe.specs.Picks use project_table
+from Rattle.dataframe.specs.Reductions use key_label
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-RecordBatch, rank_stream-GroupRanks, rank_stream-RankError
+from native.Bool use eqb, ltb
+from std.Bool use cond
+from std.List use map
+from Rattle.dataframe.specs.Categories use encoded, label_of
+
+abbrev pub rank_held : Option batch-RecordBatch → Option Table
+rank_held None = None
+rank_held (Some batch) = Some batch.columns
+
+abbrev pub rank_size : Option Table → ℕ
+rank_size None = 0
+rank_size (Some table) = height table
+
+abbrev pub rank_type : Table → List ℕ → Option batch-Column → Result Table batch-BatchError
+rank_type _ name None = Err (batch-BatchError.UnknownColumn name)
+rank_type _ name (Some (batch-Column.Float32 _)) = Err (batch-BatchError.TypeMismatch name (record { now = key_label }))
+rank_type _ name (Some (batch-Column.Float64 _)) = Err (batch-BatchError.TypeMismatch name (record { now = key_label }))
+rank_type table name (Some (batch-Column.Categorical it)) =
+  cond (ltb (length it.codes) (length it.labels))
+    (elim (encoded (map (label_of it.labels) it.codes)) [
+        Err error ↦ Err error
+      | Ok used ↦ placement name (batch-Column.Categorical used) table
+      ]) (Ok table)
+rank_type table _ (Some _) = Ok table
+
+abbrev pub rank_check : Table → List ℕ → Result Table batch-BatchError
+rank_check table name = rank_type table name (column_of name table)
+
+-- Project by name before appending. No other columns enter the ranking.
+abbrev pub rank_fields : Table → (key order : List ℕ) → Result Table batch-BatchError
+rank_fields table key order = cond (same_name key order)
+  (project_table [ record { now = key } ] table)
+  (project_table (record { now = key } ∷ record { now = order } ∷ []) table)
+
+abbrev pub rank_append : Option Table → Table → (key order : List ℕ) → Result Table batch-BatchError
+rank_append held batch key order = elim (rank_fields batch key order) [
+    Err error ↦ Err error
+  | Ok part ↦ elim (rank_check part key) [
+      Err error ↦ Err error
+    | Ok keyed ↦ elim (rank_check keyed order) [
+        Err error ↦ Err error
+      | Ok ready ↦ elim held [ None ↦ Ok ready | Some previous ↦ concatenated previous ready ]
+      ]
+    ]
+  ]
+
+-- Exact cumulative input charge, including a batch that spans several groups.
+abbrev pub rank_step : Option Table → Table → (key order : List ℕ) → ℕ → Result Table rank_stream-RankError
+rank_step held batch key order limit =
+  let total = rank_size held + height batch in
+  cond (ltb limit total) (Err (rank_stream-RankError.RowLimit limit))
+    (elim (rank_append held batch key order) [
+        Err error ↦ Err (rank_stream-RankError.Batch error)
+      | Ok table ↦ cond (eqb (height table) total) (Ok table)
+          (Err (rank_stream-RankError.Batch batch-BatchError.SchemaMismatch))
+      ])
+
+abbrev pub rank_next : rank_stream-GroupRanks → Table → Result Table rank_stream-RankError
+rank_next state batch = cond state.failed (Err rank_stream-RankError.Failed)
+  (rank_step (rank_held state.held) batch state.key state.order state.limit)
+
+abbrev pub RankUpdate : rank_stream-GroupRanks → Table → rank_stream-GroupRanks → Result ⊤ rank_stream-RankError → Type 0
+RankUpdate before batch after result =
+  (after.key ≡ before.key) × (after.order ≡ before.order) × (after.limit ≡ before.limit)
+  × elim result as (λ _. Type 0) [
+      Err error ↦ (rank_next before batch ≡ Err error) × (after.failed ≡ true) × (after.held ≡ None)
+    | Ok _ ↦ (after.failed ≡ false) × elim after.held as (λ _. Type 0) [
+        None ↦ ⊥
+      | Some held ↦ rank_next before batch ≡ Ok held.columns
+      ]
+    ]
+
+abbrev pub rank_output : {A : Type 0} → Result (List A) batch-BatchError → ℕ → Result (List A) rank_stream-RankError
+rank_output (Err error) _ = Err (rank_stream-RankError.Batch error)
+rank_output (Ok values) limit = cond (ltb limit (length values)) (Err (rank_stream-RankError.RowLimit limit)) (Ok values)
+
+abbrev pub RankMethod : Type 0 → Type 0
+RankMethod A = Table → List ℕ → List ℕ → Result (List A) batch-BatchError
+
+-- Each finish method is the existing whole-table rank applied once.
+abbrev pub rank_end : {A : Type 0} → RankMethod A → (key order : List ℕ) → ℕ → Option Table → Result (List A) rank_stream-RankError
+rank_end _ _ _ _ None = Ok []
+rank_end method key order limit (Some table) = rank_output (method table key order) limit
+
+abbrev pub rank_finish : {A : Type 0} → RankMethod A → rank_stream-GroupRanks → Result (List A) rank_stream-RankError
+rank_finish method state = cond state.failed (Err rank_stream-RankError.Failed)
+  (rank_end method state.key state.order state.limit (rank_held state.held))
+
+-- A complete run, stopping at the first rejected batch.
+abbrev pub rank_run : {A : Type 0} → RankMethod A → (key order : List ℕ) → ℕ → Option Table → List Table → Result (List A) rank_stream-RankError
+rank_run method key order limit held [] = rank_end method key order limit held
+rank_run method key order limit held (batch ∷ rest) = elim (rank_step held batch key order limit) [
+    Err error ↦ Err error
+  | Ok table ↦ rank_run method key order limit (Some table) rest
+  ]

@@ -1,0 +1,89 @@
+from RattleGenerated.Prelude use ThisTarget
+mod RankStream ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.dataframe.specs use RankMethod, Table, rank_output, rank_step, rank_run, rank_append, same_name, group_ranks, average_ranks, rank_values, scatter, scatter_average
+from Rattle.dataframe.types use batch-Column, batch-BatchError, rank_stream-RankError
+from Rattle.dataframe_frame.specs use midrank, ties
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, None, Some, [], ◌∷◌, ℤ
+from RattleIeee.Float use Float
+from native.List use length, length-append, length-set, set
+from std.Bool use Bool, false, true
+from std.List use ◌++◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+
+-- Scattering a group never adds or loses a position, even for a tie.
+scatter-size : (out rows ranks : List ℕ) → length (scatter out rows ranks) ≡ length out
+scatter-size _ [] _ = refl
+scatter-size _ (_ ∷ _) [] = refl
+scatter-size out (row ∷ rows) (rank ∷ ranks) =
+  scatter-size (set out row rank) rows ranks ∙ length-set out row rank
+
+midpoint-size : (out : List Float) (rows ranks counts : List ℕ)
+  → length (scatter_average out rows ranks counts) ≡ length out
+midpoint-size _ [] _ _ = refl
+midpoint-size _ (_ ∷ _) [] _ = refl
+midpoint-size out (row ∷ rows) (rank ∷ ranks) counts =
+  midpoint-size (set out row (midrank rank counts)) rows ranks counts ∙ length-set out row (midrank rank counts)
+
+pub integer-rank-size : {K : Type 0} (dense : Bool) (cmp : K → K → Ordering) (values : List (Option K))
+  (groups : List (List ℕ)) (out : List ℕ) → length (group_ranks dense cmp values groups out) ≡ length out
+integer-rank-size _ _ _ [] _ = refl
+integer-rank-size dense cmp values (rows ∷ rest) out =
+  let ranks = rank_values dense cmp values rows in
+  integer-rank-size dense cmp values rest (scatter out rows ranks) ∙ scatter-size out rows ranks
+
+pub average-rank-size : {K : Type 0} (cmp : K → K → Ordering) (values : List (Option K))
+  (groups : List (List ℕ)) (out : List Float) → length (average_ranks cmp values groups out) ≡ length out
+average-rank-size _ _ [] _ = refl
+average-rank-size cmp values (rows ∷ rest) out =
+  let ranks = rank_values false cmp values rows in
+  average-rank-size cmp values rest (scatter_average out rows ranks (ties ranks)) ∙ midpoint-size out rows ranks (ties ranks)
+
+output-bounded : {A : Type 0} (scores : Result (List A) batch-BatchError) (limit : ℕ) (out : List A)
+  → rank_output scores limit ≡ Ok out → length out ≤ limit
+output-bounded (Err _) _ _ never = absurd (grind only never)
+output-bounded (Ok values) limit out got = grind only got
+
+-- The output cap is global even for an arbitrary sequence of batches.
+pub run-bounded : {A : Type 0} (method : RankMethod A) (key order : List ℕ) (limit : ℕ)
+  (held : Option Table) (parts : List Table) (out : List A)
+  → rank_run method key order limit held parts ≡ Ok out → length out ≤ limit
+run-bounded method key order limit None [] out got =
+  let empty : out ≡ [] = grind only got in let size = ap length empty in omega size
+run-bounded method key order limit (Some table) [] out got = output-bounded (method table key order) limit out got
+run-bounded method key order limit held (batch ∷ rest) out got =
+  let more : (next : Table) × (rank_run method key order limit (Some next) rest ≡ Ok out) =
+        step (rank_step held batch key order limit) got in
+  run-bounded method key order limit (Some more.0) rest out more.1
+  where
+    step : (result : Result Table rank_stream-RankError)
+      → elim result [ Err e ↦ Err e | Ok next ↦ rank_run method key order limit (Some next) rest ] ≡ Ok out
+      → (next : Table) × (rank_run method key order limit (Some next) rest ≡ Ok out)
+    step (Err _) never = absurd (grind only never)
+    step (Ok next) done = (next, done)
+
+-- A concrete split law for nullable Int64 keys and order values. No
+-- assumptions on their contents, ordering, nulls or tie boundaries.
+abbrev pair-table : (key order : List ℕ) (keys values : List (Option ℤ)) → Table
+pair-table key order keys values =
+  (key, batch-Column.Int64 keys) ∷ (order, batch-Column.Int64 values) ∷ []
+
+pub split-ranks : {A : Type 0} (method : RankMethod A) (key order : List ℕ)
+  (a b x y : List (Option ℤ)) (limit : ℕ)
+  → same_name key order ≡ false → length a + length b ≤ limit
+  → rank_run method key order limit None (pair-table key order a x ∷ pair-table key order b y ∷ [])
+    ≡ rank_output (method (pair-table key order (a ++ b) (x ++ y)) key order) limit
+split-ranks method key order a b x y limit apart fits =
+  let k : same_name key key ≡ true = (text_eq-eq key key).1 refl in
+  let v : same_name order order ≡ true = (text_eq-eq order order).1 refl in
+  let left = pair-table key order a x in
+  let right = pair-table key order b y in
+  let all = pair-table key order (a ++ b) (x ++ y) in
+  let one : rank_append None left key order ≡ Ok left = grind only (k, v, apart) in
+  let two : rank_append (Some left) right key order ≡ Ok all = grind only (k, v, apart) in
+  let first : rank_step None left key order limit ≡ Ok left = grind only (one, fits) in
+  let second : rank_step (Some left) right key order limit ≡ Ok all = grind only (two, fits, length-append a b) in
+  grind only (first, second)

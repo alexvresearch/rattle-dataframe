@@ -1,0 +1,80 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], false, ◌∷◌, ◌++◌, length, ℕ
+from Prim.Native.Nat use ◌+◌
+from Rattle.dataframe_frame.types use forward-ForwardWindow, forward-ForwardRow, forward-ForwardError
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, ℤ
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+abbrev pub Reading : Type 0
+Reading = ℤ × ℤ × Option ℤ
+
+abbrev pub Ready : Type 0
+Ready = List forward-ForwardRow
+
+abbrev pub ForwardBatch : Type 0
+ForwardBatch = Result (forward-ForwardWindow × Ready) forward-ForwardError
+
+abbrev pub forward_larger : Option ℤ → Option ℤ → Option ℤ
+forward_larger current None = current
+forward_larger None (Some x) = Some x
+forward_larger (Some y) (Some x) = Some (cond (ltb_ℤ y x) x y)
+
+abbrev pub forward_max : List Reading → Option ℤ → Option ℤ
+forward_max [] best = best
+forward_max (row ∷ rows) best = forward_max rows (forward_larger best row.2)
+
+abbrev pub forward_output : Reading → List Reading → Option ℤ → forward-ForwardRow
+forward_output first rows lead =
+  record { group = first.0; order = first.1; value = first.2; lead = lead;
+           maximum = forward_max rows None; rows = length rows; }
+
+-- Every unfinished position sees just its own group's remaining suffix.
+abbrev pub forward_flush : List Reading → Ready → Ready
+forward_flush [] done = done
+forward_flush (x ∷ xs) done =
+  forward_flush xs (done ++ [ forward_output x (x ∷ xs) None ])
+
+abbrev pub forward_pop : List Reading → Option ℤ → Ready → List Reading × Ready
+forward_pop [] lead output = ([], output)
+forward_pop (x ∷ xs) lead output = (xs, output ++ [ forward_output x (x ∷ xs) lead ])
+
+abbrev pub forward_release : ℕ → List Reading → Option ℤ → Ready → List Reading × Ready
+forward_release ahead rows lead output =
+  cond (leb (length rows) ahead) (rows, output) (forward_pop rows lead output)
+
+abbrev pub forward_transition : Option (ℤ × ℤ) → Reading → ℕ → Result Bool forward-ForwardError
+forward_transition None row index = Ok false
+forward_transition (Some last) row index =
+  cond (ltb_ℤ row.0 last.0 || (eqb_ℤ row.0 last.0 && ltb_ℤ row.1 last.1))
+    (Err (forward-ForwardError.Unsorted index)) (Ok (not (eqb_ℤ row.0 last.0)))
+
+abbrev pub forward_new : ℕ → ℕ → ℕ → Result forward-ForwardWindow forward-ForwardError
+forward_new ahead cap limit =
+  cond (ltb cap ahead) (Err forward-ForwardError.LookaheadLimit)
+    (Ok (record { ahead = ahead; limit = limit; seen = 0; last = None; waiting = []; }))
+
+abbrev pub forward_advance : forward-ForwardWindow → Reading → Bool → forward-ForwardWindow × Ready
+forward_advance s row changed =
+  let pending = cond changed [] s.waiting in
+  let ready = cond changed (forward_flush s.waiting []) [] in
+  let released = forward_release s.ahead (pending ++ [ row ]) row.2 ready in
+  (record { ahead = s.ahead; limit = s.limit; seen = s.seen + 1;
+            last = Some (row.0, row.1); waiting = released.0; }, released.1)
+
+abbrev pub forward_checked : forward-ForwardWindow → Reading → Result Bool forward-ForwardError → ForwardBatch
+forward_checked s row (Err e) = Err e
+forward_checked s row (Ok changed) = Ok (forward_advance s row changed)
+
+abbrev pub forward_step : forward-ForwardWindow → Reading → ForwardBatch
+forward_step s row =
+  cond (leb s.limit s.seen) (Err forward-ForwardError.RowLimit)
+    (forward_checked s row (forward_transition s.last row s.seen))
+
+abbrev pub forward_then : ForwardBatch → (forward-ForwardWindow × Ready → ForwardBatch) → ForwardBatch
+forward_then (Err e) next = Err e
+forward_then (Ok it) next = next it
+
+abbrev pub forward_run : forward-ForwardWindow → List Reading → Ready → ForwardBatch
+forward_run s [] done = Ok (s, done)
+forward_run s (row ∷ rows) done =
+  forward_then (forward_step s row) (λ next. forward_run next.0 rows (done ++ next.1))

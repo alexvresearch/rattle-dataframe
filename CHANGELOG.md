@@ -18,6 +18,10 @@
   with `parquet::visit_filtered_i64`. On eligible files it skips unmatched
   payload data and the corresponding checksum checks.
 
+- [Group ranks across batches](API.md#group-ranks-across-batches) retain
+  the selected columns up to a caller-supplied row limit and resolve ties
+  across files at finish.
+
 - [Standalone lists and structs](API.md#lists-and-structs) preserve nullable
   items, empty lists and physical child rows beneath null parents.
 
