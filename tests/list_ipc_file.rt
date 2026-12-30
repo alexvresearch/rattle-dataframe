@@ -1,0 +1,94 @@
+use dataframe::{Column, NestedColumn, NestedError};
+use dataframe::arrow::{Error, ListIpcError, read_list_i64_file, write_list_i64_file};
+
+fn read(bytes: &[u8]) -> Result<NestedColumn, ListIpcError> {
+    read_list_i64_file(bytes, "samples", "element")
+}
+
+fn round_trip(input: &NestedColumn) -> Vec<u8> {
+    let file = write_list_i64_file(input, "samples", "element", usize::MAX).unwrap();
+    let restored = read(&file).unwrap();
+    assert_eq!(restored.len(), input.len());
+    assert_eq!(restored.levels()[0].offsets(), input.levels()[0].offsets());
+    assert_eq!(restored.levels()[0].validity(), input.levels()[0].validity());
+    assert_eq!(restored.flat_values(), input.flat_values());
+    assert_eq!(write_list_i64_file(&restored, "samples", "element", file.len()).unwrap(), file);
+    file
+}
+
+// Locate the writer's fields via the little-endian lengths and links.
+// The reader must reject a corrupt footer even when the stream is intact.
+fn word(bytes: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+}
+
+fn changed(file: &[u8], at: usize, byte: u8) -> ListIpcError {
+    let mut copy = file.to_vec();
+    assert!(copy[at] != byte);
+    copy[at] = byte;
+    read(&copy).unwrap_err()
+}
+
+fn schema_name(file: &[u8], mut pos: usize, end: usize) -> usize {
+    while pos + 7 <= end {
+        if &file[pos..pos + 7] == &b"samples"[..] { return pos; }
+        pos += 1;
+    }
+    panic!("missing fixture name")
+}
+
+fn malformed(file: &[u8]) {
+    for n in 0usize..file.len() { assert!(read(&file[..n]).is_err()); }
+    assert_eq!(changed(file, 0, 0), ListIpcError::Framing(Error::InvalidMagic));
+    assert_eq!(changed(file, file.len() - 1, 0), ListIpcError::Framing(Error::InvalidMagic));
+    assert!(matches!(read_list_i64_file(file, "samples", "other"), Err(ListIpcError::Schema(Error::SchemaMismatch))));
+    let oversized = "a".repeat(1024 * 1024);
+    assert!(matches!(read_list_i64_file(&[], &oversized, "b"), Err(ListIpcError::Schema(Error::LimitExceeded))));
+
+    let length_at = file.len() - 10;
+    let footer = length_at - word(file, length_at);
+    let block = length_at - 24;
+    let start = word(file, block);
+    let body = start + word(file, block + 8);
+    let eos = body + word(file, block + 16);
+    assert_eq!(eos + 8, footer);
+    assert_eq!(start, 16 + word(file, 12));
+    assert_eq!(changed(file, schema_name(file, 16, start), b'x'), ListIpcError::Schema(Error::SchemaMismatch));
+    assert_eq!(changed(file, schema_name(file, footer, block), b'x'), ListIpcError::Schema(Error::SchemaMismatch));
+    // Make the footer dictionary slot alias the nonempty record vector.
+    assert_eq!(changed(file, footer + 12, 12), ListIpcError::Framing(Error::UnsupportedEncoding));
+    assert_eq!(changed(file, block - 4, 0), ListIpcError::Framing(Error::InvalidMetadata));
+    for at in [block, block + 8, block + 16] {
+        assert_eq!(changed(file, at, file[at] ^ 8), ListIpcError::Framing(Error::InvalidMetadata));
+    }
+    let mut extra = file[..eos].to_vec();
+    extra.extend_from_slice(&file[start..eos]);
+    extra.extend_from_slice(&file[eos..]);
+    assert!(matches!(read(&extra), Err(ListIpcError::Framing(Error::InvalidMetadata))));
+    let mut missing = file[..eos].to_vec();
+    missing.extend_from_slice(&file[footer..]);
+    assert!(matches!(read(&missing), Err(ListIpcError::Framing(Error::Truncated))));
+
+    // The batch header points at the node vector. Reject excessive counts
+    // before following either column's data buffers.
+    let header = start + 8 + 24 + word(file, start + 8 + 24);
+    let nodes = header + 16 + word(file, header + 16) + 4;
+    assert_eq!(changed(file, header + 11, 1), ListIpcError::Framing(Error::LimitExceeded));
+    assert_eq!(changed(file, nodes + 19, 1), ListIpcError::Items(Error::LimitExceeded));
+    assert_eq!(changed(file, body, 15), ListIpcError::Parent(Error::InvalidBuffer));
+    assert_eq!(changed(file, body + 8, 1), ListIpcError::Layout(NestedError::Start));
+}
+
+fn main() {
+    let mut lists = NestedColumn::flat(Column::Int64(vec![Some(1), None, Some(77), Some(-3)]));
+    lists.wrap_list(vec![0, 2, 3, 3, 4], vec![true, false, true, true]).unwrap();
+    let file = round_trip(&lists);
+    malformed(&file);
+    let restored = read(&file).unwrap();
+    assert_eq!(restored.levels()[0].range(1), Ok(None));
+    assert_eq!(restored.levels()[0].range(2), Ok(Some((3, 3))));
+    let mut empty = NestedColumn::flat(Column::Int64(vec![]));
+    empty.wrap_list(vec![0], vec![]).unwrap();
+    round_trip(&empty);
+    println!("list IPC file round trips, framing, schema, budget and layout checks passed");
+}

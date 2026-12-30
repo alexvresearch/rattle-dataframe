@@ -113,6 +113,121 @@ assert_eq!(restored[0].len(), 168);
 
 Parquet stores this repeated label once in a dictionary and writes an index for each row. Both readers expand dictionary values into ordinary columns. For Arrow IPC files, use `arrow::read_file` and `arrow::write_file` as in the [file converter](../examples/convert.rt).
 
+## Read a list field from Arrow
+
+For one nullable list of nullable 64-bit integers, give the reader the
+parent name and the item name. For example, if a file declares
+`samples: List<element: Int64>`, use
+`arrow::read_list_i64_file(&file, "samples", "element")`. For a stream
+use `arrow::read_list_i64_stream` with the same arguments.
+
+The [file example](../tests/list_ipc_file.rt) preserves a child value
+hidden by a null parent. Read `levels()[0].range(row)` before taking
+a slice of the child values. A present empty list has equal start and
+end offsets. A missing list gives `None` even if its offsets differ.
+See [the IPC limits](../API.md#reading-a-list-column) before loading
+the complete input.
+
+## Write nullable integer lists
+
+A station reports several samples per hour. A missing report, a report
+with no samples and a report with a missing sample have different meanings.
+
+```rust
+use dataframe::parquet::write_i64_lists;
+
+let reports = vec![
+    Some(vec![Some(12), None, Some(-3)]),
+    None,
+    Some(vec![]),
+    Some(vec![None]),
+];
+let file = write_i64_lists("samples", &reports, 6).unwrap();
+assert!(file.starts_with(b"PAR1"));
+```
+
+Each child costs one level pair, including a null child. Null and empty
+lists each cost one marker. The four rows above use six pairs and store
+two physical integers. The writer returns `Error::Limit` before adding a
+pair beyond `max_pairs` or 8,388,608, whichever comes first. Each pair
+contributes four bytes of repetition and definition levels. A present
+integer adds eight little-endian bytes. The writer buffers the streams,
+page and output in memory, so peak memory exceeds the encoded page size.
+Field names must contain 1 to 4,096 UTF-8 bytes. An empty name
+returns `InvalidSchema`, an oversized name `Limit` and zero rows `InvalidPage`.
+
+This writer emits one row group and one uncompressed DataPageV2 with
+PLAIN values, RLE levels, and the three-level schema
+`optional samples (LIST) / repeated list / optional int64 element`.
+It omits dictionaries, statistics and checksums. The DataFrame batch
+reader still expects flat columns. Read the complete file with a nested
+Parquet reader such as PyArrow. To save the file from the Docker runner,
+put the example in `fn main()` in `reports.rt`. Import `std::io::Write`
+and replace the assertion with
+`std::io::stdout().write_all(&file).unwrap();`. Run
+`./run reports.rt > reports.parquet` on the host, then run Python in
+that directory. The file survives when the container exits.
+
+```python
+import pyarrow.parquet as pq
+
+table = pq.read_table("reports.parquet", columns=["samples"])
+assert table["samples"].to_pylist() == [[12, None, -3], None, [], [None]]
+```
+
+The [page reader example](../examples/list_pages/) handles supplied V2
+headers and bodies. For the whole-file interoperability check, run
+`tests/parquet_lists.rt` with the test runner and
+`python3 tests/parquet_lists_reference.py` with PyArrow 27.0.0. They share
+the same byte fixture, including both signed 64-bit endpoints.
+
+## Project a nullable list from Parquet
+
+Use `parquet::read_i64_lists(bytes, field, max_pairs)` to project one named
+LIST from a complete in-memory file. The result is a `NestedColumn`.
+The same input can contain a second LIST, for example a sensor's flags.
+Both columns must have distinct names and matching parent row counts.
+
+```rust
+use dataframe::parquet::{read_i64_lists, write_i64_lists};
+
+let rows = [None, Some(vec![]), Some(vec![None, Some(-4)])];
+let file = write_i64_lists("samples", &rows, 4).unwrap();
+let samples = read_i64_lists(&file, "samples", 4).unwrap();
+let level = &samples.levels()[0];
+assert_eq!(level.range(0).unwrap(), None);
+assert_eq!(level.range(1).unwrap(), Some((0, 0)));
+assert_eq!(level.range(2).unwrap(), Some((0, 2)));
+```
+
+The reader accepts one nonempty row group with one or two columns in
+schema order. Each column occupies one contiguous chunk of uncompressed
+V2 pages with PLAIN values and hybrid RLE or bit-packed levels. Both LIST
+annotations are required. The repeated group must be named `list`, and
+its only child must be an optional unannotated INT64 named `element`.
+Chunks must fill the bytes between the opening magic and footer exactly.
+External chunks, dictionary pages, compression and encryption are unsupported.
+
+The reader checks the schema, column paths, spans and group sizes before
+opening the selected chunk. It skips the other column's contents. Each
+selected page must begin a new row and contain at least one row. The
+reader checks the CRC when present, both level lengths, row and null
+counts, valid continuations and exact consumption of physical words.
+Offsets continue across pages. The sum of the page row counts must
+equal the group count, and the level pairs must exhaust the column's
+declared value count.
+A missing field returns `InvalidSchema`. The selected column is limited
+to `min(max_pairs, 8_388_608)` level pairs across at most 16,384 pages.
+Both level vectors are materialized one page at a time. The result stays
+in memory. The data region is limited to 128 MiB
+and the footer to 1 MiB. Compact Thrift parsing allows 4,096 values
+in the footer and 1,024 in each page header.
+
+For independent input examples run `python3 tests/parquet_list_read_reference.py`
+with PyArrow 27.0.0. It regenerates the fixtures in
+[`tests/parquet_list_read.rt`](../tests/parquet_list_read.rt), including
+the two-column projection and a checksummed two-page column.
+
 ## Skip row groups outside the morning window
 
 The Parquet writer puts each batch in a separate row group. Keep hours together so the reader can skip a whole group using its minimum and maximum.

@@ -1,0 +1,137 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ⊤, length, ℕ
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌/◌
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, list_at, list_field, target_at, flat_at, on_ok, nothing_in, text_field, has_field, byte_field, short_field, child_of, wide_at, size_of
+from Rattle.dataframe.specs.ArrowSchemas use integer_kind
+from Rattle.dataframe.specs.ArrowColumns use Layout, Left, layout_from, offset_at, nulls_at, next_validity, next_buffer, next_column
+from Rattle.dataframe.specs.ArrowMessages use MessageNow, message_at, definitions_in, entries_after, footer_in
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow, after_taking
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.specs.Compact use present
+from Rattle.dataframe.specs.Nested use nested_flat, nested_list
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-decode-lists-ListIpcError as ListFault, batch-Column, batch-DataType, nested-NestedColumn
+from native.Bool use eqb, leb, ltb
+from native.List use take
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- Each vector must contain exactly one offset. Its target follows the vector.
+abbrev pub sole_table : FlatTable → ℕ → Result FlatTable arrow-Error
+sole_table table index = on_ok (list_at table index 4) (λ it.
+  cond (eqb it.1 4)
+    (on_ok (target_at table.0 it.0) (λ at.
+      cond (ltb at (it.0 + it.1)) (Err arrow-Error.InvalidMetadata) (flat_at table.0 at)))
+    (Err arrow-Error.SchemaMismatch))
+
+abbrev pub list_named : FlatTable → List ℕ → ℕ → Result ⊤ arrow-Error
+list_named field name tag =
+  on_ok (text_field field 0) (λ key. cond (same_name key name)
+    (on_ok (byte_field field 1) (λ nullable. cond (eqb nullable 1)
+      (on_ok (byte_field field 2) (λ kind. cond (eqb kind tag)
+        (on_ok (has_field field 4) (λ coded. cond coded (Err arrow-Error.UnsupportedEncoding) (nothing_in field 6))) (Err arrow-Error.SchemaMismatch))) (Err arrow-Error.SchemaMismatch))) (Err arrow-Error.SchemaMismatch))
+
+abbrev pub list_item : FlatTable → List ℕ → Result ⊤ arrow-Error
+list_item field item = on_ok (list_named field item 2) (λ _.
+  on_ok (nothing_in field 5) (λ _. on_ok (on_ok (child_of field 3) integer_kind) (λ kind.
+    elim kind as (λ _. Result ⊤ arrow-Error) [ batch-DataType.Int64 ↦ Ok tt | _ ↦ Err arrow-Error.SchemaMismatch ])))
+
+abbrev pub list_schema : FlatTable → (name item : List ℕ) → Result ⊤ arrow-Error
+list_schema table name item =
+  on_ok (short_field table 0 0) (λ order. cond (eqb order 0)
+    (on_ok (nothing_in table 2) (λ _. on_ok (nothing_in table 3) (λ _.
+      on_ok (sole_table table 1) (λ parent. on_ok (list_named parent name 12) (λ _.
+        on_ok (child_of parent 3) (λ _. on_ok (sole_table parent 5) (λ child. list_item child item)))))))
+    (Err arrow-Error.UnsupportedEncoding))
+
+-- Read boundaries in their original order, even under null parents.
+abbrev pub list_ends_from : (left row : ℕ) → (bitmap raw offsets : List ℕ) → List Bool → Result (List ℕ × List Bool) arrow-Error
+list_ends_from zero _ _ _ offsets flags = Ok (offsets, flags)
+list_ends_from (suc left) row bitmap raw offsets flags = on_ok (offset_at raw (row + 1)) (λ end.
+  list_ends_from left (row + 1) bitmap raw (offsets ++ [ end ]) (flags ++ [ present bitmap row ]))
+
+abbrev pub list_parents : ℕ → (bitmap raw : List ℕ) → Result (List ℕ × List Bool) arrow-Error
+list_parents rows bitmap raw = cond (ltb 16777216 rows) (Err arrow-Error.LimitExceeded)
+  (cond (eqb rows 0 && eqb (length raw) 0) (Ok ([ 0 ], []))
+    (cond (leb (length raw / 4) rows) (Err arrow-Error.InvalidBuffer)
+      (on_ok (offset_at raw 0) (λ first. list_ends_from rows 0 bitmap raw [ first ] []))))
+
+abbrev pub IpcListRead : Type 0
+IpcListRead = Result nested-NestedColumn ListFault
+
+abbrev pub list_part : {A : Type 0} → (arrow-Error → ListFault) → Result A arrow-Error → (A → IpcListRead) → IpcListRead
+list_part tag (Err error) _ = Err (tag error)
+list_part _ (Ok value) next = next value
+
+abbrev pub list_wrap : batch-Column → (List ℕ × List Bool) → IpcListRead
+list_wrap values parents = let out = nested_list (nested_flat values) parents.0 parents.1 in
+  elim out.1 [ Err error ↦ Err (ListFault.Layout error) | Ok _ ↦ Ok out.0 ]
+
+abbrev pub list_buffers : (body nodes descriptors : List ℕ) → (rows : ℕ) → BudgetNow → IpcListRead
+list_buffers body nodes descriptors rows budget =
+  let left : Left = (arrow-Compression.None, (descriptors, (body, 0))) in
+  list_part ListFault.Parent (nulls_at nodes 0 rows) (λ parent_nulls.
+  list_part ListFault.Items (on_ok (wide_at nodes 16) size_of) (λ count.
+  list_part ListFault.Items (after_taking budget count 1 0) (λ room.
+  list_part ListFault.Items (nulls_at nodes 1 count) (λ child_nulls.
+  list_part ListFault.Parent (next_validity rows parent_nulls left room) (λ bitmap.
+  list_part ListFault.Parent (next_buffer bitmap.1.0 bitmap.1.1) (λ raw.
+  list_part ListFault.Parent (list_parents rows bitmap.0 raw.0) (λ parents.
+  list_part ListFault.Items (next_column batch-DataType.Int64 count child_nulls raw.1.0 raw.1.1)
+    (λ child. list_wrap child.0 parents))))))))
+
+abbrev pub list_layout : List ℕ → Layout → BudgetNow → IpcListRead
+list_layout body (rows, (nodes, (descriptors, arrow-Compression.None))) budget =
+  cond (eqb (length descriptors) 64) (list_buffers body nodes descriptors rows budget)
+    (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+list_layout _ _ _ = Err (ListFault.Framing arrow-Error.UnsupportedEncoding)
+
+abbrev pub list_batch : FlatTable → List ℕ → IpcListRead
+list_batch meta body = list_part ListFault.Framing (layout_from meta 2 0 (16777216, (67108864, 268435456)))
+  (λ it. list_layout body it.0 it.1)
+
+abbrev pub list_eos : List ℕ → MessageNow → (Option MessageNow × ℕ) → IpcListRead
+list_eos bytes frameMessage (None, tail) = cond (eqb tail (length bytes))
+  (list_batch frameMessage.1.0 frameMessage.1.1.0) (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+list_eos _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+-- The file index describes the actual message, including its eight-byte prefix.
+-- The stream case has no index. Both cases require EOS at the exact boundary.
+abbrev pub list_record : List ℕ → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+list_record bytes file records (Some msg, at) =
+  let finish = list_part ListFault.Framing (message_at bytes at) (list_eos bytes msg) in
+  cond (eqb msg.0 3)
+    (cond file (list_part ListFault.Framing (entries_after records msg.1.1.1) (λ rest.
+      cond (eqb (length rest) 0) finish (Err (ListFault.Framing arrow-Error.InvalidMetadata)))) finish)
+    (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))
+list_record _ _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+abbrev pub list_stream_first : (bytes name item : List ℕ) → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+list_stream_first bytes name item file records (Some first, next) = cond (eqb first.0 1 && eqb (length first.1.1.0) 0)
+  (list_part ListFault.Schema (list_schema first.1.0 name item) (λ _.
+    list_part ListFault.Framing (message_at bytes next) (list_record bytes file records)))
+  (Err (ListFault.Schema arrow-Error.MissingSchema))
+list_stream_first _ _ _ _ _ _ = Err (ListFault.Schema arrow-Error.MissingSchema)
+
+abbrev pub list_messages : (bytes name item : List ℕ) → Bool → List ℕ → IpcListRead
+list_messages bytes name item file records =
+  list_part ListFault.Framing (message_at bytes (cond file 8 0)) (list_stream_first bytes name item file records)
+
+abbrev pub list_stream : (bytes name item : List ℕ) → IpcListRead
+list_stream bytes name item = list_messages bytes name item false []
+
+-- Check the repeated declaration independently and keep every message
+-- read inside the prefix ending at the beginning of the footer.
+abbrev pub list_indexed : (bytes name item : List ℕ) → FlatTable → IpcListRead
+list_indexed bytes name item root =
+  list_part ListFault.Schema (on_ok (child_of root 1) (λ declared. list_schema declared name item)) (λ _.
+  list_part ListFault.Framing (definitions_in root) (λ dictionaries.
+    cond (eqb (length dictionaries) 0)
+      (list_part ListFault.Framing (list_field root 3 24) (λ records.
+        cond (eqb (length records) 24) (list_messages bytes name item true records)
+          (Err (ListFault.Framing arrow-Error.InvalidMetadata))))
+      (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))))
+
+abbrev pub list_file : (bytes name item : List ℕ) → IpcListRead
+list_file bytes name item =
+  cond (ltb 1048576 (length name) || ltb (1048576 - length name) (length item))
+    (Err (ListFault.Schema arrow-Error.LimitExceeded))
+    (list_part ListFault.Framing (footer_in bytes) (λ it. list_indexed (take it.0 bytes) name item it.1))

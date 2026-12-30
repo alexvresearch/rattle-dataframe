@@ -1,0 +1,96 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ℕ, length, false
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌/◌
+from Rattle.dataframe.specs.ParquetWriting use Bytes, chunk_bytes, encodings_of, flag_field, int64_bytes, items_field, large_field, page_header, parquet_magic, schema_name, small_field, string_bytes, string_field, struct_bytes, struct_field, whole_file
+from Rattle.dataframe.types use parquet-Error, parquet-writer-lists-Streams as Streams
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, ltb
+from std.Bool use cond, not, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub PqRows : Type 0
+PqRows = List (Option (List (Option ℤ)))
+
+abbrev pub PackedLists : Type 0
+PackedLists = Result Streams parquet-Error
+
+abbrev pub pq_start : Streams
+pq_start = record { pairs = 0; repetition = []; definition = []; values = [] }
+
+-- Repetition and definition are hybrid RLE runs of length one. Only
+-- present children contribute to the third stream, in encounter order.
+abbrev pub pq_pair : Streams → ℕ → ℕ → ℕ → Option ℤ → PackedLists
+pq_pair s limit rep level value =
+  cond (not (ltb s.pairs limit) || not (ltb s.pairs 8388608)) (Err parquet-Error.Limit)
+    (Ok (record { pairs = s.pairs + 1; repetition = (s.repetition ++ [ 2 ]) ++ [ rep ];
+      definition = (s.definition ++ [ 2 ]) ++ [ level ];
+      values = elim value [ None ↦ s.values | Some n ↦ s.values ++ int64_bytes n ] }))
+
+abbrev pub pq_then : PackedLists → (Streams → PackedLists) → PackedLists
+pq_then (Err e) _ = Err e
+pq_then (Ok s) next = next s
+
+abbrev pub pq_elements : Streams → ℕ → ℕ → List (Option ℤ) → PackedLists
+pq_elements s _ _ [] = Ok s
+pq_elements s limit rep (cell ∷ rest) =
+  pq_then (pq_pair s limit rep (elim cell [ None ↦ 2 | Some _ ↦ 3 ]) cell)
+    (λ next. pq_elements next limit 1 rest)
+
+abbrev pub pq_parent : Streams → ℕ → Option (List (Option ℤ)) → PackedLists
+pq_parent s limit None = pq_pair s limit 0 0 None
+pq_parent s limit (Some cells) = cond (eqb (length cells) 0)
+  (pq_pair s limit 0 1 None) (pq_elements s limit 0 cells)
+
+abbrev pub pq_parents : Streams → ℕ → PqRows → PackedLists
+pq_parents s _ [] = Ok s
+pq_parents s limit (row ∷ rest) =
+  pq_then (pq_parent s limit row) (λ next. pq_parents next limit rest)
+
+-- Page counts distinguish physical values, level pairs and logical rows.
+abbrev pub pq_data : Streams → ℕ → List ℕ
+pq_data s rows =
+  let detail = struct_bytes [ small_field 1 s.pairs, small_field 2 (s.pairs - (length s.values / 8)),
+    small_field 3 rows, small_field 4 0, small_field 5 (length s.definition),
+    small_field 6 (length s.repetition), flag_field 7 false ] in
+  let body = (s.repetition ++ s.definition) ++ s.values in
+  page_header (length body) body false 3 detail ++ body
+
+abbrev pub pq_list_name : List ℕ
+pq_list_name = [ 108, 105, 115, 116 ]
+
+abbrev pub pq_element_name : List ℕ
+pq_element_name = [ 101, 108, 101, 109, 101, 110, 116 ]
+
+abbrev pub pq_schema : List ℕ → List ℕ
+pq_schema field =
+  let root = struct_bytes [ string_field 4 schema_name, small_field 5 1 ] in
+  let logical = struct_bytes [ struct_field 3 (struct_bytes []) ] in
+  let outer = struct_bytes [ small_field 3 1, string_field 4 field, small_field 5 1,
+    small_field 6 3, struct_field 10 logical ] in
+  let repeated = struct_bytes [ small_field 3 2, string_field 4 pq_list_name, small_field 5 1 ] in
+  let leaf = struct_bytes [ small_field 1 2, small_field 3 1, string_field 4 pq_element_name ] in
+  ((root ++ outer) ++ repeated) ++ leaf
+
+abbrev pub pq_chunk : List ℕ → ℕ → ℕ → List ℕ
+pq_chunk field pairs size =
+  let codes = encodings_of 0 in
+  let path = (string_bytes field ++ string_bytes pq_list_name) ++ string_bytes pq_element_name in
+  chunk_bytes [ small_field 1 2, items_field 2 5 codes.0 codes.1, items_field 3 8 3 path,
+    small_field 4 0, large_field 5 pairs, large_field 6 size, large_field 7 size, large_field 9 4 ]
+
+abbrev pub pq_footer : List ℕ → ℕ → ℕ → ℕ → List ℕ
+pq_footer field rows pairs size =
+  let group = struct_bytes [ items_field 1 12 1 (pq_chunk field pairs size), large_field 2 size, large_field 3 rows ] in
+  struct_bytes [ small_field 1 1, items_field 2 12 4 (pq_schema field), large_field 3 rows, items_field 4 12 1 group ]
+
+abbrev pub pq_finish : List ℕ → ℕ → PackedLists → Bytes
+pq_finish _ _ (Err e) = Err e
+pq_finish field rows (Ok s) =
+  let page = pq_data s rows in
+  Ok (whole_file (parquet_magic ++ page) (pq_footer field rows s.pairs (length page)))
+
+abbrev pub pq_lists_file : List ℕ → PqRows → ℕ → Bytes
+pq_lists_file field rows limit =
+  cond (eqb (length field) 0) (Err parquet-Error.InvalidSchema)
+    (cond (ltb 4096 (length field)) (Err parquet-Error.Limit)
+      (cond (eqb (length rows) 0) (Err parquet-Error.InvalidPage)
+        (pq_finish field (length rows) (pq_parents pq_start limit rows))))

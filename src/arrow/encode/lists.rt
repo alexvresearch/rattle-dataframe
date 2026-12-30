@@ -1,0 +1,182 @@
+//! One uncompressed V5 List<Int64> batch. Offsets index physical children,
+//! including any span masked by a missing parent.
+use super::{bits, blocks, emit, message, record, spans};
+use super::build::{align, field, link, set, table, vector};
+use crate::arrow::{BATCH, Block, Budget, Compression, Error, MAX_SCHEMA_NAMES, SCHEMA, VERSION};
+use crate::batch::count_nulls;
+use crate::{Column, DataType, NestedColumn};
+
+fn schema(bytes: &mut Vec<u8>, name: &str, item: &str)
+    requires room { 28 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.ipc_list_schema name.now item.now bytes.old }
+    ensures list_schema_grows { length bytes.old ≤ length bytes.new }
+{
+    let root = table(bytes, &[0, 4], 8);
+    link(bytes, 24, root);
+    vector(bytes, root + 4, 1);
+    let slot = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    // Field.children is slot five. Slot four (dictionary) stays absent.
+    let parent = table(bytes, &[4, 8, 9, 12, 0, 16], 20);
+    link(bytes, slot, parent);
+    set(bytes, parent + 8, &[1, 12]);
+    vector(bytes, parent + 4, name.len());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let detail = table(bytes, &[], 4);
+    link(bytes, parent + 12, detail);
+    vector(bytes, parent + 16, 1);
+    let child = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    field(bytes, child, item, DataType::Int64);
+}
+
+fn flags(validity: &[bool]) -> Vec<Option<bool>>
+    ensures { result ≡ specs.ipc_flags [] validity.now }
+{
+    let mut out = Vec::with_capacity(validity.len());
+    let mut rest = validity;
+    while !rest.is_empty() {
+        out.push(if rest[0] { Some(true) } else { None });
+        rest = &rest[1..];
+    }
+    out
+}
+
+fn offsets(ends: &[usize]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_offsets [] ends.now }
+{
+    let mut out = Vec::new();
+    let mut rest = ends;
+    while !rest.is_empty() {
+        if rest[0] > i32::MAX as usize { return Err(Error::LimitExceeded); }
+        out.extend_from_slice(&(rest[0] as u32).to_le_bytes());
+        rest = &rest[1..];
+    }
+    Ok(out)
+}
+
+fn values(items: &[Option<i64>]) -> Vec<u8>
+    ensures { result ≡ specs.ipc_values [] items.now }
+{
+    let mut out = Vec::new();
+    let mut rest = items;
+    while !rest.is_empty() {
+        out.extend_from_slice(&rest[0].unwrap_or(0).to_le_bytes());
+        rest = &rest[1..];
+    }
+    out
+}
+
+fn append(data: &mut Vec<u8>, buffers: &mut Vec<(usize, usize)>, raw: &[u8])
+    ensures { (data.new, buffers.new) ≡ specs.ipc_append (data.old, buffers.old) raw.now }
+{
+    buffers.push((data.len(), raw.len()));
+    data.extend_from_slice(raw);
+    align(data, 8);
+}
+
+fn body(parents: &[Option<bool>], ends: &[u8], items: &[Option<i64>]) -> (Vec<u8>, Vec<(usize, usize)>)
+    ensures { result ≡ specs.ipc_body parents.now ends.now items.now }
+{
+    let mut data = Vec::new();
+    let mut buffers = Vec::new();
+    let mut mask = Vec::new();
+    bits(&mut mask, parents);
+    append(&mut data, &mut buffers, &mask);
+    append(&mut data, &mut buffers, ends);
+    let mut children = Vec::new();
+    bits(&mut children, items);
+    append(&mut data, &mut buffers, &children);
+    append(&mut data, &mut buffers, &values(items));
+    (data, buffers)
+}
+
+fn describe(rows: usize, absent: usize, children: usize, missing: usize, size: usize, buffers: &[(usize, usize)]) -> Vec<u8>
+    ensures { result ≡ specs.ipc_metadata rows absent children missing size buffers.now }
+{
+    let mut bytes = message(BATCH, size);
+    let start = record(&mut bytes, Compression::None);
+    link(&mut bytes, 24, start);
+    set(&mut bytes, start + 8, &(rows as u64).to_le_bytes());
+    vector(&mut bytes, start + 16, 2);
+    bytes.extend_from_slice(&(rows as u64).to_le_bytes());
+    bytes.extend_from_slice(&(absent as u64).to_le_bytes());
+    bytes.extend_from_slice(&(children as u64).to_le_bytes());
+    bytes.extend_from_slice(&(missing as u64).to_le_bytes());
+    vector(&mut bytes, start + 20, buffers.len());
+    spans(&mut bytes, buffers);
+    bytes
+}
+
+fn finish(mut out: Vec<u8>, name: &str, item: &str, block: Block) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_footer name.now item.now block out }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[16, 0, 0, 0, 12, 0, 16, 0, 4, 0, 8, 0, 0, 0, 12, 0, 12, 0, 0, 0, VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    schema(&mut bytes, name, item);
+    vector(&mut bytes, 28, 1);
+    blocks(&mut bytes, &[block]);
+    if bytes.len() > i32::MAX as usize { return Err(Error::LimitExceeded); }
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"ARROW1");
+    Ok(out)
+}
+
+fn frame(file: bool, name: &str, item: &str, metadata: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_frame file name.now item.now metadata «data» }
+{
+    let mut out = Vec::new();
+    if file { out.extend_from_slice(b"ARROW1\0\0"); }
+    let mut header = message(SCHEMA, 0);
+    schema(&mut header, name, item);
+    emit(&mut out, header)?;
+    let offset = out.len();
+    emit(&mut out, metadata)?;
+    let long = out.len().saturating_sub(offset);
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+    if !file { return Ok(out); }
+    finish(out, name, item, Block { offset, metadata: long, body: data.len() })
+}
+
+fn encode(file: bool, name: &str, item: &str, validity: &[bool], ends: &[usize], items: &[Option<i64>]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_encode file name.now item.now validity.now ends.now items.now }
+{
+    let mut budget = Budget::new();
+    budget.take(validity.len(), 2, 0)?;
+    budget.take(items.len(), 1, 0)?;
+    let parents = flags(validity);
+    let (data, buffers) = body(&parents, &offsets(ends)?, items);
+    let metadata = describe(validity.len(), count_nulls(&parents), items.len(), count_nulls(items), data.len(), &buffers);
+    frame(file, name, item, metadata, data)
+}
+
+fn write(file: bool, lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_lists_written file lists.now name.now item.now max_bytes }
+{
+    if name.len() > MAX_SCHEMA_NAMES || item.len() > MAX_SCHEMA_NAMES - name.len() {
+        return Err(Error::LimitExceeded);
+    }
+    if lists.levels().len() != 1 { return Err(Error::UnsupportedType); }
+    let level = &lists.levels()[0];
+    let Some(Column::Int64(items)) = lists.flat_values() else { return Err(Error::UnsupportedType); };
+    let bytes = encode(file, name, item, level.validity(), level.offsets(), items)?;
+    if bytes.len() > max_bytes { return Err(Error::LimitExceeded); }
+    Ok(bytes)
+}
+
+/// Write one complete uncompressed V5 stream. The size limit includes the end marker.
+pub fn write_list_i64_stream(lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_lists_written false lists.now name.now item.now max_bytes }
+{
+    write(false, lists, name, item, max_bytes)
+}
+
+/// Write one complete uncompressed V5 file. The size limit includes the footer.
+pub fn write_list_i64_file(lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ipc_lists_written true lists.now name.now item.now max_bytes }
+{
+    write(true, lists, name, item, max_bytes)
+}

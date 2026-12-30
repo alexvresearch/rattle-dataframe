@@ -1,0 +1,125 @@
+use dataframe::{Column, NestedColumn, NestedError};
+use dataframe::arrow::{Error, ListIpcError, read_list_i64_stream};
+
+fn read(bytes: &[u8]) -> Result<NestedColumn, ListIpcError> {
+    read_list_i64_stream(bytes, "items", "item")
+}
+
+fn json_lines(lists: &NestedColumn, hidden: &NestedColumn) {
+    use dataframe::jsonl::{ListError, read_i64_lists, write_i64_lists};
+
+    let expected = br#"{"items":[1,null,-3]}
+{"items":null}
+{"items":[]}
+{"items":[4]}
+{"items":[null]}
+{"items":[4398046511104,-8]}
+{"items":[]}
+{"items":null}
+"#;
+    let encoded = write_i64_lists("items", lists, expected.len()).unwrap();
+    assert_eq!(encoded.as_slice(), &expected[..]);
+    let restored = read_i64_lists(&encoded, "items", 8, 7).unwrap();
+    assert_eq!(restored.levels()[0].validity(), lists.levels()[0].validity());
+    assert_eq!(restored.levels()[0].offsets(), lists.levels()[0].offsets());
+    assert_eq!(restored.flat_values(), lists.flat_values());
+
+    // Omitting a field denotes the same null parent as the second Arrow row.
+    let omitted = read_i64_lists(b"{}\n{\"items\":[]}\n{\"items\":[null]}\n", "items", 3, 1).unwrap();
+    assert_eq!(omitted.levels()[0].range(0), lists.levels()[0].range(1));
+    assert_eq!(omitted.levels()[0].range(1), Ok(Some((0, 0))));
+    assert_eq!(omitted.levels()[0].range(2), Ok(Some((0, 1))));
+    assert_eq!(omitted.flat_values(), Some(&Column::Int64(vec![None])));
+
+    // The second Arrow row now hides -3. JSON null would lose that child.
+    assert_eq!(write_i64_lists("items", hidden, expected.len()), Err(ListError::Masked { line: 2 }));
+    println!("ok Arrow to JSON Lines preserves nulls and empty lists and rejects hidden children");
+}
+
+fn main() {
+    let out = read(STREAM).unwrap();
+    assert_eq!(out.len(), 8);
+    assert_eq!(out.levels()[0].offsets(), &[0, 3, 3, 3, 4, 5, 7, 7, 7]);
+    assert_eq!(out.levels()[0].validity(), &[true, false, true, true, true, true, true, false]);
+    assert_eq!(out.levels()[0].range(1), Ok(None));
+    assert_eq!(out.levels()[0].range(2), Ok(Some((3, 3))));
+    assert_eq!(out.levels()[0].range(4), Ok(Some((4, 5))));
+    let Some(Column::Int64(values)) = out.flat_values() else { panic!("expected list of Int64"); };
+    assert_eq!(values.as_slice(), &[Some(1), None, Some(-3), Some(4), None, Some(4398046511104), Some(-8)]);
+    println!("ok eight PyArrow rows, null parent, empty and null entry");
+
+    assert!(matches!(read_list_i64_stream(STREAM, "missing", "item"),
+        Err(ListIpcError::Schema(Error::SchemaMismatch))));
+    assert!(matches!(read_list_i64_stream(STREAM, "items", "other"),
+        Err(ListIpcError::Schema(Error::SchemaMismatch))));
+    for end in 0..STREAM.len() { assert!(read(&STREAM[..end]).is_err()); }
+    let mut extra = STREAM.to_vec();
+    extra.push(0);
+    assert!(matches!(read(&extra), Err(ListIpcError::Framing(Error::InvalidMetadata))));
+    let change = |i: usize, byte: u8| {
+        let mut bytes = STREAM.to_vec();
+        bytes[i] = byte;
+        read(&bytes)
+    };
+    // Parent nullable, parent type tag, child nullable, child signedness and width.
+    for (at, byte) in [(66, 0), (67, 21), (130, 0), (175, 0), (176, 32)] {
+        assert!(matches!(change(at, byte), Err(ListIpcError::Schema(_))));
+    }
+    let mut two = STREAM[..488].to_vec();
+    two.extend_from_slice(&STREAM[184..]);
+    assert!(matches!(read(&two), Err(ListIpcError::Framing(Error::InvalidMetadata))));
+    // Null parents may mask physical children without consuming a logical row.
+    let hidden = change(OFFSETS + 4, 2).unwrap();
+    assert_eq!(hidden.levels()[0].range(0), Ok(Some((0, 2))));
+    assert_eq!(hidden.levels()[0].range(1), Ok(None));
+    assert_eq!(hidden.flat_values(), out.flat_values());
+    json_lines(&out, &hidden);
+    assert!(matches!(change(BODY, 255), Err(ListIpcError::Parent(Error::InvalidBuffer))));
+    assert!(matches!(change(OFFSETS, 1), Err(ListIpcError::Layout(NestedError::Start))));
+    assert!(matches!(change(OFFSETS + 8, 2), Err(ListIpcError::Layout(NestedError::Decreasing { .. }))));
+    assert!(matches!(change(OFFSETS + 32, 8), Err(ListIpcError::Layout(NestedError::ChildLength { .. }))));
+    assert!(matches!(change(NODES + 24, 1), Err(ListIpcError::Items(Error::InvalidBuffer))));
+    assert!(matches!(change(NODES + 19, 2), Err(ListIpcError::Items(Error::LimitExceeded))));
+    assert!(matches!(change(BUFFERS + 56, 55), Err(ListIpcError::Items(Error::InvalidBuffer))));
+    assert!(matches!(change(BUFFERS + 24, 32), Err(ListIpcError::Parent(Error::InvalidBuffer))));
+    println!("ok schema names, every truncation, parent and child buffer failures");
+}
+
+// PyArrow 27.0.0 IPC stream with one items: List<Int64> field.
+const NODES: usize = 344;
+const BUFFERS: usize = 272;
+const BODY: usize = 376;
+const OFFSETS: usize = 384;
+const STREAM: &[u8] = &[
+    255, 255, 255, 255, 176, 0, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0,
+    12, 0, 6, 0, 5, 0, 8, 0, 10, 0, 0, 0, 0, 1, 4, 0,
+    12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0,
+    4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 208, 255, 255, 255,
+    0, 0, 1, 12, 20, 0, 0, 0, 32, 0, 0, 0, 4, 0, 0, 0,
+    1, 0, 0, 0, 40, 0, 0, 0, 5, 0, 0, 0, 105, 116, 101, 109,
+    115, 0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0,
+    8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0,
+    0, 0, 1, 2, 16, 0, 0, 0, 32, 0, 0, 0, 4, 0, 0, 0,
+    0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101, 109, 0, 0, 0, 0,
+    8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 1,
+    64, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 184, 0, 0, 0,
+    20, 0, 0, 0, 0, 0, 0, 0, 12, 0, 22, 0, 6, 0, 5, 0,
+    8, 0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0, 0, 0,
+    112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 24, 0, 12, 0,
+    4, 0, 8, 0, 10, 0, 0, 0, 92, 0, 0, 0, 16, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0,
+    48, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    56, 0, 0, 0, 0, 0, 0, 0, 56, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 125, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0,
+    4, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0,
+    7, 0, 0, 0, 0, 0, 0, 0, 109, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    253, 255, 255, 255, 255, 255, 255, 255, 4, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
+    248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
+];

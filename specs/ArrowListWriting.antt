@@ -1,0 +1,110 @@
+from RattleGenerated.Prelude use List, Option, Some, None, Result, Ok, Err, [], ◌∷◌, length, ℕ, true, false
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.dataframe.specs.ArrowBuilding use Tabled, evened, field_name, last_table, referring, with_at, with_field, with_table, with_vector
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.ArrowWriting use after_taking, blocks_of, end_mark, file_start, footer_from, footer_start, message_start, spans_of, with_message, with_record
+from Rattle.dataframe.specs.Columns use nulls
+from Rattle.dataframe.specs.Compact use bitmap_len
+from Rattle.dataframe.specs.Nested use nested_cells
+from Rattle.dataframe.specs.Packing use bitmap
+from Rattle.dataframe.types use arrow-Block, arrow-Compression, arrow-Error, batch-Column, batch-DataType, nested-ListLevel, nested-NestedColumn
+from RattleIntegers.Integer use ℤ, pos
+from native.Bool use eqb, ltb
+from native.List use get_elem?, replicate
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub IpcBytes : Type 0
+IpcBytes = Result (List ℕ) arrow-Error
+
+-- A nullable List field with a single named nullable signed Int64 child.
+abbrev pub ipc_list_schema : (name item bytes : List ℕ) → List ℕ
+ipc_list_schema name item bytes =
+  let root = with_table (0 ∷ 4 ∷ []) 8 bytes in
+  let start = last_table 8 root in
+  let fields = with_vector (start + 4) 1 (referring 24 start root) in
+  let parent = with_table (4 ∷ 8 ∷ 9 ∷ 12 ∷ 0 ∷ 16 ∷ []) 20 (fields ++ replicate 4 0) in
+  let at = last_table 20 parent in
+  let named = field_name at name (with_at (at + 8) (1 ∷ 12 ∷ []) (referring (length fields) at parent)) in
+  let detail = with_table [] 4 named in
+  let children = with_vector (at + 16) 1 (referring (at + 12) (last_table 4 detail) detail) in
+  with_field (length children) item batch-DataType.Int64 (children ++ replicate 4 0)
+
+abbrev pub ipc_flags : List (Option Bool) → List Bool → List (Option Bool)
+ipc_flags out [] = out
+ipc_flags out (flag ∷ rest) = ipc_flags (out ++ [ cond flag (Some true) None ]) rest
+
+abbrev pub ipc_offsets : (out ends : List ℕ) → IpcBytes
+ipc_offsets out [] = Ok out
+ipc_offsets out (end ∷ rest) = cond (ltb 2147483647 end)
+  (Err arrow-Error.LimitExceeded) (ipc_offsets (out ++ little_endian 4 end) rest)
+
+abbrev pub ipc_values : List ℕ → List (Option ℤ) → List ℕ
+ipc_values out [] = out
+ipc_values out (cell ∷ rest) =
+  let value = elim cell as (λ _. ℤ) [ Some x ↦ x | None ↦ pos 0 ] in
+  ipc_values (out ++ little_endian 8 (unsigned 64 value)) rest
+
+-- Descriptors exclude padding. The next buffer starts on an eight-byte boundary.
+abbrev pub ListBuffers : Type 0
+ListBuffers = List ℕ × List (ℕ × ℕ)
+
+abbrev pub ipc_append : ListBuffers → List ℕ → ListBuffers
+ipc_append («data», buffers) raw =
+  (evened 8 («data» ++ raw), buffers ++ [ (length «data», length raw) ])
+
+abbrev pub ipc_body : List (Option Bool) → List ℕ → List (Option ℤ) → ListBuffers
+ipc_body parents ends items =
+  let a = ipc_append ([], []) (bitmap (bitmap_len (length parents)) parents) in
+  let b = ipc_append a ends in
+  let c = ipc_append b (bitmap (bitmap_len (length items)) items) in
+  ipc_append c (ipc_values [] items)
+
+abbrev pub ipc_nodes : (rows absent children missing : ℕ) → List (ℕ × ℕ) → Tabled → List ℕ
+ipc_nodes rows absent children missing buffers (bytes, at) =
+  let root = with_at (at + 8) (little_endian 8 rows) (referring 24 at bytes) in
+  let nodes = with_vector (at + 16) 2 root in
+  let parent = (nodes ++ little_endian 8 rows) ++ little_endian 8 absent in
+  let child = (parent ++ little_endian 8 children) ++ little_endian 8 missing in
+  with_vector (at + 20) (length buffers) child ++ spans_of buffers
+
+abbrev pub ipc_metadata : (rows absent children missing size : ℕ) → List (ℕ × ℕ) → List ℕ
+ipc_metadata rows absent children missing size buffers =
+  ipc_nodes rows absent children missing buffers (with_record arrow-Compression.None (message_start 3 size))
+
+abbrev pub ipc_footer : (name item : List ℕ) → arrow-Block → List ℕ → IpcBytes
+ipc_footer name item block out =
+  footer_from (with_vector 28 1 (ipc_list_schema name item footer_start) ++ blocks_of [ block ]) out
+
+abbrev pub ipc_frame : Bool → (name item metadata «data» : List ℕ) → IpcBytes
+ipc_frame file name item metadata «data» =
+  on_ok (with_message (file_start file) (ipc_list_schema name item (message_start 1 0))) (λ head.
+  on_ok (with_message head metadata) (λ prefix.
+    let out = (prefix ++ «data») ++ end_mark in
+    cond file (ipc_footer name item
+      (record { offset = length head; metadata = length prefix - length head; body = length «data» }) out) (Ok out)))
+
+abbrev pub ipc_encode : Bool → (name item : List ℕ) → List Bool → List ℕ → List (Option ℤ) → IpcBytes
+ipc_encode file name item validity ends items =
+  on_ok (after_taking (16777216, (67108864, 268435456)) (length validity) 2 0) (λ budget.
+  on_ok (after_taking budget (length items) 1 0) (λ _.
+  on_ok (ipc_offsets [] ends) (λ offsets.
+    let parents = ipc_flags [] validity in
+    let body = ipc_body parents offsets items in
+    let meta = ipc_metadata (length validity) (nulls parents) (length items) (nulls items) (length body.0) body.1 in
+    ipc_frame file name item meta body.0)))
+
+abbrev pub ipc_list_column : Bool → (name item : List ℕ) → ℕ → Option nested-ListLevel → Option batch-Column → IpcBytes
+ipc_list_column file name item limit (Some level) (Some (batch-Column.Int64 items)) =
+  on_ok (ipc_encode file name item level.validity level.offsets items) (λ bytes.
+    cond (ltb limit (length bytes)) (Err arrow-Error.LimitExceeded) (Ok bytes))
+ipc_list_column _ _ _ _ _ _ = Err arrow-Error.UnsupportedType
+
+abbrev pub ipc_lists_written : Bool → nested-NestedColumn → (name item : List ℕ) → ℕ → IpcBytes
+ipc_lists_written file lists name item limit =
+  cond (ltb 1048576 (length name) || ltb (1048576 - length name) (length item)) (Err arrow-Error.LimitExceeded)
+    (cond (eqb (length lists.levels) 1)
+      (ipc_list_column file name item limit (get_elem? lists.levels 0) (nested_cells lists.values))
+      (Err arrow-Error.UnsupportedType))

@@ -1,0 +1,112 @@
+//! One declared nullable array field with nullable signed integer elements.
+use super::Error;
+use super::lines::Lines;
+use super::object::mark;
+use super::text::{comes, space, string};
+use super::value::{Value, append, value};
+use crate::{BatchError, Column, NestedColumn, NestedError};
+use crate::batch::same_name;
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum ListError {
+    Json(Error),
+    /// Zero-based array index. Lines and syntax columns remain one-based.
+    Element { line: usize, field: String, index: usize },
+    Rows { line: usize },
+    Items { line: usize, index: usize },
+    Bytes { line: usize },
+    /// JSON null cannot carry child values.
+    Masked { line: usize },
+    Layout(NestedError),
+}
+
+fn syntax(line: usize, at: usize) -> ListError
+    ensures { result ≡ specs.list_syntax line at }
+{
+    ListError::Json(Error::Syntax { line, column: at.saturating_add(1) })
+}
+
+fn field_name(text: &str, pos: usize, field: &str, line: usize, seen: bool) -> Result<usize, ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.ListKey text.now pos field.now line seen result }
+    ensures inside { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let (key, next) = string(text, pos).map_err(|at| syntax(line, at))?;
+    if !same_name(key.as_str(), field) {
+        return Err(ListError::Json(Error::UnknownField { line, field: key.into_string() }));
+    }
+    if seen { return Err(ListError::Json(Error::DuplicateField { line, field: key.into_string() })); }
+    mark(text.as_bytes(), next, b':').map_err(|at| syntax(line, at))
+}
+
+fn entry(
+    text: &str, line: usize, field: &str, items: &mut Column, limit: usize,
+) -> Result<bool, ListError>
+    requires { specs.is_list_child items.old }
+    requires counted { specs.cells items.old ≤ limit }
+    ensures { specs.ListEntry text.now line field.now items.old limit result items.new }
+{
+    let bytes = text.as_bytes();
+    let mut pos = mark(bytes, 0, b'{').map_err(|at| syntax(line, at))?;
+    let mut exists = false;
+    if !comes(bytes, pos, b'}') {
+        pos = field_name(text, pos, field, line, false)?;
+        if comes(bytes, pos, b'[') {
+            exists = true;
+            pos = space(bytes, pos + 1);
+            if !comes(bytes, pos, b']') {
+                let mut index = 0usize;
+                loop {
+                    let (cell, next) = value(text, pos).map_err(|at| syntax(line, at))?;
+                    if items.len() >= limit { return Err(ListError::Items { line, index }); }
+                    if !append(items, cell) {
+                        return Err(ListError::Element { line, field: field.to_string(), index });
+                    }
+                    pos = space(bytes, next);
+                    if comes(bytes, pos, b']') { break; }
+                    pos = mark(bytes, pos, b',').map_err(|at| syntax(line, at))?;
+                    index = index.saturating_add(1);
+                }
+            }
+            pos = space(bytes, pos + 1);
+        } else {
+            let (cell, next) = value(text, pos).map_err(|at| syntax(line, at))?;
+            if !matches!(cell, Value::Null) {
+                return Err(ListError::Json(Error::Conversion { line, field: field.to_string() }));
+            }
+            pos = space(bytes, next);
+        }
+        if comes(bytes, pos, b',') {
+            pos = field_name(text, space(bytes, pos + 1), field, line, true)?;
+        }
+    }
+    let end = mark(bytes, pos, b'}').map_err(|at| syntax(line, at))?;
+    if end != bytes.len() { return Err(syntax(line, end)); }
+    Ok(exists)
+}
+
+/// Decode an in-memory sequence of single-field objects. Omission and
+/// explicit null both make a null list. Null elements count toward max_items.
+pub fn read_i64_lists(
+    input: &[u8], field: &str, max_rows: usize, max_items: usize,
+) -> Result<NestedColumn, ListError>
+    ensures { specs.ListsRead input.now field.now max_rows max_items result }
+{
+    if field.is_empty() { return Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    let mut source = input;
+    let mut lines = Lines::new();
+    let mut offsets = vec![0usize];
+    let mut validity = Vec::new();
+    let mut items = Column::Int64(Vec::new());
+    loop {
+        let line = validity.len().saturating_add(1);
+        let Some(text) = lines.next(&mut source, line).map_err(|e| ListError::Json(e))? else { break; };
+        if validity.len() >= max_rows { return Err(ListError::Rows { line }); }
+        let present = entry(text, line, field, &mut items, max_items)?;
+        validity.push(present);
+        offsets.push(items.len());
+    }
+    let mut column = NestedColumn::flat(items);
+    column.wrap_list(offsets, validity).map_err(|e| ListError::Layout(e))?;
+    Ok(column)
+}

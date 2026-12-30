@@ -32,6 +32,41 @@ empty string stays empty. A present value of the wrong type is an error.
 Unknown or duplicate fields fail the record. Include every input field
 in the schema even if a later projection will drop it.
 
+## Read and write nullable integer lists
+
+On unreleased main, use `jsonl::read_i64_lists` for a byte slice of
+one-field objects. Supply the field name, the maximum number of rows
+and the maximum total number of items. Each object may omit the field.
+An omitted field and an explicit `null` both give a null list. An empty
+array gives a present list with no items. A null inside an array occupies
+one item position and counts toward the item limit.
+
+```rust
+use dataframe::jsonl::{read_i64_lists, write_i64_lists};
+
+let input = b"{}\n{\"items\":[]}\n{\"items\":[7,null]}\n";
+let lists = read_i64_lists(input, "items", 3, 2).unwrap();
+let level = &lists.levels()[0];
+assert_eq!(level.range(0), Ok(None));
+assert_eq!(level.range(1), Ok(Some((0, 0))));
+assert_eq!(level.range(2), Ok(Some((0, 2))));
+let output = write_i64_lists("items", &lists, 128).unwrap();
+assert_eq!(output.as_slice(), &b"{\"items\":null}\n{\"items\":[]}\n{\"items\":[7,null]}\n"[..]);
+```
+
+The result is a standalone `NestedColumn` with one list level and a
+nullable `Int64` child. Extra fields, duplicate names and nested arrays
+are rejected. The writer spells out null fields and counts the trailing
+line feed of each record toward its byte limit. Both operations keep the
+1 MiB line limit. `ListError::Rows`, `Items` and `Bytes` report the first
+line over budget. Lines start at one and array indices at zero.
+
+An [Arrow list](../API.md#reading-a-list-column) can hide stored children
+under a null parent. JSON null cannot carry those values. In that case
+`write_i64_lists` returns `ListError::Masked { line }` so the caller can
+decide how to handle the hidden data. The [cross-format test](../tests/list_ipc.rt)
+checks that case and a lossless round trip for representable lists.
+
 ## Locate a conversion error
 
 ```rust

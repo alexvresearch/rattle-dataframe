@@ -159,6 +159,10 @@ The visitor receives matching pairs in input order, one vector per group
 with matches. Return `false` to stop. The count includes the last callback.
 A later error leaves earlier callbacks in effect.
 
+The public contract covers reversed bounds and the 16,384 callback limit,
+while the [visitor tests](../tests/parquet_selective.rt) check the pairs,
+their order and early stopping.
+
 The reader decodes every key in a visited group. It uses these positions
 directly, so key and payload page boundaries can differ. It does not use
 statistics or page indexes. On required uncompressed PLAIN V1 integer

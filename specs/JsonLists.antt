@@ -1,0 +1,327 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ
+from Prim.Native.Nat use min, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use ℤ
+from Rattle.dataframe.specs.JsonStreams use json_next, line_limit
+from Rattle.dataframe.specs.JsonText use after_space, comes
+from Rattle.dataframe.specs.JsonObjects use marked
+from Rattle.dataframe.specs.JsonStrings use WholeString
+from Rattle.dataframe.specs.JsonValues use ValueText, JsonValue, JsonAdded, JsonRefused, null_text
+from Rattle.dataframe.specs.JsonWriting use quoted_text, integer_text
+from Rattle.dataframe.types use jsonl-Error, batch-BatchError, batch-Column, jsonl-lists-ListError, nested-NestedColumn, nested-Values, nested-ListLevel
+from native.List use drop, get_elem?, take
+from std.Bool use Bool
+from std.List use map, ◌++◌
+from std.Logic use ◌⊎◌
+
+-- A null parent, a present empty parent, and a parent with a null item
+-- give three different values of this semantic row type.
+abbrev pub ListRow : Type 0
+ListRow = Option (List (Option ℤ))
+
+abbrev pub list_present : ListRow → Bool
+list_present None = false
+list_present (Some _) = true
+
+abbrev pub list_items : ListRow → List (Option ℤ)
+list_items None = []
+list_items (Some xs) = xs
+
+abbrev pub list_values : List ListRow → List (Option ℤ)
+list_values [] = []
+list_values (row ∷ rest) = list_items row ++ list_values rest
+
+abbrev pub list_boundaries : ℕ → List ListRow → List ℕ
+list_boundaries start [] = []
+list_boundaries start (row ∷ rest) =
+  let end = start + length (list_items row) in end ∷ list_boundaries end rest
+
+abbrev pub list_offsets : ℕ → List ListRow → List ℕ
+list_offsets start rows = start ∷ list_boundaries start rows
+
+abbrev pub list_column : List ListRow → nested-NestedColumn
+list_column rows = record {
+  values = nested-Values.Flat (batch-Column.Int64 (list_values rows));
+  levels = [ record { offsets = list_offsets 0 rows; validity = map list_present rows } ];
+  rows = length rows;
+  depth = 1
+}
+
+abbrev pub is_list_child : batch-Column → Type 0
+is_list_child column = (values : List (Option ℤ)) × (column ≡ batch-Column.Int64 values)
+
+abbrev pub list_syntax : ℕ → ℕ → jsonl-lists-ListError
+list_syntax line at = jsonl-lists-ListError.Json (jsonl-Error.Syntax line (min (at + 1) 18446744073709551615))
+
+abbrev pub list_unsupported : List ℕ → jsonl-lists-ListError
+list_unsupported field = jsonl-lists-ListError.Json (jsonl-Error.UnsupportedType field)
+
+-- Unknown names and duplicates are reported before the colon is inspected.
+pub data ListKeyFault (text : List ℕ) (pos : ℕ) (field : List ℕ) (line : ℕ) (seen : Bool) : jsonl-lists-ListError → Type 0 where
+  key_unread : {at : ℕ} → at ≤ length text → WholeString (drop pos text) (Err (drop at text))
+    → ListKeyFault text pos field line seen (list_syntax line at)
+  key_foreign : {key rest : List ℕ} → WholeString (drop pos text) (Ok (key, rest)) → (key ≡ field → ⊥)
+    → ListKeyFault text pos field line seen (jsonl-lists-ListError.Json (jsonl-Error.UnknownField line key))
+  key_repeated : {rest : List ℕ} → WholeString (drop pos text) (Ok (field, rest)) → seen ≡ true
+    → ListKeyFault text pos field line seen (jsonl-lists-ListError.Json (jsonl-Error.DuplicateField line field))
+  key_colon : {rest : List ℕ} {at : ℕ} → WholeString (drop pos text) (Ok (field, rest)) → seen ≡ false
+    → at ≤ length text → marked 58 rest ≡ Err (drop at text)
+    → ListKeyFault text pos field line seen (list_syntax line at)
+
+abbrev pub ListKey : List ℕ → ℕ → List ℕ → ℕ → Bool → Result ℕ jsonl-lists-ListError → Type 0
+ListKey text pos field line seen (Ok next) = (seen ≡ false) × (rest : List ℕ) ×
+  WholeString (drop pos text) (Ok (field, rest)) × (marked 58 rest ≡ Ok (drop next text))
+ListKey text pos field line seen (Err error) = ListKeyFault text pos field line seen error ×
+  (seen ≡ false → (rest after : List ℕ) → WholeString (drop pos text) (Ok (field, rest)) → marked 58 rest ≡ Ok after → ⊥)
+
+abbrev pub ListFailureAt : ℕ → List ℕ → jsonl-lists-ListError → Type 0
+ListFailureAt line field (jsonl-lists-ListError.Json (jsonl-Error.Syntax at byte)) = at ≡ line
+ListFailureAt line field (jsonl-lists-ListError.Json (jsonl-Error.UnknownField at name)) = at ≡ line
+ListFailureAt line field (jsonl-lists-ListError.Json (jsonl-Error.DuplicateField at name)) = (at ≡ line) × (name ≡ field)
+ListFailureAt line field (jsonl-lists-ListError.Json (jsonl-Error.Conversion at name)) = (at ≡ line) × (name ≡ field)
+ListFailureAt line field (jsonl-lists-ListError.Items at index) = at ≡ line
+ListFailureAt line field (jsonl-lists-ListError.Element at name index) = (at ≡ line) × (name ≡ field)
+ListFailureAt _ _ _ = ⊥
+
+-- Existing token semantics for both the grammar and the signed conversion.
+abbrev pub ItemRead : List ℕ → Option ℤ → List ℕ → Type 0
+ItemRead text item rest = (token : JsonValue) × ValueText text (Ok (token, rest))
+  × JsonAdded (batch-Column.Int64 []) token (batch-Column.Int64 [ item ])
+
+pub data NonemptyItems : List ℕ → List (Option ℤ) → List ℕ → Type 0 where
+  list_last : {text after rest : List ℕ} {item : Option ℤ}
+    → ItemRead text item after → marked 93 after ≡ Ok rest → NonemptyItems text [ item ] rest
+  list_more : {text after next rest : List ℕ} {item : Option ℤ} {items : List (Option ℤ)}
+    → ItemRead text item after → marked 44 after ≡ Ok next → NonemptyItems next items rest
+    → NonemptyItems text (item ∷ items) rest
+
+pub data ListRead : List ℕ → ListRow → List ℕ → Type 0 where
+  list_null : {text rest : List ℕ} → ValueText text (Ok (JsonValue.json_null, rest)) → ListRead text None rest
+  list_empty : {text inside rest : List ℕ} → marked 91 text ≡ Ok inside → marked 93 inside ≡ Ok rest → ListRead text (Some []) rest
+  list_some : {text inside rest : List ℕ} {items : List (Option ℤ)}
+    → marked 91 text ≡ Ok inside → NonemptyItems inside items rest → ListRead text (Some items) rest
+
+pub data ListObject (field text : List ℕ) : ListRow → Type 0 where
+  list_absent : {inside : List ℕ} → marked 123 text ≡ Ok inside → marked 125 inside ≡ Ok [] → ListObject field text None
+  json_list_named : {inside after value rest : List ℕ} {row : ListRow} → marked 123 text ≡ Ok inside
+    → WholeString inside (Ok (field, after)) → marked 58 after ≡ Ok value → ListRead value row rest
+    → marked 125 rest ≡ Ok [] → ListObject field text row
+
+-- Everything through the comma preceding the next child. The index is
+-- relative to this list, even though the budget covers the entire input.
+pub data ArrayCursor (field text : List ℕ) : List (Option ℤ) → List ℕ → Type 0 where
+  array_begin : {inside after value rest : List ℕ} → marked 123 text ≡ Ok inside
+    → WholeString inside (Ok (field, after)) → marked 58 after ≡ Ok value
+    → marked 91 value ≡ Ok rest → comes 93 rest ≡ false → ArrayCursor field text [] rest
+  array_step : {before : List (Option ℤ)} {here after rest : List ℕ} {item : Option ℤ}
+    → ArrayCursor field text before here → ItemRead here item after → marked 44 after ≡ Ok rest
+    → ArrayCursor field text (before ++ [ item ]) rest
+
+-- A value is inspected only after the decoded key and colon. The
+-- entire member is required before looking for an extra name or junk.
+abbrev pub MemberStart : List ℕ → List ℕ → List ℕ → Type 0
+MemberStart field text value = (inside after : List ℕ) × (marked 123 text ≡ Ok inside) ×
+  WholeString inside (Ok (field, after)) × (marked 58 after ≡ Ok value)
+
+abbrev pub MemberEnd : List ℕ → List ℕ → List (Option ℤ) → ℕ → List ℕ → Type 0
+MemberEnd field text prior limit tail = (value : List ℕ) × (row : ListRow) ×
+  MemberStart field text value × ListRead value row tail × (length (prior ++ list_items row) ≤ limit)
+
+pub data ListObjectFault (field text : List ℕ) (prior : List (Option ℤ)) (limit line : ℕ) : jsonl-lists-ListError → Type 0 where
+  no_open_brace : {at : ℕ} → at ≤ length text → marked 123 text ≡ Err (drop at text)
+    → ListObjectFault field text prior limit line (list_syntax line at)
+  first_key_fault : {pos : ℕ} {fault : jsonl-lists-ListError}
+    → pos ≤ length text → marked 123 text ≡ Ok (drop pos text) → comes 125 (drop pos text) ≡ false
+    → ListKeyFault text pos field line false fault → ListObjectFault field text prior limit line fault
+  not_a_scalar : {at : ℕ} {value : List ℕ} → at ≤ length text → MemberStart field text value → comes 91 value ≡ false
+    → ValueText value (Err (drop at text)) → ListObjectFault field text prior limit line (list_syntax line at)
+  not_a_list : {value rest : List ℕ} {token : JsonValue} → MemberStart field text value
+    → ValueText value (Ok (token, rest)) → (token ≡ JsonValue.json_null → ⊥)
+    → ListObjectFault field text prior limit line (jsonl-lists-ListError.Json (jsonl-Error.Conversion line field))
+  invalid_child : {done : List (Option ℤ)} {here : List ℕ} {at : ℕ}
+    → at ≤ length text → ArrayCursor field text done here → length (prior ++ done) ≤ limit
+    → ValueText here (Err (drop at text)) → ListObjectFault field text prior limit line (list_syntax line at)
+  bad_separator : {done : List (Option ℤ)} {here tail : List ℕ} {item : Option ℤ} {at : ℕ}
+    → at ≤ length text → ArrayCursor field text done here → length (prior ++ done) < limit
+    → ItemRead here item tail → comes 93 (after_space tail) ≡ false → marked 44 tail ≡ Err (drop at text)
+    → ListObjectFault field text prior limit line (list_syntax line at)
+  extra_key_fault : {tail : List ℕ} {pos : ℕ} {fault : jsonl-lists-ListError}
+    → pos ≤ length text → MemberEnd field text prior limit tail → marked 44 tail ≡ Ok (drop pos text)
+    → ListKeyFault text pos field line true fault → ListObjectFault field text prior limit line fault
+  no_close_brace : {tail : List ℕ} {at : ℕ} → at ≤ length text → MemberEnd field text prior limit tail
+    → comes 44 (after_space tail) ≡ false → marked 125 tail ≡ Err (drop at text)
+    → ListObjectFault field text prior limit line (list_syntax line at)
+  trailing_data : {tail : List ℕ} {at : ℕ} → at < length text
+    → (((marked 123 text ≡ Ok tail) × (comes 125 tail ≡ true)) ⊎ MemberEnd field text prior limit tail)
+    → marked 125 tail ≡ Ok (drop at text) → ListObjectFault field text prior limit line (list_syntax line at)
+
+abbrev pub ChildRefusal : List ℕ → List ℕ → List (Option ℤ) → ℕ → ℕ → jsonl-lists-ListError → Type 0
+ChildRefusal field text values limit _ (jsonl-lists-ListError.Items line index) =
+  (done : List (Option ℤ)) × (here after : List ℕ) × (token : JsonValue) ×
+  ArrayCursor field text done here × ValueText here (Ok (token, after)) ×
+  (length done ≡ index) × (length (values ++ done) ≡ limit)
+ChildRefusal field text values limit _ (jsonl-lists-ListError.Element line name index) =
+  (done : List (Option ℤ)) × (here after : List ℕ) × (token : JsonValue) ×
+  ArrayCursor field text done here × ValueText here (Ok (token, after)) ×
+  (length done ≡ index) × (length (values ++ done) < limit) ×
+  JsonRefused (batch-Column.Int64 (values ++ done)) token
+ChildRefusal field text values limit line (jsonl-lists-ListError.Json (jsonl-Error.Syntax number byte)) =
+  (0 < byte) × (byte ≤ suc (length text)) × ListObjectFault field text values limit line (jsonl-lists-ListError.Json (jsonl-Error.Syntax number byte))
+ChildRefusal field text values limit line error = ListObjectFault field text values limit line error
+
+-- The suffix at an array loop head must account for the unvisited
+-- part of every valid parse. A premature refusal cannot lose a valid row.
+abbrev pub ArrayProgress : List ℕ → List ℕ → batch-Column → ℕ → ℕ → ℕ → batch-Column → Type 0
+ArrayProgress text field before limit pos index now =
+  (pos ≤ length text) × (first done : List (Option ℤ)) ×
+  (before ≡ batch-Column.Int64 first) × (now ≡ batch-Column.Int64 (first ++ done)) ×
+  (length done ≡ index) × (length (first ++ done) ≤ limit) ×
+  ArrayCursor field text done (drop pos text) ×
+  ((row : ListRow) → ListObject field text row → (rest : List (Option ℤ)) × (tail : List ℕ) ×
+    (row ≡ Some (done ++ rest)) × NonemptyItems (drop pos text) rest tail × (marked 125 tail ≡ Ok []))
+
+abbrev pub ListEntry : List ℕ → ℕ → List ℕ → batch-Column → ℕ → Result Bool jsonl-lists-ListError → batch-Column → Type 0
+ListEntry text line field before limit result after =
+  (previous : List (Option ℤ)) × (before ≡ batch-Column.Int64 previous) ×
+  (let fits = λ (row : ListRow). ListObject field text row × (length (previous ++ list_items row) ≤ limit) in
+   elim result [
+     Ok flag ↦ (row : ListRow) × fits row × (flag ≡ list_present row) × (after ≡ batch-Column.Int64 (previous ++ list_items row))
+   | Err error ↦ ListFailureAt line field error × ChildRefusal field text previous limit line error × ((row : ListRow) → fits row → ⊥)
+   ])
+
+pub data ListLines (field : List ℕ) : ℕ → List ℕ → List ListRow → Type 0 where
+  list_done : {line : ℕ} → ListLines field line [] []
+  list_next : {line : ℕ} {input text rest : List ℕ} {row : ListRow} {rows : List ListRow}
+    → 0 < length input → json_next line input ≡ Ok (text, rest) → ListObject field text row
+    → ListLines field (suc line) rest rows → ListLines field line input (row ∷ rows)
+
+abbrev pub ReadableLists : List ℕ → List ℕ → ℕ → ℕ → List ListRow → Type 0
+ReadableLists input field count items rows = (0 < length field) × (length rows ≤ count)
+  × (length (list_values rows) ≤ items) × ListLines field 1 input rows
+
+-- A prefix reads exactly the physical lines leading up to the suffix.
+pub data ListPrefix (field input : List ℕ) : List ListRow → List ℕ → Type 0 where
+  no_list_rows : ListPrefix field input [] input
+  one_list_row : {rows : List ListRow} {here text rest : List ℕ} {row : ListRow}
+    → ListPrefix field input rows here → 0 < length here
+    → json_next (suc (length rows)) here ≡ Ok (text, rest) → ListObject field text row
+    → ListPrefix field input (rows ++ [ row ]) rest
+
+abbrev pub ListBuildup : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List Bool → List ℕ → batch-Column → Type 0
+ListBuildup input field count limit here validity offsets items =
+  (rows : List ListRow) × ListPrefix field input rows here ×
+  (length rows ≤ count) × (length (list_values rows) ≤ limit) ×
+  (validity ≡ map list_present rows) × (offsets ≡ list_offsets 0 rows) × (items ≡ batch-Column.Int64 (list_values rows)) ×
+  ((all : List ListRow) → ListLines field 1 input all → (rest : List ListRow) ×
+    (all ≡ rows ++ rest) × ListLines field (suc (length rows)) here rest)
+
+-- A reader error identifies the first unconsumed line. A limit on
+-- rows is checked after fetching that line, before reading its object.
+pub data ListStop (field : List ℕ) (count limit : ℕ) (rows : List ListRow) (here : List ℕ) : jsonl-lists-ListError → Type 0 where
+  list_fetch_failed : {error : jsonl-Error} → json_next (suc (length rows)) here ≡ Err error
+    → ListStop field count limit rows here (jsonl-lists-ListError.Json error)
+  list_rows_full : {text rest : List ℕ} → json_next (suc (length rows)) here ≡ Ok (text, rest) → length rows ≡ count
+    → ListStop field count limit rows here (jsonl-lists-ListError.Rows (suc (length rows)))
+  list_object_failed : {text rest : List ℕ} {after : batch-Column} {error : jsonl-lists-ListError}
+    → json_next (suc (length rows)) here ≡ Ok (text, rest) → length rows < count
+    → ListEntry text (suc (length rows)) field (batch-Column.Int64 (list_values rows)) limit (Err error) after
+    → ListStop field count limit rows here error
+
+abbrev pub ListStopped : List ℕ → List ℕ → ℕ → ℕ → jsonl-lists-ListError → Type 0
+ListStopped input field count limit error =
+  ((field ≡ []) × (error ≡ jsonl-lists-ListError.Json (jsonl-Error.Schema (batch-BatchError.EmptyName 0)))) ⊎
+  ((0 < length field) × (rows : List ListRow) × (here : List ℕ) × ListPrefix field input rows here ×
+   (length rows ≤ count) × (length (list_values rows) ≤ limit) × (0 < length here) × ListStop field count limit rows here error)
+
+abbrev pub ListsRead : List ℕ → List ℕ → ℕ → ℕ → Result nested-NestedColumn jsonl-lists-ListError → Type 0
+ListsRead input field count items (Ok column) = (rows : List ListRow) × ReadableLists input field count items rows × (column ≡ list_column rows)
+ListsRead input field count items (Err error) = ListStopped input field count items error ×
+  ((rows : List ListRow) → ReadableLists input field count items rows → ⊥)
+
+abbrev pub item_bytes : Option ℤ → List ℕ
+item_bytes None = null_text
+item_bytes (Some n) = integer_text n
+
+abbrev pub remaining_items : List (Option ℤ) → List ℕ
+remaining_items [] = [ 93 ]
+remaining_items (x ∷ xs) = 44 ∷ (item_bytes x ++ remaining_items xs)
+
+abbrev pub array_bytes : ListRow → List ℕ
+array_bytes None = null_text
+array_bytes (Some []) = [ 91, 93 ]
+array_bytes (Some (x ∷ xs)) = 91 ∷ (item_bytes x ++ remaining_items xs)
+
+abbrev pub object_bytes : List ℕ → ListRow → List ℕ
+object_bytes field row = [ 123 ] ++ quoted_text field ++ [ 58 ] ++ array_bytes row ++ [ 125 ]
+
+abbrev pub list_bytes : List ℕ → List ListRow → List ℕ
+list_bytes field [] = []
+list_bytes field (row ∷ rest) = object_bytes field row ++ [ 10 ] ++ list_bytes field rest
+
+abbrev pub ListSizes : List ℕ → List ListRow → Type 0
+ListSizes field [] = Unit
+ListSizes field (row ∷ rest) = (length (object_bytes field row) ≤ line_limit) × ListSizes field rest
+
+abbrev pub WritableLists : List ℕ → nested-NestedColumn → ℕ → List ListRow → Type 0
+WritableLists field column limit rows = (0 < length field) × (column ≡ list_column rows)
+  × ListSizes field rows × (length (list_bytes field rows) ≤ limit)
+
+-- The written prefix agrees with both the physical buffers and canonical
+-- bytes. No masked child can be consumed without a corresponding item.
+abbrev pub ListOutput : List ℕ → List Bool → List ℕ → List (Option ℤ) → ℕ → ℕ → List ℕ → Type 0
+ListOutput field flags offsets cells row limit bytes =
+  (rows : List ListRow) × (length rows ≡ row) × (row ≤ length flags) ×
+  (take row flags ≡ map list_present rows) × (take (suc row) offsets ≡ list_offsets 0 rows) ×
+  (take (length (list_values rows)) cells ≡ list_values rows) ×
+  ListSizes field rows × (bytes ≡ list_bytes field rows) × (length bytes ≤ limit)
+
+-- A present list must physically fit in the child buffer. A null can
+-- only round-trip if both boundaries coincide.
+abbrev pub OutputRow : nested-ListLevel → List (Option ℤ) → ℕ → ListRow → Type 0
+OutputRow level cells row value =
+  (start end : ℕ) × (get_elem? level.offsets row ≡ Some start) × (get_elem? level.offsets (suc row) ≡ Some end)
+  × (start ≤ end) × (end ≤ length cells)
+  × (get_elem? level.validity row ≡ Some (list_present value))
+  × (list_items value ≡ take (end - start) (drop start cells))
+
+pub data ListOutputFailure (field : List ℕ) (level : nested-ListLevel) (cells : List (Option ℤ))
+    (row limit : ℕ) (prior : List ℕ) : jsonl-lists-ListError → Type 0 where
+  oversized_key : line_limit ≤ length (quoted_text field)
+    → ListOutputFailure field level cells row limit prior (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (suc row)))
+  masked_children : {start end : ℕ} → get_elem? level.validity row ≡ Some false
+    → get_elem? level.offsets row ≡ Some start → get_elem? level.offsets (suc row) ≡ Some end → (start ≡ end → ⊥)
+    → ListOutputFailure field level cells row limit prior (jsonl-lists-ListError.Masked (suc row))
+  oversized_array : {value : ListRow} → OutputRow level cells row value → line_limit < length (object_bytes field value)
+    → ListOutputFailure field level cells row limit prior (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (suc row)))
+  outside_budget : {value : ListRow} → OutputRow level cells row value → length (object_bytes field value) ≤ line_limit
+    → limit < length prior + length (object_bytes field value) + 1
+    → ListOutputFailure field level cells row limit prior (jsonl-lists-ListError.Bytes (suc row))
+
+abbrev pub WriteStopped : List ℕ → nested-NestedColumn → ℕ → jsonl-lists-ListError → Type 0
+WriteStopped field column limit error =
+  ((field ≡ []) × (error ≡ jsonl-lists-ListError.Json (jsonl-Error.Schema (batch-BatchError.EmptyName 0)))) ⊎
+  ((0 < length field) × (
+    ((error ≡ list_unsupported field) × ((rows : List ListRow) → column ≡ list_column rows → ⊥)) ⊎
+    ((level : nested-ListLevel) × (cells : List (Option ℤ)) × (row : ℕ) × (prior : List ℕ) ×
+     (column.levels ≡ [ level ]) × (column.values ≡ nested-Values.Flat (batch-Column.Int64 cells)) ×
+     (row < column.rows) × ListOutput field level.validity level.offsets cells row limit prior ×
+     ListOutputFailure field level cells row limit prior error)))
+
+abbrev pub ListsWritten : List ℕ → nested-NestedColumn → ℕ → Result (List ℕ) jsonl-lists-ListError → Type 0
+ListsWritten field column limit (Ok bytes) =
+  (rows : List ListRow) × WritableLists field column limit rows × (bytes ≡ list_bytes field rows)
+ListsWritten field column limit (Err error) = WriteStopped field column limit error ×
+  ((rows : List ListRow) → WritableLists field column limit rows → ⊥)
+
+-- The inner loop has written '[' and a comma-separated prefix. Delay
+-- the closing bracket until the complete child range has been visited.
+abbrev pub list_commas : List (Option ℤ) → List ℕ
+list_commas [] = []
+list_commas (x ∷ xs) = 44 ∷ (item_bytes x ++ list_commas xs)
+
+abbrev pub list_open : List (Option ℤ) → List ℕ
+list_open [] = [ 91 ]
+list_open (x ∷ xs) = 91 ∷ (item_bytes x ++ list_commas xs)
+
+abbrev pub ItemOutput : List ℕ → List (Option ℤ) → ℕ → ℕ → List ℕ → Type 0
+ItemOutput field cells start i bytes = (start ≤ i) × (i ≤ length cells)
+  × (bytes ≡ [ 123 ] ++ quoted_text field ++ [ 58 ] ++ list_open (take (i - start) (drop start cells)))

@@ -928,9 +928,9 @@ ancestor flag before using a field. The [shipment totals](tests/nested.rt)
 example shows how to skip masked items.
 
 Struct fields are flat. Lists may contain lists, structs or flat values.
-This standalone representation has no nested `Column` variant, compact
-layout or file conversion. Supply only flat fields to existing file
-readers and writers.
+Nested columns sit alongside the flat batch. They have no compact layout.
+To import a single list field from an IPC stream or file, see
+[Reading a list column](#reading-a-list-column).
 
 ### Correlation matrices
 
@@ -1621,6 +1621,53 @@ the runtime, allocations, metadata and any data the caller retains.
 
 ## Arrow IPC
 
+### Reading a list column
+
+Call `arrow::read_list_i64_stream(bytes, "items", "item")` for a stream
+or `arrow::read_list_i64_file(bytes, "items", "item")` for a file.
+Pass the complete little-endian V5 input in memory. Both readers expect
+exactly one uncompressed record batch and an end marker.
+The two names declare the parent and child fields.
+Both must be nullable. The parent must be a List with signed 32-bit
+offsets, the child signed Int64. The reader rejects custom metadata,
+schema features, dictionaries, other shapes, trailing bytes and extra
+batches. It consumes the existing IPC cell budget, charging two cells
+per parent and one per child, at least one row per node.
+
+The result is a `NestedColumn`. Check `column.levels()[0].range(row)`
+before reading children from `column.flat_values()`. A null list can
+mask a nonempty span. An empty list has a present range of length zero.
+`arrow::ListIpcError` distinguishes framing, schema, parent buffers,
+item buffers and invalid list boundaries. The [PyArrow stream test](tests/list_ipc.rt)
+shows how to read the output. The flat APIs below still accept only
+flat schemas.
+
+On main, use `arrow::write_list_i64_stream(&lists, "items", "item", max_bytes)`
+or `arrow::write_list_i64_file` with the same arguments. Both write one
+uncompressed V5 batch and preserve the original offsets and children,
+including those hidden by a missing parent. The file adds the Arrow
+signature and a footer indexing the batch.
+
+The [file reader](tests/list_ipc_file.rt) checks the declared names
+against a combined 1 MiB UTF-8 limit, then checks the file signatures
+and footer. The footer and opening message must each match the declared
+schema. A file must have no dictionary blocks and exactly one batch
+entry. Its offset, metadata length and body length must match the batch
+found after the opening schema. The end marker must finish immediately
+before the footer. A bad index gives a framing error before the reader
+allocates the list column.
+
+The writers first check that the two field names together occupy at most
+1 MiB in UTF-8. They require one list layer over an Int64 column or
+return `arrow::Error::UnsupportedType`. They charge the reader's cell budget
+before constructing the buffers and check each offset fits signed 32 bits.
+The last check compares the complete encoded size with `max_bytes`,
+including padding and framing. Equality passes. Peak memory can exceed this limit. All size failures return
+`arrow::Error::LimitExceeded`. See the [round trips](tests/list_ipc_write.rt)
+and [PyArrow checks](tests/list_ipc_write_reference.py).
+
+### Flat batches
+
 Use [Apache Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html) files for stored data and IPC streams for sequential message framing. The slice APIs take complete inputs in memory. For a reader, use [bounded reads](#bounded-reads). Slice reads allocate typed columns and return `Result<Vec<RecordBatch>, arrow::Error>`. Writers return `Result<Vec<u8>, arrow::Error>`.
 
 ```rust
@@ -1722,6 +1769,13 @@ IPC and Parquet apply their own limits before decoding. See the
 [compression example](docs/columnar.md#zstandard-compression).
 
 ## Parquet
+
+For one nested column, use [`parquet::write_i64_lists(field, rows, max_pairs)`](docs/columnar.md#write-nullable-integer-lists).
+It returns a complete Parquet file with one optional LIST of optional
+INT64 values. [`parquet::read_i64_lists(bytes, field, max_pairs)`](docs/columnar.md#project-a-nullable-list-from-parquet)
+projects a `NestedColumn` from one group with one or two such fields.
+The selected column can span up to 16,384 row-aligned, uncompressed PLAIN DataPageV2 pages.
+The batch readers and writers below use flat schemas.
 
 [Apache Parquet](https://parquet.apache.org/docs/file-format/) files use one row group per `RecordBatch`. Supply at least one batch. The names, column order and types must agree. The writer emits flat, nullable columns and records minimum and maximum values for Int32 and Int64 columns with at least one non-null value.
 

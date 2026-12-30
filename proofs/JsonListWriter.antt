@@ -1,0 +1,793 @@
+from RattleGenerated.Prelude use ThisTarget
+mod JsonListWriter {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
+from Rattle.dataframe.crate.proofs.CsvText {𝓁} use at-drop, take-snoc
+from Rattle.dataframe.crate.proofs.JsonLists {𝓁} use values-snoc, flags-snoc, offsets-snoc, output-snoc, array-close, rows-same
+from Rattle.dataframe.specs use ListRow, ListOutput, OutputRow, ItemOutput, ListsWritten, WritableLists, ListSizes, ListOutputFailure
+from Rattle.dataframe.specs use list_present, list_items, list_values, list_offsets, list_boundaries, list_column, list_bytes, object_bytes, list_open, list_commas, item_bytes, array_bytes, quoted_text, line_limit, list_range, list_unsupported, nested_cells
+from Rattle.dataframe.specs use oversized_key, masked_children, oversized_array, outside_budget
+from Rattle.dataframe.types use nested-NestedError, nested-NestedColumn, nested-ListLevel, nested-Values, batch-Column, jsonl-lists-ListError, jsonl-Error
+from RattleGenerated.Prelude use Ok, Err, Result
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use length, length-append, length-drop, length-take, get_elem?, take, drop, take_of_length-le
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, map, map-append
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleLanguage.Target use address_space
+from native.Nat use mod-eq_of_lt
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-last-len-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-not-quote-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-start-end-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-end-len-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-loop-i-preserved-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-len-ge1048576-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-len-gt1048576-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-then-len-saturating_sub-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-loop-row-preserved-goal
+from Rattle.dataframe.crate.needs use jsonl-encode-lists-write_i64_lists-returns-goal
+
+abbrev Cells : Type 0
+Cells = List (Option ℤ)
+
+-- Prefixes recover their final offset, even for null and empty rows.
+endpoint : (base : ℕ) (rows : List ListRow) →
+  get_elem? (list_offsets base rows) (length rows) ≡ some (base + length (list_values rows))
+endpoint base [] = grind auto
+endpoint base (x ∷ xs) =
+  endpoint (base + length (list_items x)) xs ∙ ap some (omega (length-append (list_items x) (list_values xs)))
+
+flag-count : (rows : List ListRow) → length (map list_present rows) ≡ length rows
+flag-count [] = refl
+flag-count (_ ∷ xs) = ap suc (flag-count xs)
+
+offset-count : (base : ℕ) (rows : List ListRow) → length (list_offsets base rows) ≡ suc (length rows)
+offset-count base [] = refl
+offset-count base (x ∷ xs) = ap suc (offset-count (base + length (list_items x)) xs)
+
+last-in : (xs : List ℕ) (n : ℕ) → get_elem? (take (suc n) xs) n ≡ get_elem? xs n
+last-in [] _ = refl
+last-in (_ ∷ _) zero = refl
+last-in (_ ∷ xs) (suc n) = last-in xs n
+
+cursor : (offsets : List ℕ) (rows : List ListRow) (i : ℕ)
+  → length rows ≡ i → take (suc i) offsets ≡ list_offsets 0 rows
+  → get_elem? offsets i ≡ some (length (list_values rows))
+cursor offsets rows i size bounds =
+  sym (last-in offsets i) ∙ ap (λ it. get_elem? it i) bounds
+    ∙ ap (get_elem? (list_offsets 0 rows)) (sym size) ∙ endpoint 0 rows ∙ ap some omega
+
+take-more : {A : Type 0} (n k : ℕ) (xs : List A) → take (n + k) xs ≡ take n xs ++ take k (drop n xs)
+take-more zero k xs = ap (λ i. take i xs) omega
+take-more (suc n) k [] = grind auto
+take-more (suc n) k (x ∷ xs) =
+  ap (λ i. take i (x ∷ xs)) (let it : suc n + k ≡ suc (n + k) = omega in it)
+    ∙ ap (λ it. x ∷ it) (take-more n k xs)
+
+extend-sizes : (field : List ℕ) (rows : List ListRow) (x : ListRow)
+  → ListSizes field rows → length (object_bytes field x) ≤ line_limit → ListSizes field (rows ++ [ x ])
+extend-sizes _ [] _ _ small = (small, tt)
+extend-sizes field (_ ∷ rows) x (first, rest) small = (first, extend-sizes field rows x rest small)
+
+extend : (field : List ℕ) (level : nested-ListLevel) (cells : Cells) (i budget : ℕ) (prior : List ℕ) (x : ListRow)
+  → ListOutput field level.validity level.offsets cells i budget prior → i < length level.validity
+  → OutputRow level cells i x → length (object_bytes field x) ≤ line_limit
+  → length (prior ++ (object_bytes field x ++ [ 10 ])) ≤ budget
+  → ListOutput field level.validity level.offsets cells (suc i) budget (prior ++ (object_bytes field x ++ [ 10 ]))
+extend field level cells i budget prior x (rows, count, _, flags, bounds, values, sizes, bytes, _) inside
+    (a, b, left, right, ordered, fits, flag, items) small room =
+  let v = list_values rows in
+  let at = cursor level.offsets rows i count bounds in
+  let start : length v ≡ a = grind only (at, left) in
+  let width : length (list_items x) ≡ b - a = omega (ap length items, length-take (b - a) (drop a cells), length-drop a cells, fits, ordered) in
+  let end : length (v ++ list_items x) ≡ b = omega (length-append v (list_items x), start, width, ordered) in
+  let next : take b cells ≡ v ++ list_items x =
+        ap (λ n. take n cells) (let it : b ≡ a + (b - a) = omega ordered in it)
+        ∙ take-more a (b - a) cells ∙ (grind (auto, values, items, start)) in
+  ( rows ++ [ x ], omega (length-append rows [ x ], count), omega inside
+  , take-snoc level.validity i (list_present x) flag ∙ ap (λ it. it ++ [ list_present x ]) flags ∙ sym (flags-snoc rows x)
+  , take-snoc level.offsets (suc i) b right ∙ ap (λ it. it ++ [ b ]) bounds
+      ∙ ap (λ it. list_offsets 0 rows ++ [ it ]) (sym end) ∙ sym (offsets-snoc rows x)
+  , grind (auto, values-snoc rows x, next, end)
+  , extend-sizes field rows x sizes small
+  , ap (λ it. it ++ (object_bytes field x ++ [ 10 ])) bytes ∙ sym (output-snoc field rows x), room )
+
+-- Expose the physical span of the current row in a proposed encoding.
+split : (rows : List ListRow) (i : ℕ) → i < length rows →
+  (front : List ListRow) × (x : ListRow) × (rest : List ListRow) × (length front ≡ i) × (rows ≡ front ++ (x ∷ rest))
+split [] _ inside = absurd (omega inside)
+split (x ∷ xs) zero _ = ([], x, xs, refl, refl)
+split (x ∷ xs) (suc i) inside =
+  let (front, y, rest, count, shape) = split xs i (omega inside) in
+  (x ∷ front, y, rest, ap suc count, ap (λ it. x ∷ it) shape)
+
+front-offsets : (base : ℕ) (xs ys : List ListRow) →
+  take (suc (length xs)) (list_offsets base (xs ++ ys)) ≡ list_offsets base xs
+front-offsets base [] ys = refl
+front-offsets base (x ∷ xs) ys = ap (λ it. base ∷ it) (front-offsets (base + length (list_items x)) xs ys)
+
+front-values : (xs ys : List ListRow) → list_values (xs ++ ys) ≡ list_values xs ++ list_values ys
+front-values [] ys = refl
+front-values (x ∷ xs) ys =
+  ap (λ it. list_items x ++ it) (front-values xs ys) ∙ sym (append_assoc (list_items x) (list_values xs) (list_values ys))
+
+front-bytes : (field : List ℕ) (xs ys : List ListRow) →
+  list_bytes field (xs ++ ys) ≡ list_bytes field xs ++ list_bytes field ys
+front-bytes field [] ys = refl
+front-bytes field (x ∷ xs) ys = grind (auto, front-bytes field xs ys, append_assoc)
+
+front-sizes : (field : List ℕ) (xs : List ListRow) (x : ListRow) (ys : List ListRow)
+  → ListSizes field (xs ++ (x ∷ ys)) → length (object_bytes field x) ≤ line_limit
+front-sizes field [] x ys (small, _) = small
+front-sizes field (_ ∷ xs) x ys (_, rest) = front-sizes field xs x ys rest
+
+head-part : {A : Type 0} (xs ys : List A) → take (length xs) (xs ++ ys) ≡ xs
+head-part [] ys = refl
+head-part (x ∷ xs) ys = ap (λ it. x ∷ it) (head-part xs ys)
+
+tail-part : {A : Type 0} (xs ys : List A) → drop (length xs) (xs ++ ys) ≡ ys
+tail-part [] ys = refl
+tail-part (_ ∷ xs) ys = tail-part xs ys
+
+after : {A : Type 0} (xs : List A) (x : A) (ys : List A) → get_elem? (xs ++ (x ∷ ys)) (length xs) ≡ some x
+after [] x ys = refl
+after (_ ∷ xs) x ys = after xs x ys
+
+-- The accepted prefix and a prospective lossless encoding must agree.
+abbrev At : nested-ListLevel → Cells → ℕ → List ListRow → ListRow → Type 0
+At level cells i front x =
+  (take i level.validity ≡ map list_present front) ×
+  (take (suc i) level.offsets ≡ list_offsets 0 front) ×
+  (take (length (list_values front)) cells ≡ list_values front) ×
+  (get_elem? level.offsets i ≡ some (length (list_values front))) ×
+  (get_elem? level.offsets (suc i) ≡ some (length (list_values front) + length (list_items x))) ×
+  OutputRow level cells i x
+
+locate : (level : nested-ListLevel) (cells : Cells) (i : ℕ) (front : List ListRow) (x : ListRow) (rest : List ListRow)
+  → length front ≡ i → level.validity ≡ map list_present (front ++ (x ∷ rest))
+  → level.offsets ≡ list_offsets 0 (front ++ (x ∷ rest)) → cells ≡ list_values (front ++ (x ∷ rest))
+  → At level cells i front x
+locate level cells i front x rest count fs os cs =
+  let a = list_values front in
+  let b = list_items x in
+  let c = list_values rest in
+  let n = length a in
+  let m = length b in
+  let flags = fs ∙ map-append list_present front (x ∷ rest) in
+  let flags-n = flag-count front ∙ count in
+  let bounds : take (suc i) level.offsets ≡ list_offsets 0 front = grind (auto, os, count, front-offsets 0 front (x ∷ rest)) in
+  let left = cursor level.offsets front i count bounds in
+  let next = front ++ [ x ] in
+  let moved : length next ≡ suc i = omega (length-append front [ x ], count) in
+  let os₂ : level.offsets ≡ list_offsets 0 (next ++ rest) = os ∙ ap (list_offsets 0) (sym (append_assoc front [ x ] rest)) in
+  let more : take (suc (suc i)) level.offsets ≡ list_offsets 0 next = grind (auto, moved, os₂, front-offsets 0 next rest) in
+  let right : get_elem? level.offsets (suc i) ≡ some (n + m) =
+        cursor level.offsets next (suc i) moved more ∙ ap some (ap length (values-snoc front x) ∙ length-append a b) in
+  let all : cells ≡ a ++ (b ++ c) = cs ∙ front-values front (x ∷ rest) in
+  let fits : n + m ≤ length cells = omega (ap length all, length-append a (b ++ c), length-append b c) in
+  ( grind (auto, flags, flags-n, head-part (map list_present front) (map list_present (x ∷ rest)))
+  , bounds, ap (take n) all ∙ head-part a (b ++ c), left, right
+  , ( n, n + m, left, right, omega, fits
+    , grind (auto, flags, flags-n, after (map list_present front) (list_present x) (map list_present rest))
+    , sym (ap (λ k. take k (drop n cells)) (let it : n + m - n ≡ m = omega in it)
+        ∙ ap (take m) (ap (drop n) all ∙ tail-part a (b ++ c)) ∙ head-part b c) ) )
+
+row-equal : (x y : ListRow) → list_present x ≡ list_present y → list_items x ≡ list_items y → x ≡ y
+row-equal none none _ _ = refl
+row-equal none (some _) flag _ = absurd (grind only flag)
+row-equal (some _) none flag _ = absurd (grind only flag)
+row-equal (some _) (some _) _ items = ap some items
+
+unique : (level : nested-ListLevel) (cells : Cells) (i : ℕ) (x y : ListRow)
+  → OutputRow level cells i x → OutputRow level cells i y → x ≡ y
+unique level cells i x y (_, _, a, b, _, _, f, items) (_, _, c, d, _, _, g, more) =
+  row-equal x y (grind only (f, g)) (grind only (a, b, c, d, items, more))
+
+impossible : (field : List ℕ) (level : nested-ListLevel) (cells : Cells) (i budget : ℕ) (prior : List ℕ)
+  (front : List ListRow) (x : ListRow) → At level cells i front x → length (object_bytes field x) ≤ line_limit
+  → length prior + length (object_bytes field x) + 1 ≤ budget
+  → {error : jsonl-lists-ListError} → ListOutputFailure field level cells i budget prior error → ⊥
+impossible field _ _ _ _ _ _ x _ small _ (oversized_key large) =
+  let tail = [ 58 ] ++ array_bytes x ++ [ 125 ] in
+  let shape : object_bytes field x ≡ 123 ∷ (quoted_text field ++ tail) = grind (auto, append_assoc) in
+  omega (small, large, ap length shape, length-append (quoted_text field) tail)
+impossible _ _ _ _ _ _ front none (_, _, _, left, right, _) _ _ (masked_children flag a b diff) =
+  diff (grind (auto, left, right, a, b))
+impossible _ _ _ _ _ _ _ (some _) (_, _, _, _, _, (_, _, _, _, _, _, present, _)) _ _ (masked_children flag a b diff) =
+  absurd (grind only (present, flag))
+impossible field level cells i _ _ _ x (_, _, _, _, _, seen) small _ (oversized_array {value = y} other large) =
+  omega (small, large, ap (λ z. length (object_bytes field z)) (unique level cells i x y seen other))
+impossible field level cells i _ _ _ x (_, _, _, _, _, seen) _ fits (outside_budget {value = y} other _ large) =
+  omega (fits, large, ap (λ z. length (object_bytes field z)) (unique level cells i x y seen other))
+
+-- Count the newline with its row, before adding the remaining records.
+room-for-line : (all prior line tail : List ℕ) (budget : ℕ)
+  → all ≡ prior ++ ((line ++ [ 10 ]) ++ tail) → length all ≤ budget
+  → length prior + length line + 1 ≤ budget
+room-for-line all prior line tail budget shape fits =
+  let size = ap length shape ∙ length-append prior ((line ++ [ 10 ]) ++ tail) in
+  let remaining = length-append (line ++ [ 10 ]) tail in
+  let record-size : length (line ++ [ 10 ]) ≡ length line + 1 = length-append line [ 10 ] in
+  omega (fits, size, remaining, record-size)
+
+-- A concrete reason for stopping, plus a refutation of every alternative
+-- row sequence with the same physical buffers and the declared limits.
+reject : (field : List ℕ) (column : nested-NestedColumn) (level : nested-ListLevel) (cells : Cells)
+  (i budget : ℕ) (prior : List ℕ) (error : jsonl-lists-ListError) →
+  0 < length field → column.levels ≡ [ level ] → column.values ≡ nested-Values.Flat (batch-Column.Int64 cells)
+  → i < column.rows → ListOutput field level.validity level.offsets cells i budget prior
+  → ListOutputFailure field level cells i budget prior error → ListsWritten field column budget (Err error)
+reject field column level cells i budget prior error named levels values inside output reason =
+  ( inr (named, inr (level, cells, i, prior, levels, values, inside, output, reason)), denied )
+  where
+    denied : (rows : List ListRow) → WritableLists field column budget rows → ⊥
+    denied rows (_, shape, sizes, fits) =
+      let (front, x, rest, count, divided) = split rows i (grind (auto, inside, shape)) in
+      let same = shape ∙ ap list_column divided in
+      let here = locate level cells i front x rest count (grind (auto, same, levels)) (grind (auto, same, levels)) (grind (auto, same, values)) in
+      let (flags, bounds, items, start, _, _) = here in
+      let (done, n, _, flags₂, bounds₂, items₂, _, encoded, _) = output in
+      let at = cursor level.offsets done i n bounds₂ in
+      let equal = rows-same 0 done front (sym flags₂ ∙ flags) (sym bounds₂ ∙ bounds) (grind (auto, at, start, items₂, items)) in
+      let pre = encoded ∙ ap (list_bytes field) equal in
+      let small = front-sizes field front x rest (subst (ListSizes field) divided sizes) in
+      let total = ap (list_bytes field) divided ∙ front-bytes field front (x ∷ rest) in
+      let line = object_bytes field x in
+      let tail = list_bytes field rest in
+      let current : list_bytes field (x ∷ rest) ≡ (line ++ [ 10 ]) ++ tail = grind (auto, append_assoc) in
+      let layout = total ∙ ap (λ it. it ++ list_bytes field (x ∷ rest)) (sym pre)
+            ∙ ap (λ it. prior ++ it) current in
+      let room = room-for-line (list_bytes field rows) prior line tail budget layout fits in
+      impossible field level cells i budget prior front x here small room reason
+
+unsupported : (field : List ℕ) (column : nested-NestedColumn) (budget : ℕ) (error : jsonl-lists-ListError)
+  → 0 < length field → error ≡ list_unsupported field
+  → ((rows : List ListRow) → column ≡ list_column rows → ⊥) → ListsWritten field column budget (Err error)
+unsupported field column budget error named same bad =
+  (inr (named, inl (same, bad)), λ rows fit. bad rows fit.1)
+
+there : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+there [] _ inside = absurd (omega inside)
+there (x ∷ _) zero _ = (x, refl)
+there (_ ∷ xs) (suc i) inside = there xs i (omega inside)
+
+-- map_err cannot produce a successful span on an error branch.
+range-ok {𝓀} : {Gone : Type 𝓀} (made : nested-NestedError → jsonl-lists-ListError → Type 𝓀)
+  (found : Result (Option (ℕ × ℕ)) nested-NestedError) (result : Result (Option (ℕ × ℕ)) jsonl-lists-ListError)
+  → elim found [ Ok value ↦ (result ≡ Ok value) × Gone | Err error ↦ (out : jsonl-lists-ListError) × (result ≡ Err out) × made error out ]
+  → (value : Option (ℕ × ℕ)) → result ≡ Ok value → found ≡ Ok value
+range-ok _ (Ok _) _ (got, _) _ is = ap Ok (grind only (got, is))
+range-ok _ (Err _) _ (_, got, _) _ is = absurd (grind only (got, is))
+
+abbrev Span : nested-ListLevel → ℕ → ℕ → ℕ → Type 0
+Span level i a b = (get_elem? level.offsets i ≡ some a) × (get_elem? level.offsets (suc i) ≡ some b) ×
+  (get_elem? level.validity i ≡ some true)
+
+present : (level : nested-ListLevel) (i a b : ℕ)
+  → i < length level.validity → length level.offsets ≡ length level.validity + 1
+  → list_range level i ≡ Ok (some (a, b)) → Span level i a b
+present level i a b inside aligned valid =
+  let (_, start) = there level.offsets i (omega (inside, aligned)) in
+  let (_, end) = there level.offsets (suc i) (omega (inside, aligned)) in
+  let (_, flag) = there level.validity i inside in
+  grind (auto, valid, start, end, flag, inside)
+
+absent : (level : nested-ListLevel) (i : ℕ)
+  → i < length level.validity → list_range level i ≡ Ok none → get_elem? level.validity i ≡ some false
+absent level i inside valid =
+  let (_, flag) = there level.validity i inside in
+  grind (auto, valid, flag, inside)
+
+null-row : (field : List ℕ) (level : nested-ListLevel) (cells : Cells) (i budget : ℕ) (prior : List ℕ)
+  → ListOutput field level.validity level.offsets cells i budget prior
+  → get_elem? level.validity i ≡ some false → (a : ℕ) → get_elem? level.offsets i ≡ some a
+  → get_elem? level.offsets (suc i) ≡ some a → OutputRow level cells i none
+null-row field level cells i budget prior (rows, count, _, _, bounds, items, _, _, _) flag a left right =
+  let same : a ≡ length (list_values rows) = grind only (cursor level.offsets rows i count bounds, left) in
+  (a, a, left, right, omega, omega (same, ap length items, length-take (length (list_values rows)) cells), flag, grind auto)
+
+abbrev slice : Cells → ℕ → ℕ → Cells
+slice cells start end = take (end - start) (drop start cells)
+
+array-row : (level : nested-ListLevel) (cells : Cells) (i a b : ℕ) → Span level i a b
+  → a ≤ b → b ≤ length cells → OutputRow level cells i (some (slice cells a b))
+array-row level cells i a b (left, right, flag) ordered fits = (a, b, left, right, ordered, fits, flag, refl)
+
+-- The separator belongs to the next item, never to an empty array.
+commas-snoc : (xs : Cells) (x : Option ℤ)
+  → list_commas (xs ++ [ x ]) ≡ list_commas xs ++ (44 ∷ item_bytes x)
+commas-snoc [] x = grind (auto, append-nil)
+commas-snoc (y ∷ ys) x = grind (auto, append_assoc, commas-snoc ys x)
+
+open-snoc : (xs : Cells) (x : Option ℤ)
+  → list_open (xs ++ [ x ]) ≡ list_open xs ++ (cond (eqb (length xs) 0) [] [ 44 ] ++ item_bytes x)
+open-snoc [] x = grind (auto, append-nil)
+open-snoc (y ∷ ys) x = grind (auto, append_assoc, commas-snoc ys x)
+
+next-item : (field : List ℕ) (cells : Cells) (a i : ℕ) (before written : List ℕ) (x : Option ℤ)
+  → ItemOutput field cells a i before → i < length cells → get_elem? cells i ≡ some x
+  → written ≡ before ++ (cond (eqb i a) [] [ 44 ] ++ item_bytes x)
+  → ItemOutput field cells a (suc i) written
+next-item field cells a i before written x (ordered, _, shown) inside got more =
+  let old = slice cells a i in
+  let index = at-drop cells a (i - a) ∙ ap (get_elem? cells) (let it : a + (i - a) ≡ i = omega ordered in it) ∙ got in
+  let added : slice cells a (suc i) ≡ old ++ [ x ] =
+        ap (λ n. take n (drop a cells)) (let it : suc i - a ≡ suc (i - a) = omega ordered in it)
+          ∙ take-snoc (drop a cells) (i - a) x index in
+  let sep : eqb (length old) 0 ≡ eqb i a = grind (auto, length-take (i - a) (drop a cells), length-drop a cells, inside, ordered) in
+  (omega ordered, omega inside, grind (auto, shown, more, sep, added, open-snoc old x, append_assoc))
+
+commas-length : (xs ys : Cells) → length (list_commas xs) ≤ length (list_commas (xs ++ ys))
+commas-length [] ys = omega
+commas-length (x ∷ xs) ys = omega (commas-length xs ys, length-append (item_bytes x) (list_commas xs), length-append (item_bytes x) (list_commas (xs ++ ys)))
+
+open-length : (xs ys : Cells) → length (list_open xs) ≤ length (list_open (xs ++ ys))
+open-length [] [] = omega
+open-length [] (_ ∷ _) = omega
+open-length (x ∷ xs) ys = omega (commas-length xs ys, length-append (item_bytes x) (list_commas xs), length-append (item_bytes x) (list_commas (xs ++ ys)))
+
+too-long : (field : List ℕ) (cells : Cells) (a i b : ℕ) (bytes : List ℕ)
+  → ItemOutput field cells a i bytes → i ≤ b → line_limit ≤ length bytes
+  → line_limit < length (object_bytes field (some (slice cells a b)))
+too-long field cells a i b bytes (start, _, shown) within large =
+  let xs = slice cells a i in
+  let ys = take (b - i) (drop (i - a) (drop a cells)) in
+  let whole = slice cells a b in
+  let split-at : whole ≡ xs ++ ys =
+        ap (λ n. take n (drop a cells)) (let it : b - a ≡ (i - a) + (b - i) = omega (within, start) in it)
+        ∙ take-more (i - a) (b - i) (drop a cells) in
+  let longer : length (list_open xs) ≤ length (list_open whole) =
+        subst (λ it. length (list_open xs) ≤ length (list_open it)) (sym split-at) (open-length xs ys) in
+  let size : length (array_bytes (some whole)) ≡ length (list_open whole) + 1 =
+        sym (ap length (array-close whole)) ∙ length-append (list_open whole) [ 93 ] in
+  let prefix = [ 123 ] ++ quoted_text field ++ [ 58 ] in
+  let body = array_bytes (some whole) in
+  let before : bytes ≡ prefix ++ list_open xs = grind (auto, shown, append_assoc) in
+  let closed : object_bytes field (some whole) ≡ (prefix ++ body) ++ [ 125 ] = grind (auto, append_assoc) in
+  let used = ap length before ∙ length-append prefix (list_open xs) in
+  let total = ap length closed ∙ length-append (prefix ++ body) [ 125 ] in
+  omega (large, used, longer, size, total, length-append prefix body)
+
+finish-array : (field : List ℕ) (cells : Cells) (a i b : ℕ) (bytes : List ℕ)
+  → ItemOutput field cells a i bytes → a ≤ b → b ≤ i → (a < i → i ≤ b)
+  → (bytes ++ [ 93 ]) ++ [ 125 ] ≡ object_bytes field (some (slice cells a b))
+finish-array field cells a i b bytes (start, _, shown) ordered past ends =
+  let equal : i ≡ b = grind (auto, start, ordered, past, ends) in
+  grind (auto, shown, equal, array-close (slice cells a b), append_assoc)
+
+one-level : (levels : List nested-ListLevel) (level : nested-ListLevel)
+  → length levels ≡ 1 → get_elem? levels 0 ≡ some level → levels ≡ [ level ]
+one-level [] _ count _ = absurd (omega count)
+one-level (_ ∷ []) _ _ got = grind only got
+one-level (_ ∷ _ ∷ _) _ count _ = absurd (omega count)
+
+flat : (values : nested-Values) (cells : Cells)
+  → nested_cells values ≡ some (batch-Column.Int64 cells) → values ≡ nested-Values.Flat (batch-Column.Int64 cells)
+flat (nested-Values.Flat _) _ got = grind only got
+flat (nested-Values.Struct _ _) _ got = absurd (grind only got)
+
+-- The last physical boundary closes the complete normalized column.
+finish : (field : List ℕ) (column : nested-NestedColumn) (level : nested-ListLevel) (cells : Cells)
+  (i budget : ℕ) (bytes : List ℕ)
+  → 0 < length field → column.levels ≡ [ level ] → column.values ≡ nested-Values.Flat (batch-Column.Int64 cells)
+  → column.depth ≡ 1 → length level.validity ≡ column.rows
+  → length level.offsets ≡ length level.validity + 1
+  → get_elem? level.offsets (length level.validity) ≡ some (length cells)
+  → column.rows ≤ i → ListOutput field level.validity level.offsets cells i budget bytes
+  → ListsWritten field column budget (Ok bytes)
+finish field column level cells i budget bytes named levels values depth height aligned end past
+    (rows, count, inside, fs, os, cs, sizes, wrote, room) =
+  let same : length level.validity ≡ i = omega (height, past, inside) in
+  let pos = cursor level.offsets rows i count os in
+  let n : length cells ≡ length (list_values rows) = grind only (pos, same, end) in
+  let offsets = sym (take_of_length-le level.offsets {i = suc i} (omega (aligned, same))) ∙ os in
+  let flags = sym (take_of_length-le level.validity {i = i} (omega same)) ∙ fs in
+  let items = sym (take_of_length-le cells {i = length (list_values rows)} (omega n)) ∙ cs in
+  (rows, (named, grind (auto, levels, values, depth, height, same, count, offsets, flags, items), sizes,
+    subst (λ it. length it ≤ budget) wrote room), wrote)
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-last-len : jsonl-encode-lists-write_i64_lists-returns-then-last-len-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-last-len known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let first : get_elem? level.offsets 0 ≡ some known.in-Some-first.field-0.now =
+        grind (auto, known.offsets.ensures.value, known.first-first.ensures.value, known.in-Some-first.is) in
+  let last : get_elem? level.offsets (length level.validity) ≡ some known.in-Some-last.field-0.now =
+        grind (auto, aligned, known.offsets-2.ensures.value, known.last-last.ensures.value, known.in-Some-last.is) in
+  unsupported field column budget known.unsupported-then-last-len.result named known.unsupported-then-last-len.ensures.value
+    (λ rows shape.
+      let count = flag-count rows in
+      let final = endpoint 0 rows in
+      let rows-ok : known.len-2.result ≡ known.len-3.result =
+            grind (auto, shape, levels, height, count, known.len-3.ensures.value) in
+      let zero-start : known.in-Some-first.field-0.now ≡ 0 = grind (auto, shape, levels, first) in
+      let ends : known.in-Some-last.field-0.now ≡ length cells =
+            grind (auto, shape, levels, values, last, final, count) in
+      elim known.after-if-len-len-2.branch [
+          inl way ↦ elim way.after-if-len-len-3.branch [
+              inl bad ↦ bad.if-len-len.is rows-ok
+            | inr bad ↦ bad.if-first-ne0.is zero-start ]
+        | inr way ↦ way.if-last-len.is (ends ∙ sym way.len-else-first-ne0.ensures.value)
+        ])
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-not-quote : jsonl-encode-lists-write_i64_lists-returns-then-not-quote-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-not-quote known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  subst (λ n. ListsWritten field column budget (Err (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (n))))) (sym line)
+    (reject field column level cells i budget prior (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (suc i))) named levels values inside output
+      (oversized_key (grind (auto, known.quote.ensures.value, known.if-not-quote.is))))
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-start-end : jsonl-encode-lists-write_i64_lists-returns-then-start-end-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-start-end known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let flag = absent level i valid (grind (auto, found, known.in-None-map_err.is)) in
+  let start : get_elem? level.offsets i ≡ some known.in-Some-get.field-0.now =
+        grind (auto, known.offsets-in-None.ensures.value, known.get-start.ensures.value, known.in-Some-get.is) in
+  let end : get_elem? level.offsets (suc i) ≡ some known.in-Some-get-2.field-0.now =
+        grind (auto, known.offsets-in-None-2.ensures.value, known.get-end.ensures.value, known.in-Some-get-2.is, line) in
+  subst (λ n. ListsWritten field column budget (Err (jsonl-lists-ListError.Masked (n)))) (sym line)
+    (reject field column level cells i budget prior (jsonl-lists-ListError.Masked (suc i)) named levels values inside output
+      (masked_children flag start end known.if-start-end.is))
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-end-len : jsonl-encode-lists-write_i64_lists-returns-then-end-len-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-end-len known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let a = known.in-Some-map_err.field-0.0 in
+  let b = known.in-Some-map_err.field-0.1 in
+  let span = present level i a b valid aligned (grind (auto, found, known.in-Some-map_err.is)) in
+  unsupported field column budget known.unsupported-then-end-len.result named known.unsupported-then-end-len.ensures.value
+    (λ rows shape.
+      let (front, x, rest, count, divided) = split rows i (grind (auto, inside, shape)) in
+      let same = shape ∙ ap list_column divided in
+      let (_, _, _, _, _, (left, right, start, end, ordered, fits, _, _)) =
+            locate level cells i front x rest count (grind (auto, same, levels)) (grind (auto, same, levels)) (grind (auto, same, values)) in
+      let l : a ≡ left = grind only (span.0, start) in
+      let r : b ≡ right = grind only (span.1, end) in
+      elim known.after-if-start-end-in-Some.branch [
+          inl way ↦ omega (l, r, ordered, way.if-start-end-in-Some.is)
+        | inr way ↦ omega (r, fits, way.len-else-start-end.ensures.value, way.if-end-len.is)
+        ])
+
+pub jsonl-encode-lists-write_i64_lists-loop-i-preserved : jsonl-encode-lists-write_i64_lists-loop-i-preserved-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-loop-i-preserved known =
+  let field = known.args.field.now in
+  let cells = known.in-Int64.field-0 in
+  let a = known.in-Some-map_err.field-0.0 in
+  let b = known.in-Some-map_err.field-0.1 in
+  let actual = known.match-deref.out in
+  let j = known.loop-i.i in
+  let x = known.element-value-2.value in
+  let bound : b ≤ length cells = omega (known.if-end-len.is, known.len-else-start-end.ensures.value) in
+  let got : get_elem? cells j ≡ some x = grind (auto, known.deref.ensures.value, known.element-value-2.is) in
+  let sep : known.if-i-start.out ≡ known.loop-i.out ++ cond (eqb j a) [] [ 44 ] = elim known.if-i-start.branch [
+      inl way ↦ grind (auto, way.out-is, way.if-i-start.is, way.push-then-i-start.ensures.value)
+    | inr way ↦ grind (auto, way.out-is, way.if-i-start.is, append-nil)
+    ] in
+  let added : actual ≡ known.if-i-start.out ++ item_bytes x = elim known.match-deref.branch [
+      inl way ↦ grind (auto, way.out-is, way.in-Some-deref.is, way.integer.ensures.exact)
+    | inr way ↦ grind (auto, way.out-is, way.in-None-deref.is, way.null-in-None.ensures.exact)
+    ] in
+  let step = next-item field cells a j known.loop-i.out actual x known.loop-i.invariant
+        (omega (bound, known.loop-i-test.is)) got (grind (auto, sep, added, append_assoc)) in
+  let index : (j + 1) % address_space known.target ≡ suc j =
+        mod-eq_of_lt (omega (known.loop-i-test.is, known.if-end-len.is, known.len-else-start-end.range)) ∙ omega in
+  subst (λ k. ItemOutput field cells a k actual) (sym index) step
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-len-ge1048576 : jsonl-encode-lists-write_i64_lists-returns-then-len-ge1048576-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-len-ge1048576 known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let a = known.in-Some-map_err.field-0.0 in
+  let b = known.in-Some-map_err.field-0.1 in
+  let actual = known.match-deref.out in
+  let j = known.loop-i.i in
+  let x = known.element-value-2.value in
+  let bound : b ≤ length cells = omega (known.if-end-len.is, known.len-else-start-end.ensures.value) in
+  let got : get_elem? cells j ≡ some x = grind (auto, known.deref.ensures.value, known.element-value-2.is) in
+  let sep : known.if-i-start.out ≡ known.loop-i.out ++ cond (eqb j a) [] [ 44 ] = elim known.if-i-start.branch [
+      inl way ↦ grind (auto, way.out-is, way.if-i-start.is, way.push-then-i-start.ensures.value)
+    | inr way ↦ grind (auto, way.out-is, way.if-i-start.is, append-nil)
+    ] in
+  let added : actual ≡ known.if-i-start.out ++ item_bytes x = elim known.match-deref.branch [
+      inl way ↦ grind (auto, way.out-is, way.in-Some-deref.is, way.integer.ensures.exact)
+    | inr way ↦ grind (auto, way.out-is, way.in-None-deref.is, way.null-in-None.ensures.exact)
+    ] in
+  let step = next-item field cells a j known.loop-i.out actual x known.loop-i.invariant
+        (omega (bound, known.loop-i-test.is)) got (grind (auto, sep, added, append_assoc)) in
+  let span = present level i a b valid aligned (grind (auto, found, known.in-Some-map_err.is)) in
+  let row = array-row level cells i a b span known.if-start-end-in-Some.is bound in
+  let big = too-long field cells a (suc j) b actual step (omega known.loop-i-test.is)
+        (omega (known.len-in-Some.ensures.value, known.if-len-ge1048576.is)) in
+  subst (λ n. ListsWritten field column budget (Err (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (n))))) (sym line)
+    (reject field column level cells i budget prior (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (suc i))) named levels values inside output
+      (oversized_array {value = some (slice cells a b)} row big))
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-len-gt1048576 : jsonl-encode-lists-write_i64_lists-returns-then-len-gt1048576-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-len-gt1048576 known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let closed : (x : ListRow) × OutputRow level cells i x × (known.borrow-push-3.new ≡ object_bytes field x) =
+        elim known.match-map_err.branch [
+          inl way ↦
+            let flag = absent level i valid (grind (auto, found, way.in-None-map_err.is)) in
+            let row = null-row field level cells i budget prior output flag way.in-Some-get.field-0.now
+                  (grind (auto, way.offsets-in-None.ensures.value, way.get-start.ensures.value, way.in-Some-get.is))
+                  (grind (auto, way.offsets-in-None-2.ensures.value, way.get-end.ensures.value, way.in-Some-get-2.is, way.if-start-end.is, line)) in
+            (none, row, grind (auto, known.clear.ensures.empties, known.push.ensures.value, known.quote.ensures.value,
+              known.if-not-quote.is, known.push-2.ensures.value, way.null.ensures.exact, way.out-is, known.push-3.ensures.value, append_assoc))
+        | inr way ↦
+            let a = way.in-Some-map_err.field-0.0 in
+            let b = way.in-Some-map_err.field-0.1 in
+            let span = present level i a b valid aligned (grind (auto, found, way.in-Some-map_err.is)) in
+            let row = array-row level cells i a b span way.if-start-end-in-Some.is
+                  (omega (way.if-end-len.is, way.len-else-start-end.ensures.value)) in
+            let done = finish-array field cells a way.loop-i.i b way.loop-i.out way.loop-i.invariant
+                  way.if-start-end-in-Some.is way.loop-i-test.is way.loop-i.is-between.1 in
+            (some (slice cells a b), row, grind (auto, done, way.push-in-Some-2.ensures.value, way.out-is, known.push-3.ensures.value))
+        ] in
+  let (x, row, wrote) = closed in
+  let long = known.len-5.ensures.value ∙ ap length wrote in
+  subst (λ n. ListsWritten field column budget (Err (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (n))))) (sym line)
+    (reject field column level cells i budget prior (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge (suc i))) named levels values inside output
+      (oversized_array {value = x} row (omega (long, known.if-len-gt1048576.is))))
+
+pub jsonl-encode-lists-write_i64_lists-returns-then-len-saturating_sub : jsonl-encode-lists-write_i64_lists-returns-then-len-saturating_sub-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns-then-len-saturating_sub known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let closed : (x : ListRow) × OutputRow level cells i x × (known.borrow-push-3.new ≡ object_bytes field x) =
+        elim known.match-map_err.branch [
+          inl way ↦
+            let flag = absent level i valid (grind (auto, found, way.in-None-map_err.is)) in
+            let row = null-row field level cells i budget prior output flag way.in-Some-get.field-0.now
+                  (grind (auto, way.offsets-in-None.ensures.value, way.get-start.ensures.value, way.in-Some-get.is))
+                  (grind (auto, way.offsets-in-None-2.ensures.value, way.get-end.ensures.value, way.in-Some-get-2.is, way.if-start-end.is, line)) in
+            (none, row, grind (auto, known.clear.ensures.empties, known.push.ensures.value, known.quote.ensures.value,
+              known.if-not-quote.is, known.push-2.ensures.value, way.null.ensures.exact, way.out-is, known.push-3.ensures.value, append_assoc))
+        | inr way ↦
+            let a = way.in-Some-map_err.field-0.0 in
+            let b = way.in-Some-map_err.field-0.1 in
+            let span = present level i a b valid aligned (grind (auto, found, way.in-Some-map_err.is)) in
+            let row = array-row level cells i a b span way.if-start-end-in-Some.is
+                  (omega (way.if-end-len.is, way.len-else-start-end.ensures.value)) in
+            let done = finish-array field cells a way.loop-i.i b way.loop-i.out way.loop-i.invariant
+                  way.if-start-end-in-Some.is way.loop-i-test.is way.loop-i.is-between.1 in
+            (some (slice cells a b), row, grind (auto, done, way.push-in-Some-2.ensures.value, way.out-is, known.push-3.ensures.value))
+        ] in
+  let (x, row, wrote) = closed in
+  let long = known.len-5.ensures.value ∙ ap length wrote in
+  let small : length (object_bytes field x) ≤ line_limit = omega (long, known.if-len-gt1048576.is) in
+  let emitted : known.borrow-push-4.new ≡ object_bytes field x ++ [ 10 ] =
+        known.push-4.ensures.value ∙ ap (λ it. it ++ [ 10 ]) wrote in
+  let count = known.len-6.ensures.value ∙ ap length emitted ∙ length-append (object_bytes field x) [ 10 ] in
+  let left = known.saturating_sub.ensures.value ∙ ap (λ it. budget - it) known.len-7.ensures.value in
+  subst (λ n. ListsWritten field column budget (Err (jsonl-lists-ListError.Bytes (n)))) (sym line)
+    (reject field column level cells i budget prior (jsonl-lists-ListError.Bytes (suc i)) named levels values inside output
+      (outside_budget {value = x} row small (omega (left, count, known.if-len-saturating_sub.is))))
+
+pub jsonl-encode-lists-write_i64_lists-loop-row-preserved : jsonl-encode-lists-write_i64_lists-loop-row-preserved-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-loop-row-preserved known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let inside : i < column.rows = omega (known.loop-row-test.is, known.len-4.ensures.value) in
+  let valid : i < length level.validity = omega (inside, size) in
+  let line : known.line.result ≡ suc i = omega known.line.is in
+  let found : list_range level i ≡ Ok known.in_ok-map_err.field-0 =
+        sym known.range.ensures.value ∙ range-ok _ known.range.result known.map_err.result
+          known.map_err.ensures.value known.in_ok-map_err.field-0 known.in_ok-map_err.is in
+  let closed : (x : ListRow) × OutputRow level cells i x × (known.borrow-push-3.new ≡ object_bytes field x) =
+        elim known.match-map_err.branch [
+          inl way ↦
+            let flag = absent level i valid (grind (auto, found, way.in-None-map_err.is)) in
+            let row = null-row field level cells i budget prior output flag way.in-Some-get.field-0.now
+                  (grind (auto, way.offsets-in-None.ensures.value, way.get-start.ensures.value, way.in-Some-get.is))
+                  (grind (auto, way.offsets-in-None-2.ensures.value, way.get-end.ensures.value, way.in-Some-get-2.is, way.if-start-end.is, line)) in
+            (none, row, grind (auto, known.clear.ensures.empties, known.push.ensures.value, known.quote.ensures.value,
+              known.if-not-quote.is, known.push-2.ensures.value, way.null.ensures.exact, way.out-is, known.push-3.ensures.value, append_assoc))
+        | inr way ↦
+            let a = way.in-Some-map_err.field-0.0 in
+            let b = way.in-Some-map_err.field-0.1 in
+            let span = present level i a b valid aligned (grind (auto, found, way.in-Some-map_err.is)) in
+            let row = array-row level cells i a b span way.if-start-end-in-Some.is
+                  (omega (way.if-end-len.is, way.len-else-start-end.ensures.value)) in
+            let done = finish-array field cells a way.loop-i.i b way.loop-i.out way.loop-i.invariant
+                  way.if-start-end-in-Some.is way.loop-i-test.is way.loop-i.is-between.1 in
+            (some (slice cells a b), row, grind (auto, done, way.push-in-Some-2.ensures.value, way.out-is, known.push-3.ensures.value))
+        ] in
+  let (x, row, wrote) = closed in
+  let long = known.len-5.ensures.value ∙ ap length wrote in
+  let small : length (object_bytes field x) ≤ line_limit = omega (long, known.if-len-gt1048576.is) in
+  let emitted : known.borrow-push-4.new ≡ object_bytes field x ++ [ 10 ] =
+        known.push-4.ensures.value ∙ ap (λ it. it ++ [ 10 ]) wrote in
+  let count = known.len-6.ensures.value ∙ ap length emitted ∙ length-append (object_bytes field x) [ 10 ] in
+  let left = known.saturating_sub.ensures.value ∙ ap (λ it. budget - it) known.len-7.ensures.value in
+  let bytes : known.borrow-extend_from_slice.new ≡ prior ++ (object_bytes field x ++ [ 10 ]) =
+        grind (auto, with_exact_clones, known.extend_from_slice.ensures.value, known.deref-2.ensures.value, emitted) in
+  let room : length (prior ++ (object_bytes field x ++ [ 10 ])) ≤ budget =
+        omega (count, left, known.if-len-saturating_sub.is, length-append prior (object_bytes field x ++ [ 10 ]), length-append (object_bytes field x) [ 10 ]) in
+  let next : known.row.result ≡ suc i = omega known.row.is in
+  subst (ListOutput field level.validity level.offsets cells known.row.result budget) (sym bytes)
+    (subst (λ k. ListOutput field level.validity level.offsets cells k budget (prior ++ (object_bytes field x ++ [ 10 ]))) (sym next)
+      (extend field level cells i budget prior x output valid row small room))
+
+pub jsonl-encode-lists-write_i64_lists-returns : jsonl-encode-lists-write_i64_lists-returns-goal {𝓁}
+jsonl-encode-lists-write_i64_lists-returns known =
+  let field = known.args.field.now in
+  let level = known.element-value.value in
+  let cells = known.in-Int64.field-0 in
+  let column = known.args.lists.now in
+  let budget = known.args.max_bytes in
+  let named : 0 < length field = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let levels = one-level column.levels level
+        (grind (auto, known.levels.ensures.value, known.len.ensures.value, known.if-len-ne1.is))
+        (grind (auto, known.levels-level.ensures.value, known.element-value.is)) in
+  let values = flat column.values cells
+        (grind (auto, known.flat_values-items.ensures.value, known.in-Some.is, known.in-Int64.is)) in
+  let aligned = known.ranges-level.level-invariant.aligned in
+  let height : known.len-2.result ≡ length level.validity = known.len-2.ensures.value ∙ ap length known.validity.ensures.value in
+  let i = known.loop-row.row in
+  let prior = known.loop-row.result in
+  let output = known.loop-row.invariant in
+  let size = sym height ∙ known.if-len-len.is ∙ known.len-3.ensures.value in
+  let last : get_elem? level.offsets (length level.validity) ≡ some (length cells) =
+        grind (auto, aligned, known.offsets-2.ensures.value, known.last-last.ensures.value, known.in-Some-last.is,
+          known.if-last-len.is, known.len-else-first-ne0.ensures.value) in
+  finish field column level cells i budget prior named levels values
+    (sym known.depth.ensures.value ∙ known.if-depth-ne1.is) size aligned last
+    (omega (known.len-4.ensures.value, known.loop-row-test.is)) output

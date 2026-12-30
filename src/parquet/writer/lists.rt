@@ -1,0 +1,175 @@
+//! One optional LIST of optional INT64. Keep levels separate until the
+//! DataPageV2 header can describe both streams and the parent row count.
+
+use super::{encodings, low32, page, string, Error, Message, MAX_CELLS, PLAIN};
+
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Drop)]
+struct Streams {
+    pairs: usize,
+    repetition: Vec<u8>,
+    definition: Vec<u8>,
+    values: Vec<u8>,
+}
+
+// A hybrid RLE run of length one has header 2. Both level widths fit in
+// one byte per repeated value. No V1 length prefixes or padding are needed.
+fn pair(mut s: Streams, limit: usize, rep: u8, level: u8, value: Option<i64>) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_pair s limit rep level value }
+{
+    if s.pairs >= limit || s.pairs >= MAX_CELLS { return Err(Error::Limit); }
+    s.pairs += 1;
+    s.repetition.push(2);
+    s.repetition.push(rep);
+    s.definition.push(2);
+    s.definition.push(level);
+    if let Some(n) = value { s.values.extend_from_slice(&n.to_le_bytes()); }
+    Ok(s)
+}
+
+fn elements(start: Streams, limit: usize, cells: &[Option<i64>]) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_elements start limit 0 cells.now }
+{
+    let mut state = start;
+    let mut rep = 0u8;
+    for cell in cells {
+        let level = match cell { Some(_) => 3, None => 2 };
+        state = pair(state, limit, rep, level, *cell)?;
+        rep = 1;
+    }
+    Ok(state)
+}
+
+fn parent(s: Streams, limit: usize, row: &Option<Vec<Option<i64>>>) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_parent s limit row.now }
+{
+    let Some(cells) = row else { return pair(s, limit, 0, 0, None); };
+    if cells.is_empty() { return pair(s, limit, 0, 1, None); }
+    elements(s, limit, cells)
+}
+
+fn pack(rows: &[Option<Vec<Option<i64>>>], limit: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_parents specs.pq_start limit rows.now }
+{
+    let mut state = Streams {
+        pairs: 0, repetition: Vec::new(), definition: Vec::new(), values: Vec::new(),
+    };
+    for row in rows {
+        state = parent(state, limit, row)?;
+    }
+    Ok(state)
+}
+
+fn data(s: &Streams, rows: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_data s.now rows }
+{
+    let mut detail = Message::new();
+    detail.small(1, s.pairs);
+    detail.small(2, s.pairs.saturating_sub(s.values.len() / 8));
+    detail.small(3, rows);
+    detail.small(4, PLAIN);
+    detail.small(5, s.definition.len());
+    detail.small(6, s.repetition.len());
+    detail.flag(7, false);
+    let mut body = Vec::new();
+    body.extend_from_slice(&s.repetition);
+    body.extend_from_slice(&s.definition);
+    body.extend_from_slice(&s.values);
+    let mut out = Vec::new();
+    page(&mut out, body.len(), &body, false, 3, detail);
+    out
+}
+
+fn schema(field: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_schema field.now }
+{
+    let mut out = Vec::new();
+    let mut root = Message::new();
+    root.text(4, b"schema");
+    root.small(5, 1);
+    root.finish(&mut out);
+    let mut outer = Message::new();
+    outer.small(3, 1);
+    outer.text(4, field);
+    outer.small(5, 1);
+    outer.small(6, 3); // ConvertedType.LIST
+    let mut logical = Message::new();
+    logical.nested(3, Message::new()); // LogicalType.LIST
+    outer.nested(10, logical);
+    outer.finish(&mut out);
+    let mut repeated = Message::new();
+    repeated.small(3, 2);
+    repeated.text(4, b"list");
+    repeated.small(5, 1);
+    repeated.finish(&mut out);
+    let mut leaf = Message::new();
+    leaf.small(1, 2);
+    leaf.small(3, 1);
+    leaf.text(4, b"element");
+    leaf.finish(&mut out);
+    out
+}
+
+fn chunk(field: &[u8], pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_chunk field.now pairs size }
+{
+    let mut path = Vec::new();
+    string(&mut path, field);
+    string(&mut path, b"list");
+    string(&mut path, b"element");
+    let (count, codes) = encodings(PLAIN);
+    let mut metadata = Message::new();
+    metadata.small(1, 2);
+    metadata.list(2, 5, count, &codes);
+    metadata.list(3, 8, 3, &path);
+    metadata.small(4, 0);
+    metadata.large(5, pairs);
+    metadata.large(6, size);
+    metadata.large(7, size);
+    metadata.large(9, 4); // The page follows the opening PAR1.
+    let mut column = Message::new();
+    column.large(2, 0);
+    column.nested(3, metadata);
+    let mut out = Vec::new();
+    column.finish(&mut out);
+    out
+}
+
+fn footer(field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_footer field.now rows pairs size }
+{
+    let mut group = Message::new();
+    group.list(1, 12, 1, &chunk(field, pairs, size));
+    group.large(2, size);
+    group.large(3, rows);
+    let mut groups = Vec::new();
+    group.finish(&mut groups);
+    let mut file = Message::new();
+    file.small(1, 1);
+    file.list(2, 12, 4, &schema(field));
+    file.large(3, rows);
+    file.list(4, 12, 1, &groups);
+    let mut out = Vec::new();
+    file.finish(&mut out);
+    out
+}
+
+/// Write a complete, uncompressed, single-column Parquet file. Null and
+/// empty parents cost one pair each. Other parents cost one per element.
+pub fn write_i64_lists(field: &str, rows: &[Option<Vec<Option<i64>>>], max_pairs: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.pq_lists_file field.now rows.now max_pairs }
+{
+    if field.is_empty() { return Err(Error::InvalidSchema); }
+    if field.len() > 4096 { return Err(Error::Limit); }
+    if rows.is_empty() { return Err(Error::InvalidPage); }
+    let streams = pack(rows, max_pairs)?;
+    let bytes = data(&streams, rows.len());
+    let metadata = footer(field.as_bytes(), rows.len(), streams.pairs, bytes.len());
+    let mut out = b"PAR1".to_vec();
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&metadata);
+    out.extend_from_slice(&low32(metadata.len()));
+    out.extend_from_slice(b"PAR1");
+    Ok(out)
+}

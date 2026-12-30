@@ -1,0 +1,361 @@
+from RattleGenerated.Prelude use ThisTarget
+mod JsonListReader {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌*◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-loop-lines-init-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-returns-in_err-map_err-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-returns-then-len-max_rows-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-returns-in_err-present-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-loop-lines-preserved-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-returns-in_err-map_err-2-goal
+from Rattle.dataframe.crate.needs use jsonl-lists-read_i64_lists-returns-goal
+from Rattle.dataframe.crate.proofs.JsonLists {𝓁} use finish-input, flags-snoc, object-unique, offsets-snoc, values-snoc
+from Rattle.dataframe.specs use Advances, Broken, Fetches, InJsonLine, LineGiven, LineOf, is_cut_off, lines_ahead
+from Rattle.dataframe.specs use ListBuildup, ListEntry, ListLines, ListObject, ListPrefix, ListRow, ListStop, ListsRead
+from Rattle.dataframe.specs use cells, feed_at, json_next, list_done, list_fetch_failed, list_items, list_next, list_object_failed, list_present, list_rows_full, list_values, nested_flat, nested_list, no_list_rows, one_list_row
+from Rattle.dataframe.types use batch-Column, jsonl-Error, jsonl-lines-Lines, jsonl-lists-ListError, nested-NestedColumn, nested-NestedError
+from Rattle.std.specs.Lemmas.InMemory use Slice, slice_reads, slice_source, unread
+from Rattle.std.specs.Lemmas.Streams use bytes
+from Rattle.std.specs.Lemmas.StreamsKnown use received, tried
+from RattleGenerated.Prelude use Ok, Err, Result, None, Some, Option, usize_bits, ⊤
+from native.List use drop, length, length-append, length-drop
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- Slice reads cannot fail, claim more bytes than delivered, or stop early.
+unbroken : {stuck : List ℕ → Type 0} {before after : Slice}
+  → Broken slice_reads stuck before after → ⊥
+unbroken (_, _, _, _, inl (_, attempt, _)) =
+  absurd (grind only (tried slice_reads unread slice_source attempt))
+unbroken (_, middle, _, _, inr (old, new, count, (is, wrote, _), over)) =
+  absurd (grind (bytes, is, wrote, over))
+
+consumed : (ended now : Bool) (before after : Slice) (got : List ℕ)
+  → (ended ≡ true → before.now ≡ []) → Advances slice_reads ended before got after now
+  → (before.now ≡ got ++ after.now) × (now ≡ true → after.now ≡ [])
+consumed true now before after got empty (nothing, same, _) =
+  (grind (auto, nothing, same), λ _. ap unread same ∙ empty refl)
+consumed false false before after got _ steps =
+  (received slice_reads unread slice_source steps, λ bad. absurd (grind only bad))
+consumed false true before after got _ (middle, steps, attempt) =
+  let (_, is, ends) = tried slice_reads unread slice_source attempt in
+  let (first, last) = ends (grind only is) in
+  let split = received slice_reads unread slice_source steps in
+  (split ∙ ap (λ left. got ++ left) (first ∙ sym last), λ _. last)
+
+fetch : (broke : Bool) (line : ℕ) (before after : Slice) (old new : jsonl-lines-Lines)
+  (result : Result (Option Slice) jsonl-Error)
+  → (old.done ≡ true → before.now ≡ [])
+  → Fetches slice_reads (InJsonLine old) broke old.done before after new.done (LineOf line old new result)
+  → (new.done ≡ true → after.now ≡ []) × LineGiven line (lines_ahead old before.now) (lines_ahead new after.now) result
+fetch true _ _ _ _ _ _ _ (_, bad) = absurd (unbroken bad)
+fetch false line before after old new result empty (got, steps, gives) =
+  let (split, ended) = consumed old.done new.done before after got empty steps in
+  (ended, subst (λ left. LineGiven line (lines_ahead old left) (lines_ahead new after.now) result)
+    (sym split) (gives after.now ended))
+
+-- Each accepted physical line consumes at least one byte, even when the
+-- final line ends without LF. The input slice bound excludes saturation.
+prefix-size : {field input : List ℕ} {rows : List ListRow} {here : List ℕ}
+  → ListPrefix field input rows here → length rows + length here ≤ length input
+prefix-size no_list_rows = omega
+prefix-size (one_list_row {rows = rows} {here = here} {rest = rest} {row = row} prefix nonempty next _) =
+  let suffix : rest ≡ drop (suc (feed_at here)) here = grind (auto, next) in
+  let size = length-drop (suc (feed_at here)) here in
+  omega (prefix-size prefix, nonempty, ap length suffix, size, length-append rows [ row ])
+
+flags-length : (rows : List ListRow) → length (map list_present rows) ≡ length rows
+flags-length [] = refl
+flags-length (_ ∷ rows) = ap suc (flags-length rows)
+
+line-number : {field input here : List ℕ} {rows : List ListRow} {flags : List Bool}
+  {space n line : ℕ} → ListPrefix field input rows here → flags ≡ map list_present rows
+  → 2 * length input < space → space ≡ 2 ^ usize_bits
+  → n ≡ length flags → line ≡ min (n + 1) (2 ^ usize_bits - 1) → 1 ≤ line
+  → line ≡ suc (length rows)
+line-number {rows = rows} prefix flags bound width size add positive =
+  let exact = size ∙ ap length flags ∙ flags-length rows in
+  omega (prefix-size prefix, exact, bound, width, add, positive)
+
+-- Any successful parse must have this same head and start its tail at
+-- precisely the same suffix. This also rules out success on error paths.
+head-line : {field here : List ℕ} {line : ℕ} {rows : List ListRow}
+  → 0 < length here → ListLines field line here rows
+  → (text rest : List ℕ) × (row : ListRow) × (tail : List ListRow)
+    × (rows ≡ row ∷ tail) × (json_next line here ≡ Ok (text, rest))
+    × ListObject field text row × ListLines field (suc line) rest tail
+head-line nonempty list_done = absurd (omega nonempty)
+head-line _ (list_next {text = text} {rest = rest} {row = row} {rows = rows} _ next read more) =
+  (text, rest, row, rows, refl, next, read, more)
+
+values-append : (rows tail : List ListRow)
+  → list_values (rows ++ tail) ≡ list_values rows ++ list_values tail
+values-append [] tail = refl
+values-append (row ∷ rows) tail =
+  ap (λ xs. list_items row ++ xs) (values-append rows tail)
+  ∙ sym (append_assoc (list_items row) (list_values rows) (list_values tail))
+
+refused : {field here : List ℕ} {rows : List ListRow} {count limit : ℕ} {error : jsonl-lists-ListError}
+  → ListStop field count limit rows here error → (text rest : List ℕ) (row : ListRow)
+  → json_next (suc (length rows)) here ≡ Ok (text, rest) → ListObject field text row
+  → length rows < count → length (list_values rows ++ list_items row) ≤ limit → ⊥
+refused (list_fetch_failed failed) _ _ _ next _ _ _ = absurd (grind only (failed, next))
+refused (list_rows_full _ full) _ _ _ _ _ room _ = absurd (omega (full, room))
+refused {field} (list_object_failed {text = part} found _ (previous, same, (_, _, reject))) text rest row next read _ fits =
+  reject row (subst (λ t. ListObject field t row) (grind only (found, next)) read, grind (auto, same, fits))
+
+stopped : {input field here : List ℕ} {count limit : ℕ} {flags : List Bool} {offsets : List ℕ}
+  {items : batch-Column} {error : jsonl-lists-ListError}
+  → 0 < length field → (build : ListBuildup input field count limit here flags offsets items)
+  → 0 < length here → ListStop field count limit build.0 here error
+  → ListsRead input field count limit (Err error)
+stopped {here = here} name (rows, prefix, few, small, _, _, _, complete) nonempty stop =
+  (inr (name, rows, here, prefix, few, small, nonempty, stop), λ all readable.
+    let (left, split, lines) = complete all readable.3 in
+    let (text, rest, row, tail, is, next, read, _) = head-line nonempty lines in
+    let same = split ∙ ap (λ xs. rows ++ xs) is in
+    let size = ap length same ∙ length-append rows (row ∷ tail) in
+    let values = ap list_values same ∙ values-append rows (row ∷ tail)
+          ∙ sym (append_assoc (list_values rows) (list_items row) (list_values tail)) in
+    let total = ap length values ∙ length-append (list_values rows ++ list_items row) (list_values tail) in
+    refused stop text rest row next read (omega (size, readable.1)) (omega (total, readable.2)))
+
+-- Mapping an error to ListError::Json leaves successful slices unchanged.
+abbrev mapped : Result (Option Slice) jsonl-Error → Result (Option Slice) jsonl-lists-ListError
+mapped (Ok x) = Ok x
+mapped (Err e) = Err (jsonl-lists-ListError.Json e)
+
+map-json {𝓀} : {Gone : Type 𝓀} (made : jsonl-Error → jsonl-lists-ListError → Type 𝓀)
+  (found : Result (Option Slice) jsonl-Error) (result : Result (Option Slice) jsonl-lists-ListError)
+  → elim found [ Ok value ↦ (result ≡ Ok value) × Gone | Err error ↦ (out : jsonl-lists-ListError) × (result ≡ Err out) × made error out ]
+  → ((error : _) (out : _) → made error out → out ≡ jsonl-lists-ListError.Json error)
+  → result ≡ mapped found
+map-json _ (Ok _) _ (is, _) _ = is
+map-json _ (Err error) _ (out, is, gave) exact = is ∙ ap Err (exact error out gave)
+
+line-ok : (found : Result (Option Slice) jsonl-Error) (value : Option Slice)
+  → mapped found ≡ Ok value → found ≡ Ok value
+line-ok (Ok _) _ is = ap Ok (grind only is)
+line-ok (Err _) _ is = absurd (grind only is)
+
+line-error : (found : Result (Option Slice) jsonl-Error) (error : jsonl-lists-ListError)
+  → mapped found ≡ Err error
+  → (cause : jsonl-Error) × (found ≡ Err cause) × (jsonl-lists-ListError.Json cause ≡ error)
+line-error (Ok _) _ is = absurd (grind only is)
+line-error (Err cause) _ is = (cause, refl, grind only is)
+
+layout-ok {𝓀} : {Gone : Type 𝓀} (made : nested-NestedError → jsonl-lists-ListError → Type 𝓀)
+  (found : Result ⊤ nested-NestedError) (result : Result ⊤ jsonl-lists-ListError)
+  → elim found [ Ok value ↦ (result ≡ Ok value) × Gone | Err error ↦ (out : jsonl-lists-ListError) × (result ≡ Err out) × made error out ]
+  → found ≡ Ok tt → result ≡ Ok tt
+layout-ok _ (Ok _) _ (is, _) same = is ∙ ap Ok (grind only same)
+layout-ok _ (Err _) _ _ same = absurd (grind only same)
+
+extend : {input field here text rest : List ℕ} {count limit : ℕ} {flags : List Bool} {offsets : List ℕ}
+  {items after : batch-Column} {flag : Bool}
+  → (build : ListBuildup input field count limit here flags offsets items)
+  → 0 < length here → json_next (suc (length build.0)) here ≡ Ok (text, rest)
+  → length build.0 < count → ListEntry text (suc (length build.0)) field items limit (Ok flag) after
+  → ListBuildup input field count limit rest (flags ++ [ flag ]) (offsets ++ [ cells after ]) after
+extend {field = field} {text = text} {rest = rest} {limit = limit} {after = after}
+  (rows, prefix, _, _, valid, ends, values, complete) nonempty next room
+  (previous, same, (row, (read, fits), present, added)) =
+  let old : previous ≡ list_values rows = grind only (same, values) in
+  let children = added ∙ ap (λ xs. batch-Column.Int64 (xs ++ list_items row)) old in
+  let size : cells after ≡ length (list_values rows ++ list_items row) =
+        ap cells children in
+  let count : length (rows ++ [ row ]) ≡ suc (length rows) = omega (length-append rows [ row ]) in
+  (rows ++ [ row ], one_list_row prefix nonempty next read, omega (count, room),
+   grind (auto, fits, old, values-snoc rows row),
+   grind (auto, valid, present, flags-snoc rows row),
+   grind (auto, ends, size, offsets-snoc rows row),
+   children ∙ ap batch-Column.Int64 (sym (values-snoc rows row)),
+   λ all parsed.
+     let (left, split, lines) = complete all parsed in
+     let (other, suffix, first, tail, is, found, obj, later) = head-line nonempty lines in
+     let same-text : other ≡ text = grind only (next, found) in
+     let same-rest : suffix ≡ rest = grind only (next, found) in
+     let same-row = object-unique field text first row (subst (λ t. ListObject field t first) same-text obj) read in
+     let front = is ∙ ap (λ x. x ∷ tail) same-row in
+     (tail, split ∙ ap (λ xs. rows ++ xs) front ∙ sym (append_assoc rows [ row ] tail),
+      subst (λ n. ListLines field (suc n) rest tail) (sym count)
+        (subst (λ xs. ListLines field (suc (suc (length rows))) xs tail) same-rest later)))
+
+step : {field input here : List ℕ} {rows : List ListRow} {flags : List Bool}
+  {space n line : ℕ} (before after : Slice) (old new : jsonl-lines-Lines)
+  (result : Result (Option Slice) jsonl-Error)
+  → ListPrefix field input rows here → flags ≡ map list_present rows
+  → 2 * length input < space → space ≡ 2 ^ usize_bits
+  → n ≡ length flags → line ≡ min (n + 1) (2 ^ usize_bits - 1) → 1 ≤ line
+  → (old.done ≡ true → before.now ≡ [])
+  → Fetches slice_reads (InJsonLine old) (is_cut_off result) old.done before after new.done (LineOf line old new result)
+  → (new.done ≡ true → after.now ≡ []) × (line ≡ suc (length rows))
+    × LineGiven (suc (length rows)) (lines_ahead old before.now) (lines_ahead new after.now) result
+step before after old new result prefix valid bound width size add positive empty gives =
+  let number = line-number prefix valid bound width size add positive in
+  let (ended, given) = fetch (is_cut_off result) _ before after old new result empty gives in
+  (ended, number, subst (λ n. LineGiven n (lines_ahead old before.now) (lines_ahead new after.now) result) number given)
+
+at-end : (input field : List ℕ) (count limit : ℕ) (flags : List Bool) (offsets : List ℕ) (items : batch-Column)
+  (here : List ℕ) (flat column : nested-NestedColumn) (result : Result ⊤ nested-NestedError)
+  → 0 < length field → ListBuildup input field count limit here flags offsets items → here ≡ []
+  → flat ≡ nested_flat items → (column, result) ≡ nested_list flat offsets flags
+  → (result ≡ Ok tt) × ListsRead input field count limit (Ok column)
+at-end input field count limit flags offsets items here flat column result name build done made wrap =
+  let empty = subst (λ xs. ListBuildup input field count limit xs flags offsets items) done build in
+  let (output, layout, read) = finish-input input field count limit flags offsets items name empty in
+  let pair = wrap ∙ ap (λ it. nested_list it offsets flags) made ∙ layout in
+  (ap (λ p. p.1) pair, subst (λ it. ListsRead input field count limit (Ok it)) (sym (ap (λ p. p.0) pair)) read)
+
+pub jsonl-lists-read_i64_lists-loop-lines-init : jsonl-lists-read_i64_lists-loop-lines-init-goal {𝓁}
+jsonl-lists-read_i64_lists-loop-lines-init known =
+  let args = known.args in
+  let (initial, pos, fresh) = known.new-lines.ensures.value in
+  let ahead : lines_ahead known.new-lines.result args.input.now ≡ args.input.now = grind (auto, initial, pos) in
+  let start : ListBuildup args.input.now args.field.now args.max_rows args.max_items args.input.now
+        known.new-validity.result known.vec!from_array-offsets.result (batch-Column.Int64 known.new.result) =
+        ([], no_list_rows, omega, omega, known.new-validity.ensures.value,
+         known.vec!from_array-offsets.ensures.value, ap batch-Column.Int64 known.new.ensures.value,
+         λ all parsed. (all, refl, parsed)) in
+  (grind (auto, pos), λ ended. absurd (grind only (fresh, ended)),
+   subst (λ xs. ListBuildup args.input.now args.field.now args.max_rows args.max_items xs
+     known.new-validity.result known.vec!from_array-offsets.result (batch-Column.Int64 known.new.result)) (sym ahead) start)
+
+pub jsonl-lists-read_i64_lists-returns-in_err-map_err : jsonl-lists-read_i64_lists-returns-in_err-map_err-goal {𝓁}
+jsonl-lists-read_i64_lists-returns-in_err-map_err known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let name : 0 < length args.field.now = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let (cause, is, error) = line-error known.next.result known.in_err-map_err.field-0 (sym mapped-is ∙ known.in_err-map_err.is) in
+  let (nonempty, failed) = subst (LineGiven (suc (length build.0)) here rest) is given in
+  subst (λ e. ListsRead args.input.now args.field.now args.max_rows args.max_items (Err e)) error
+    (stopped name build nonempty (list_fetch_failed failed))
+
+pub jsonl-lists-read_i64_lists-returns-then-len-max_rows : jsonl-lists-read_i64_lists-returns-then-len-max_rows-goal {𝓁}
+jsonl-lists-read_i64_lists-returns-then-len-max_rows known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let name : 0 < length args.field.now = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let text = known.in-Some.field-0.now in
+  let ok = line-ok known.next.result (Some known.in-Some.field-0)
+        (sym mapped-is ∙ known.in_ok-map_err.is ∙ ap Ok known.in-Some.is) in
+  let (nonempty, next) = subst (LineGiven (suc (length build.0)) here rest) ok given in
+  let size = known.len-2.ensures.value ∙ ap length build.4 ∙ flags-length build.0 in
+  let full : length build.0 ≡ args.max_rows = omega (size, build.2, known.if-len-max_rows.is) in
+  subst (λ n. ListsRead args.input.now args.field.now args.max_rows args.max_items (Err (jsonl-lists-ListError.Rows n)))
+    (sym number) (stopped name build nonempty (list_rows_full next full))
+
+pub jsonl-lists-read_i64_lists-returns-in_err-present : jsonl-lists-read_i64_lists-returns-in_err-present-goal {𝓁}
+jsonl-lists-read_i64_lists-returns-in_err-present known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let name : 0 < length args.field.now = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let text = known.in-Some.field-0.now in
+  let ok = line-ok known.next.result (Some known.in-Some.field-0)
+        (sym mapped-is ∙ known.in_ok-map_err.is ∙ ap Ok known.in-Some.is) in
+  let (nonempty, next) = subst (LineGiven (suc (length build.0)) here rest) ok given in
+  let size = known.len-2.ensures.value ∙ ap length build.4 ∙ flags-length build.0 in
+  let room : length build.0 < args.max_rows = omega (size, known.if-len-max_rows.is) in
+  let failed = transport (λ i. ListEntry text (number i) args.field.now (build.6 i) args.max_items
+        (known.in_err-present.is i) known.borrow-entry.new) known.entry-present.ensures.value in
+  stopped name build nonempty (list_object_failed {after = known.borrow-entry.new} next room failed)
+
+pub jsonl-lists-read_i64_lists-loop-lines-preserved : jsonl-lists-read_i64_lists-loop-lines-preserved-goal {𝓁}
+jsonl-lists-read_i64_lists-loop-lines-preserved known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let text = known.in-Some.field-0.now in
+  let ok = line-ok known.next.result (Some known.in-Some.field-0)
+        (sym mapped-is ∙ known.in_ok-map_err.is ∙ ap Ok known.in-Some.is) in
+  let (nonempty, next) = subst (LineGiven (suc (length build.0)) here rest) ok given in
+  let size = known.len-2.ensures.value ∙ ap length build.4 ∙ flags-length build.0 in
+  let room : length build.0 < args.max_rows = omega (size, known.if-len-max_rows.is) in
+  let added = transport (λ i. ListEntry text (number i) args.field.now s.items args.max_items
+        (known.in_ok-present.is i) known.borrow-entry.new) known.entry-present.ensures.value in
+  let more = extend build nonempty next room added in
+  let offsets = known.push-2.ensures.value ∙ ap (λ n. s.offsets ++ [ n ]) known.len-3.ensures.value in
+  (known.next.ensures.inside, ended,
+   transport (λ i. ListBuildup args.input.now args.field.now args.max_rows args.max_items rest
+     ((sym known.push.ensures.value) i) ((sym offsets) i) known.borrow-entry.new) more)
+
+pub jsonl-lists-read_i64_lists-returns-in_err-map_err-2 : jsonl-lists-read_i64_lists-returns-in_err-map_err-2-goal {𝓁}
+jsonl-lists-read_i64_lists-returns-in_err-map_err-2 known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let name : 0 < length args.field.now = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let ok = line-ok known.next.result None (sym mapped-is ∙ known.in_ok-map_err.is ∙ ap Ok known.in-None.is) in
+  let done = subst (LineGiven (suc (length build.0)) here rest) ok given in
+  let (wrapped, read) = at-end args.input.now args.field.now args.max_rows args.max_items s.validity s.offsets s.items
+        here known.flat-column.result known.borrow-wrap_list.new known.wrap_list.result name build done
+        known.flat-column.ensures.value known.wrap_list.ensures.value in
+  let ok-layout = layout-ok _ known.wrap_list.result known.map_err-2.result known.map_err-2.ensures.value wrapped in
+  absurd (grind only (ok-layout, known.in_err-map_err-2.is))
+
+pub jsonl-lists-read_i64_lists-returns : jsonl-lists-read_i64_lists-returns-goal {𝓁}
+jsonl-lists-read_i64_lists-returns known =
+  let args = known.args in
+  let s = known.loop-lines in
+  let (_, empty, build) = s.invariant in
+  let here = lines_ahead s.lines s.source.now in
+  let rest = lines_ahead known.borrow-next-2.new known.borrow-next.new.now in
+  let (ended, number, given) = step s.source known.borrow-next.new s.lines known.borrow-next-2.new known.next.result
+        build.1 build.4 known.ranges.input-length known.target-width known.len.ensures.value
+        known.saturating_add-line.ensures.value known.saturating_add-line.ensures.bounds.1
+        empty known.next.ensures.gives in
+  let mapped-is = map-json _ known.next.result known.map_err.result known.map_err.ensures.value
+        (λ cause out gave. gave.lower.self-returns) in
+  let name : 0 < length args.field.now = grind (auto, known.is_empty.ensures.value, known.if-is_empty.is) in
+  let ok = line-ok known.next.result None (sym mapped-is ∙ known.in_ok-map_err.is ∙ ap Ok known.in-None.is) in
+  let done = subst (LineGiven (suc (length build.0)) here rest) ok given in
+  let (wrapped, read) = at-end args.input.now args.field.now args.max_rows args.max_items s.validity s.offsets s.items
+        here known.flat-column.result known.borrow-wrap_list.new known.wrap_list.result name build done
+        known.flat-column.ensures.value known.wrap_list.ensures.value in
+  read

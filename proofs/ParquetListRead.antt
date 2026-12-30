@@ -1,0 +1,106 @@
+-- Successful assembly reconciles each count independently. A null or
+-- empty parent uses one null credit and no physical word.
+from RattleGenerated.Prelude use ThisTarget
+mod ParquetListRead ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dataframe.crate.needs use parquet-reader-lists-named-returns-goal
+from Rattle.dataframe.crate.proofs.Encoding use byte-eq, byte-says, lists-text
+from Rattle.dataframe.specs.Columns use same_name
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.specs.ParquetListRead use LPPage, lp_word, lp_entry, lp_assemble, lp_resume, lp_charge
+from Rattle.dataframe.specs.ThriftBytes use on_first, on_thrift, thrift_bytes
+from Rattle.dataframe.types use parquet-Error, parquet-reader-lists-Run as Run, parquet-reader-lists-Page as Page
+from RattleGenerated.Prelude use Result, Ok, Err, List, [], ◌∷◌, Option
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, ltb
+from native.List use length, length-drop
+from std.Bool use Bool, cond, false, not
+from std.List use ◌++◌
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+pub parquet-reader-lists-named-returns {𝓁} : parquet-reader-lists-named-returns-goal {𝓁}
+parquet-reader-lists-named-returns known =
+  let name = known.in-Ok.field-0.now in
+  let wanted = known.args.wanted.now in
+  let found : thrift_bytes known.args.node.now ≡ Ok name =
+        grind only (known.bytes-name.ensures.value, known.in-Ok.is) in
+  let same : known.eq.result ≡ same_name name wanted =
+        known.eq.ensures.value ∙ lists-text (byte-eq {𝓁}) (byte-says {𝓁}) name wanted in
+  let compare : Result (List ℕ) parquet-Error → Bool =
+        λ got. elim got [ Ok n ↦ same_name n wanted | Err _ ↦ false ] in
+  same ∙ ap compare (sym found)
+
+abbrev pub parents : List ℕ → ℕ
+parents [] = 0
+parents (rep ∷ reps) = cond (eqb rep 0) 1 0 + parents reps
+
+abbrev pub absent : List ℕ → ℕ
+absent [] = 0
+absent (level ∷ defs) = cond (ltb level 3) 1 0 + absent defs
+
+abbrev pub physical : List ℕ → ℕ
+physical [] = 0
+physical (level ∷ defs) = cond (eqb level 3) 8 0 + physical defs
+
+word-ok : (word : Result (Option ℤ × List ℕ) parquet-Error)
+  (next : Option ℤ → List ℕ → LPPage) (out : Page)
+  → on_first word next ≡ Ok out
+  → (cell : Option ℤ) × (rest : List ℕ) × (word ≡ Ok (cell, rest)) × (next cell rest ≡ Ok out)
+word-ok (Err _) _ _ bad = absurd (grind only bad)
+word-ok (Ok (cell, rest)) _ _ done = (cell, rest, refl, done)
+
+entry-ok : (entry : Result Page parquet-Error) (next : Page → LPPage) (out : Page)
+  → on_thrift entry next ≡ Ok out
+  → (page : Page) × (entry ≡ Ok page) × (next page ≡ Ok out)
+entry-ok (Err _) _ _ bad = absurd (grind only bad)
+entry-ok (Ok page) _ _ done = (page, refl, done)
+
+consumed : (level : ℕ) («data» rest : List ℕ) (cell : Option ℤ)
+  → lp_word level «data» ≡ Ok (cell, rest)
+  → length «data» ≡ cond (eqb level 3) 8 0 + length rest
+consumed level «data» rest cell done = grind (auto, done, length-drop 8 «data»)
+
+credits : (page next : Page) (rep level : ℕ) (cell : Option ℤ)
+  → lp_entry page rep level cell ≡ Ok next
+  → (page.rows ≡ cond (eqb rep 0) 1 0 + next.rows)
+    × (page.nulls ≡ cond (ltb level 3) 1 0 + next.nulls)
+credits page next rep level cell done = grind (auto, done)
+
+pub reconciled : (page : Page) (reps defs «data» : List ℕ) (out : Page)
+  → lp_assemble page reps defs «data» ≡ Ok out
+  → (length reps ≡ length defs) × (page.rows ≡ parents reps)
+    × (page.nulls ≡ absent defs) × (length «data» ≡ physical defs)
+reconciled page [] [] «data» out done = grind (auto, done)
+reconciled page [] (_ ∷ _) «data» out bad = absurd (grind only bad)
+reconciled page (_ ∷ _) [] «data» out bad = absurd (grind only bad)
+reconciled page (rep ∷ reps) (level ∷ defs) «data» out done =
+  let (cell, rest, took, step) = word-ok (lp_word level «data»)
+        (λ value tail. on_thrift (lp_entry page rep level value)
+          (λ next. lp_assemble next reps defs tail)) out done in
+  let (next, added, tail) = entry-ok (lp_entry page rep level cell)
+        (λ it. lp_assemble it reps defs rest) out step in
+  let (size, rows, nulls, bytes) = reconciled next reps defs rest out tail in
+  let (one, missing) = credits page next rep level cell added in
+  let used = consumed level «data» rest cell took in
+  (omega size, omega (one, rows), omega (missing, nulls), omega (used, bytes))
+
+-- These hold for every prior page, including one ending inside a list.
+pub no-continuation : (prior : Page) (rows nulls level : ℕ) (cell : Option ℤ)
+  → lp_entry (lp_resume prior rows nulls) 1 level cell ≡ Err parquet-Error.InvalidPage
+no-continuation prior rows nulls level cell = grind auto
+
+-- The first new offset is absolute, even after null children. Existing
+-- offsets and validity bits remain the prefix of the assembled column.
+pub page-start : (prior next : Page) (rows nulls level : ℕ) (cell : Option ℤ)
+  → lp_entry (lp_resume prior rows nulls) 0 level cell ≡ Ok next
+  → (next.starts ≡ prior.starts ++ [ length prior.children ])
+    × (next.valid ≡ prior.valid ++ [ not (eqb level 0) ])
+page-start prior next rows nulls level cell done = grind (auto, done)
+
+pub page-accounting : (before after : Run) (rows pairs : ℕ) (result : LPPage)
+  → lp_charge before rows pairs result ≡ Ok after
+  → (0 < rows) × (rows ≤ pairs) × (before.rows ≡ rows + after.rows)
+    × (before.pairs ≡ pairs + after.pairs)
+page-accounting before after rows pairs (Err _) done = absurd (grind (auto, done))
+page-accounting before after rows pairs (Ok page) done = grind (auto, done)

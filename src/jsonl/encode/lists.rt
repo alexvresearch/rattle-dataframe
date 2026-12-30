@@ -1,0 +1,65 @@
+use crate::{BatchError, Column, NestedColumn};
+use crate::jsonl::{Error, ListError, MAX_LINE_BYTES};
+use super::{integer, null};
+use super::string::quote;
+
+fn unsupported(field: &str) -> ListError
+    ensures { result ≡ specs.list_unsupported field.now }
+{
+    ListError::Json(Error::UnsupportedType { field: field.to_string() })
+}
+
+/// Encode the same one-field layout as read_i64_lists. Reject masked
+/// children because emitting a null row would silently discard them.
+/// The byte budget includes a trailing line feed on every output row.
+pub fn write_i64_lists(field: &str, lists: &NestedColumn, max_bytes: usize) -> Result<Vec<u8>, ListError>
+    ensures { specs.ListsWritten field.now lists.now max_bytes result }
+{
+    if field.is_empty() { return Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    if lists.depth() != 1 || lists.levels().len() != 1 { return Err(unsupported(field)); }
+    let level = &lists.levels()[0];
+    let Some(Column::Int64(items)) = lists.flat_values() else { return Err(unsupported(field)); };
+    let Some(first) = level.offsets().first() else { return Err(unsupported(field)); };
+    let Some(last) = level.offsets().last() else { return Err(unsupported(field)); };
+    if level.validity().len() != lists.len() || *first != 0 || *last != items.len() {
+        return Err(unsupported(field));
+    }
+    let mut result = Vec::new();
+    let mut out = Vec::new();
+    let mut row = 0usize;
+    while row < lists.len() {
+        let line = row + 1;
+        out.clear();
+        out.push(b'{');
+        if !quote(&mut out, field) { return Err(ListError::Json(Error::LineTooLarge { line })); }
+        out.push(b':');
+        match level.range(row).map_err(|e| ListError::Layout(e))? {
+            None => {
+                let Some(start) = level.offsets().get(row) else { return Err(unsupported(field)); };
+                let Some(end) = level.offsets().get(line) else { return Err(unsupported(field)); };
+                if *start != *end { return Err(ListError::Masked { line }); }
+                null(&mut out);
+            }
+            Some((start, end)) => {
+                if start > end || end > items.len() { return Err(unsupported(field)); }
+                out.push(b'[');
+                for i in start..end {
+                    if i != start { out.push(b','); }
+                    match items[i] {
+                        Some(n) => { integer(&mut out, n); }
+                        None => { null(&mut out); }
+                    }
+                    if out.len() >= MAX_LINE_BYTES { return Err(ListError::Json(Error::LineTooLarge { line })); }
+                }
+                out.push(b']');
+            }
+        }
+        out.push(b'}');
+        if out.len() > MAX_LINE_BYTES { return Err(ListError::Json(Error::LineTooLarge { line })); }
+        out.push(b'\n');
+        if out.len() > max_bytes.saturating_sub(result.len()) { return Err(ListError::Bytes { line }); }
+        result.extend_from_slice(&out);
+        row += 1;
+    }
+    Ok(result)
+}

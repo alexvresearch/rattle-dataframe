@@ -1,0 +1,77 @@
+-- An independent count on logical rows bounds both level streams. The
+-- physical INT64 count alone misses markers and nullable children.
+mod ParquetLists where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.specs.ParquetLists use PqRows, PackedLists, pq_start, pq_pair, pq_then, pq_parent, pq_parents, pq_elements
+from Rattle.dataframe.types use parquet-writer-lists-Streams as Streams
+from RattleGenerated.Prelude use Option, None, Some, Ok, Err
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev pub cost : Option (List (Option ℤ)) → ℕ
+cost None = 1
+cost (Some []) = 1
+cost (Some (cell ∷ rest)) = length (cell ∷ rest)
+
+abbrev pub pairs : PqRows → ℕ
+pairs [] = 0
+pairs (row ∷ rows) = cost row + pairs rows
+
+abbrev Charged : Streams → ℕ → ℕ → PackedLists → Type 0
+Charged start limit n result = (end : Streams) → result ≡ Ok end →
+  (end.pairs ≡ start.pairs + n) × (end.pairs ≤ limit) × (end.pairs ≤ 8388608)
+
+chain : (s : Streams) (limit n m : ℕ) (first : PackedLists) (next : Streams → PackedLists)
+  → Charged s limit n first
+  → ((t : Streams) → t.pairs ≤ limit → t.pairs ≤ 8388608 → Charged t limit m (next t))
+  → Charged s limit (n + m) (pq_then first next)
+chain s limit n m (Err _) next one more end done = absurd (grind only done)
+chain s limit n m (Ok t) next one more end done =
+  let (first, few, small) = one t refl in
+  let (rest, fits, bounded) = more t few small end done in
+  (omega (first, rest), fits, bounded)
+
+single : (s : Streams) (limit rep level : ℕ) (value : Option ℤ)
+  → Charged s limit 1 (pq_pair s limit rep level value)
+single s limit rep level value end done = grind (auto, done)
+
+children : (s : Streams) (limit rep : ℕ) (cells : List (Option ℤ))
+  → s.pairs ≤ limit → s.pairs ≤ 8388608
+  → Charged s limit (length cells) (pq_elements s limit rep cells)
+children s limit rep [] few small end done = grind (auto, done, few, small)
+children s limit rep (cell ∷ rest) few small end done =
+  let level : ℕ = elim cell [ None ↦ 2 | Some _ ↦ 3 ] in
+  let (size, fits, bounded) = chain s limit 1 (length rest) (pq_pair s limit rep level cell) (λ t. pq_elements t limit 1 rest)
+        (single s limit rep level cell) (λ t. children t limit 1 rest) end done in
+  (omega size, fits, bounded)
+
+parent : (s : Streams) (limit : ℕ) (row : Option (List (Option ℤ)))
+  → s.pairs ≤ limit → s.pairs ≤ 8388608
+  → Charged s limit (cost row) (pq_parent s limit row)
+parent s limit None _ _ = single s limit 0 0 None
+parent s limit (Some []) _ _ = single s limit 0 1 None
+parent s limit (Some (cell ∷ rest)) few small =
+  let cells = cell ∷ rest in
+  let nonempty : eqb (length cells) 0 ≡ false = grind auto in
+  let actual : pq_parent s limit (Some cells) ≡ pq_elements s limit 0 cells =
+        ap (λ empty. cond empty (pq_pair s limit 0 1 None) (pq_elements s limit 0 cells)) nonempty in
+  subst (Charged s limit (length cells)) (sym actual) (children s limit 0 cells few small)
+
+column : (s : Streams) (limit : ℕ) (rows : PqRows) → s.pairs ≤ limit → s.pairs ≤ 8388608
+  → Charged s limit (pairs rows) (pq_parents s limit rows)
+column s limit [] few small end done = grind (auto, done, few, small)
+column s limit (row ∷ rows) few small end done =
+  chain s limit (cost row) (pairs rows) (pq_parent s limit row) (λ t. pq_parents t limit rows)
+    (parent s limit row few small) (λ t. column t limit rows) end done
+
+pub pair-budget : (limit : ℕ) (rows : PqRows) (end : Streams)
+  → pq_parents pq_start limit rows ≡ Ok end
+  → (end.pairs ≡ pairs rows) × (pairs rows ≤ limit) × (pairs rows ≤ 8388608)
+pair-budget limit rows end done =
+  let (exact, few, small) = column pq_start limit rows omega omega end done in
+  (omega exact, omega (exact, few), omega (exact, small))

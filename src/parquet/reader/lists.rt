@@ -1,0 +1,347 @@
+//! One group of one or two LIST columns, each with row-aligned V2 pages.
+//! Check all chunk spans and names before touching the selected page.
+
+use super::{footer, Budget};
+use super::schema::{is_unit, only, text};
+use crate::{Column, NestedColumn};
+use crate::parquet::{Error, MAX_CELLS};
+use crate::parquet::compact::{Cursor, Value};
+use crate::parquet::levels::hybrid;
+use crate::parquet::pages::{page_kind, sum_right};
+use crate::parquet::Error::{InvalidMetadata, InvalidPage, InvalidSchema, Limit, Truncated, UnsupportedFeature};
+
+ghost { from std.Path use ◌≡◌ };
+
+fn small(node: &Value<'_>, id: i64, wanted: usize) -> bool
+    ensures { result ≡ specs.lp_number (specs.small_at id node.now) wanted }
+{
+    match node.small(id) { Ok(n) => n == wanted, Err(_) => false }
+}
+
+fn large(node: &Value<'_>, id: i64, wanted: usize) -> bool
+    ensures { result ≡ specs.lp_number (specs.large_at id node.now) wanted }
+{
+    match node.large(id) { Ok(n) => n == wanted, Err(_) => false }
+}
+
+fn named(node: &Value<'_>, wanted: &[u8]) -> bool
+    ensures { result ≡ specs.lp_named node.now wanted.now }
+{
+    let Ok(name) = node.bytes() else { return false; };
+    name == wanted
+}
+
+fn plain(node: &Value<'_>) -> bool
+    ensures { result ≡ specs.lp_plain node.now }
+{
+    node.get(2).is_none() && node.get(6).is_none() && node.get(7).is_none()
+        && node.get(8).is_none() && node.get(10).is_none()
+}
+
+fn list_type(node: &Value<'_>) -> bool
+    ensures { result ≡ specs.lp_type node.now }
+{
+    let Some(logical) = node.get(10) else { return false; };
+    let Some((id, unit)) = only(logical) else { return false; };
+    id == 3 && is_unit(unit)
+}
+
+fn root(node: &Value<'_>, width: usize) -> Result<(), Error>
+    ensures { result ≡ specs.lp_root node.now width }
+{
+    if node.get(1).is_some() || !plain(node) || !small(node, 5, width) { return Err(InvalidSchema); }
+    if node.get(3).is_some() && !small(node, 3, 0) { return Err(InvalidSchema); }
+    text(node.field(4)?.bytes()?)?;
+    Ok(())
+}
+
+fn name<'a>(outer: &Value<'a>, group: &Value<'_>, leaf: &Value<'_>) -> Result<&'a str, Error>
+    ensures { elim result [ Ok n ↦ Ok n.now | Err e ↦ Err e ] ≡ specs.lp_name outer.now group.now leaf.now }
+{
+    if outer.get(1).is_some() || outer.get(2).is_some() || outer.get(7).is_some() || outer.get(8).is_some()
+        || !small(outer, 3, 1) || !small(outer, 5, 1) || !small(outer, 6, 3) || !list_type(outer) {
+        return Err(InvalidSchema);
+    }
+    if !plain(group) || group.get(1).is_some() || !small(group, 3, 2) || !small(group, 5, 1) {
+        return Err(InvalidSchema);
+    }
+    if !plain(leaf) || !small(leaf, 1, 2) || !small(leaf, 3, 1) || leaf.get(5).is_some() {
+        return Err(InvalidSchema);
+    }
+    if !named(group.field(4)?, b"list") { return Err(InvalidSchema); }
+    if !named(leaf.field(4)?, b"element") { return Err(InvalidSchema); }
+    let field = outer.field(4)?.bytes()?;
+    if field.is_empty() || field.len() > 4096 { return Err(InvalidSchema); }
+    text(field)
+}
+
+fn codes(items: &[Value<'_>]) -> Result<(), Error>
+    ensures { result ≡ specs.lp_codes items.now }
+{
+    let [a, b] = items else { return Err(Error::UnsupportedEncoding); };
+    let first = a.number(5)?;
+    let second = b.number(5)?;
+    if (first == 0 && second == 3) || (first == 3 && second == 0) { Ok(()) }
+    else { Err(Error::UnsupportedEncoding) }
+}
+
+fn path(items: &[Value<'_>], field: &[u8]) -> Result<(), Error>
+    ensures { result ≡ specs.lp_path items.now field.now }
+{
+    let [a, b, c] = items else { return Err(InvalidSchema); };
+    if named(a, field) && named(b, b"list") && named(c, b"element") { Ok(()) }
+    else { Err(InvalidSchema) }
+}
+
+#[derive(Drop)]
+struct Selected {
+    start: usize,
+    size: usize,
+    rows: usize,
+    pairs: usize,
+}
+
+fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_chunk column.now field.now rows start }
+{
+    if column.get(1).is_some() || column.get(8).is_some() || column.get(9).is_some() {
+        return Err(UnsupportedFeature);
+    }
+    column.large(2)?;
+    let meta = column.field(3)?;
+    if !small(meta, 1, 2) || !small(meta, 4, 0) || meta.get(11).is_some() || meta.get(10).is_some() {
+        return Err(UnsupportedFeature);
+    }
+    codes(meta.field(2)?.items(5)?)?;
+    path(meta.field(3)?.items(8)?, field.as_bytes())?;
+    let pairs = meta.large(5)?;
+    let size = meta.large(7)?;
+    if pairs < rows || size == 0 || !large(meta, 6, size) || !large(meta, 9, start) {
+        return Err(InvalidMetadata);
+    }
+    Ok(Selected { start, size, rows, pairs })
+}
+
+fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size }
+{
+    if let [node, outer, list, leaf] = nodes {
+        root(node, 1)?;
+        let [col] = columns else { return Err(InvalidMetadata); };
+        let first = name(outer, list, leaf)?;
+        if first != field { return Err(InvalidSchema); }
+        let found = chunk(col, first, rows, 4)?;
+        if found.size != size { return Err(InvalidMetadata); }
+        return Ok(found);
+    }
+    let [node, a, b, c, d, e, f] = nodes else { return Err(InvalidSchema); };
+    root(node, 2)?;
+    let [left, right] = columns else { return Err(InvalidMetadata); };
+    let first = name(a, b, c)?;
+    let second = name(d, e, f)?;
+    if first == second { return Err(InvalidSchema); }
+    let x = chunk(left, first, rows, 4)?;
+    if x.size > size || x.size > 134217728 { return Err(InvalidMetadata); }
+    let y = chunk(right, second, rows, 4 + x.size)?;
+    if y.size != size - x.size { return Err(InvalidMetadata); }
+    if first == field { return Ok(x); }
+    if second == field { return Ok(y); }
+    Err(InvalidSchema)
+}
+
+fn group(file: &Value<'_>, field: &str, size: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_group file.now field.now size }
+{
+    if file.get(8).is_some() || file.get(9).is_some() { return Err(UnsupportedFeature); }
+    if !small(file, 1, 1) && !small(file, 1, 2) { return Err(UnsupportedFeature); }
+    let rows = file.large(3)?;
+    let [group] = file.field(4)?.items(12)? else { return Err(UnsupportedFeature); };
+    if rows == 0 || !large(group, 2, size) || !large(group, 3, rows) { return Err(InvalidMetadata); }
+    if group.get(6).is_some() && !large(group, 6, size) { return Err(InvalidMetadata); }
+    if group.get(5).is_some() && !large(group, 5, 4) { return Err(InvalidMetadata); }
+    let nodes = file.field(2)?.items(12)?;
+    let columns = group.field(1)?.items(12)?;
+    project(nodes, columns, field, rows, size)
+}
+
+fn metadata(bytes: &[u8], field: &str, size: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_metadata bytes.now field.now size }
+{
+    let mut input = Cursor { rest: bytes };
+    let file = input.object(4096)?;
+    if !input.rest.is_empty() { return Err(InvalidMetadata); }
+    group(&file, field, size)
+}
+
+#[derive(Drop)]
+struct Page {
+    rows: usize,
+    nulls: usize,
+    active: bool,
+    starts: Vec<usize>,
+    valid: Vec<bool>,
+    children: Vec<Option<i64>>,
+}
+
+// Rows and nulls are remaining credits from the page header. Only a
+// nonempty list can accept another element via a repeated pair.
+fn entry(mut page: Page, rep: u32, level: u32, value: Option<i64>) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_entry page rep level value }
+{
+    if rep > 1 || level > 3 { return Err(InvalidPage); }
+    if rep == 1 && (!page.active || level < 2) { return Err(InvalidPage); }
+    if value.is_some() != (level == 3) { return Err(InvalidPage); }
+    if level < 3 {
+        if page.nulls == 0 { return Err(InvalidPage); }
+        page.nulls -= 1;
+    }
+    if rep == 0 {
+        if page.rows == 0 { return Err(InvalidPage); }
+        page.rows -= 1;
+        page.starts.push(page.children.len());
+        page.valid.push(level != 0);
+    }
+    page.active = level >= 2;
+    if page.active { page.children.push(value); }
+    Ok(page)
+}
+
+fn finish(page: Page) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_finish page }
+{
+    let Page { rows, nulls, active: _, starts, valid, children } = page;
+    if rows != 0 || nulls != 0 { return Err(InvalidPage); }
+    let mut starts = starts;
+    starts.push(children.len());
+    let mut out = NestedColumn::flat(Column::Int64(children));
+    match out.wrap_list(starts, valid) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(InvalidPage),
+    }
+}
+
+fn assemble(initial: Page, reps: &[u32], defs: &[u32], data: &[u8]) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_assemble initial reps.now defs.now data.now }
+{
+    let mut page = initial;
+    let mut levels = defs;
+    let mut input = Cursor { rest: data };
+    for rep in reps {
+        let Some((level, tail)) = levels.split_first() else { return Err(InvalidPage); };
+        let value = if *level == 3 { Some(i64::from_le_bytes(input.word()?)) } else { None };
+        page = entry(page, *rep, *level, value)?;
+        levels = tail;
+    }
+    if !levels.is_empty() || !input.rest.is_empty() { return Err(InvalidPage); }
+    if page.rows != 0 || page.nulls != 0 { return Err(InvalidPage); }
+    Ok(page)
+}
+
+// A V2 page starts a new row. Retain offsets, flags and children but
+// close the previous list, even when its final element was present.
+fn body(prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_body prior data.now detail.now rows pairs }
+{
+    if !small(detail, 4, 0) {
+        return Err(InvalidPage);
+    }
+    match detail.get(7) {
+        None | Some(Value::Num(1, _)) | Some(Value::Num(2, _)) => {}
+        Some(_) => return Err(InvalidPage),
+    }
+    let nulls = detail.small(2)?;
+    if nulls > pairs { return Err(InvalidPage); }
+    let mut input = Cursor { rest: data };
+    let repetition = input.take(detail.small(6)?)?;
+    let definition = input.take(detail.small(5)?)?;
+    let reps = hybrid(repetition, pairs, 1)?;
+    let defs = hybrid(definition, pairs, 2)?;
+    let Page { starts, valid, children, rows: _, nulls: _, active: _ } = prior;
+    let page = Page { rows, nulls, active: false, starts, valid, children };
+    assemble(page, &reps, &defs, input.rest)
+}
+
+#[derive(Drop)]
+struct Run {
+    page: Page,
+    rows: usize,
+    pairs: usize,
+}
+
+fn advance(run: Run, detail: &Value<'_>, data: &[u8]) -> Result<Run, Error>
+    ensures { result ≡ specs.lp_advance run detail.now data.now }
+{
+    let rows = detail.small(3)?;
+    let pairs = detail.small(1)?;
+    if rows == 0 || rows > pairs || rows > run.rows || pairs > run.pairs {
+        return Err(InvalidPage);
+    }
+    let left_rows = run.rows - rows;
+    let left_pairs = run.pairs - pairs;
+    let page = body(run.page, data, detail, rows, pairs)?;
+    Ok(Run { page, rows: left_rows, pairs: left_pairs })
+}
+
+fn next(input: &mut Cursor<'_>, run: Run) -> Result<Run, Error>
+    ensures {
+        elim result [ Ok state ↦ Ok (state, input.new.rest.now) | Err e ↦ Err e ]
+          ≡ specs.lp_next input.old.rest.now run
+    }
+{
+    let header = input.object(1024)?;
+    if page_kind(&header)? != 3 { return Err(UnsupportedFeature); }
+    let size = header.small(3)?;
+    if !small(&header, 2, size) { return Err(InvalidPage); }
+    let data = input.take(size)?;
+    if !sum_right(data, &header) { return Err(InvalidPage); }
+    advance(run, header.field(8)?, data)
+}
+
+fn complete(run: Run) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_complete run }
+{
+    if run.rows != 0 || run.pairs != 0 { return Err(InvalidPage); }
+    finish(run.page)
+}
+
+fn decode(bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start rows pairs) }
+{
+    let mut input = Cursor { rest: bytes };
+    let page = Page {
+        rows: 0, nulls: 0, active: false, starts: Vec::new(), valid: Vec::new(), children: Vec::new(),
+    };
+    let mut run = Run { page, rows, pairs };
+    let mut left = pages;
+    while left > 0 {
+        if input.rest.is_empty() { return complete(run); }
+        run = next(&mut input, run)?;
+        left -= 1;
+    }
+    if !input.rest.is_empty() { return Err(Limit); }
+    complete(run)
+}
+
+fn selected(data: &[u8], column: Selected, limit: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_selected data.now column limit }
+{
+    if column.pairs > limit || column.pairs > MAX_CELLS { return Err(Limit); }
+    let mut input = Cursor { rest: data };
+    input.take(column.start)?;
+    decode(input.take(column.size)?, column.rows, column.pairs, 16384)
+}
+
+/// Project one named optional LIST of optional INT64 values. The limit
+/// includes one marker for every empty or missing list.
+pub fn read_i64_lists(bytes: &[u8], field: &str, max_pairs: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_read bytes.now field.now max_pairs }
+{
+    let len = bytes.len();
+    if len < 12 { return Err(Truncated); }
+    let end = len - 8;
+    let start = footer(len, &bytes[..4], &bytes[end..], Budget::File)?;
+    if start < 4 { return Err(InvalidMetadata); }
+    if end - start > 1048576 || start - 4 > 134217728 { return Err(Limit); }
+    let column = metadata(&bytes[start..end], field, start - 4)?;
+    selected(&bytes[..start], column, max_pairs)
+}

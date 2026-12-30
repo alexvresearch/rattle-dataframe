@@ -1,0 +1,48 @@
+use dataframe::{Column, NestedColumn};
+use dataframe::arrow::{Error, read_list_i64_stream, write_list_i64_file, write_list_i64_stream};
+
+fn compare(lists: &NestedColumn, name: &str, item: &str) {
+    let stream = write_list_i64_stream(lists, name, item, usize::MAX).unwrap();
+    let file = write_list_i64_file(lists, name, item, usize::MAX).unwrap();
+    assert_eq!(write_list_i64_stream(lists, name, item, stream.len() - 1), Err(Error::LimitExceeded));
+    assert_eq!(write_list_i64_file(lists, name, item, file.len() - 1), Err(Error::LimitExceeded));
+    assert_eq!(write_list_i64_stream(lists, name, item, stream.len()).unwrap(), stream);
+    assert_eq!(write_list_i64_file(lists, name, item, file.len()).unwrap(), file);
+    assert_eq!(&file[..8], &b"ARROW1\0\0"[..]);
+    assert_eq!(&file[8..8 + stream.len()], stream.as_slice());
+    assert_eq!(&file[file.len() - 6..], &b"ARROW1"[..]);
+    let copy = read_list_i64_stream(&stream, name, item).unwrap();
+    assert_eq!(copy.len(), lists.len());
+    assert_eq!(copy.flat_values(), lists.flat_values());
+    assert_eq!(copy.levels()[0].offsets(), lists.levels()[0].offsets());
+    assert_eq!(copy.levels()[0].validity(), lists.levels()[0].validity());
+    assert_eq!(write_list_i64_file(&copy, name, item, file.len()).unwrap(), file);
+    println!("list-stream {:?}", stream);
+    println!("list-file {:?}", file);
+}
+
+fn main() {
+    let mut lists = NestedColumn::flat(Column::Int64(vec![
+        Some(1), None, Some(-3), Some(77), None, Some(i64::MIN), Some(i64::MAX),
+    ]));
+    // The null second parent masks 77. Preserve that physical cell.
+    lists.wrap_list(vec![0, 3, 4, 4, 5, 7, 7, 7, 7, 7],
+        vec![true, false, true, true, true, false, true, true, false]).unwrap();
+    compare(&lists, "samples", "value");
+    let mut empty = NestedColumn::flat(Column::Int64(vec![]));
+    assert_eq!(write_list_i64_stream(&empty, "a", "b", 0), Err(Error::UnsupportedType));
+    empty.wrap_list(vec![0], vec![]).unwrap();
+    compare(&empty, "items", "item");
+    empty.wrap_list(vec![0], vec![]).unwrap();
+    assert_eq!(write_list_i64_file(&empty, "a", "b", usize::MAX), Err(Error::UnsupportedType));
+    let mut wrong = NestedColumn::flat(Column::Int32(vec![Some(1)]));
+    wrong.wrap_list(vec![0, 1], vec![true]).unwrap();
+    assert_eq!(write_list_i64_file(&wrong, "a", "b", 0), Err(Error::UnsupportedType));
+    let mut all = NestedColumn::flat(Column::Int64(vec![Some(7)]));
+    all.wrap_list(vec![0, 0, 1], vec![true, true]).unwrap();
+    compare(&all, "measurements", "sample");
+    let long = "a".repeat(1024 * 1024);
+    assert_eq!(write_list_i64_stream(&all, &long, "b", 0), Err(Error::LimitExceeded));
+    assert_eq!(write_list_i64_stream(&wrong, &long, "b", 0), Err(Error::LimitExceeded));
+    println!("list IPC writer checks passed");
+}
