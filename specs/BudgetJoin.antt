@@ -1,0 +1,99 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use magnitude
+from Rattle.dataframe.specs.Assembly use Keys, KeyColumns, keys_fault, layout, shared_names, assembled
+from Rattle.dataframe.specs.Columns use Table
+from Rattle.dataframe.specs.Joins use is_membership, keeps_right, missing
+from Rattle.dataframe.types use batch-Column, named_join-JoinError, named_join-JoinOptions, named_join-Pairs, named_join-budget-BudgetJoinError, named_join-budget-Stop, named_join-budget-Links
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub budget_failure : named_join-budget-Stop → ℕ → named_join-budget-BudgetJoinError
+budget_failure named_join-budget-Stop.Storage _ = named_join-budget-BudgetJoinError.Storage
+budget_failure named_join-budget-Stop.Limit n = named_join-budget-BudgetJoinError.Join (named_join-JoinError.OutputLimit n)
+
+abbrev Values : Type 0
+Values = List (Option ℤ)
+
+abbrev both : batch-Column → batch-Column → Option (Values × Values)
+both (batch-Column.Int64 l) (batch-Column.Int64 r) = Some (l, r)
+both _ _ = None
+
+abbrev pub budget_inputs : KeyColumns → Option (Values × Values)
+budget_inputs (pair ∷ []) = both pair.0.now pair.1.now
+budget_inputs _ = None
+
+abbrev pub budget_disk : ℕ → ℕ → Result Bool named_join-budget-BudgetJoinError
+budget_disk bytes rows = cond (ltb bytes 136) (Err (named_join-budget-BudgetJoinError.IndexBudget bytes))
+  (Ok (ltb ((bytes - 128) / 8) rows))
+
+abbrev pub budget_bucket : Option ℤ → ℕ
+budget_bucket None = 0
+budget_bucket (Some n) = magnitude n % 16
+
+abbrev pub budget_address : ℕ → ℕ → Option ℕ
+budget_address rows j =
+  let slot = rows - 1 - j in
+  cond (leb rows j) None (cond (ltb 1152921504606846975 slot) None (Some (slot * 8)))
+
+abbrev pub budget_next : ℕ → ℕ → ℕ → Option ℕ
+budget_next row rows next = cond (eqb next missing || (ltb row next && ltb next rows)) (Some next) None
+
+abbrev pub BudgetBuilt : Bool → ℕ → List ℕ → named_join-budget-Links → Type 0
+BudgetBuilt disk n heads (named_join-budget-Links.Memory rows) =
+  (disk ≡ false) × (length heads ≡ 16) × (length rows ≡ n)
+BudgetBuilt disk _ heads (named_join-budget-Links.Disk _) = (disk ≡ true) × (length heads ≡ 16)
+
+abbrev pub budget_storage : named_join-budget-Stop → Type 0
+budget_storage stop = stop ≡ named_join-budget-Stop.Storage
+
+abbrev pub budget_emit : named_join-Pairs → named_join-JoinOptions → ℕ → ℕ → named_join-Pairs × Result ⊤ named_join-budget-Stop
+budget_emit out options i j =
+  let next : named_join-Pairs = record {
+    left = out.left ++ [ i ];
+    right = cond (is_membership options.kind) out.right (out.right ++ [ j ]);
+    tail = out.tail } in
+  cond (leb options.max_rows (length out.left)) (out, Err named_join-budget-Stop.Limit) (next, Ok tt)
+
+abbrev Answer : Type 0
+Answer = Result Table named_join-budget-BudgetJoinError
+
+abbrev pub budget_result : named_join-Pairs → List (Option (List ℕ)) → Keys → Table → Table → Answer
+budget_result pairs names keys left right =
+  elim (assembled (record { shared = shared_names keys []; payload = names; pairs = Some pairs }) left right) [
+      Ok batch ↦ Ok batch
+    | Err e ↦ Err (named_join-budget-BudgetJoinError.Join (named_join-JoinError.Batch e))
+  ]
+
+-- The OS has no read-after-write law. Record which bounded position
+-- vectors were actually handed to the same materializer as a resident join.
+abbrev pub BudgetGather : ℕ → List (Option (List ℕ)) → Keys → Table → Table → Answer → Type 0
+BudgetGather limit names keys left right answer =
+  (step : Result named_join-Pairs named_join-budget-Stop) × elim step as (λ _. Type 0) [
+      Err stop ↦ answer ≡ Err (budget_failure stop limit)
+    | Ok pairs ↦ (length pairs.left ≤ limit) × (pairs.tail ≡ length pairs.left)
+        × (answer ≡ budget_result pairs names keys left right)
+  ]
+
+abbrev pub BudgetReady : named_join-JoinOptions → Keys → Table → Table → ℕ → KeyColumns → List (Option (List ℕ)) → Answer → Type 0
+BudgetReady options keys left right bytes columns names answer =
+  elim (keeps_right options.kind) as (λ _. Type 0) [
+      true ↦ answer ≡ Err (named_join-budget-BudgetJoinError.Join (named_join-JoinError.UnsupportedKind options.kind))
+    | false ↦ elim (budget_inputs columns) as (λ _. Type 0) [
+        None ↦ answer ≡ Err named_join-budget-BudgetJoinError.UnsupportedKeys
+      | Some both ↦ elim (budget_disk bytes (length both.1)) as (λ _. Type 0) [
+          Err e ↦ answer ≡ Err e
+        | Ok _ ↦ BudgetGather options.max_rows names keys left right answer ]
+    ]
+  ]
+
+abbrev pub BudgetJoined : named_join-JoinOptions → Keys → Table → Table → ℕ → Answer → Type 0
+BudgetJoined options keys left right bytes answer =
+  elim (keys_fault keys) as (λ _. Type 0) [
+      Some e ↦ answer ≡ Err (named_join-budget-BudgetJoinError.Join e)
+    | None ↦ elim (layout options keys left right) as (λ _. Type 0) [
+          Err e ↦ answer ≡ Err (named_join-budget-BudgetJoinError.Join e)
+        | Ok it ↦ BudgetReady options keys left right bytes it.0 it.1 answer ]
+  ]

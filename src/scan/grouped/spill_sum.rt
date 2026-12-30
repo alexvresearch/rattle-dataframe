@@ -1,0 +1,325 @@
+//! Keep the first groups in memory and the rest in first-seen order on
+//! disk. Never reassociate checked sums, even within one input batch.
+use super::{GroupedScan, Scan, ScanError};
+use crate::{Agg, Column, RecordBatch, ReportError, SpillRun, csv};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
+
+ghost { from Prim.Native.Nat use ◌^◌, ◌-◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some, usize_bits, true };
+ghost { from Rattle.dataframe_frame.specs use spill_bytes };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum SpillGroupError {
+    Budget(usize),
+    Unsupported(String),
+    Storage,
+    Scan(ScanError),
+}
+
+type Entry = (Option<i64>, Option<i64>);
+
+fn combine(total: Option<i64>, amount: Option<i64>) -> Option<Option<i64>>
+    ensures { result ≡ specs.page_plus total amount }
+{
+    match (total, amount) {
+        (Some(a), Some(b)) => match a.checked_add(b) {
+            Some(sum) => Some(Some(sum)),
+            None => None,
+        },
+        (Some(a), None) => Some(Some(a)),
+        (None, other) => Some(other),
+    }
+}
+
+fn same(a: Option<i64>, b: Option<i64>) -> bool
+    ensures { result ≡ specs.integers_match true a b }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// None means overflow. Some(false) asks the caller to try the next page.
+fn touch(entries: &mut [Entry], row: Entry) -> Option<bool>
+    ensures { (entries.new, result) ≡ specs.page_touch entries.old row }
+{
+    let mut rest = entries;
+    while let Some((entry, tail)) = rest.split_first_mut() {
+        if same(entry.0, row.0) {
+            entry.1 = combine(entry.1, row.1)?;
+            return Some(true);
+        }
+        rest = tail;
+    }
+    Some(false)
+}
+
+fn reserve(entries: &mut Vec<Entry>, slots: usize, row: Entry) -> Option<bool>
+    ensures { (entries.new, result) ≡ specs.page_reserve slots entries.old row }
+{
+    if touch(entries, row)? { return Some(true); }
+    if entries.len() >= slots { return Some(false); }
+    entries.push(row);
+    Some(true)
+}
+
+// One tag and one two's complement payload. Every i64 remains available.
+fn word(value: Option<i64>) -> (u64, u64)
+    ensures { result ≡ specs.page_word value }
+{
+    match value {
+        None => (0, 0),
+        Some(x) => (1, x.cast_unsigned()),
+    }
+}
+
+fn write_cell<W: Drop + Write>(file: &mut W, value: Option<i64>) -> std::io::Result<()>
+    ensures { W-Write.write_all_gives file.old (spill_bytes (specs.page_word value)) result file.new }
+{
+    SpillRun::write_record(file, word(value))
+}
+
+fn cell(bytes: &[u8]) -> Option<Option<i64>>
+    ensures { result ≡ specs.page_cell bytes.now }
+{
+    match SpillRun::decode_record(bytes) {
+        Ok((0, 0)) => Some(None),
+        Ok((1, bits)) => Some(Some(bits.cast_signed())),
+        _ => None,
+    }
+}
+
+fn read_cell<R: Drop + Read>(file: &mut R) -> Option<Option<i64>>
+    ensures { specs.PageRead R-Read.read_gives file.old result file.new }
+{
+    let mut bytes = Vec::with_capacity(16);
+    crate::reading::fetch(file, &mut bytes, 16)?;
+    cell(&bytes)
+}
+
+fn position<F: Drop + Seek>(file: &mut F, at: usize) -> bool
+    ensures { specs.PagePosition F-Seek.seek_gives at file.old result file.new }
+{
+    let Some(offset) = at.checked_mul(32) else { return false; };
+    crate::reading::go_to(file, offset)
+}
+
+fn overflow(name: &str, row: usize) -> SpillGroupError
+    ensures { result ≡ specs.page_overflow name.now row }
+{
+    SpillGroupError::Scan(ScanError::Report(ReportError::Overflow { name: name.to_string(), row }))
+}
+
+#[unconfined]
+fn update(file: &mut File, count: usize, row: Entry, name: &str, index: usize)
+    -> Result<usize, SpillGroupError>
+    ensures { specs.PageEdit count row name.now index result }
+{
+    if !position(file, 0) { return Err(SpillGroupError::Storage); }
+    let mut at = 0;
+    let mut next = row;
+    while at < count {
+        let Some(key) = read_cell(file) else { return Err(SpillGroupError::Storage); };
+        let Some(total) = read_cell(file) else { return Err(SpillGroupError::Storage); };
+        let mut page = [(key, total)];
+        match touch(&mut page, row) {
+            Some(true) => {
+                next = page[0];
+                break;
+            }
+            Some(false) => at += 1,
+            None => return Err(overflow(name, index)),
+        }
+    }
+    if !position(file, at) { return Err(SpillGroupError::Storage); }
+    if write_cell(file, next.0).is_err() || write_cell(file, next.1).is_err() || file.flush().is_err() {
+        return Err(SpillGroupError::Storage);
+    }
+    if at < count { return Ok(count); }
+    match count.checked_add(1) {
+        Some(n) => Ok(n),
+        None => Err(SpillGroupError::Storage),
+    }
+}
+
+#[derive(Drop)]
+struct Book {
+    slots: usize,
+    entries: Vec<Entry>,
+    count: usize,
+    file: Option<File>,
+}
+
+impl Book {
+    #[unconfined]
+    fn enter(&mut self, row: Entry, name: &str, index: usize) -> Result<(), SpillGroupError>
+        ensures { specs.PageEntered self.old row name.now index result self.new }
+    {
+        match reserve(&mut self.entries, self.slots, row) {
+            Some(true) => Ok(()),
+            None => Err(overflow(name, index)),
+            Some(false) => {
+                let Some(file) = &mut self.file else { return Err(SpillGroupError::Storage); };
+                self.count = update(file, self.count, row, name, index)?;
+                Ok(())
+            }
+        }
+    }
+
+    #[unconfined]
+    fn rows(&mut self, keys: &[Option<i64>], values: &[Option<i64>], name: &str, start: usize)
+        -> Result<(), SpillGroupError>
+        ensures { specs.PageRows self.old keys.now values.now name.now start result self.new }
+    {
+        let mut keys = keys;
+        let mut values = values;
+        let mut index = start;
+        while let Some((key, more)) = keys.split_first() && let Some((value, rest)) = values.split_first() {
+            self.enter((*key, *value), name, index)?;
+            index = index.saturating_add(1);
+            keys = more;
+            values = rest;
+        }
+        Ok(())
+    }
+}
+
+type Cells = Vec<Option<i64>>;
+
+fn prefix(entries: &[Entry]) -> (Cells, Cells)
+    ensures { result ≡ specs.page_columns entries.now }
+{
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut totals = Vec::with_capacity(entries.len());
+    for entry in entries {
+        keys.push(entry.0);
+        totals.push(entry.1);
+    }
+    (keys, totals)
+}
+
+#[unconfined]
+fn append(book: Book) -> Option<(Cells, Cells)>
+    ensures { specs.PageOutput book result }
+{
+    let (mut keys, mut totals) = prefix(&book.entries);
+    if book.count == 0 { return Some((keys, totals)); }
+    let Some(mut file) = book.file else { return None; };
+    if !position(&mut file, 0) { return None; }
+    let mut at = 0;
+    while at < book.count {
+        keys.push(read_cell(&mut file)?);
+        totals.push(read_cell(&mut file)?);
+        at += 1;
+    }
+    Some((keys, totals))
+}
+
+fn table(key: String, name: String, columns: (Cells, Cells)) -> Result<RecordBatch, SpillGroupError>
+    ensures { specs.step_table result ≡ specs.page_table key name columns }
+{
+    let mut out = Vec::with_capacity(2);
+    out.push((key, Column::Int64(columns.0)));
+    out.push((name, Column::Int64(columns.1)));
+    match RecordBatch::new(out) {
+        Ok(batch) => Ok(batch),
+        Err(e) => Err(SpillGroupError::Scan(ScanError::Report(ReportError::Batch(e)))),
+    }
+}
+
+#[derive(Drop)]
+struct Fold {
+    book: Book,
+    rows: usize,
+    key: String,
+    value: String,
+    name: String,
+    failure: Option<SpillGroupError>,
+}
+
+impl Fold {
+    #[unconfined]
+    fn add(&mut self, batch: &RecordBatch) -> bool
+        ensures { specs.PageVisit self.old batch.now result self.new }
+    {
+        let Some(end) = self.rows.checked_add(batch.len()) else {
+            self.failure = Some(SpillGroupError::Scan(ScanError::Report(ReportError::RowCountOverflow)));
+            return false;
+        };
+        let Some(Column::Int64(keys)) = batch.column(&self.key) else {
+            self.failure = Some(SpillGroupError::Unsupported(self.key.clone()));
+            return false;
+        };
+        let Some(Column::Int64(values)) = batch.column(&self.value) else {
+            self.failure = Some(SpillGroupError::Unsupported(self.value.clone()));
+            return false;
+        };
+        match self.book.rows(keys, values, &self.name, self.rows) {
+            Ok(()) => { self.rows = end; true }
+            Err(error) => { self.failure = Some(error); false }
+        }
+    }
+
+    #[unconfined]
+    fn finish(self) -> Result<RecordBatch, SpillGroupError>
+        ensures { specs.PageFinish self (specs.step_table result) }
+    {
+        if let Some(error) = self.failure { return Err(error); }
+        let Some(columns) = append(self.book) else { return Err(SpillGroupError::Storage); };
+        table(self.key, self.name, columns)
+    }
+}
+
+#[unconfined]
+fn collect<R: Drop + Read>(scan: Scan, reader: &mut R, schema: &[(&str, csv::CsvType)],
+    batch_rows: usize, mut fold: Fold) -> Result<RecordBatch, SpillGroupError>
+    ensures {
+        specs.ScansCsvTo specs.PageVisit R-Read.read_gives scan schema.now batch_rows (2 ^ usize_bits - 1)
+            fold reader.old reader.new (λ scanned held. specs.PageEnd scanned held (specs.step_table result))
+    }
+{
+    match scan.scan_csv(reader, schema, batch_rows, &mut |batch: RecordBatch| -> bool
+        ensures told { specs.PageVisit fold.old batch result after.fold.old }
+        ensures keeps { after.fold.new ≡ fold.new }
+    { fold.add(&batch) }) {
+        Ok(_) => fold.finish(),
+        Err(error) => Err(SpillGroupError::Scan(error)),
+    }
+}
+
+impl Scan {
+    /// Equivalent to a grouped CSV scan with one nullable Int64 key and
+    /// Agg::sum of one nullable Int64 column. Use a fresh name in a private
+    /// directory. The scan needs the scratch handle only beyond the budget.
+    #[unconfined]
+    pub fn sum_csv_spilling<R: Drop + Read>(
+        self, reader: &mut R, schema: &[(&str, csv::CsvType)], batch_rows: usize,
+        key: &str, value: &str, name: &str, bytes: usize, path: &Path,
+    ) -> Result<RecordBatch, SpillGroupError>
+        ensures {
+            specs.PageScan R-Read.read_gives self schema.now batch_rows (2 ^ usize_bits - 1)
+                key.now value.now name.now bytes reader.old reader.new (specs.step_table result)
+        }
+    {
+        if bytes < 32 { return Err(SpillGroupError::Budget(bytes)); }
+        let grouped = match self.group_by(&[key], &[Agg::sum(value, name)]) {
+            Ok(grouped) => grouped,
+            Err(e) => return Err(SpillGroupError::Scan(ScanError::Report(e))),
+        };
+        let GroupedScan { scan, report: _ } = grouped;
+        let slots = (bytes / 32).min(65536);
+        let book = Book {
+            slots, entries: Vec::with_capacity(slots), count: 0,
+            file: crate::spill_file::scratch(path),
+        };
+        let fold = Fold {
+            book, rows: 0, key: key.to_string(), value: value.to_string(),
+            name: name.to_string(), failure: None,
+        };
+        collect(scan, reader, schema, batch_rows, fold)
+    }
+}

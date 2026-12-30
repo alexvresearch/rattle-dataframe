@@ -1,0 +1,230 @@
+//! A bounded hash index for a single nullable Int64 key. The links are
+//! written backwards, so following a bucket visits rows in source order.
+use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, RecordBatch, MISSING, gather, index, validate_names};
+use super::gather::Input;
+use crate::batch::cell;
+use crate::spill_file::scratch;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+ghost { from native.List use get_or, set };
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Some, None, Err, Ok, ⊤ };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum BudgetJoinError {
+    Join(JoinError),
+    UnsupportedKeys,
+    IndexBudget(usize),
+    Storage,
+}
+
+#[derive(Drop)]
+enum Stop { Storage, Limit }
+
+fn failure(stop: Stop, limit: usize) -> BudgetJoinError
+    ensures { result ≡ specs.budget_failure stop limit }
+{
+    match stop {
+        Stop::Storage => BudgetJoinError::Storage,
+        Stop::Limit => BudgetJoinError::Join(JoinError::OutputLimit(limit)),
+    }
+}
+
+fn inputs<'a>(columns: &[(&'a Column, &'a Column)]) -> Option<(&'a [Option<i64>], &'a [Option<i64>])>
+    ensures { elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ] ≡ specs.budget_inputs columns.now }
+{
+    match columns {
+        [(Column::Int64(l), Column::Int64(r))] => Some((l, r)),
+        _ => None,
+    }
+}
+
+// Sixteen 64-bit heads plus at least one word for a link.
+fn on_disk(bytes: usize, rows: usize) -> Result<bool, BudgetJoinError>
+    ensures { result ≡ specs.budget_disk bytes rows }
+{
+    if bytes < 136 { return Err(BudgetJoinError::IndexBudget(bytes)); }
+    Ok(rows > (bytes - 128) / 8)
+}
+
+fn bucket(key: Option<i64>) -> usize
+    ensures { result ≡ specs.budget_bucket key }
+{
+    match key {
+        None => 0,
+        Some(n) => (n.unsigned_abs() % 16) as usize,
+    }
+}
+
+fn prepend(heads: &mut [usize], key: Option<i64>, row: usize) -> usize
+    ensures { result ≡ get_or heads.old (specs.budget_bucket key) specs.missing }
+    ensures updated { heads.new ≡ set heads.old (specs.budget_bucket key) row }
+{
+    let slot = bucket(key);
+    let next = index::place(heads, slot);
+    index::put(heads, slot, row);
+    next
+}
+
+fn matches(equal: bool, left: Option<i64>, right: Option<i64>) -> bool
+    ensures { result ≡ specs.integers_match equal left right }
+{
+    match (left, right) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => equal,
+        _ => false,
+    }
+}
+
+// Logical row j occupies physical record rows - 1 - j. Reject offsets
+// outside the signed seek range before multiplying by the record width.
+fn address(rows: usize, j: usize) -> Option<usize>
+    ensures { result ≡ specs.budget_address rows j }
+{
+    if j >= rows { return None; }
+    let slot = rows - 1 - j;
+    if slot > 1152921504606846975 { return None; }
+    Some(slot * 8)
+}
+
+fn checked_next(row: usize, rows: usize, next: usize) -> Option<usize>
+    ensures { result ≡ specs.budget_next row rows next }
+{
+    if next == MISSING || (row < next && next < rows) { Some(next) } else { None }
+}
+
+#[derive(Drop)]
+enum Links {
+    Memory(Vec<usize>),
+    Disk(File),
+}
+
+#[unconfined]
+fn build(right: &[Option<i64>], disk: bool, path: &Path)
+    -> Result<([usize; 16], Links), Stop>
+    ensures { elim result [ Ok it ↦ specs.BudgetBuilt disk (length right.now) it.0 it.1 | Err error ↦ specs.budget_storage error ] }
+{
+    let mut heads = [MISSING; 16];
+    let mut links = if disk {
+        let Some(file) = scratch(path) else { return Err(Stop::Storage); };
+        Links::Disk(file)
+    } else {
+        Links::Memory(Vec::with_capacity(right.len()))
+    };
+    let mut j = right.len();
+    while j > 0 {
+        j -= 1;
+        let next = prepend(&mut heads, right[j], j);
+        match &mut links {
+            Links::Memory(rows) => rows.push(next),
+            Links::Disk(file) => {
+                if file.write_all(&(next as u64).to_le_bytes()).is_err() {
+                    return Err(Stop::Storage);
+                }
+            }
+        }
+    }
+    if let Links::Disk(file) = &mut links {
+        if file.flush().is_err() { return Err(Stop::Storage); }
+    }
+    Ok((heads, links))
+}
+
+#[unconfined]
+fn successor(links: &mut Links, rows: usize, j: usize) -> Option<usize>
+    ensures { elim result [ Some next ↦ specs.budget_next j rows next ≡ Some next | None ↦ ⊤ ] }
+{
+    let offset = address(rows, j)?;
+    let next = match links {
+        Links::Memory(v) => index::place(v, offset / 8),
+        Links::Disk(file) => {
+            let mut word = [0u8; 8];
+            if file.seek(SeekFrom::Start(offset as u64)).ok()? != offset as u64 { return None; }
+            file.read_exact(&mut word).ok()?;
+            u64::from_le_bytes(word) as usize
+        }
+    };
+    checked_next(j, rows, next)
+}
+
+fn emit(out: &mut Pairs, options: &JoinOptions, i: usize, j: usize) -> Result<(), Stop>
+    ensures { (out.new, result) ≡ specs.budget_emit out.old options.now i j }
+    ensures bounded { length out.old.left ≤ options.now.max_rows → length out.new.left ≤ options.now.max_rows }
+{
+    if out.left.len() >= options.max_rows {
+        return Err(Stop::Limit);
+    }
+    out.left.push(i);
+    if !matches!(options.kind, NamedJoin::Semi | NamedJoin::Anti) { out.right.push(j); }
+    Ok(())
+}
+
+#[unconfined]
+fn probe(links: &mut Links, right: &[Option<i64>], options: &JoinOptions, i: usize,
+         key: Option<i64>, start: usize, out: &mut Pairs) -> Result<(), Stop>
+    requires { length out.old.left ≤ options.now.max_rows }
+    ensures { length out.new.left ≤ options.now.max_rows }
+{
+    let mut j = start;
+    let mut found = false;
+    while j != MISSING {
+        if j >= right.len() { return Err(Stop::Storage); }
+        if matches(options.nulls_equal, key, right[j]) {
+            found = true;
+            if options.kind == NamedJoin::Anti { return Ok(()); }
+            emit(out, options, i, j)?;
+            if options.kind == NamedJoin::Semi { return Ok(()); }
+        }
+        let Some(next) = successor(links, right.len(), j) else { return Err(Stop::Storage); };
+        j = next;
+    }
+    if !found && matches!(options.kind, NamedJoin::Left | NamedJoin::Anti) {
+        emit(out, options, i, MISSING)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn pairs(left: &[Option<i64>], right: &[Option<i64>], options: &JoinOptions, disk: bool, path: &Path)
+    -> Result<Pairs, Stop>
+    ensures { elim result [ Ok it ↦ (length it.left ≤ options.now.max_rows) × (it.tail ≡ length it.left) | Err _ ↦ ⊤ ] }
+{
+    let (heads, mut links) = build(right, disk, path)?;
+    let mut out = Pairs { left: Vec::new(), right: Vec::new(), tail: 0 };
+    for i in 0..left.len() {
+        let key = cell(left, i);
+        let start = index::place(&heads, bucket(key));
+        probe(&mut links, right, options, i, key, start, &mut out)?;
+    }
+    out.tail = out.left.len();
+    Ok(out)
+}
+
+impl RecordBatch {
+    /// Join one nullable Int64 key. The index budget covers bucket heads
+    /// and links, independently of the input tables and output row limit.
+    /// The path must be unused in a trusted directory if the index spills.
+    #[unconfined]
+    pub fn join_with_budget(&self, right: &Self, keys: &[(&str, &str)], options: JoinOptions,
+                            bytes: usize, path: &Path) -> Result<Self, BudgetJoinError>
+        ensures {
+            specs.BudgetJoined options (specs.plain_keys keys.now) self.now.columns right.now.columns bytes
+              (elim result [ Ok batch ↦ Ok batch.columns | Err error ↦ Err error ])
+        }
+    {
+        validate_names(keys).map_err(|error| BudgetJoinError::Join(error))?;
+        let (mut plan, columns) = self.join_layout(right, keys, &options).map_err(|error| BudgetJoinError::Join(error))?;
+        if matches!(options.kind, NamedJoin::Full | NamedJoin::Right) {
+            return Err(BudgetJoinError::Join(JoinError::UnsupportedKind(options.kind)));
+        }
+        let Some((l, r)) = inputs(&columns) else {
+            return Err(BudgetJoinError::UnsupportedKeys);
+        };
+        let disk = on_disk(bytes, r.len())?;
+        plan.pairs = Some(pairs(l, r, &options, disk, path).map_err(|stop| failure(stop, options.max_rows))?);
+        gather::materialize(Input::Borrowed(self), Input::Borrowed(right), plan)
+            .map_err(|error| BudgetJoinError::Join(JoinError::Batch(error)))
+    }
+}

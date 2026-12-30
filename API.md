@@ -331,6 +331,10 @@ assert_eq!(totals.rows(), &[(-2, 3), (17, 0)]);
 
 ### Spill grouped totals to disk
 
+For a named CSV scan with one nullable Int64 key and a checked Int64
+sum, [set a group budget in bytes](docs/spilling-groups.md) with
+`Scan::sum_csv_spilling`. The scan manages its own scratch file.
+
 On main, use `SpillRun` for nonnegative `u64` amounts grouped by a
 `u64` key. Supply rows individually, for example from a typed batch.
 The [warehouse example](examples/spill.rt) totals shipments with room
@@ -678,6 +682,11 @@ can borrow both input buffers. A result that needs gathering owns
 its columns. Inspect `is_borrowed()`, `columns()`, `column(name)`,
 `int64(name)`, `len()` or `is_empty()`. `into_batch()` produces an
 independent batch, copying any borrowed columns.
+
+For one nullable Int64 key, [join with a bounded right index](docs/budget-join.md)
+using `left.join_with_budget(&right, pairs, options, bytes, path)`. Inner,
+left, semi and anti joins can spill automatically. The method returns
+`Result<RecordBatch, BudgetJoinError>`.
 
 ### Reconcile indexes on disk
 

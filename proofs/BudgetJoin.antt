@@ -1,0 +1,48 @@
+-- The index chooses a representation before allocating a link vector.
+-- Filtering a bucket in row order gives the resident integer lookup.
+mod BudgetJoin where
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.BudgetJoin use budget_disk, budget_address, budget_bucket, budget_next
+from Rattle.dataframe.specs.Joins use integers_match, missing, found_in
+from RattleGenerated.Prelude use Ok, Option, Some, None
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ap, refl, ◌∙◌
+
+pub fits : (bytes rows : ℕ) → budget_disk bytes rows ≡ Ok false → 128 + rows * 8 ≤ bytes
+fits bytes rows ok = grind only ok
+
+pub spills : (bytes rows : ℕ) → budget_disk bytes rows ≡ Ok true
+  → (136 ≤ bytes) × (bytes < 128 + rows * 8)
+spills bytes rows ok = (grind only ok, grind only ok)
+
+pub reads-own-slot : (rows row offset : ℕ) → budget_address rows row ≡ Some offset
+  → (row < rows) × (offset / 8 + row + 1 ≡ rows) × (offset < 9223372036854775808)
+reads-own-slot rows row offset ok = (grind only ok, grind only ok, grind only ok)
+
+pub forward : (row rows next : ℕ) → budget_next row rows next ≡ Some next
+  → (next ≡ missing → ⊥) → (row < next) × (next < rows)
+forward row rows next ok more = (grind only (ok, more), grind only (ok, more))
+
+-- Null, sign and low-bit collisions are resolved by comparing the cells.
+abbrev keep : Bool → Option ℤ → Option ℤ → Bool
+keep equal key value =
+  eqb (budget_bucket key) (budget_bucket value) && integers_match equal key value
+
+same : (equal : Bool) (key value : Option ℤ) → keep equal key value ≡ integers_match equal key value
+same equal None None = refl
+same equal None (Some b) = grind
+same equal (Some a) None = grind
+same equal (Some a) (Some b) = grind
+
+pub ordered-hits : (equal : Bool) (key : Option ℤ) (values : ℕ → Option ℤ) (start count : ℕ)
+  → found_in (λ j. keep equal key (values j)) start count
+    ≡ found_in (λ j. integers_match equal key (values j)) start count
+ordered-hits equal key values start zero = refl
+ordered-hits equal key values start (suc count) =
+  let tail = found_in (λ j. keep equal key (values j)) (suc start) count in
+  ap (λ b. cond b (start ∷ tail) tail) (same equal key (values start))
+  ∙ ap (λ rest. cond (integers_match equal key (values start)) (start ∷ rest) rest)
+       (ordered-hits equal key values (suc start) count)

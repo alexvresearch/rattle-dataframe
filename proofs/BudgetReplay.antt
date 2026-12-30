@@ -1,0 +1,371 @@
+-- Reverse construction and forward replay. Only the physical link words
+-- are assumed to survive storage. No hypothesis about matches or output.
+from RattleGenerated.Prelude use ThisTarget
+mod BudgetReplay ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.crate.proofs.BudgetJoin use ordered-hits
+from Rattle.dataframe.crate.needs use named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-map_err-goal
+from Rattle.dataframe.crate.needs use named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-plan-goal
+from Rattle.dataframe.specs.Assembly use keys_fault, plain_keys, shared_names, key_columns, output_names
+from Rattle.dataframe.specs.BudgetJoin use BudgetReady
+from Rattle.dataframe.types use named_join-Plan
+from Rattle.dataframe.specs.Assembly use Keys, layout, KeyColumns
+from Rattle.dataframe.specs.BudgetJoin use budget_inputs, budget_address, budget_next, budget_bucket, budget_emit, budget_failure, budget_result
+from Rattle.dataframe.specs.Columns use Table
+from Rattle.dataframe.specs.Joins use Match, code_of, found_in, integers_match, left_matches, missing, row_matches
+from Rattle.dataframe.types use named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-Pairs, named_join-budget-BudgetJoinError
+from RattleGenerated.Prelude use Ok, Err, Result, Option, Some, None, ⊤
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, ap, refl, sym, subst, ◌∙◌
+
+abbrev Cells : Type 0
+Cells = ℕ → Option ℤ
+
+-- Exactly the initial heads and the set/get_or transition in prepend.
+abbrev pub heads : Cells → ℕ → ℕ → List ℕ
+heads _ _ zero = replicate 16 missing
+heads cells row (suc n) = set (heads cells (suc row) n) (budget_bucket (cells row)) row
+
+width : (cells : Cells) (row n : ℕ) → length (heads cells row n) ≡ 16
+width cells row zero = length-replicate 16 missing
+width cells row (suc n) =
+  length-set (heads cells (suc row) n) (budget_bucket (cells row)) row ∙ width cells (suc row) n
+
+slot : (value : Option ℤ) → budget_bucket value < 16
+slot None = omega
+slot (Some n) = omega
+
+empty-head : (n at : ℕ) → get_or (replicate n missing) at missing ≡ missing
+unfolding replicate
+empty-head zero _ = refl
+empty-head (suc _) zero = refl
+empty-head (suc n) (suc at) = empty-head n at
+
+-- Physical word n was appended after exactly n later right rows.
+-- Its value must be the OLD head, not the row just installed.
+abbrev pub Faithful : Cells → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Faithful _ _ _ zero = ⊤
+Faithful cells words row (suc n) =
+  (words n ≡ get_or (heads cells (suc row) n) (budget_bucket (cells row)) missing)
+    × Faithful cells words (suc row) n
+
+-- Use the physical record index from address. Fuel bounds candidate
+-- visits, including collisions. Each hit retains the original position.
+abbrev pub walk : Bool → Option ℤ → Cells → (ℕ → ℕ) → ℕ → ℕ → ℕ → List ℕ
+walk _ _ _ _ _ zero _ = []
+walk equal key cells words rows (suc fuel) j =
+  let tail = walk equal key cells words rows fuel (words (rows - 1 - j)) in
+  cond (eqb j missing) [] (cond (integers_match equal key (cells j)) (j ∷ tail) tail)
+
+end-of-chain : (equal : Bool) (key : Option ℤ) (cells : Cells) (words : ℕ → ℕ) (rows fuel : ℕ)
+  → walk equal key cells words rows fuel missing ≡ []
+end-of-chain equal key cells words rows zero = refl
+end-of-chain equal key cells words rows (suc fuel) = grind
+
+abbrev candidates : Bool → Option ℤ → Cells → ℕ → Bool
+candidates equal key cells j =
+  eqb (budget_bucket key) (budget_bucket (cells j)) && integers_match equal key (cells j)
+
+replay : (equal : Bool) (key : Option ℤ) (cells : Cells) (words : ℕ → ℕ) (rows row n fuel : ℕ)
+  → rows ≤ missing → row + n ≡ rows → n ≤ fuel → Faithful cells words row n
+  → walk equal key cells words rows fuel (get_or (heads cells row n) (budget_bucket key) missing)
+    ≡ found_in (candidates equal key cells) row n
+replay equal key cells words rows row zero fuel bound ends enough written =
+  ap (walk equal key cells words rows fuel) (empty-head 16 (budget_bucket key))
+    ∙ end-of-chain equal key cells words rows fuel
+replay equal key cells words rows row (suc n) zero bound ends enough written = absurd (omega only enough)
+replay equal key cells words rows row (suc n) (suc fuel) bound ends enough (word, rest) =
+    split (eqb target bucket) refl
+      (λ k enough-k. replay equal key cells words rows (suc row) n k bound
+          (omega only ends) enough-k rest)
+  where
+    target : ℕ
+    target = budget_bucket key
+    bucket : ℕ
+    bucket = budget_bucket (cells row)
+    old : List ℕ
+    old = heads cells (suc row) n
+    more : List ℕ
+    more = found_in (candidates equal key cells) (suc row) n
+    hit : Bool
+    hit = integers_match equal key (cells row)
+    split : (test : Bool) → eqb target bucket ≡ test
+      → ((k : ℕ) → n ≤ k → walk equal key cells words rows k (get_or old target missing) ≡ more)
+      → walk equal key cells words rows (suc fuel) (get_or (set old bucket row) target missing)
+        ≡ cond (test && hit) (row ∷ more) more
+    split false miss_value advance =
+      ap (walk equal key cells words rows (suc fuel))
+        (get_or-set-ne old bucket target row missing (λ same. grind only (same, miss_value)))
+      ∙ advance (suc fuel) (omega only enough)
+    split true hit_value advance =
+      let same : target ≡ bucket = grind only hit_value in
+      let below : bucket < length old = omega only (slot (cells row), width cells (suc row) n) in
+      let first = ap (λ it. get_or (set old bucket row) it missing) same
+            ∙ get_or-set_same old bucket row missing below in
+      let active : eqb row missing ≡ false = grind only (bound, ends) in
+      let pos : rows - 1 - row ≡ n = omega only ends in
+      let next = ap words pos ∙ word ∙ ap (λ it. get_or old it missing) (sym same) in
+      let tail = walk equal key cells words rows fuel (words (rows - 1 - row)) in
+      let continued = ap (walk equal key cells words rows fuel) next
+            ∙ advance fuel (omega only enough) in
+      ap (walk equal key cells words rows (suc fuel)) first
+        ∙ ap (λ b. cond b [] (cond hit (row ∷ tail) tail)) active
+        ∙ ap (λ it. cond hit (row ∷ it) it) continued
+
+abbrev pub lookup : Bool → Option ℤ → Cells → (ℕ → ℕ) → ℕ → List ℕ
+lookup equal key cells words rows =
+  walk equal key cells words rows rows (get_or (heads cells 0 rows) (budget_bucket key) missing)
+
+pub exact : (equal : Bool) (key : Option ℤ) (cells : Cells) (words : ℕ → ℕ) (rows : ℕ)
+  → rows ≤ missing → Faithful cells words 0 rows
+  → lookup equal key cells words rows ≡ found_in (λ j. integers_match equal key (cells j)) 0 rows
+exact equal key cells words rows bound written =
+  replay equal key cells words rows 0 rows rows bound omega omega written
+    ∙ ordered-hits equal key cells 0 rows
+
+-- A successful file read is insufficient if the word would be rejected
+-- by checked_next. Every old head is either the sentinel or in the suffix.
+in-suffix : (cells : Cells) (row n target : ℕ)
+  → let j = get_or (heads cells row n) target missing in
+    (j ≡ missing → ⊥) → (row ≤ j) × (j < row + n)
+in-suffix cells row zero target present = absurd (present (empty-head 16 target))
+in-suffix cells row (suc n) target present =
+    split (eqb target bucket) refl (in-suffix cells (suc row) n target)
+  where
+    old : List ℕ
+    old = heads cells (suc row) n
+    bucket : ℕ
+    bucket = budget_bucket (cells row)
+    j : ℕ
+    j = get_or (set old bucket row) target missing
+    split : (test : Bool) → eqb target bucket ≡ test
+      → ((get_or old target missing ≡ missing → ⊥)
+          → (suc row ≤ get_or old target missing) × (get_or old target missing < suc row + n))
+      → (row ≤ j) × (j < row + suc n)
+    split true hit_value _ =
+      let same : target ≡ bucket = grind only hit_value in
+      let below : bucket < length old = omega only (slot (cells row), width cells (suc row) n) in
+      let used : j ≡ row = ap (λ it. get_or (set old bucket row) it missing) same
+            ∙ get_or-set_same old bucket row missing below in
+      (omega only used, omega only used)
+    split false miss_value advance =
+      let unchanged : j ≡ get_or old target missing =
+            get_or-set-ne old bucket target row missing (λ same. grind only (same, miss_value)) in
+      let later = advance (λ is. present (unchanged ∙ is)) in
+      (omega only (unchanged, later.0), omega only (unchanged, later.1))
+
+pub accepted-link : (cells : Cells) (words : ℕ → ℕ) (row n : ℕ)
+  → row + suc n ≤ 1152921504606846976 → Faithful cells words row (suc n)
+  → (budget_address (row + suc n) row ≡ Some (n * 8))
+    × (budget_next row (row + suc n) (words n) ≡ Some (words n))
+accepted-link cells words row n fits (word, rest) = (grind only fits, checked (eqb (words n) missing) refl)
+  where
+    checked : (test : Bool) → eqb (words n) missing ≡ test
+      → budget_next row (row + suc n) (words n) ≡ Some (words n)
+    checked true end = grind only end
+    checked false more =
+      let later = in-suffix cells (suc row) n (budget_bucket (cells row)) (λ is. grind only (word, is, more)) in
+      grind only (word, later.0, later.1)
+
+-- Feed exactly the same row_matches rules as the resident integer join.
+-- For membership kinds only emptiness matters, allowing early exit.
+abbrev pub by-index : Bool → Cells → Cells → (ℕ → ℕ) → ℕ → ℕ → List ℕ
+by-index equal left right words rows i = lookup equal (left i) right words rows
+
+abbrev pub by-scan : Bool → Cells → Cells → ℕ → ℕ → List ℕ
+by-scan equal left right rows i = found_in (λ j. integers_match equal (left i) (right j)) 0 rows
+
+pub positions : (kind : named_join-NamedJoin) (equal : Bool) (left right : Cells) (words : ℕ → ℕ)
+  (rows i count : ℕ) → rows ≤ missing → Faithful right words 0 rows
+  → left_matches kind (by-index equal left right words rows) i count
+    ≡ left_matches kind (by-scan equal left right rows) i count
+positions kind equal left right words rows i zero bound written = refl
+positions kind equal left right words rows i (suc count) bound written =
+  ap (λ hits. row_matches kind i hits ++ left_matches kind (by-index equal left right words rows) (i + 1) count)
+    (exact equal (left i) right words rows bound written)
+  ∙ ap (λ tail. row_matches kind i (by-scan equal left right rows i) ++ tail)
+      (positions kind equal left right words rows (i + 1) count bound written)
+
+-- Emit with the executable cap and missing-position conventions. Each
+-- successful step keeps the pair vectors that gather::materialize reads.
+abbrev pub emit-all : named_join-JoinOptions → named_join-Pairs → List Match
+  → Result named_join-Pairs named_join-budget-BudgetJoinError
+emit-all options out [] = Ok (record { left = out.left; right = out.right; tail = length out.left })
+emit-all options out (pair ∷ rest) =
+  let step = budget_emit out options (code_of pair.0) (code_of pair.1) in
+  elim step.1 [
+      Err stop ↦ Err (budget_failure stop options.max_rows)
+    | Ok _ ↦ emit-all options step.0 rest ]
+
+abbrev pub gather : named_join-JoinOptions → List (Option (List ℕ)) → Keys → Table → Table → List Match
+  → Result Table named_join-budget-BudgetJoinError
+gather options names keys left right rows =
+  elim (emit-all options (record { left = []; right = []; tail = 0 }) rows) [
+      Err error ↦ Err error
+    | Ok pairs ↦ budget_result pairs names keys left right ]
+
+pub same-table : (options : named_join-JoinOptions) (names : List (Option (List ℕ))) (keys : Keys)
+  (left right : Table) (l r : Cells) (words : ℕ → ℕ) (nl nr : ℕ)
+  → nr ≤ missing → Faithful r words 0 nr
+  → gather options names keys left right (left_matches options.kind (by-index options.nulls_equal l r words nr) 0 nl)
+    ≡ gather options names keys left right (left_matches options.kind (by-scan options.nulls_equal l r nr) 0 nl)
+same-table options names keys left right l r words nl nr bound written =
+  ap (gather options names keys left right)
+    (positions options.kind options.nulls_equal l r words nr 0 nl bound written)
+
+-- Word k stores precisely the return of prepend for the right row whose
+-- suffix has k rows. For a resident vector reads can be this function.
+abbrev pub stored : Cells → ℕ → ℕ → ℕ
+stored cells rows k =
+  let j = rows - 1 - k in
+  get_or (heads cells (suc j) k) (budget_bucket (cells j)) missing
+
+abbrev pub ReadBack : Cells → ℕ → (ℕ → ℕ) → Type 0
+ReadBack cells rows words = (k : ℕ) → k < rows → words k ≡ stored cells rows k
+
+written-back : (cells : Cells) (words : ℕ → ℕ) (rows row n : ℕ)
+  → row + n ≡ rows → ReadBack cells rows words → Faithful cells words row n
+written-back cells words rows row zero ends read = tt
+written-back cells words rows row (suc n) ends read =
+  let index : rows - 1 - n ≡ row = omega only ends in
+  (read n (omega only ends)
+    ∙ ap (λ j. get_or (heads cells (suc j) n) (budget_bucket (cells j)) missing) index,
+   written-back cells words rows (suc row) n (omega only ends) read)
+
+abbrev Names : Type 0
+Names = List (Option (List ℕ))
+
+abbrev Inputs : Type 0
+Inputs = List (Option ℤ) × List (Option ℤ)
+
+abbrev at-row : List (Option ℤ) → Cells
+at-row values row = get_or values row None
+
+-- The input to both sides is the actual resolved column pair. The
+-- indexed side reads ordinal k; the reference is a direct integer scan.
+abbrev run : Bool → named_join-JoinOptions → Keys → Table → Table → (ℕ → ℕ) → Names
+  → Option Inputs → Result Table named_join-budget-BudgetJoinError
+run _ _ _ _ _ _ _ None = Err named_join-budget-BudgetJoinError.UnsupportedKeys
+run indexed options keys left right words names (Some inputs) =
+  let l = at-row inputs.0 in
+  let r = at-row inputs.1 in
+  let nr = length inputs.1 in
+  let hits = cond indexed (by-index options.nulls_equal l r words nr) (by-scan options.nulls_equal l r nr) in
+  gather options names keys left right (left_matches options.kind hits 0 (length inputs.0))
+
+abbrev compare-on : Bool → named_join-JoinOptions → Keys → Table → Table → (ℕ → ℕ)
+  → Result (KeyColumns × Names) named_join-JoinError → Result Table named_join-budget-BudgetJoinError
+compare-on _ _ _ _ _ _ (Err e) = Err (named_join-budget-BudgetJoinError.Join e)
+compare-on indexed options keys left right words (Ok plan) =
+  run indexed options keys left right words plan.1 (budget_inputs plan.0)
+
+pub same-named : (options : named_join-JoinOptions) (keys : Keys) (left right : Table)
+  (cols : KeyColumns) (names : Names) (inputs : Inputs) (words : ℕ → ℕ)
+  → layout options keys left right ≡ Ok (cols, names)
+  → budget_inputs cols ≡ Some inputs
+  → length inputs.1 ≤ 1152921504606846976
+  → ReadBack (at-row inputs.1) (length inputs.1) words
+  → compare-on true options keys left right words (layout options keys left right)
+    ≡ compare-on false options keys left right words (layout options keys left right)
+same-named options keys left right cols names inputs words ready resolved fits read =
+  ap (compare-on true options keys left right words) ready
+    ∙ ap (run true options keys left right words names) resolved
+    ∙ same-table options names keys left right (at-row inputs.0) (at-row inputs.1)
+         words (length inputs.0) (length inputs.1) (omega only fits)
+         (written-back (at-row inputs.1) words (length inputs.1) 0 (length inputs.1) omega read)
+    ∙ sym (ap (run false options keys left right words names) resolved)
+    ∙ sym (ap (compare-on false options keys left right words) ready)
+
+-- Name validation precedes layout. Both failures carry their original
+-- JoinError, including when neither a key nor a layout was produced.
+abbrev mapped : {A : Type 0} → Result A named_join-JoinError → Result A named_join-budget-BudgetJoinError
+mapped (Ok x) = Ok x
+mapped (Err e) = Err (named_join-budget-BudgetJoinError.Join e)
+
+map-join {𝓀} : {A : Type 0} {Gone : Type 𝓀}
+  (made : named_join-JoinError → named_join-budget-BudgetJoinError → Type 𝓀)
+  (found : Result A named_join-JoinError) (result : Result A named_join-budget-BudgetJoinError)
+  → elim found [ Ok value ↦ (result ≡ Ok value) × Gone
+    | Err e ↦ (out : named_join-budget-BudgetJoinError) × (result ≡ Err out) × made e out ]
+  → ((e : _) (out : _) → made e out → out ≡ named_join-budget-BudgetJoinError.Join e)
+  → result ≡ mapped found
+map-join _ (Ok _) _ (is, _) _ = is
+map-join _ (Err e) _ (out, is, gave) convert = is ∙ ap Err (convert e out gave)
+
+cause : {A : Type 0} (found : Result A named_join-JoinError) (out : named_join-budget-BudgetJoinError)
+  → mapped found ≡ Err out
+  → (e : named_join-JoinError) × (found ≡ Err e) × (out ≡ named_join-budget-BudgetJoinError.Join e)
+cause (Ok _) _ is = absurd (grind only is)
+cause (Err e) _ is = (e, refl, grind only is)
+
+abbrev validated : Option named_join-JoinError → Result ⊤ named_join-JoinError
+validated fault = elim fault [ None ↦ Ok tt | Some e ↦ Err e ]
+
+name-failure : (fault : Option named_join-JoinError) (e : named_join-JoinError)
+  → validated fault ≡ Err e → fault ≡ Some e
+name-failure None _ is = absurd (grind only is)
+name-failure (Some _) _ is = grind only is
+
+name-success : (fault : Option named_join-JoinError) (it : ⊤)
+  → mapped (validated fault) ≡ Ok it → fault ≡ None
+name-success None _ _ = refl
+name-success (Some _) _ is = absurd (grind only is)
+
+abbrev LayoutSays : named_join-JoinOptions → Keys → Table → Table
+  → Result (named_join-Plan × KeyColumns) named_join-JoinError → Type 0
+LayoutSays options keys left right result = elim result [
+    Ok it ↦ (it.0.pairs ≡ None) × (it.0.shared ≡ shared_names keys [])
+      × (key_columns left right keys ≡ Ok it.1)
+      × (output_names options it.0.shared left right ≡ Ok it.0.payload)
+  | Err e ↦ layout options keys left right ≡ Err e ]
+
+abbrev FirstError : named_join-JoinOptions → Keys → Table → Table → ℕ
+  → named_join-budget-BudgetJoinError → Option named_join-JoinError
+  → Result (KeyColumns × Names) named_join-JoinError → Type 0
+FirstError options keys left right bytes out fault plan =
+  let answer : Result Table named_join-budget-BudgetJoinError = Err out in
+  elim fault as (λ _. Type 0) [
+      Some e ↦ answer ≡ Err (named_join-budget-BudgetJoinError.Join e)
+    | None ↦ elim plan as (λ _. Type 0) [
+          Err e ↦ answer ≡ Err (named_join-budget-BudgetJoinError.Join e)
+        | Ok it ↦ BudgetReady options keys left right bytes it.0 it.1 answer ]
+  ]
+
+pub named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-map_err {𝓁} :
+  named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-map_err-goal {𝓁}
+named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-map_err known =
+  let a = known.args in
+  let keys = plain_keys a.keys.now in
+  let mapped-is = map-join _ known.validate_names.result known.map_err.result known.map_err.ensures.value
+        (λ e out gave. gave.lower.self-returns) in
+  let (e, is, wrapped) = cause known.validate_names.result known.in_err-map_err.field-0
+        (sym mapped-is ∙ known.in_err-map_err.is) in
+  let fault = name-failure (keys_fault keys) e (sym known.validate_names.ensures.value ∙ is) in
+  let expected = FirstError a.options keys a.self.now.columns a.right.now.columns a.bytes known.in_err-map_err.field-0 in
+  subst (λ f. expected f (layout a.options keys a.self.now.columns a.right.now.columns))
+    (sym fault) (ap Err wrapped)
+
+pub named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-plan {𝓁} :
+  named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-plan-goal {𝓁}
+named_join-budget-impl-RecordBatch-join_with_budget-returns-in_err-plan known =
+  let a = known.args in
+  let keys = plain_keys a.keys.now in
+  let left = a.self.now.columns in
+  let right = a.right.now.columns in
+  let checked = map-join _ known.validate_names.result known.map_err.result known.map_err.ensures.value
+        (λ e out gave. gave.lower.self-returns) in
+  let good = name-success (keys_fault keys) known.in_ok-map_err.field-0
+        (sym (checked ∙ ap mapped known.validate_names.ensures.value) ∙ known.in_ok-map_err.is) in
+  let planned = map-join _ known.join_layout.result known.map_err-plan.result known.map_err-plan.ensures.value
+        (λ e out gave. gave.lower.self-returns) in
+  let (e, failed, wrapped) = cause known.join_layout.result known.in_err-plan.field-0
+        (sym planned ∙ known.in_err-plan.is) in
+  let bad : layout a.options keys left right ≡ Err e =
+        subst (LayoutSays a.options keys left right) failed known.join_layout.ensures.value in
+  let expected = FirstError a.options keys left right a.bytes known.in_err-plan.field-0 in
+  subst (λ f. expected f (layout a.options keys left right)) (sym good)
+    (subst (expected None) (sym bad) (ap Err wrapped))

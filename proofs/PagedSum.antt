@@ -1,0 +1,605 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PagedSum {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dataframe.crate.proofs.Stepping use mates-append
+from Rattle.dataframe.crate.proofs.WindowRules use count-append, sum-append
+from Rattle.dataframe.specs use page_reserve, PageTail, Table, page_columns, page_table, paired, mates, over, value_count, longs_out, report_table, group_fault, tally_column, tally_fault, fault_in
+from Rattle.dataframe.specs.Columns use checked as check-table
+from Rattle.dataframe.types use batch-Column, batch-BatchError, grouped_window-step-Fault as ArithmeticFault, report-Agg, report-Op, report-groups-GroupFault, report-ReportError, scan-ScanError, time_window-history-Cells
+from RattleGenerated.Prelude use ⊤, ◌+◌
+from RattleIntegers.Integer use pos
+from native.List use length
+from native.Bool use leb
+from std.List use map, map-append, append-nil, append_assoc
+from std.Logic use ◌⊎◌
+from Rattle.dataframe.crate.needs use scan-grouped-spill_sum-collect-returns-goal
+from Rattle.dataframe.crate.needs use scan-grouped-spill_sum-touch-returns-in_err-entry-goal, scan-grouped-spill_sum-touch-returns-then-same-goal, scan-grouped-spill_sum-touch-returns-goal
+from RattleOwnership.References use MutValue
+from Prim.Native.Nat use ◌≤◌
+from Rattle.dataframe.crate.proofs.Carrying use csv-seen
+from Rattle.dataframe.specs use PageEntry, PageStep, PageVisit, PageEnd, PageFinish, step_table, page_hit, page_skip, page_touch, page_plus, integers_match, page_overflow
+from Rattle.dataframe.types use scan-grouped-spill_sum-SpillGroupError as Fault
+from Rattle.dataframe.specs use total_of, value_sum, sum_after, if_fits, in_range, one_more, Taken
+from RattleIntegers.Integer use ℤ, ◌+ℤ◌
+from Rattle.std.contracts use string-String-read-Hidden, collections-hash_map-map-HashMap-read-Hidden
+from RattleGenerated.Prelude use Err, Ok, Result, Option, Some, None, usize_bits, ℕ
+from Prim.Native.Nat use zero, suc, ◌^◌, ◌-◌
+from native.List use take, drop
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Walk the same CSV visitor trace, retaining exactly the final book.
+pub scan-grouped-spill_sum-collect-returns : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → scan-grouped-spill_sum-collect-returns-goal {𝓁}
+scan-grouped-spill_sum-collect-returns generics known =
+  let end = known.borrow-scan_csv-2.new in
+  csv-seen {scan = known.args.scan} {visit = record { fold = record { old = known.args.fold; new = known.borrow-scan_csv.new } }} {end = end} {before = known.args.reader.old} {after = known.args.reader.new} {result = known.scan_csv.result} {reads = generics.R-Read.read_gives} {schema = known.args.schema.now} {size = known.args.batch_rows} {limit = (2 ^ usize_bits - 1)} known.scan_csv.ensures.value PageVisit
+    (λ held it. (held.fold.old ≡ it) × (held.fold.new ≡ known.borrow-scan_csv.new))
+    (λ before after it goes as_ like called.
+      (after.fold.old, subst (λ s. PageVisit s it goes after.fold.old) like.0 called.lower.told, (refl, called.lower.keeps ∙ like.1)))
+    known.args.fold (refl, refl) (λ scanned held. PageEnd scanned held (step_table known.match-scan_csv.value))
+    (λ held like.
+      let lent = sym like.1 ∙ known.end-value.0 ∙ like.0 in
+      elim known.match-scan_csv.branch [
+          inl way ↦ subst (λ s. PageEnd s held (step_table known.match-scan_csv.value)) (sym way.in-Ok.is)
+            (subst (λ v. PageFinish held (step_table v)) (sym way.value-is)
+              (subst (λ f. PageFinish f (step_table way.finish.result)) lent way.finish.ensures.value))
+        | inr way ↦ subst (λ s. PageEnd s held (step_table known.match-scan_csv.value)) (sym way.in-Err.is)
+            (ap step_table way.value-is) ])
+
+-- Model successful storage by a sequence of valid pages. Stopping early
+-- retains the untouched suffix, including when the checked sum overflows.
+abbrev combine : PageStep → List PageEntry → PageStep → PageStep
+combine (rows, None) suffix _ = (rows ++ suffix, None)
+combine (rows, Some true) suffix _ = (rows ++ suffix, Some true)
+combine (rows, Some false) _ next = (rows ++ next.0, next.1)
+
+through : (entry : PageEntry) (step : PageStep) (suffix : List PageEntry) (next : PageStep)
+  → combine (page_skip entry step) suffix next ≡ page_skip entry (combine step suffix next)
+through entry (_, None) suffix next = refl
+through entry (_, Some true) suffix next = refl
+through entry (_, Some false) suffix next = refl
+
+hit : (first : PageEntry) (rest suffix : List PageEntry) (sum : Option (Option ℤ)) (next : PageStep)
+  → combine (page_hit first rest sum) suffix next ≡ page_hit first (rest ++ suffix) sum
+hit first rest suffix None next = refl
+hit first rest suffix (Some _) next = refl
+
+cross : (first : PageEntry) (rest suffix : List PageEntry) (row : PageEntry) (same : Bool)
+  → combine (page_touch rest row) suffix (page_touch suffix row) ≡ page_touch (rest ++ suffix) row
+  → combine (cond same (page_hit first rest (page_plus first.1 row.1)) (page_skip first (page_touch rest row)))
+      suffix (page_touch suffix row)
+    ≡ cond same (page_hit first (rest ++ suffix) (page_plus first.1 row.1)) (page_skip first (page_touch (rest ++ suffix) row))
+cross first rest suffix row true ih = hit first rest suffix (page_plus first.1 row.1) (page_touch suffix row)
+cross first rest suffix row false ih = through first (page_touch rest row) suffix (page_touch suffix row) ∙ ap (page_skip first) ih
+
+pub split-touch : (prefix suffix : List PageEntry) (row : PageEntry)
+  → combine (page_touch prefix row) suffix (page_touch suffix row) ≡ page_touch (prefix ++ suffix) row
+split-touch [] suffix row = refl
+split-touch (first ∷ rest) suffix row =
+  cross first rest suffix row (integers_match true first.0 row.0) (split-touch rest suffix row)
+
+abbrev disk : List PageEntry → PageEntry → PageStep
+disk [] _ = ([], Some false)
+disk (first ∷ rest) row = combine (page_touch [ first ] row) rest (disk rest row)
+
+on-disk : (entries : List PageEntry) (row : PageEntry) → disk entries row ≡ page_touch entries row
+on-disk [] row = refl
+on-disk (first ∷ rest) row =
+  ap (combine (page_touch [ first ] row) rest) (on-disk rest row) ∙ split-touch [ first ] rest row
+
+partitioned : (entries : List PageEntry) (n : ℕ) → take n entries ++ drop n entries ≡ entries
+partitioned _ zero = refl
+partitioned [] (suc _) = refl
+partitioned (x ∷ xs) (suc n) = ap (λ it. x ∷ it) (partitioned xs n)
+
+abbrev paged : ℕ → List PageEntry → PageEntry → PageStep
+paged n entries row = combine (page_touch (take n entries) row) (drop n entries) (disk (drop n entries) row)
+
+equivalent : (n : ℕ) (entries : List PageEntry) (row : PageEntry)
+  → paged n entries row ≡ page_touch entries row
+equivalent n entries row =
+  ap (combine (page_touch (take n entries) row) (drop n entries)) (on-disk (drop n entries) row)
+  ∙ split-touch (take n entries) (drop n entries) row
+  ∙ ap (λ it. page_touch it row) (partitioned entries n)
+
+-- First appearances append once, including an all-null group. Failure
+-- records the same alias and global row and discards the continuation.
+abbrev Answer : Type 0
+Answer = Result (List PageEntry) Fault
+
+abbrev advance : List ℕ → ℕ → PageEntry → PageStep → (List PageEntry → Answer) → Answer
+advance name i row (_, None) _ = Err (page_overflow name i)
+advance _ _ _ (entries, Some true) next = next entries
+advance _ _ row (entries, Some false) next = next (entries ++ [ row ])
+
+abbrev run : (List PageEntry → PageEntry → PageStep) → List ℕ → ℕ → List PageEntry → List PageEntry → Answer
+run step name i entries [] = Ok entries
+run step name i entries (row ∷ more) = advance name i row (step entries row) (λ it. run step name (suc i) it more)
+
+resume : (name : List ℕ) (i : ℕ) (row : PageEntry) (step : PageStep) (a b : List PageEntry → Answer)
+  → ((entries : List PageEntry) → a entries ≡ b entries) → advance name i row step a ≡ advance name i row step b
+resume name i row (_, None) a b ih = refl
+resume name i row (entries, Some true) a b ih = ih entries
+resume name i row (entries, Some false) a b ih = ih (entries ++ [ row ])
+
+pub same-rows : (n : ℕ) (name : List ℕ) (i : ℕ) (entries rows : List PageEntry)
+  → run (paged n) name i entries rows ≡ run page_touch name i entries rows
+same-rows n name i entries [] = refl
+same-rows n name i entries (row ∷ more) =
+  ap (λ it. advance name i row it (λ groups. run (paged n) name (suc i) groups more)) (equivalent n entries row)
+  ∙ resume name i row (page_touch entries row)
+      (λ groups. run (paged n) name (suc i) groups more)
+      (λ groups. run page_touch name (suc i) groups more)
+      (λ groups. same-rows n name (suc i) groups more)
+
+-- The resident tally keeps the number of non-null values. A page needs
+-- only zero versus positive. Once positive it has the same checked-add
+-- decision whenever the wider accumulator and the count have room.
+abbrev accepted : Option (Option ℤ) → Taken
+accepted None = if_fits false
+accepted (Some _) = if_fits true
+
+checked : (n : ℤ) (fits wide room : Bool) → wide ≡ true → room ≡ true
+  → accepted (elim (cond fits (Some n) None) [ Some v ↦ Some (Some v) | None ↦ None ])
+    ≡ if_fits ((wide && (false || fits)) && room)
+checked n false wide room ample space = sym (λ i. if_fits ((ample i && (false || false)) && space i))
+checked n true wide room ample space = sym (λ i. if_fits ((ample i && (false || true)) && space i))
+
+pub tally-step : (past : List (Option ℤ)) (value : ℤ) (n : ℕ)
+  → in_range 128 (value_sum past +ℤ value) ≡ true → one_more past ≡ true
+  → accepted (page_plus (total_of (value_sum past, suc n)) (Some value)) ≡ sum_after false past (Some value)
+tally-step past value n =
+  let sum = value_sum past +ℤ value in
+  checked sum (in_range 64 sum) (in_range 128 sum) (one_more past)
+
+-- Relate the physical fold to the actual resident sum kernels. This
+-- layer sees the post-filter, post-limit nullable Int64 columns. It
+-- needs no hypothesis on the values of computed disk or memory sums.
+abbrev Key : Type 0
+Key = Option ℤ
+
+abbrev Rows : Type 0
+Rows = List PageEntry
+
+abbrev same : Key → Key → Bool
+same = integers_match true
+
+reflexive : (k : Key) → same k k ≡ true
+reflexive None = refl
+reflexive (Some x) = grind
+
+abbrev history : Rows → Key → List Key
+history past k = mates same k past
+
+abbrev total : List Key → Key
+total xs = total_of (longs_out xs)
+
+abbrev account : Rows → Key → PageEntry
+account past k = (k, total (history past k))
+
+abbrev balances : Rows → List Key → Rows
+balances past keys = map (account past) keys
+
+-- These bounds do not require the next 64-bit sum to fit. An overflow
+-- of that sum is exactly the outcome we must preserve.
+abbrev pub Headroom : List Key → Key → Type 0
+Headroom _ None = ⊤
+Headroom xs (Some value) = (in_range 64 value ≡ true)
+  × (in_range 128 (value_sum xs +ℤ value) ≡ true) × (one_more xs ≡ true)
+
+zero-sum : (xs : List Key) → value_count xs ≡ zero → value_sum xs ≡ pos 0
+zero-sum [] _ = refl
+zero-sum (None ∷ rest) eq = zero-sum rest eq
+zero-sum (Some _ ∷ rest) eq = grind only eq
+
+skip-null : (xs : List Key) → total (xs ++ [ None ]) ≡ total xs
+skip-null xs =
+  let sum = sum-append xs [ None ] ∙ (let it : value_sum xs +ℤ pos 0 ≡ value_sum xs = grind in it) in
+  let count : value_count (xs ++ [ None ]) ≡ value_count xs = omega (count-append xs [ None ]) in
+  λ i. total_of (sum i, count i)
+
+plus-value : (xs : List Key) (value : ℤ)
+  → total (xs ++ [ Some value ]) ≡ Some (value_sum xs +ℤ value)
+plus-value xs value =
+  let sum = sum-append xs [ Some value ] ∙ (let it : value_sum xs +ℤ (value +ℤ pos 0) ≡ value_sum xs +ℤ value = grind in it) in
+  let count : value_count (xs ++ [ Some value ]) ≡ suc (value_count xs) = omega (count-append xs [ Some value ]) in
+  λ i. total_of (sum i, count i)
+
+abbrev expected : Taken → Key → Option Key
+expected (Err _) _ = None
+expected (Ok _) value = Some value
+
+plus-check : (n : ℤ) (fits : Bool)
+  → elim (cond fits (Some n) None) [ None ↦ None | Some v ↦ Some (Some v) ]
+    ≡ expected (if_fits fits) (Some n)
+plus-check n true = refl
+plus-check n false = refl
+
+present : (xs : List Key) (value : ℤ) (count : ℕ)
+  → value_count xs ≡ count → in_range 64 value ≡ true
+  → page_plus (total_of (value_sum xs, count)) (Some value)
+    ≡ expected (if_fits (in_range 64 (value_sum xs +ℤ value))) (Some (value_sum xs +ℤ value))
+present xs value zero eq fits =
+  let sum : value_sum xs +ℤ value ≡ value = ap (λ v. v +ℤ value) (zero-sum xs eq) ∙ (let it : pos 0 +ℤ value ≡ value = grind in it) in
+  sym (ap (λ n. expected (if_fits (in_range 64 n)) (Some n)) sum ∙ ap (λ b. expected (if_fits b) (Some value)) fits)
+present xs value (suc n) _ _ = plus-check (value_sum xs +ℤ value) (in_range 64 (value_sum xs +ℤ value))
+
+absent-add : (k : Key) → page_plus k None ≡ Some k
+absent-add None = refl
+absent-add (Some _) = refl
+
+check-value : (fits wide room : Bool) → wide ≡ true → room ≡ true
+  → if_fits ((wide && (false || fits)) && room) ≡ if_fits fits
+check-value false wide room ample space = λ i. if_fits ((ample i && (false || false)) && space i)
+check-value true wide room ample space = λ i. if_fits ((ample i && (false || true)) && space i)
+
+increment : (xs : List Key) (value : Key) → Headroom xs value
+  → page_plus (total xs) value ≡ expected (sum_after false xs value) (total (xs ++ [ value ]))
+increment xs None _ = absent-add (total xs) ∙ ap Some (sym (skip-null xs))
+increment xs (Some v) (valid, wide, room) =
+  let sum = value_sum xs +ℤ v in
+  let ok = check-value (in_range 64 sum) (in_range 128 sum) (one_more xs) wide room in
+  present xs v (value_count xs) refl valid ∙ sym (λ i. expected (ok i) (plus-value xs v i))
+
+-- The key certificate records only where a key first appeared. It
+-- cannot certify a sum or choose whether an arithmetic error occurred.
+abbrev Away : Key → List Key → Type 0
+Away _ [] = ⊤
+Away key (first ∷ rest) = (same first key ≡ false) × (same key first ≡ false) × Away key rest
+
+abbrev Place : Rows → List Key → Key → List Key → Type 0
+Place past seen key next =
+  (Away key seen × (history past key ≡ []) × (next ≡ seen ++ [ key ]))
+  ⊎ ((left : List Key) × (right : List Key) × (seen ≡ left ++ (key ∷ right))
+     × Away key left × Away key right × (next ≡ seen))
+
+abbrev pub Ordered : Rows → List Key → Rows → List Key → Type 0
+Ordered _ seen [] last = seen ≡ last
+Ordered past seen (row ∷ rest) last =
+  (next : List Key) × Place past seen row.0 next × Headroom (history past row.0) row.1
+    × Ordered (past ++ [ row ]) next rest last
+
+untouched : (past : Rows) (row : PageEntry) (keys : List Key) → Away row.0 keys
+  → balances (past ++ [ row ]) keys ≡ balances past keys
+untouched past row [] _ = refl
+untouched past row (k ∷ keys) (_, miss_value, rest) =
+  let fixed : history (past ++ [ row ]) k ≡ history past k =
+        mates-append same k past [ row ] ∙ ap (λ b. history past k ++ cond b [ row.1 ] []) miss_value ∙ append-nil (history past k) in
+  λ i. (k, total (fixed i)) ∷ untouched past row keys rest i
+
+miss : (past : Rows) (row : PageEntry) (keys : List Key) → Away row.0 keys
+  → page_touch (balances past keys) row ≡ (balances past keys, Some false)
+miss past row [] _ = refl
+miss past row (k ∷ keys) (miss_value, _, rest) =
+  let first = account past k in
+  ap (λ b. cond b (page_hit first (balances past keys) (page_plus first.1 row.1))
+    (page_skip first (page_touch (balances past keys) row))) miss_value
+  ∙ ap (page_skip first) (miss past row keys rest)
+
+added : (past : Rows) (row : PageEntry)
+  → history (past ++ [ row ]) row.0 ≡ history past row.0 ++ [ row.1 ]
+added past row = mates-append same row.0 past [ row ]
+  ∙ ap (λ b. history past row.0 ++ cond b [ row.1 ] []) (reflexive row.0)
+
+abbrev gate : List ℕ → ℕ → Taken → Answer → Answer
+gate name i (Err _) _ = Err (page_overflow name i)
+gate _ _ (Ok _) next = next
+
+abbrev Decision : Rows → List Key → PageEntry → List Key → Type 0
+Decision past seen row next = (name : List ℕ) (i : ℕ) (more : Rows → Answer)
+  → advance name i row (page_touch (balances past seen) row) more
+    ≡ gate name i (sum_after false (history past row.0) row.1) (more (balances (past ++ [ row ]) next))
+
+fresh-decision : (past : Rows) (seen : List Key) (row : PageEntry)
+  → Away row.0 seen → history past row.0 ≡ [] → Headroom (history past row.0) row.1
+  → Decision past seen row (seen ++ [ row.0 ])
+fresh-decision past seen row away empty room name i more =
+  let history-is = added past row ∙ ap (λ xs. xs ++ [ row.1 ]) empty in
+  let single : total [ row.1 ] ≡ row.1 = singleton row.1 in
+  let one : account (past ++ [ row ]) row.0 ≡ row = ap (λ v. (row.0, v)) (ap total history-is ∙ single) in
+  let after = map-append (account (past ++ [ row ])) seen [ row.0 ]
+        ∙ (λ j. untouched past row seen away j ++ [ one j ]) in
+  let ok = first-ok row.1 (subst (λ xs. Headroom xs row.1) empty room) in
+  let took = ap (λ xs. sum_after false xs row.1) empty ∙ ok in
+  ap (λ it. advance name i row it more) (miss past row seen away)
+  ∙ sym (λ j. gate name i (took j) (more (after j)))
+  where
+    singleton : (v : Key) → total [ v ] ≡ v
+    singleton None = refl
+    singleton (Some v) = ap Some (let it : v +ℤ pos 0 ≡ v = grind in it)
+
+    first-ok : (v : Key) → Headroom [] v → sum_after false [] v ≡ Ok tt
+    first-ok None _ = refl
+    first-ok (Some v) (fits, ample, space) =
+      let wide = check-value (in_range 64 (pos 0 +ℤ v)) (in_range 128 (pos 0 +ℤ v)) (one_more {A = ℤ} []) ample space in
+      wide ∙ ap (λ it. if_fits (in_range 64 it)) (let it : pos 0 +ℤ v ≡ v = grind in it) ∙ ap if_fits fits
+
+hit-answer : (name : List ℕ) (i : ℕ) (more : Rows → Answer) (row : PageEntry)
+  (left : Rows) (first : PageEntry) (right : Rows) (taken : Taken) (value : Key)
+  → advance name i row (combine (left, Some false) (first ∷ right) (page_hit first right (expected taken value))) more
+    ≡ gate name i taken (more (left ++ ((first.0, value) ∷ right)))
+hit-answer name i more row left first right (Err _) value = refl
+hit-answer name i more row left first right (Ok _) value = refl
+
+repeat-decision : (past : Rows) (left right : List Key) (row : PageEntry)
+  → Away row.0 left → Away row.0 right → Headroom (history past row.0) row.1
+  → Decision past (left ++ (row.0 ∷ right)) row (left ++ (row.0 ∷ right))
+repeat-decision past left right row before after room name i more =
+  let first = account past row.0 in
+  let xs = balances past left in
+  let ys = balances past right in
+  let taken = sum_after false (history past row.0) row.1 in
+  let sum = total (history past row.0 ++ [ row.1 ]) in
+  let found = ap (λ b. cond b (page_hit first ys (page_plus first.1 row.1))
+        (page_skip first (page_touch ys row))) (reflexive row.0)
+        ∙ ap (page_hit first ys) (increment (history past row.0) row.1 room) in
+  let search = ap (λ groups. page_touch groups row) (map-append (account past) left (row.0 ∷ right))
+        ∙ sym (split-touch xs (first ∷ ys) row)
+        ∙ (λ j. combine (miss past row left before j) (first ∷ ys) (found j)) in
+  let settled = map-append (account (past ++ [ row ])) left (row.0 ∷ right)
+        ∙ (λ j. untouched past row left before j ++ ((row.0, total (added past row j)) ∷ untouched past row right after j)) in
+  ap (λ it. advance name i row it more) search
+  ∙ hit-answer name i more row xs first ys taken sum
+  ∙ ap (λ it. gate name i taken (more it)) (sym settled)
+
+decision : (past : Rows) (seen : List Key) (row : PageEntry) (next : List Key)
+  → Place past seen row.0 next → Headroom (history past row.0) row.1
+  → Decision past seen row next
+decision past seen row next (inl (away, empty, is)) room =
+  subst (Decision past seen row) (sym is) (fresh-decision past seen row away empty room)
+decision past seen row next (inr (left, right, at, before, after, is)) room =
+  subst (Decision past seen row) (sym is)
+    (subst (λ keys. Decision past keys row keys) (sym at) (repeat-decision past left right row before after room))
+
+abbrev Current : Type 0
+Current = Result (List ⊤) (ℕ × ArithmeticFault)
+
+abbrev requested : List ℕ → List ℕ → List report-Agg
+requested source name = [ record { op = report-Op.Sum; input = Some source; output = name } ]
+
+abbrev raised : List ℕ → List ℕ → (ℕ × ArithmeticFault) → Fault
+raised source name place = Fault.Scan (scan-ScanError.Report
+  (group_fault (requested source name) 0 (report-groups-GroupFault.Row (0, place))))
+
+abbrev Whole : Taken → Type 0
+Whole (Ok _) = ⊤
+Whole (Err e) = e ≡ ArithmeticFault.Overflow
+
+fits-whole : (fits : Bool) → Whole (if_fits fits)
+fits-whole true = tt
+fits-whole false = refl
+
+sum-whole : (xs : List Key) (v : Key) → Whole (sum_after false xs v)
+sum-whole xs None = tt
+sum-whole xs (Some v) =
+  let sum = value_sum xs +ℤ v in
+  fits-whole ((in_range 128 sum && (false || in_range 64 sum)) && one_more xs)
+
+abbrev outcome : List ℕ → Current → Rows → Answer
+outcome name (Err place) _ = Err (raised name name place)
+outcome _ (Ok _) groups = Ok groups
+
+abbrev follow : Taken → ℕ → Current → Current
+follow taken i rest = elim taken [
+    Err fault ↦ Err (i, fault)
+  | Ok v ↦ elim rest [ Err error ↦ Err error | Ok more ↦ Ok (v ∷ more) ] ]
+
+carry : (name : List ℕ) (i : ℕ) (taken : Taken) (rest : Current) (groups : Rows)
+  → Whole taken → gate name i taken (outcome name rest groups) ≡ outcome name (follow taken i rest) groups
+carry name i (Err e) rest groups overflow =
+  sym (ap (λ f. Err (raised name name (i, f))) overflow
+    ∙ ap (λ n. Err (page_overflow name n)) (let it : 0 + i ≡ i = omega in it))
+carry name i (Ok _) (Err _) groups _ = refl
+carry name i (Ok _) (Ok _) groups _ = refl
+
+by-history : (name : List ℕ) (i : ℕ) (past : Rows) (seen : List Key) (rows : Rows) (last : List Key)
+  → Ordered past seen rows last
+  → run page_touch name i (balances past seen) rows
+    ≡ outcome name (over same (sum_after false) past i rows) (balances (past ++ rows) last)
+by-history name i past seen [] last eq = ap Ok (λ j. balances (sym (append-nil past) j) (eq j))
+by-history name i past seen (row ∷ rest) last (next, at, room, later) =
+  let taken = sum_after false (history past row.0) row.1 in
+  let remaining = over same (sum_after false) (past ++ [ row ]) (suc i) rest in
+  let grouped = balances (past ++ (row ∷ rest)) last in
+  let tail = by-history name (suc i) (past ++ [ row ]) next rest last later
+        ∙ ap (λ it. outcome name remaining (balances it last)) (append_assoc past [ row ] rest) in
+  decision past seen row next at room name i (λ groups. run page_touch name (suc i) groups rest)
+  ∙ ap (gate name i taken) tail
+  ∙ carry name i taken remaining grouped (sum-whole (history past row.0) row.1)
+
+-- PageTail is the actual append-loop postcondition. The additional
+-- hypothesis concerns only the two suffixes read back through File.
+-- It never assumes that their totals were calculated correctly.
+abbrev PairOfColumns : Type 0
+PairOfColumns = List Key × List Key
+
+abbrev Decoded : Type 0
+Decoded = Result PairOfColumns Fault
+
+abbrev pub Faithful : ℕ → Answer → Decoded → Type 0
+Faithful _ (Err e) result = result ≡ Err e
+Faithful n (Ok entries) result =
+  let front = take n entries in
+  let backing = drop n entries in
+  (pair : PairOfColumns) × (result ≡ Ok pair)
+    × ((tail : PageTail front (length backing) pair.0 pair.1)
+      × (tail.0 ≡ (page_columns backing).0) × (tail.1 ≡ (page_columns backing).1))
+
+abbrev project : Answer → Decoded
+project (Err e) = Err e
+project (Ok entries) = Ok (page_columns entries)
+
+pub faithful-output : (n : ℕ) (answer : Answer) (result : Decoded)
+  → Faithful n answer result → result ≡ project answer
+faithful-output n (Err e) result eq = eq
+faithful-output n (Ok entries) result (pair, eq, ((xs, ys, _, _, keys, sums), read-keys, read-sums)) =
+  let front = take n entries in
+  let backing = drop n entries in
+  let left = keys ∙ ap (λ it. (page_columns front).0 ++ it) read-keys
+        ∙ sym (map-append (λ (it : PageEntry). it.0) front backing) in
+  let right = sums ∙ ap (λ it. (page_columns front).1 ++ it) read-sums
+        ∙ sym (map-append (λ (it : PageEntry). it.1) front backing) in
+  eq ∙ ap Ok ((λ j. (left j, right j)) ∙ ap page_columns (partitioned entries n))
+
+abbrev pub emit : List ℕ → List ℕ → Decoded → Result Table Fault
+emit _ _ (Err e) = Err e
+emit key name (Ok pair) = page_table key name pair
+
+layout : (rows : Rows) (seen : List Key)
+  → page_columns (balances rows seen) ≡ (seen, map (λ k. total (history rows k)) seen)
+layout rows [] = refl
+layout rows (k ∷ rest) =
+  let step = layout rows rest in
+  λ i. (k ∷ (step i).0, total (history rows k) ∷ (step i).1)
+
+abbrev wrap : Result Table report-ReportError → Result Table Fault
+wrap (Err e) = Err (Fault.Scan (scan-ScanError.Report e))
+wrap (Ok out) = Ok out
+
+wrap-checked : (answer : Result Table batch-BatchError)
+  → elim answer [ Ok table ↦ Ok table | Err e ↦ Err (Fault.Scan (scan-ScanError.Report (report-ReportError.Batch e))) ]
+    ≡ wrap (elim answer [ Err error ↦ Err (report-ReportError.Batch error) | Ok table ↦ Ok table ])
+wrap-checked (Ok _) = refl
+wrap-checked (Err _) = refl
+
+abbrev pub resident : List ℕ → List ℕ → List ℕ → List Key → List Key → List Key
+  → Option (ℕ × ArithmeticFault) → Result Table Fault
+resident key source name keys values seen (Some place) = Err (raised source name place)
+resident key source name keys values seen None =
+  wrap (report_table [ key ] (requested source name)
+    (Ok [ batch-Column.Int64 seen, tally_column same report-Op.Sum keys (time_window-history-Cells.Longs values) seen ]))
+
+as-reported : (key source name : List ℕ) (keys values seen : List Key) (status : Current)
+  → emit key name (project (outcome name status (balances (paired keys values) seen)))
+    ≡ resident key source name keys values seen (fault_in status)
+as-reported key source name keys values seen (Err place) = refl
+as-reported key source name keys values seen (Ok _) =
+  let totals = map (λ k. total (history (paired keys values) k)) seen in
+  ap (page_table key name) (layout (paired keys values) seen)
+  ∙ wrap-checked (check-table [ (key, batch-Column.Int64 seen), (name, batch-Column.Int64 totals) ])
+
+
+-- The runtime reserve function can append an unseen key immediately
+-- if the entire table still fits. Advancing the checked fold appends
+-- exactly once whether reserve did so or left it to the continuation.
+abbrev reserved : Bool → PageStep → PageEntry → PageStep
+reserved full step row = elim step.1 [
+    None ↦ (step.0, None)
+  | Some hit_value ↦ cond hit_value (step.0, Some true)
+      (cond full (step.0, Some false) (step.0 ++ [ row ], Some true)) ]
+
+reserve-outcome : (full : Bool) (step : PageStep) (name : List ℕ) (i : ℕ) (row : PageEntry) (more : Rows → Answer)
+  → advance name i row (reserved full step row) more ≡ advance name i row step more
+reserve-outcome _ (_, None) _ _ _ _ = refl
+reserve-outcome _ (_, Some true) _ _ _ _ = refl
+reserve-outcome true (_, Some false) _ _ _ _ = refl
+reserve-outcome false (_, Some false) _ _ _ _ = refl
+
+pub before-spill : (slots : ℕ) (entries : Rows) (name : List ℕ) (i : ℕ) (row : PageEntry) (more : Rows → Answer)
+  → advance name i row (page_reserve slots entries row) more ≡ advance name i row (page_touch entries row) more
+before-spill slots entries name i row more =
+  let step = page_touch entries row in
+  reserve-outcome (leb slots (length step.0)) step name i row more
+
+no-room : (full : Bool) (step : PageStep) (row : PageEntry)
+  → full ≡ true → reserved full step row ≡ step
+no-room full (_, None) _ _ = refl
+no-room full (_, Some true) _ _ = refl
+no-room full (entries, Some false) row hit_value =
+  ap (λ b. cond b (entries, Some false) (entries ++ [ row ], Some true)) hit_value
+
+-- When full, reserve must pass only a miss to the one-record disk walk.
+pub after-spill : (slots : ℕ) (front backing : Rows) (row : PageEntry)
+  → leb slots (length (page_touch front row).0) ≡ true
+  → combine (page_reserve slots front row) backing (disk backing row) ≡ page_touch (front ++ backing) row
+after-spill slots front backing row full =
+  let step = page_touch front row in
+  (λ i. combine (no-room (leb slots (length step.0)) step row full i) backing (on-disk backing row i))
+  ∙ split-touch front backing row
+
+-- One flattened sequence of admitted Int64 rows. Ordered supplies the
+-- first-occurrence key layout and numeric bounds, independent of totals.
+-- This calculation takes no hypothesis about the answer or first error.
+pub compute-parity : (slots : ℕ) (key source name : List ℕ) (keys values seen : List Key)
+  → Ordered [] [] (paired keys values) seen
+  → emit key name (project (run (paged slots) name 0 [] (paired keys values)))
+    ≡ resident key source name keys values seen
+      (tally_fault same report-Op.Sum [] keys (time_window-history-Cells.Longs []) (time_window-history-Cells.Longs values))
+compute-parity slots key source name keys values seen order =
+  let rows = paired keys values in
+  let together = same-rows slots name 0 [] rows ∙ by-history name 0 [] [] rows seen order in
+  ap (λ answer. emit key name (project answer)) together
+  ∙ as-reported key source name keys values seen (over same (sum_after false) [] 0 rows)
+
+-- Faithful states that replay got the stored suffix cells in record
+-- order, or propagated the error from the checked fold without replay.
+pub report-parity : (slots : ℕ) (key source name : List ℕ) (keys values seen : List Key) (decoded : Decoded)
+  → length keys ≡ length values
+  → Ordered [] [] (paired keys values) seen
+  → Faithful slots (run (paged slots) name 0 [] (paired keys values)) decoded
+  → emit key name decoded ≡ resident key source name keys values seen
+      (tally_fault same report-Op.Sum [] keys (time_window-history-Cells.Longs []) (time_window-history-Cells.Longs values))
+report-parity slots key source name keys values seen decoded _ order read =
+  let rows = paired keys values in
+  ap (emit key name) (faithful-output slots (run (paged slots) name 0 [] rows) decoded read)
+  ∙ compute-parity slots key source name keys values seen order
+
+abbrev FirstCell : (old new : List PageEntry) → MutValue PageEntry → MutValue (List PageEntry) → Type 0
+FirstCell old new first rest = (old ≡ first.old ∷ rest.old) × (new ≡ first.new ∷ rest.new)
+
+-- The split returns a borrowed first element and tail. A matching key
+-- leaves the tail alone even when the sum cannot be represented.
+found-entry : (old : List PageEntry) (first : PageEntry) (tail : List PageEntry)
+  (row : PageEntry) (answer : Option (Option ℤ))
+  → old ≡ first ∷ tail → integers_match true first.0 row.0 ≡ true
+  → page_plus first.1 row.1 ≡ answer
+  → page_touch old row ≡ page_hit first tail answer
+found-entry old first tail row answer split matched sum =
+  ap (λ entries. page_touch entries row) split
+  ∙ ap (λ b. cond b (page_hit first tail (page_plus first.1 row.1))
+    (page_skip first (page_touch tail row))) matched
+  ∙ ap (page_hit first tail) sum
+
+pub scan-grouped-spill_sum-touch-returns-in_err-entry : scan-grouped-spill_sum-touch-returns-in_err-entry-goal {𝓁}
+scan-grouped-spill_sum-touch-returns-in_err-entry known =
+  let first = known.in-Some.field-0.0 in
+  let rest = known.in-Some.field-0.1 in
+  let lent : FirstCell known.loop-rest.rest.old known.borrow-split_first_mut.new first rest =
+        grind (known.split_first_mut.ensures.value, known.in-Some.is) in
+  let kept = known.end-rest ∙ lent.1 ∙ (λ i. known.end-entry i ∷ known.end-tail i) in
+  let matched = sym known.same.ensures.value ∙ known.if-same.is in
+  let failed = sym known.combine-entry.ensures.value ∙ known.in_err-entry.is in
+  known.loop-rest.invariant None
+    (ap (λ it. (it, None)) kept
+      ∙ sym (found-entry known.loop-rest.rest.old first.old rest.old known.args.row None lent.0 matched failed))
+
+pub scan-grouped-spill_sum-touch-returns-then-same : scan-grouped-spill_sum-touch-returns-then-same-goal {𝓁}
+scan-grouped-spill_sum-touch-returns-then-same known =
+  let first = known.in-Some.field-0.0 in
+  let rest = known.in-Some.field-0.1 in
+  let lent : FirstCell known.loop-rest.rest.old known.borrow-split_first_mut.new first rest =
+        grind (known.split_first_mut.ensures.value, known.in-Some.is) in
+  let changed = known.end-rest ∙ lent.1 ∙ (λ i. known.end-entry i ∷ known.end-tail i) in
+  let matched = sym known.same.ensures.value ∙ known.if-same.is in
+  let added-up = sym known.combine-entry.ensures.value ∙ known.in_ok-entry.is in
+  known.loop-rest.invariant (Some true)
+    (ap (λ it. (it, Some true)) changed
+      ∙ sym (found-entry known.loop-rest.rest.old first.old rest.old known.args.row
+          (Some known.in_ok-entry.field-0) lent.0 matched added-up))
+
+empty-page : (entries : List PageEntry) → length entries ≤ 0 → entries ≡ []
+empty-page [] _ = refl
+empty-page (_ ∷ _) short = absurd (omega short)
+
+pub scan-grouped-spill_sum-touch-returns : scan-grouped-spill_sum-touch-returns-goal {𝓁}
+scan-grouped-spill_sum-touch-returns known =
+  let kept : known.borrow-split_first_mut.new ≡ known.loop-rest.rest.old =
+        grind (known.split_first_mut.ensures.value, known.in-None.is) in
+  let short : length known.loop-rest.rest.old ≤ 0 =
+        grind (known.split_first_mut.ensures.value, known.in-None.is) in
+  let empty = empty-page known.loop-rest.rest.old short in
+  known.loop-rest.invariant (Some false)
+    (ap (λ it. (it, Some false)) (known.end-rest ∙ kept ∙ empty)
+      ∙ sym (ap (λ it. page_touch it known.args.row) empty))

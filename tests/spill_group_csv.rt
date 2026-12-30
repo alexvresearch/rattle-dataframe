@@ -1,0 +1,99 @@
+use dataframe::{Agg, RecordBatch, Scan, ReportError, ScanError, SpillGroupError, SpillRun, col};
+use dataframe::csv::CsvType;
+use dataframe::expr::lit_i64;
+use std::fs;
+use std::path::Path;
+
+const DIR: &str = "/tmp/df-spill-group-csv";
+const FILE: &str = "/tmp/df-spill-group-csv/groups";
+const TYPES: [(&str, CsvType); 2] = [("id", CsvType::Int64), ("n", CsvType::Int64)];
+
+fn run(scan: Scan, text: &[u8], rows: usize, budget: usize, path: &str)
+    -> Result<RecordBatch, SpillGroupError>
+{
+    scan.sum_csv_spilling(&mut &text[..], &TYPES, rows, "id", "n", "total", budget, Path::new(path))
+}
+
+fn compare(scan: Scan, text: &[u8], rows: usize, bytes: usize) {
+    let resident = scan.clone().group_by(&["id"], &[Agg::sum("n", "total")]).unwrap()
+        .collect_csv(&mut &text[..], &TYPES, rows);
+    assert_eq!(run(scan, text, rows, bytes, FILE), resident.map_err(SpillGroupError::Scan));
+    assert!(fs::File::open(FILE).is_err());
+}
+
+fn main() {
+    fs::create_dir(DIR).unwrap();
+    let data = b"id,n\n9,3\n,\n-7,6\n,12\n9,-2\n-7,-10\n4,\n";
+    for rows in 1..9 {
+        for budget in [32usize, 63, 64, 96, 128, 256] {
+            compare(Scan::new(), data, rows, budget);
+        }
+    }
+    compare(Scan::new(), b"id,n\n", 1, 32);
+    compare(Scan::new().limit(0), data, 2, 32);
+    compare(Scan::new().filter(col("n").ge(lit_i64(-2))).limit(4), data, 2, 32);
+    compare(Scan::new(), b"id,n\n0,\n-9223372036854775808,9223372036854775807\n,\n9223372036854775807,-9223372036854775808\n", 1, 32);
+    let mut skew = String::from("id,n\n7,1\n");
+    for _ in 0usize..257 { skew.push_str("9,4\n9,-3\n"); }
+    skew.push_str("7,3\n2,\n");
+    compare(Scan::new(), skew.as_bytes(), 11, 32);
+    let same = Scan::new().sum_csv_spilling(&mut &data[..], &TYPES, 2, "id", "id", "s", 32, Path::new(FILE));
+    let ordinary = Scan::new().group_by(&["id"], &[Agg::sum("id", "s")]).unwrap()
+        .collect_csv(&mut &data[..], &TYPES, 2);
+    assert_eq!(same, ordinary.map_err(SpillGroupError::Scan));
+    errors();
+    paths();
+    short_writes();
+    fs::remove_dir(DIR).unwrap();
+    println!("ok grouped CSV sums across resident and file slots, skew, overflow, cleanup and short writes");
+}
+
+fn errors() {
+    // Overflow must not disappear when the following row cancels it.
+    let bad = b"id,n\n4,0\n8,9223372036854775807\n4,3\n8,1\n8,-1\n4,bad\n";
+    for rows in 1..8 {
+        for budget in [32usize, 64] { compare(Scan::new(), bad, rows, budget); }
+    }
+    assert_eq!(run(Scan::new(), bad, 1, 32, FILE),
+        Err(SpillGroupError::Scan(ScanError::Report(ReportError::Overflow { name: "total".into(), row: 3 }))));
+    compare(Scan::new(), b"id,n\n,0\n8,-9223372036854775808\n8,-1\n", 1, 32);
+    compare(Scan::new(), b"id,n\n1,9\n2,7\n1,bad\n", 1, 32);
+    compare(Scan::new(), bad, 0, 32);
+    compare(Scan::new().select(&["id"]), bad, 1, 32);
+    compare(Scan::new().filter(col("id").ge(lit_i64(1))), b"id,n\n0,1\n3,0\n8,9223372036854775807\n8,1\n", 2, 32);
+    let text = [("id", CsvType::Utf8), ("n", CsvType::Int64)];
+    let mut reader = &b"wrong,header\n"[..];
+    assert_eq!(Scan::new().limit(0).sum_csv_spilling(&mut reader, &text, 1, "id", "n", "s", 32, Path::new(FILE)),
+        Err(SpillGroupError::Unsupported("id".into())));
+    assert_eq!(reader, b"wrong,header\n");
+    assert_eq!(Scan::new().sum_csv_spilling(&mut reader, &TYPES, 1, "id", "n", "id", 32, Path::new(FILE)),
+        Err(SpillGroupError::Scan(ScanError::Report(ReportError::DuplicateName("id".into())))));
+    assert_eq!(reader, b"wrong,header\n");
+    assert_eq!(run(Scan::new(), bad, 1, 31, FILE), Err(SpillGroupError::Budget(31)));
+    assert!(fs::File::open(FILE).is_err());
+}
+
+fn paths() {
+    let two = b"id,n\n1,3\n2,4\n1,7\n";
+    fs::write(FILE, "keep").unwrap();
+    for name in [FILE, DIR, "/tmp/df-spill-group-csv/missing/groups"] {
+        assert_eq!(run(Scan::new(), two, 1, 32, name), Err(SpillGroupError::Storage));
+        assert!(run(Scan::new(), two, 1, 64, name).is_ok());
+    }
+    assert_eq!(fs::read(FILE).unwrap(), b"keep".to_vec());
+    fs::remove_file(FILE).unwrap();
+    compare(Scan::new(), two, 1, 32);
+}
+
+// Exercise both writes in the scratch record using the production writer
+// and a sink which can accept exactly the first n bytes.
+fn short_writes() {
+    for n in 0usize..=32 {
+        let mut bytes = [0u8; 32];
+        let mut room = &mut bytes[..n];
+        let ok = SpillRun::write_record(&mut room, (1, u64::MAX)).is_ok()
+            && SpillRun::write_record(&mut room, (1, 4)).is_ok();
+        assert_eq!(ok, n == 32);
+        assert!(room.is_empty());
+    }
+}

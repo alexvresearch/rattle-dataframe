@@ -17,6 +17,10 @@ set [`RATTLE_SOURCE`](docs/getting-started.md#use-a-compiler-that-you-built).
 
 The first command runs the [temperature example](examples/quickstart.rt). The second runs one test program. The last runs the complete test suite, command-line examples, documentation examples and the AnTT build. To check only the proofs, run `./run prove`.
 
+For changes to grouped scans, joins or scratch files, also run the
+[Linux short-write checks](tests/spill_fault/README.md). They force
+every shorter file length in two small queries and check cleanup.
+
 Run `./run consumer` after changing the public Bazel target, the module
 version or the import instructions. The [example consumer](tests/consumer/)
 builds in a separate module against the current checkout. For changes

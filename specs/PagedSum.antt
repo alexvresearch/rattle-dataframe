@@ -1,0 +1,168 @@
+from Prim.Native.Nat use min, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.dataframe.specs.Columns use Table, checked, column_of, height
+from Rattle.dataframe.specs.CsvBatches use CsvSchema
+from Rattle.dataframe.specs.Expressions use if_in_range
+from Rattle.dataframe.specs.Grouping use Query, query_inputs
+from Rattle.dataframe.specs.Joins use integers_match, missing
+from Rattle.dataframe.specs.Reports use request_fault
+from Rattle.dataframe.specs.Scans use ScansCsvTo
+from Rattle.dataframe.specs.Talks use Fetched, Went
+from Rattle.dataframe.types use batch-Column, batch-RecordBatch, report-Agg, report-Op, report-ReportError, scan-Scan, scan-ScanError, scan-steps-Operation
+from Rattle.dataframe.types use scan-grouped-spill_sum-Book as Book, scan-grouped-spill_sum-Fold as Fold, scan-grouped-spill_sum-SpillGroupError as Fault
+from Rattle.dataframe_frame.specs use spill_record
+from Rattle.std.specs.System.Io.Seeking use Seeking
+from Rattle.std.specs.System.Io.Streams use Reading
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ℤ, ⊤
+from RattleIntegers.Integer use ◌+ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond
+from std.List use map, ◌++◌
+from std.Logic use ◌⊎◌
+
+abbrev pub PageEntry : Type 0
+PageEntry = Option ℤ × Option ℤ
+
+abbrev pub PageStep : Type 0
+PageStep = List PageEntry × Option Bool
+
+abbrev pub page_plus : Option ℤ → Option ℤ → Option (Option ℤ)
+page_plus None n = Some n
+page_plus (Some a) None = Some (Some a)
+page_plus (Some a) (Some b) = elim (if_in_range 64 (a +ℤ b)) [
+    Some n ↦ Some (Some n)
+  | None ↦ None ]
+
+abbrev pub page_skip : PageEntry → PageStep → PageStep
+page_skip first step = (first ∷ step.0, step.1)
+
+abbrev pub page_hit : PageEntry → List PageEntry → Option (Option ℤ) → PageStep
+page_hit first rest None = (first ∷ rest, None)
+page_hit first rest (Some sum) = ((first.0, sum) ∷ rest, Some true)
+
+-- The same transition is used on the memory prefix and a one-record page.
+abbrev pub page_touch : List PageEntry → PageEntry → PageStep
+page_touch [] _ = ([], Some false)
+page_touch (first ∷ rest) row = cond (integers_match true first.0 row.0)
+  (page_hit first rest (page_plus first.1 row.1))
+  (page_skip first (page_touch rest row))
+
+abbrev pub page_reserve : ℕ → List PageEntry → PageEntry → PageStep
+page_reserve slots entries row =
+  let touched = page_touch entries row in
+  elim touched.1 [
+    None ↦ (touched.0, None)
+  | Some hit_value ↦ cond hit_value (touched.0, Some true)
+      (cond (leb slots (length touched.0)) (touched.0, Some false) (touched.0 ++ [ row ], Some true)) ]
+
+abbrev pub page_word : Option ℤ → ℕ × ℕ
+page_word None = (0, 0)
+page_word (Some n) = (1, unsigned 64 n)
+
+abbrev pub page_cell : List ℕ → Option (Option ℤ)
+page_cell bytes = elim (spill_record bytes) [
+    Err _ ↦ None
+  | Ok it ↦ cond (eqb it.0 0) (cond (eqb it.1 0) (Some None) None)
+      (cond (eqb it.0 1) (Some (Some (signed 64 it.1))) None) ]
+
+abbrev pub PageRead : {S : Type 0} → Reading S ℕ → S → Option (Option ℤ) → S → Type 0
+PageRead reads before value after = (bytes : Option (List ℕ)) × Fetched reads 16 before bytes after
+  × (value ≡ elim bytes [ None ↦ None | Some it ↦ page_cell it ])
+
+abbrev pub PagePosition : {S : Type 0} → Seeking S → ℕ → S → Bool → S → Type 0
+PagePosition seeks at before result after = cond (leb (at * 32) missing)
+  (Went seeks (at * 32) before result after) ((result ≡ false) × (after ≡ before))
+
+abbrev pub page_overflow : List ℕ → ℕ → Fault
+page_overflow name index = Fault.Scan (scan-ScanError.Report (report-ReportError.Overflow name index))
+
+-- File contents are not part of std's opaque File model. An edit appends
+-- once or replaces one record. No previous group means no overflow.
+abbrev pub PageEdit : ℕ → PageEntry → List ℕ → ℕ → Result ℕ Fault → Type 0
+PageEdit count row name index (Ok n) = (n ≡ count + 1) ⊎ ((0 < count) × (n ≡ count))
+PageEdit count row name index (Err e) = (e ≡ Fault.Storage) ⊎
+  ((0 < count) × (e ≡ page_overflow name index) × ((a : Option ℤ) × page_plus a row.1 ≡ None))
+
+abbrev pub PageSpilled : ℕ → PageEntry → List ℕ → ℕ → Result ⊤ Fault → ℕ → Type 0
+PageSpilled count row name index (Ok _) n = PageEdit count row name index (Ok n)
+PageSpilled count row name index (Err e) n = (n ≡ count) × PageEdit count row name index (Err e)
+
+abbrev pub PageEntered : Book → PageEntry → List ℕ → ℕ → Result ⊤ Fault → Book → Type 0
+PageEntered before row name index result after =
+  let step = page_reserve before.slots before.entries row in
+  (after.slots ≡ before.slots) × (after.entries ≡ step.0) × elim step.1 [
+    None ↦ (result ≡ Err (page_overflow name index)) × (after.count ≡ before.count)
+  | Some hit_value ↦ cond hit_value ((result ≡ Ok tt) × (after.count ≡ before.count))
+      (PageSpilled before.count row name index result after.count) ]
+
+abbrev pub PageRows : Book → List (Option ℤ) → List (Option ℤ) → List ℕ → ℕ → Result ⊤ Fault → Book → Type 0
+PageRows before [] _ _ _ result after = (result ≡ Ok tt) × (after ≡ before)
+PageRows before (_ ∷ _) [] _ _ result after = (result ≡ Ok tt) × (after ≡ before)
+PageRows before (key ∷ keys) (value ∷ values) name index result after =
+  (middle : Book) × (step : Result ⊤ Fault) × PageEntered before (key, value) name index step middle
+    × elim step [
+        Err e ↦ (result ≡ Err e) × (after ≡ middle)
+      | Ok _ ↦ PageRows middle keys values name (min (index + 1) missing) result after ]
+
+abbrev Cells : Type 0
+Cells = List (Option ℤ)
+
+abbrev pub page_columns : List PageEntry → Cells × Cells
+page_columns entries = (map (λ it. it.0) entries, map (λ it. it.1) entries)
+
+abbrev pub PageTail : List PageEntry → ℕ → Cells → Cells → Type 0
+PageTail entries n keys totals = (xs : Cells) × (ys : Cells) × (length xs ≡ n) × (length ys ≡ n)
+  × (keys ≡ (page_columns entries).0 ++ xs) × (totals ≡ (page_columns entries).1 ++ ys)
+
+abbrev pub PageOutput : Book → Option (Cells × Cells) → Type 0
+PageOutput book None = 0 < book.count
+PageOutput book (Some pair) = PageTail book.entries book.count pair.0 pair.1
+
+abbrev pub page_table : List ℕ → List ℕ → Cells × Cells → Result Table Fault
+page_table key name pair = elim (checked [ (key, batch-Column.Int64 pair.0), (name, batch-Column.Int64 pair.1) ]) [
+    Ok table ↦ Ok table
+  | Err e ↦ Err (Fault.Scan (scan-ScanError.Report (report-ReportError.Batch e))) ]
+
+abbrev page_values : List ℕ → Table → Option Cells
+page_values name columns = elim (column_of name columns) [
+    None ↦ None
+  | Some column ↦ elim column as (λ _. Option Cells) [ batch-Column.Int64 cells ↦ Some cells | _ ↦ None ] ]
+
+abbrev page_stop : Fold → Fold → Bool → Fault → Type 0
+page_stop start end goes fault = (goes ≡ false) × (end ≡ record start { failure = Some fault })
+
+abbrev pub PageVisit : Fold → batch-RecordBatch → Bool → Fold → Type 0
+PageVisit start batch goes end =
+  let rows = start.rows + height batch.columns in
+  cond (ltb missing rows) (page_stop start end goes (Fault.Scan (scan-ScanError.Report report-ReportError.RowCountOverflow)))
+    (elim (page_values start.key batch.columns) [
+      None ↦ page_stop start end goes (Fault.Unsupported start.key)
+    | Some keys ↦ elim (page_values start.value batch.columns) [
+        None ↦ page_stop start end goes (Fault.Unsupported start.value)
+      | Some values ↦ (step : Result ⊤ Fault) × PageRows start.book keys values start.name start.rows step end.book
+          × elim step [
+            Ok _ ↦ (goes ≡ true) × (end ≡ record start { book = end.book; rows = rows })
+          | Err fault ↦ (goes ≡ false) × (end ≡ record start { book = end.book; failure = Some fault }) ] ] ])
+
+abbrev pub PageFinish : Fold → Result Table Fault → Type 0
+PageFinish fold result = elim fold.failure [
+    Some e ↦ result ≡ Err e
+  | None ↦ (out : Option (Cells × Cells)) × PageOutput fold.book out
+      × (result ≡ elim out [ None ↦ Err Fault.Storage | Some pair ↦ page_table fold.key fold.name pair ]) ]
+
+abbrev pub PageEnd : Result ℕ scan-ScanError → Fold → Result Table Fault → Type 0
+PageEnd (Err e) _ result = result ≡ Err (Fault.Scan e)
+PageEnd (Ok _) fold result = PageFinish fold result
+
+abbrev pub PageScan : {S : Type 0} → Reading S ℕ → scan-Scan → CsvSchema → ℕ → ℕ → List ℕ → List ℕ → List ℕ → ℕ → S → S → Result Table Fault → Type 0
+PageScan reads scan schema size limit key value name bytes before after result =
+  let aggs : List report-Agg = [ record { op = report-Op.Sum; input = Some value; output = name } ] in
+  let names = query_inputs (Query.by_keys [ key ] aggs) in
+  let plan : scan-Scan = record { operations = scan.operations ++ [ scan-steps-Operation.Select names ]; emit_schema = true } in
+  cond (ltb bytes 32) ((after ≡ before) × (result ≡ Err (Fault.Budget bytes)))
+    (elim (request_fault [ key ] aggs) [
+        Some e ↦ (after ≡ before) × (result ≡ Err (Fault.Scan (scan-ScanError.Report e)))
+      | None ↦ (start : Fold) × (start.book.slots ≡ min (bytes / 32) 65536)
+          × (start.book.entries ≡ []) × (start.book.count ≡ 0) × (start.rows ≡ 0)
+          × (start.key ≡ key) × (start.value ≡ value) × (start.name ≡ name) × (start.failure ≡ None)
+          × ScansCsvTo PageVisit reads plan schema size limit start before after (λ scanned held. PageEnd scanned held result) ])

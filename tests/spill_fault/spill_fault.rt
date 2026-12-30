@@ -1,0 +1,56 @@
+// Run with fault.py in a fresh private directory. The Linux parent limits
+// file size in bytes before starting this process.
+use dataframe::{BudgetJoinError, Column, JoinOptions, NamedJoin, RecordBatch, Scan, SpillGroupError};
+use dataframe::csv::CsvType;
+use std::fs::File;
+use std::path::Path;
+
+fn grouped(path: &Path, fail: bool) {
+    // A single slot in memory, then two 32-byte groups on disk.
+    let schema = [("id", CsvType::Int64), ("n", CsvType::Int64)];
+    let mut reader = &b"id,n\n1,3\n2,4\n3,5\n"[..];
+    let result = Scan::new().sum_csv_spilling(
+        &mut reader, &schema, 1, "id", "n", "total", 32, path,
+    );
+    if fail {
+        assert_eq!(result.unwrap_err(), SpillGroupError::Storage);
+    } else {
+        let table = result.unwrap();
+        assert_eq!(table.int64("id").unwrap(), &[Some(1), Some(2), Some(3)]);
+        assert_eq!(table.int64("total").unwrap(), &[Some(3), Some(4), Some(5)]);
+    }
+}
+
+fn joined(path: &Path, fail: bool) {
+    let left = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(7)])),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("id".to_string(), Column::Int64(vec![Some(7), Some(7), Some(7)])),
+        ("row".to_string(), Column::Int64(vec![Some(11), Some(22), Some(33)])),
+    ]).unwrap();
+    // 136 bytes fit the heads and one link. All three links go to disk.
+    let result = left.join_with_budget(
+        &right, &[("id", "id")], JoinOptions::new(NamedJoin::Inner), 136, path,
+    );
+    if fail {
+        assert_eq!(result.unwrap_err(), BudgetJoinError::Storage);
+    } else {
+        assert_eq!(result.unwrap().int64("row").unwrap(), &[Some(11), Some(22), Some(33)]);
+    }
+}
+
+fn main() {
+    let kind = std::env::args().nth(1).unwrap();
+    let expected = std::env::args().nth(2).unwrap();
+    assert!(expected == "storage" || expected == "complete");
+    let path = Path::new("scratch");
+    if kind == "group" {
+        grouped(path, expected == "storage");
+    } else {
+        assert_eq!(kind, "join");
+        joined(path, expected == "storage");
+    }
+    assert!(File::open(path).is_err());
+    println!("{kind} {expected}");
+}
