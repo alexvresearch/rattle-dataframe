@@ -329,6 +329,46 @@ assert_eq!(totals.rows(), &[(-2, 3), (17, 0)]);
 
 [Grouped query](examples/quickstart.rt) · [Aggregation tests](tests/group.rt)
 
+### Spill grouped totals to disk
+
+On main, use `SpillRun` for nonnegative `u64` amounts grouped by a
+`u64` key. Supply rows individually, for example from a typed batch.
+The [warehouse example](examples/spill.rt) totals shipments with room
+for two groups. Run it with `./run examples/spill.rt`.
+
+1. Start with `SpillRun::new(groups)`. A zero budget gives
+   `SpillError::ZeroBudget`. The budget counts groups in the active run.
+2. Call `state.push(key, amount)` for each row. On success, keep the
+   returned state and store the accompanying nonempty run before the
+   next push. Adjacent equal keys share a slot. A smaller key or a new
+   group beyond the budget closes the run. Each run has strictly
+   increasing keys. `state.finish()` returns the last run or an empty
+   vector for empty input.
+3. Merge two runs with `SpillRun::merge(previous, left, right)`.
+   Start with `previous = None`. Each head is `Some((key, total))` or
+   `None` at end of input. On `Ok(Some(step))`, emit
+   `(step.key, step.total)`, set `previous = Some(step.key)` and advance
+   each input whose `step.left` or `step.right` flag is true. Equal heads
+   advance together. `Ok(None)` ends the merge. Repeat in pairs until
+   one run remains.
+
+A key at or below the previous output gives `SpillError::Unsorted(key)`
+before addition. Both push and merge return `SpillError::Overflow(key)`
+when a total exceeds `u64::MAX`. If several keys overflow, which fails
+first can depend on run boundaries and merge order.
+
+`SpillRun::write_record(&mut writer, row)` writes two little-endian
+words using `write_all`. Discard an incomplete output on error.
+`SpillRun::decode_record(bytes)` requires exactly 16 bytes and returns
+`SpillError::RecordSize(len)` otherwise. Check for a partial record at
+EOF. The format has no checksum or record count.
+
+The caller owns temporary files, cleanup and merge scheduling. Budget
+separately for returned runs, vector capacity, input and I/O buffers.
+The example rewrites a running total file on each spill. For many runs
+use balanced passes to reduce I/O. Existing group and scan methods keep
+their current memory behavior.
+
 ## Windows
 
 ### Row offsets and group transforms
@@ -638,6 +678,52 @@ can borrow both input buffers. A result that needs gathering owns
 its columns. Inspect `is_borrowed()`, `columns()`, `column(name)`,
 `int64(name)`, `len()` or `is_empty()`. `into_batch()` produces an
 independent batch, copying any borrowed columns.
+
+### Reconcile indexes on disk
+
+On main, `SpillJoin::full(parts, rows, limit)` and
+`SpillJoin::right(parts, rows, limit)` return
+`Result<SpillJoin, SpillJoinError>`. Use one non-null `u64` key
+and a strictly increasing `u64` row position per input. Each result
+is a pair of optional original positions in [named join order](#named-joins).
+Use those positions to fetch payloads. The [delivery example](examples/spill_join.rt)
+uses three partitions and two records per page. Run it with
+`./run examples/spill_join.rt`.
+
+1. For each right row, append `(key, position)` to partition
+   `state.partition(key)` and keep the original right input for replay.
+   Both indexes use `key % parts` and preserve source order. Use the
+   [16-byte record helpers](#spill-grouped-totals-to-disk).
+2. For each left row, append its entry to the left index. Call
+   `state.probe(key, position)` and read the corresponding right
+   partition from the start. Pass each slice of at most `rows` entries
+   to `probe.page(slice)`. On success, keep the new probe and emit
+   the returned pairs in order. A hash collision produces no pair.
+3. At partition EOF, even for an empty partition, call `probe.finish()`.
+   Keep the returned join state and emit its optional pair. Only a full
+   join emits a left row with no match.
+4. Once all left rows succeed, replay the original right input in order.
+   Call `state.unmatched(key, position)` for each right row. Repeat the
+   page and finish calls with the corresponding **left** partition.
+   Only finish emits a pair in this pass, once per unmatched right row.
+
+`parts` and `rows` must be positive. A page over budget gives
+`PageLimit(rows)` before looking at its entries. A misplaced key gives
+`WrongPartition(key)`. Repeated or decreasing positions give
+`Unsorted(position)`, including across pages of one probe. Starting
+another left probe during replay gives `AlreadyFinishing`.
+`state.remaining()` counts pairs still available across both passes.
+A further pair gives `OutputLimit` and consumes the state. Earlier
+output may already have been delivered. On any error or cancellation,
+stop and discard temporary files and incomplete output.
+
+The join keeps constant state plus at most one pair per page entry.
+Budget separately for the input page, vector capacity, file handles,
+I/O buffers and output storage. The caller must supply each complete
+partition in order and detect short reads. Missing records cannot always
+be detected from positions. A hot key can require repeated disk scans,
+including a scan for each replayed row. Existing scans and `JoinIndex`
+still use resident lookup tables.
 
 ### Reindex by named keys
 
@@ -1151,17 +1237,23 @@ on `main` after 0.4.0. It takes `&[RecordBatch]`, `&[&str]`, `&[Agg]` and
 `Option<&Expr>` and returns `Result<RecordBatch, ScanError>`. Pass `None`
 to keep all rows. With `Some(&expr)`, only true rows reach the report.
 
-The call validates names first, then filters and updates one batch at a
-time. It stops at the first error. `ScanError::Expr` reports filter errors
+On main, [`GroupReport::aggregate_expr_batches(batches, keys, aggs, name, expr, filter, limit)`](docs/reports.md#share-a-calculated-column)
+takes a `Vec<RecordBatch>` and shares the column computed by `expr: &Expr`
+under `name: &str` with the filter, keys and aggregates. The `usize` limit
+counts rows after filtering across batches. The return type and remaining
+arguments match `aggregate_batches`.
+
+Both calls validate the request first, then process one batch at a
+time and stop at the first error. `ScanError::Expr` reports expression errors
 within the current batch. `ScanError::Report` wraps the report errors
-below, with row numbers across the retained rows. An empty slice gives
+below, with row numbers across the retained rows. No input batches give
 `ReportError::NoBatches` for a valid request. A typed batch that keeps
 zero rows still binds the input types.
 
 For batches that arrive over time, construct a
 [report](docs/reports.md#add-batches-directly) with
 `GroupReport::new(keys, aggs)`, call `update(&batch)` for each input and
-consume it with `finish()`. Both interfaces use the same rules.
+consume it with `finish()`. All three interfaces use the same grouping rules.
 
 Keys and aggregate output names must be nonempty and unique in the
 output. Supply at least one key and one aggregate. Keys may have any
@@ -1422,6 +1514,13 @@ On main, [`with_expr_filtered(name, expr, predicate)`](docs/scans.md#reuse-a-dif
 projects a column and then filters. A matching subtraction at the start of
 the predicate can read the projected column. The projection still runs
 on the entire batch before the filter starts.
+
+On main, [`scan.explain_named(&schema, "margin")`](docs/scans.md#inspect-a-saved-column)
+returns a `NamedPlan` without opening a reader. `Scan` and `GroupedScan`
+report saved reads, remaining subtraction rewrites and a possible Int64
+source condition. A grouped plan also identifies aggregate outputs that
+use the projection. The schema check covers the source condition only.
+No SQL is issued.
 
 | Input | Visit or collect | Reader |
 | --- | --- | --- |

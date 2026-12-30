@@ -1,0 +1,89 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌
+from RattleGenerated.Prelude use Option, Some, None, Result, Ok, Err
+from Rattle.dataframe_frame.types use spill_join-SpillJoin, spill_join-SpillJoinError, spill_join-SpillProbe
+from Rattle.dataframe_frame.specs.Spill use SpillEntry
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+-- A pair refers to row positions before partitioning.
+abbrev pub PositionPair : Type 0
+PositionPair = Option ℕ × Option ℕ
+
+abbrev pub ProbeStep : Type 0
+ProbeStep = Result (spill_join-SpillProbe × Option PositionPair) spill_join-SpillJoinError
+
+abbrev pub ProbePage : Type 0
+ProbePage = Result (spill_join-SpillProbe × List PositionPair) spill_join-SpillJoinError
+
+abbrev pub index_start : ℕ → ℕ → ℕ → Bool → Result spill_join-SpillJoin spill_join-SpillJoinError
+index_start parts rows limit full =
+  cond (eqb parts 0) (Err spill_join-SpillJoinError.NoPartitions)
+    (cond (eqb rows 0) (Err spill_join-SpillJoinError.EmptyPageBudget)
+      (Ok (record { parts = parts; rows = rows; remaining = limit; full = full; tail = false; last = None; })))
+
+abbrev pub index_partition : ℕ → ℕ → ℕ
+index_partition parts key = cond (eqb parts 0) 0 (key % parts)
+
+abbrev pub index_follows : Option ℕ → ℕ → Bool
+index_follows None _ = true
+index_follows (Some last) position = ltb last position
+
+abbrev pub index_begin : spill_join-SpillJoin → ℕ → ℕ → Bool → Result spill_join-SpillProbe spill_join-SpillJoinError
+index_begin s key position tail =
+  let join : spill_join-SpillJoin = record {
+    parts = s.parts; rows = s.rows; remaining = s.remaining; full = s.full; tail = tail; last = Some position; } in
+  cond (s.tail && not tail) (Err spill_join-SpillJoinError.AlreadyFinishing)
+    (cond ((cond s.tail tail (not tail)) && not (index_follows s.last position))
+      (Err (spill_join-SpillJoinError.Unsorted position))
+      (Ok (record { join = join; key = key; position = position; found = false; last = None; })))
+
+abbrev pub index_spent : spill_join-SpillJoin → spill_join-SpillJoin
+index_spent s = record {
+  parts = s.parts; rows = s.rows; remaining = s.remaining - 1; full = s.full; tail = s.tail; last = s.last; }
+
+abbrev pub index_seen : spill_join-SpillProbe → ℕ → Bool → spill_join-SpillJoin → spill_join-SpillProbe
+index_seen s at found join = record {
+  join = join; key = s.key; position = s.position; found = found; last = Some at; }
+
+-- The right replay is an existence test. Only left probes emit matches.
+abbrev pub index_hit : spill_join-SpillProbe → ℕ → ProbeStep
+index_hit s at =
+  cond s.join.tail (Ok (index_seen s at true s.join, None))
+    (cond (eqb s.join.remaining 0) (Err spill_join-SpillJoinError.OutputLimit)
+      (Ok (index_seen s at true (index_spent s.join), Some (Some s.position, Some at))))
+
+abbrev pub index_step : spill_join-SpillProbe → SpillEntry → ProbeStep
+index_step s row =
+  let bucket = index_partition s.join.parts in
+  cond (eqb (bucket row.0) (bucket s.key))
+    (cond (index_follows s.last row.1)
+      (cond (eqb row.0 s.key) (index_hit s row.1) (Ok (index_seen s row.1 s.found s.join, None)))
+      (Err (spill_join-SpillJoinError.Unsorted row.1)))
+    (Err (spill_join-SpillJoinError.WrongPartition row.0))
+
+abbrev pub index_output : List PositionPair → Option PositionPair → List PositionPair
+index_output done None = done
+index_output done (Some pair) = done ++ [ pair ]
+
+abbrev pub index_then : ProbeStep → (spill_join-SpillProbe → Option PositionPair → ProbePage) → ProbePage
+index_then (Err e) _ = Err e
+index_then (Ok it) next = next it.0 it.1
+
+abbrev pub index_run : spill_join-SpillProbe → List SpillEntry → List PositionPair → ProbePage
+index_run s [] done = Ok (s, done)
+index_run s (row ∷ rows) done =
+  index_then (index_step s row) (λ next pair. index_run next rows (index_output done pair))
+
+abbrev pub index_page : spill_join-SpillProbe → List SpillEntry → ProbePage
+index_page s rows = cond (ltb s.join.rows (length rows))
+  (Err (spill_join-SpillJoinError.PageLimit s.join.rows)) (index_run s rows [])
+
+abbrev pub index_finish : spill_join-SpillProbe → Result (spill_join-SpillJoin × Option PositionPair) spill_join-SpillJoinError
+index_finish s =
+  let join = s.join in
+  let pair = cond join.tail (None, Some s.position) (Some s.position, None) in
+  cond (s.found || (not join.tail && not join.full)) (Ok (join, None))
+    (cond (eqb join.remaining 0) (Err spill_join-SpillJoinError.OutputLimit)
+      (Ok (index_spent join, Some pair)))

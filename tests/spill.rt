@@ -1,0 +1,124 @@
+use dataframe::{SpillError, SpillRun};
+
+fn runs() {
+    assert_eq!(SpillRun::new(0).unwrap_err(), SpillError::ZeroBudget);
+    assert!(SpillRun::new(1).unwrap().finish().is_empty());
+    let mut state = SpillRun::new(2).unwrap();
+    for (key, amount) in [(2u64, 5u64), (2, 3), (4, 1), (4, 2)] {
+        let (next, rows) = state.push(key, amount).unwrap();
+        assert!(rows.is_empty());
+        state = next;
+    }
+    let (next, first) = state.push(8, 7).unwrap();
+    assert_eq!(first, vec![(2, 8), (4, 3)]);
+    let (next, second) = next.push(1, 9).unwrap();
+    assert_eq!(second, vec![(8, 7)]);
+    assert_eq!(next.finish(), vec![(1, 9)]);
+    let (one, _) = SpillRun::new(1).unwrap().push(0, u64::MAX).unwrap();
+    assert_eq!(one.push(0, 1).unwrap_err(), SpillError::Overflow(0));
+}
+
+fn main() {
+    runs();
+    skew();
+    records();
+    file_run();
+}
+
+type Row = (u64, u64);
+
+fn combine(a: Vec<Row>, b: Vec<Row>) -> Vec<Row> {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut last = None;
+    let mut result = Vec::new();
+    loop {
+        let left = a.get(i).copied();
+        let right = b.get(j).copied();
+        let Some(step) = SpillRun::merge(last, left, right).unwrap() else { break; };
+        assert!(step.left || step.right);
+        if step.left { i += 1; }
+        if step.right { j += 1; }
+        last = Some(step.key);
+        result.push((step.key, step.total));
+    }
+    assert_eq!((i, j), (a.len(), b.len()));
+    result
+}
+
+fn skew() {
+    for budget in 1usize..7 {
+        let mut state = SpillRun::new(budget).unwrap();
+        let mut all = Vec::new();
+        let mut sums = [0u64; 11];
+        for i in 0usize..257 {
+            let key = if i % 4 == 0 { (i * 7) % 11 } else { 3 };
+            let value = i as u64 + 1;
+            sums[key] += value;
+            let (next, run) = state.push(key as u64, value).unwrap();
+            assert!(run.len() <= budget);
+            state = next;
+            if !run.is_empty() { all = combine(all, run); }
+        }
+        let last = state.finish();
+        assert!(last.len() <= budget);
+        all = combine(all, last);
+        assert_eq!(all.len(), 11);
+        for key in 0usize..11 {
+            assert_eq!(all[key], (key as u64, sums[key]));
+        }
+    }
+    let big = Some((9u64, u64::MAX));
+    assert_eq!(SpillRun::merge(None, big, Some((9, 1))), Err(SpillError::Overflow(9)));
+    assert_eq!(SpillRun::merge(Some(9), big, Some((9, 1))), Err(SpillError::Unsorted(9)));
+    assert_eq!(SpillRun::merge(Some(4), Some((6, 0)), Some((3, 0))), Err(SpillError::Unsorted(3)));
+    assert_eq!(SpillRun::merge(None, None, None), Ok(None));
+    let edge = vec![(0, 0), (u64::MAX, u64::MAX)];
+    assert_eq!(combine(edge.clone(), vec![]), edge);
+}
+
+fn records() {
+    let row = (0x0807_0605_0403_0201u64, u64::MAX);
+    let mut bytes = Vec::new();
+    SpillRun::write_record(&mut bytes, row).unwrap();
+    assert_eq!(bytes.len(), 16);
+    assert_eq!(&bytes[0..8], &[1u8, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(SpillRun::decode_record(&bytes), Ok(row));
+    for n in 0usize..16 {
+        assert_eq!(SpillRun::decode_record(&bytes[0..n]), Err(SpillError::RecordSize(n)));
+        let mut short = [0u8; 16];
+        let mut room = &mut short[0..n];
+        assert!(SpillRun::write_record(&mut room, row).is_err());
+    }
+    bytes.push(0);
+    assert_eq!(SpillRun::decode_record(&bytes), Err(SpillError::RecordSize(17)));
+}
+
+fn file_run() {
+    use std::fs::{self, File};
+    use std::io::Read;
+    let dir = "/tmp/spill-test";
+    let path = "/tmp/spill-test/run";
+    fs::create_dir(dir).unwrap();
+    let mut state = SpillRun::new(1).unwrap();
+    for _ in 0usize..1000 {
+        let (next, run) = state.push(8, 2).unwrap();
+        assert!(run.is_empty());
+        state = next;
+    }
+    let (next, run) = state.push(3, 1).unwrap();
+    assert_eq!(run, vec![(8, 2000)]);
+    let mut bytes = Vec::new();
+    SpillRun::write_record(&mut bytes, run[0]).unwrap();
+    fs::write(path, bytes.clone()).unwrap();
+    let mut record = [0u8; 16];
+    File::open(path).unwrap().read_exact(&mut record).unwrap();
+    let stored = SpillRun::decode_record(&record).unwrap();
+    assert_eq!(combine(vec![stored], next.finish()), vec![(3, 1), (8, 2000)]);
+    // A truncated final record is an error, never an end marker.
+    fs::write(path, bytes[..15].to_vec()).unwrap();
+    assert!(File::open(path).unwrap().read_exact(&mut record).is_err());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(File::open(path).is_err());
+}

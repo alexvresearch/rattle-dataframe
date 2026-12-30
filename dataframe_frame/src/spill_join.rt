@@ -1,0 +1,154 @@
+//! Reconcile two partitioned streams by key and original row position.
+ghost { from std.List use [] };
+
+type Entry = (u64, u64);
+type Pair = (Option<u64>, Option<u64>);
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum SpillJoinError {
+    NoPartitions,
+    EmptyPageBudget,
+    PageLimit(usize),
+    WrongPartition(u64),
+    Unsorted(u64),
+    OutputLimit,
+    AlreadyFinishing,
+}
+
+/// A right or full join in left-major order. The caller owns the index files.
+#[derive(Debug, Drop)]
+pub struct SpillJoin {
+    parts: u64,
+    rows: usize,
+    remaining: usize,
+    full: bool,
+    tail: bool,
+    last: Option<u64>,
+}
+
+/// One source row being compared with successive pages of the other input.
+#[derive(Debug, Drop)]
+pub struct SpillProbe {
+    join: SpillJoin,
+    key: u64,
+    position: u64,
+    found: bool,
+    last: Option<u64>,
+}
+
+fn start(parts: u64, rows: usize, limit: usize, full: bool) -> Result<SpillJoin, SpillJoinError>
+    ensures { result ≡ specs.index_start parts rows limit full }
+{
+    if parts == 0 { return Err(SpillJoinError::NoPartitions); }
+    if rows == 0 { return Err(SpillJoinError::EmptyPageBudget); }
+    Ok(SpillJoin { parts, rows, remaining: limit, full, tail: false, last: None })
+}
+
+fn follows(last: Option<u64>, position: u64) -> bool
+    ensures { result ≡ specs.index_follows last position }
+{
+    match last {
+        None => true,
+        Some(prior) => prior < position,
+    }
+}
+
+impl SpillJoin {
+    /// Count all matches, left-only and right-only rows against one limit.
+    pub fn full(parts: u64, rows: usize, limit: usize) -> Result<Self, SpillJoinError>
+        ensures { result ≡ specs.index_start parts rows limit true }
+    { start(parts, rows, limit, true) }
+
+    /// As for full, omitting left-only rows.
+    pub fn right(parts: u64, rows: usize, limit: usize) -> Result<Self, SpillJoinError>
+        ensures { result ≡ specs.index_start parts rows limit false }
+    { start(parts, rows, limit, false) }
+
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ self.now.remaining }
+    { self.remaining }
+
+    /// Append each (key, position) to this partition in original input order.
+    pub fn partition(&self, key: u64) -> u64
+        ensures { result ≡ specs.index_partition self.now.parts key }
+    {
+        if self.parts == 0 { return 0; }
+        key % self.parts
+    }
+
+    fn begin(mut self, key: u64, position: u64, tail: bool) -> Result<SpillProbe, SpillJoinError>
+        ensures { result ≡ specs.index_begin self key position tail }
+    {
+        if self.tail && !tail { return Err(SpillJoinError::AlreadyFinishing); }
+        if self.tail == tail && !follows(self.last, position) {
+            return Err(SpillJoinError::Unsorted(position));
+        }
+        self.tail = tail;
+        self.last = Some(position);
+        Ok(SpillProbe { join: self, key, position, found: false, last: None })
+    }
+
+    /// For each left row, read its right partition in source order.
+    pub fn probe(self, key: u64, position: u64) -> Result<SpillProbe, SpillJoinError>
+        ensures { result ≡ specs.index_begin self key position false }
+    { self.begin(key, position, false) }
+
+    /// After all left rows, revisit each right row in original order.
+    /// Feed this probe the corresponding left partition instead.
+    pub fn unmatched(self, key: u64, position: u64) -> Result<SpillProbe, SpillJoinError>
+        ensures { result ≡ specs.index_begin self key position true }
+    { self.begin(key, position, true) }
+}
+
+impl SpillProbe {
+    fn step(mut self, row: Entry) -> Result<(Self, Option<Pair>), SpillJoinError>
+        ensures { result ≡ specs.index_step self row }
+    {
+        if self.join.partition(row.0) != self.join.partition(self.key) {
+            return Err(SpillJoinError::WrongPartition(row.0));
+        }
+        if !follows(self.last, row.1) { return Err(SpillJoinError::Unsorted(row.1)); }
+        self.last = Some(row.1);
+        if row.0 != self.key { return Ok((self, None)); }
+        self.found = true;
+        if self.join.tail { return Ok((self, None)); }
+        if self.join.remaining == 0 { return Err(SpillJoinError::OutputLimit); }
+        self.join.remaining -= 1;
+        let pair = (Some(self.position), Some(row.1));
+        Ok((self, Some(pair)))
+    }
+
+    fn scan(self, rows: &[Entry]) -> Result<(Self, Vec<Pair>), SpillJoinError>
+        ensures { result ≡ specs.index_run self rows.now [] }
+    {
+        let mut state = self;
+        let mut output = Vec::new();
+        for row in rows {
+            let (next, pair) = state.step(*row)?;
+            if let Some(hit) = pair { output.push(hit); }
+            state = next;
+        }
+        Ok((state, output))
+    }
+
+    /// One page returns at most one match per supplied position.
+    /// Keep the returned state even when the page contains no matches.
+    pub fn page(self, rows: &[Entry]) -> Result<(Self, Vec<Pair>), SpillJoinError>
+        ensures { result ≡ specs.index_page self rows.now }
+    {
+        if rows.len() > self.join.rows { return Err(SpillJoinError::PageLimit(self.join.rows)); }
+        self.scan(rows)
+    }
+
+    /// Call once at partition EOF, including for an empty partition.
+    pub fn finish(self) -> Result<(SpillJoin, Option<Pair>), SpillJoinError>
+        ensures { result ≡ specs.index_finish self }
+    {
+        let Self { mut join, position, found, .. } = self;
+        if found || (!join.tail && !join.full) { return Ok((join, None)); }
+        if join.remaining == 0 { return Err(SpillJoinError::OutputLimit); }
+        join.remaining -= 1;
+        let pair = if join.tail { (None, Some(position)) } else { (Some(position), None) };
+        Ok((join, Some(pair)))
+    }
+}

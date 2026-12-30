@@ -1,0 +1,395 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PairedScans {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Traits.Cmp use int_cmp
+from Rattle.dataframe.crate.proofs.Dispatch use same-self
+from Rattle.dataframe.crate.proofs.ParquetScans {𝓁} use CoversKeys, compound-overlap, inside-range, touches-group
+from Rattle.dataframe.specs use Fields, Range, Thrift, between, bound_in, combined, compared, direct_bounds, envelope, filter_in, filter_with, flipped, group_wanted, is_impossible, let_through, masked, member, member_needed, on_thrift, on_two, ordered_in, overlapping, overlapping_with, range_of, same_name, seat, thrift_number, within_bounds
+from Rattle.dataframe.types use batch-Column, batch-DataType, expr-Comparison, expr-Step, parquet-Error, parquet-reader-plan-Filter, scan-steps-Operation
+from RattleGenerated.Prelude use None, Ok, Option, Result, Some, ⊤
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Both integer widths use the same comparison on decoded integers.
+-- A term records the original operator, the literal, and whether the
+-- literal was written first. Keep that orientation in the evaluator.
+abbrev Term : Type 0
+Term = expr-Comparison × ℤ × Bool
+
+abbrev width-type : Bool → batch-DataType
+width-type false = batch-DataType.Int32
+width-type true = batch-DataType.Int64
+
+abbrev floor-of : Bool → ℤ
+floor-of false = negsuc 2147483647
+floor-of true = negsuc 9223372036854775807
+
+abbrev ceiling-of : Bool → ℤ
+ceiling-of false = pos 2147483647
+ceiling-of true = pos 9223372036854775807
+
+abbrev literal-step : Bool → ℤ → expr-Step
+literal-step false v = expr-Step.Literal (batch-Column.Int32 [ Some v ])
+literal-step true v = expr-Step.Literal (batch-Column.Int64 [ Some v ])
+
+abbrev lhs : Bool → List ℕ → Term → expr-Step
+lhs wide name term = cond term.2 (literal-step wide term.1) (expr-Step.Name name)
+
+abbrev rhs : Bool → List ℕ → Term → expr-Step
+rhs wide name term = cond term.2 (expr-Step.Name name) (literal-step wide term.1)
+
+abbrev intervals : Bool → Term → Option (ℤ × ℤ)
+intervals wide term =
+  let_through (cond term.2 (flipped term.0) term.0) term.1 (floor-of wide) (ceiling-of wide)
+
+abbrev paired : Bool → List ℕ → Bool → Term → Term → List scan-steps-Operation
+paired wide name either a b = scan-steps-Operation.Filter (record { steps =
+    lhs wide name a ∷ rhs wide name a ∷ expr-Step.Compare a.0 ∷
+    lhs wide name b ∷ rhs wide name b ∷ expr-Step.Compare b.0 ∷ expr-Step.Logic either ∷ [] }) ∷ []
+
+direct : (wide : Bool) (name : List ℕ) (term : Term) (ends : ℤ × ℤ)
+  → intervals wide term ≡ Some ends
+  → direct_bounds (lhs wide name term) (rhs wide name term) term.0 ≡ Some (name, (width-type wide, ends))
+direct false name (op, v, false) ends got = grind only got
+direct false name (op, v, true) ends got = grind only got
+direct true name (op, v, false) ends got = grind only got
+direct true name (op, v, true) ends got = grind only got
+
+abbrev hull : Bool → ℤ × ℤ → ℤ × ℤ → ℤ × ℤ
+hull either left right = envelope either left.0 left.1 right.0 right.1
+
+pub paired-range : (wide : Bool) (name : List ℕ) (either : Bool) (a b : Term) (left right : ℤ × ℤ)
+  → intervals wide a ≡ Some left → intervals wide b ≡ Some right
+  → range_of (paired wide name either a b) None ≡ Some (name, (width-type wide, hull either left right))
+paired-range wide name either a b (l, h) (x, y) one two =
+  let first = direct wide name a (l, h) one in
+  let second = direct wide name b (x, y) two in
+  let same : same_name name name ≡ true = (text_eq-eq name name).1 refl in
+  grind only (first, second, same, same-self (width-type wide))
+
+abbrev comparison : expr-Comparison → Option ℤ → Option ℤ → Option Bool
+comparison op = compared op eqb_ℤ (λ x y. Some (int_cmp x y))
+
+abbrev bit : Term → Option ℤ → Option Bool
+bit term key = cond term.2 (comparison term.0 (Some term.1) key) (comparison term.0 key (Some term.1))
+
+-- Relate actual comparisons to the closed intervals used in the footer.
+-- In particular strict inequalities at a type endpoint produce [1, 0].
+forward : (op : expr-Comparison) (v lo hi x : ℤ) (ends : ℤ × ℤ)
+  → let_through op v lo hi ≡ Some ends → inside-range lo hi x ≡ true
+  → comparison op (Some x) (Some v) ≡ Some (inside-range ends.0 ends.1 x)
+forward expr-Comparison.Eq v lo hi x (l, h) got fits = grind (auto, got, fits)
+forward expr-Comparison.Ne v lo hi x (l, h) got fits = grind (auto, got, fits)
+forward expr-Comparison.Lt v lo hi x (l, h) got fits = grind (auto, got, fits)
+forward expr-Comparison.Le v lo hi x (l, h) got fits = grind (auto, got, fits)
+forward expr-Comparison.Gt v lo hi x (l, h) got fits = grind (auto, got, fits)
+forward expr-Comparison.Ge v lo hi x (l, h) got fits = grind (auto, got, fits)
+
+reverse-test : (op : expr-Comparison) (v x : ℤ)
+  → comparison op (Some v) (Some x) ≡ comparison (flipped op) (Some x) (Some v)
+reverse-test expr-Comparison.Eq v x = grind auto
+reverse-test expr-Comparison.Ne v x = grind auto
+reverse-test expr-Comparison.Lt v x = grind auto
+reverse-test expr-Comparison.Le v x = grind auto
+reverse-test expr-Comparison.Gt v x = grind auto
+reverse-test expr-Comparison.Ge v x = grind auto
+
+bit-range : (wide : Bool) (term : Term) (ends : ℤ × ℤ) (x : ℤ)
+  → intervals wide term ≡ Some ends → inside-range (floor-of wide) (ceiling-of wide) x ≡ true
+  → bit term (Some x) ≡ Some (inside-range ends.0 ends.1 x)
+bit-range wide (op, v, false) ends x got fits =
+  forward op v (floor-of wide) (ceiling-of wide) x ends got fits
+bit-range wide (op, v, true) ends x got fits =
+  reverse-test op v x ∙ forward (flipped op) v (floor-of wide) (ceiling-of wide) x ends got fits
+
+null-bit : (term : Term) → bit term None ≡ None
+null-bit (_, _, false) = refl
+null-bit (_, _, true) = refl
+
+abbrev predicate : Bool → Term → Term → Option ℤ → Option Bool
+predicate either a b key = combined either (bit a key) (bit b key)
+
+-- Check the two comparisons and the logic step against the evaluator's
+-- column operations, including nullable cells and literal-first tests.
+abbrev singleton : Bool → Option ℤ → batch-Column
+singleton false x = batch-Column.Int32 [ x ]
+singleton true x = batch-Column.Int64 [ x ]
+
+abbrev one-term : Bool → Term → Option ℤ → Type 0
+one-term wide term x =
+  let key = singleton wide x in
+  let value = singleton wide (Some term.1) in
+  on_two (expr-Step.Compare term.0) 1 (cond term.2 value key) (cond term.2 key value)
+    ≡ Ok (batch-Column.Boolean [ bit term x ])
+
+term-step : (wide : Bool) (term : Term) (x : Option ℤ) → one-term wide term x
+term-step false (_, _, false) _ = refl
+term-step false (_, _, true) _ = refl
+term-step true (_, _, false) _ = refl
+term-step true (_, _, true) _ = refl
+
+pub paired-steps : (wide either : Bool) (a b : Term) (x : Option ℤ)
+  → one-term wide a x × one-term wide b x ×
+    (on_two (expr-Step.Logic either) 1 (batch-Column.Boolean [ bit a x ]) (batch-Column.Boolean [ bit b x ])
+      ≡ Ok (batch-Column.Boolean [ predicate either a b x ]))
+paired-steps wide either a b x = (term-step wide a x, term-step wide b x, refl)
+
+abbrev bits : (Option ℤ → Option Bool) → List (Option ℤ) → List (Option Bool)
+bits test [] = []
+bits test (x ∷ xs) = test x ∷ bits test xs
+
+-- An implication on individual keys suffices for arbitrary projected
+-- payloads. The payload may include an ordinal and repeated values.
+abbrev Sound : Bool → (Option ℤ → Option Bool) → ℤ × ℤ → Type 0
+Sound wide test ends = (test None ≡ None) ×
+  ((x : ℤ) → inside-range (floor-of wide) (ceiling-of wide) x ≡ true
+    → test (Some x) ≡ Some true → inside-range ends.0 ends.1 x ≡ true)
+
+paired-sound : (wide either : Bool) (a b : Term) (left right : ℤ × ℤ)
+  → intervals wide a ≡ Some left → intervals wide b ≡ Some right
+  → Sound wide (predicate either a b) (hull either left right)
+paired-sound wide either a b left right one two =
+  (grind only (null-bit a, null-bit b), λ x fits pass.
+    let l = bit-range wide a left x one fits in
+    let r = bit-range wide b right x two fits in
+    let accepted : combined either (Some (inside-range left.0 left.1 x)) (Some (inside-range right.0 right.1 x)) ≡ Some true =
+          sym (λ i. combined either (l i) (r i)) ∙ pass in
+    let hit = compound-overlap either left.0 left.1 right.0 right.1 x x x (grind auto) accepted in
+    grind only hit)
+
+abbrev FitsWidth : Bool → List (Option ℤ) → Type 0
+FitsWidth wide = CoversKeys (floor-of wide) (ceiling-of wide)
+
+abbrev Disjoint : ℤ → ℤ → ℤ × ℤ → Type 0
+Disjoint lo hi ends = (x : ℤ) → inside-range lo hi x ≡ true → inside-range ends.0 ends.1 x ≡ true → ⊥
+
+skip : {A : Type 0} (wide : Bool) (test : Option ℤ → Option Bool) (ends : ℤ × ℤ)
+  (lo hi : ℤ) (keys : List (Option ℤ)) (rows : List A)
+  → Sound wide test ends → FitsWidth wide keys → CoversKeys lo hi keys → Disjoint lo hi ends
+  → masked (bits test keys) rows ≡ []
+skip _ _ _ _ _ [] _ _ _ _ _ = refl
+skip _ _ _ _ _ (_ ∷ _) [] _ _ _ _ = refl
+skip wide test ends lo hi (None ∷ xs) (row ∷ rows) safe fits covered disjoint =
+  ap (λ flag. masked (flag ∷ bits test xs) (row ∷ rows)) safe.0
+    ∙ skip wide test ends lo hi xs rows safe fits covered disjoint
+skip wide test ends lo hi (Some x ∷ xs) (row ∷ rows) safe (fit, fits) (bound, covered) disjoint =
+  check (test (Some x)) refl (skip wide test ends lo hi xs rows safe fits covered disjoint)
+  where
+    check : (flag : Option Bool) → test (Some x) ≡ flag → masked (bits test xs) rows ≡ []
+      → masked (flag ∷ bits test xs) (row ∷ rows) ≡ []
+    check None _ rest = rest
+    check (Some false) _ rest = rest
+    check (Some true) pass _ = absurd (disjoint x bound (safe.1 x fit pass))
+
+-- These are facts about a producer's raw fields, not assumptions about
+-- the result of between, overlapping, or group_wanted. Unordered bounds
+-- need not even decode. With order declared, either bound can be absent.
+abbrev Bounds : Bool → batch-DataType → Thrift → List (Option ℤ) → Type 0
+Bounds ordered ty stats keys =
+  (ordered ≡ false) ⊎
+  ((member (pos 6) stats ≡ None) ⊎
+  (((low : Thrift) × (member (pos 6) stats ≡ Some low) × (member (pos 5) stats ≡ None)) ⊎
+   ((low high : Thrift) × (lo hi : ℤ) × (ordered ≡ true) ×
+    (member (pos 6) stats ≡ Some low) × (member (pos 5) stats ≡ Some high) ×
+    (bound_in low ty ≡ Ok lo) × (bound_in high ty ≡ Ok hi) ×
+    (leb_ℤ lo hi ≡ true) × CoversKeys lo hi keys)))
+
+-- Covering every non-null key by an empty interval says exactly that
+-- there are none. A smaller null count need not be exact for pruning.
+abbrev Stats : Bool → batch-DataType → Thrift → List (Option ℤ) → Type 0
+Stats ordered ty stats keys =
+  (((member (pos 3) stats ≡ None) ⊎
+    ((nulls : Thrift) × (n : ℕ) × (member (pos 3) stats ≡ Some nulls) ×
+      (thrift_number 6 nulls ≡ Ok n) × (ltb n (length keys) ≡ true))) × Bounds ordered ty stats keys)
+  ⊎ ((nulls : Thrift) × (member (pos 3) stats ≡ Some nulls) ×
+      (thrift_number 6 nulls ≡ Ok (length keys)) × CoversKeys (pos 1) (pos 0) keys)
+
+abbrev Honest : ℕ → Bool → batch-DataType → List Thrift → List (Option ℤ) → Type 0
+Honest place ordered ty chunks keys =
+  (chunk meta : Thrift) × (get_elem? chunks place ≡ Some chunk) × (member_needed (pos 3) chunk ≡ Ok meta) ×
+  ((member (pos 12) meta ≡ None) ⊎
+    ((stats : Thrift) × (member (pos 12) meta ≡ Some stats) × Stats ordered ty stats keys))
+
+abbrev decision : {A : Type 0} → List A → Result Bool parquet-Error → Result (List A) parquet-Error
+decision rows result = on_thrift result (λ keep. Ok (cond keep rows []))
+
+abbrev AtPlace : ℕ → Bool → Bool → ℤ × ℤ → parquet-reader-plan-Filter
+AtPlace place ordered wide ends = filter_with place (width-type wide) ordered ends.0 ends.1
+
+on-hit : {A : Type 0} (wide : Bool) (test : Option ℤ → Option Bool) (ends : ℤ × ℤ)
+  (lo hi : ℤ) (keys : List (Option ℤ)) (rows : List A)
+  → Sound wide test ends → FitsWidth wide keys → CoversKeys lo hi keys
+  → (hit : Bool) → touches-group lo hi ends ≡ hit
+  → decision (masked (bits test keys) rows) (Ok hit) ≡ Ok (masked (bits test keys) rows)
+on-hit _ _ _ _ _ _ _ _ _ _ true _ = refl
+on-hit wide test ends lo hi keys rows safe fits covered false miss =
+  ap Ok (sym (skip wide test ends lo hi keys rows safe fits covered
+    (λ x inside passed. grind (auto, inside, passed, miss))))
+
+by-bounds : {A : Type 0} (place : ℕ) (ordered wide : Bool) (test : Option ℤ → Option Bool)
+  (ends : ℤ × ℤ) (stats : Thrift) (keys : List (Option ℤ)) (rows : List A)
+  → Sound wide test ends → FitsWidth wide keys → Bounds ordered (width-type wide) stats keys
+  → decision (masked (bits test keys) rows) (between stats (AtPlace place ordered wide ends))
+    ≡ Ok (masked (bits test keys) rows)
+by-bounds place ordered wide test ends stats keys rows safe fits (inl unordered) =
+  let all-rows : between stats (AtPlace place ordered wide ends) ≡ Ok true = grind only unordered in
+  ap (decision (masked (bits test keys) rows)) all-rows
+by-bounds place ordered wide test ends stats keys rows safe fits (inr (inl missing)) =
+  let all-rows : between stats (AtPlace place ordered wide ends) ≡ Ok true = grind (auto, missing) in
+  ap (decision (masked (bits test keys) rows)) all-rows
+by-bounds place ordered wide test ends stats keys rows safe fits (inr (inr (inl (_, low, missing)))) =
+  let all-rows : between stats (AtPlace place ordered wide ends) ≡ Ok true = grind (auto, low, missing) in
+  ap (decision (masked (bits test keys) rows)) all-rows
+by-bounds place ordered wide test ends stats keys rows safe fits
+  (inr (inr (inr (low, high, lo, hi, order, min-field, max-field, min-value, max-value, valid, covered)))) =
+  let selected = AtPlace place ordered wide ends in
+  let hit = touches-group lo hi ends in
+  let bounds : within_bounds selected lo hi ≡ Ok hit = grind only valid in
+  let overlap : between stats selected ≡ Ok hit =
+        grind only (order, min-field, max-field, min-value, max-value, bounds) in
+  ap (decision (masked (bits test keys) rows)) overlap
+    ∙ on-hit wide test ends lo hi keys rows safe fits covered hit refl
+
+by-stats : {A : Type 0} (place : ℕ) (ordered wide : Bool) (test : Option ℤ → Option Bool)
+  (ends : ℤ × ℤ) (stats : Thrift) (keys : List (Option ℤ)) (rows : List A)
+  → Sound wide test ends → FitsWidth wide keys → Stats ordered (width-type wide) stats keys
+  → decision (masked (bits test keys) rows) (overlapping_with (length keys) (AtPlace place ordered wide ends) stats)
+    ≡ Ok (masked (bits test keys) rows)
+by-stats place ordered wide test ends stats keys rows safe fits (inl (inl missing, bounds)) =
+  let selected = AtPlace place ordered wide ends in
+  let next : overlapping_with (length keys) selected stats ≡ between stats selected = grind only missing in
+  ap (decision (masked (bits test keys) rows)) next
+    ∙ by-bounds place ordered wide test ends stats keys rows safe fits bounds
+by-stats place ordered wide test ends stats keys rows safe fits (inl (inr (_, n, count, read, few), bounds)) =
+  let selected = AtPlace place ordered wide ends in
+  let count-ok : ltb (length keys) n ≡ false = grind only few in
+  let present : eqb n (length keys) ≡ false = grind only few in
+  let next : overlapping_with (length keys) selected stats ≡ between stats selected =
+        grind only (count, read, count-ok, present) in
+  ap (decision (masked (bits test keys) rows)) next
+    ∙ by-bounds place ordered wide test ends stats keys rows safe fits bounds
+by-stats place ordered wide test ends stats keys rows safe fits (inr (_, count, read, absent)) =
+  let selected = AtPlace place ordered wide ends in
+  let none-left : overlapping_with (length keys) selected stats ≡ Ok false = grind (auto, count, read) in
+  ap (decision (masked (bits test keys) rows)) none-left
+    ∙ ap Ok (sym (skip wide test ends (pos 1) (pos 0) keys rows safe fits absent
+        (λ x impossible _. grind (auto, impossible))))
+
+by-group : {A : Type 0} (place : ℕ) (ordered wide : Bool) (test : Option ℤ → Option Bool)
+  (ends : ℤ × ℤ) (chunks : List Thrift) (keys : List (Option ℤ)) (rows : List A)
+  → Sound wide test ends → FitsWidth wide keys → Honest place ordered (width-type wide) chunks keys
+  → decision (masked (bits test keys) rows) (group_wanted chunks (length keys) (Some (AtPlace place ordered wide ends)))
+    ≡ Ok (masked (bits test keys) rows)
+by-group {A} place ordered wide test ends chunks [] rows safe fits (_, _, there, _, _) =
+  let empty : group_wanted chunks 0 (Some (AtPlace place ordered wide ends)) ≡ Ok false = grind only there in
+  ap (decision {A = A} []) empty
+by-group place ordered wide test ends chunks (key ∷ more) rows safe fits (_, _, there, header, inl missing) =
+  let keys = key ∷ more in
+  let every : group_wanted chunks (length keys) (Some (AtPlace place ordered wide ends)) ≡ Ok true =
+        grind only (there, header, missing) in
+  ap (decision (masked (bits test keys) rows)) every
+by-group place ordered wide test ends chunks (key ∷ more) rows safe fits
+  (_, meta, there, header, inr (stats, has, evidence)) =
+  let keys = key ∷ more in
+  let selected = AtPlace place ordered wide ends in
+  let column : overlapping meta (length keys) selected ≡ overlapping_with (length keys) selected stats =
+        grind only has in
+  let wanted : group_wanted chunks (length keys) (Some selected) ≡ overlapping_with (length keys) selected stats =
+        grind only (there, header, column) in
+  ap (decision (masked (bits test keys) rows)) wanted
+    ∙ by-stats place ordered wide test ends stats keys rows safe fits evidence
+
+-- A valid decoded group supplies one key per projected row, in file
+-- order. The row type can hold the complete projection and an ordinal.
+abbrev Decoded : Type 0 → Type 0
+Decoded A = List Thrift × List (Option ℤ) × List A
+
+abbrev Valid : {A : Type 0} → ℕ → Bool → Bool → List (Decoded A) → Type 0
+Valid _ _ _ [] = ⊤
+Valid place ordered wide (group ∷ more) =
+  (length group.2 ≡ length group.1) × FitsWidth wide group.1 × Honest place ordered (width-type wide) group.0 group.1 ×
+  Valid place ordered wide more
+
+abbrev residual : {A : Type 0} → (Option ℤ → Option Bool) → Decoded A → List A
+residual test group = masked (bits test group.1) group.2
+
+abbrev full : {A : Type 0} → (Option ℤ → Option Bool) → List (Decoded A) → List A
+full _ [] = []
+full test (group ∷ more) = residual test group ++ full test more
+
+-- As in scan_plan, impossible ranges bypass the filter and advertise
+-- no candidates. Otherwise use the footer filter and group_wanted.
+abbrev chosen : {A : Type 0} → Thrift → Fields → Option Range → (Option ℤ → Option Bool)
+  → Decoded A → Result (List A) parquet-Error
+chosen file fields r test group =
+  let idle = is_impossible r in
+  let read = on_thrift (filter_in file fields (cond idle None r)) (group_wanted group.0 (length group.1)) in
+  decision (residual test group) (cond idle (Ok false) read)
+
+abbrev pruned : {A : Type 0} → Thrift → Fields → Option Range → (Option ℤ → Option Bool)
+  → List (Decoded A) → Result (List A) parquet-Error
+pruned _ _ _ _ [] = Ok []
+pruned file fields r test (group ∷ more) =
+  on_thrift (chosen file fields r test group) (λ first.
+    on_thrift (pruned file fields r test more) (λ later. Ok (first ++ later)))
+
+one-group : {A : Type 0} (file : Thrift) (fields : Fields) (name : List ℕ) (place : ℕ) (ordered wide : Bool)
+  (test : Option ℤ → Option Bool) (ends : ℤ × ℤ) (group : Decoded A)
+  → seat 0 name fields ≡ Some (place, width-type wide) → ordered_in file place (length fields) ≡ Ok ordered
+  → Sound wide test ends → FitsWidth wide group.1 → Honest place ordered (width-type wide) group.0 group.1
+  → (possible : Bool) → leb_ℤ ends.0 ends.1 ≡ possible
+  → chosen file fields (Some (name, (width-type wide, ends))) test group ≡ Ok (residual test group)
+one-group file fields name place ordered wide test (lo, hi) (chunks, keys, rows) found order safe fits honest false impossible =
+  let r : Option Range = Some (name, (width-type wide, (lo, hi))) in
+  let idle : is_impossible r ≡ true = grind only impossible in
+  let skipped : chosen file fields r test (chunks, keys, rows) ≡ Ok [] = grind only idle in
+  skipped ∙ ap Ok (sym (skip wide test (lo, hi) (floor-of wide) (ceiling-of wide) keys rows safe fits fits
+    (λ x _ pass. grind (auto, impossible, pass))))
+one-group file fields name place ordered wide test (lo, hi) (chunks, keys, rows) found order safe fits honest true possible =
+  let r : Option Range = Some (name, (width-type wide, (lo, hi))) in
+  let selected = AtPlace place ordered wide (lo, hi) in
+  let idle : is_impossible r ≡ false = grind only possible in
+  let plan : filter_in file fields (cond (is_impossible r) None r) ≡ Ok (Some selected) =
+        grind only (idle, found, same-self (width-type wide), possible, order) in
+  let step : chosen file fields r test (chunks, keys, rows)
+        ≡ decision (masked (bits test keys) rows) (group_wanted chunks (length keys) (Some selected)) =
+        grind only (idle, plan) in
+  step ∙ by-group place ordered wide test (lo, hi) chunks keys rows safe fits honest
+
+ordered-groups : {A : Type 0} (file : Thrift) (fields : Fields) (name : List ℕ) (place : ℕ) (ordered wide : Bool)
+  (test : Option ℤ → Option Bool) (ends : ℤ × ℤ) (groups : List (Decoded A))
+  → seat 0 name fields ≡ Some (place, width-type wide) → ordered_in file place (length fields) ≡ Ok ordered
+  → Sound wide test ends → Valid place ordered wide groups
+  → pruned file fields (Some (name, (width-type wide, ends))) test groups ≡ Ok (full test groups)
+ordered-groups _ _ _ _ _ _ _ _ [] _ _ _ _ = refl
+ordered-groups {A} file fields name place ordered wide test ends (group ∷ more) found order safe (_, fits, honest, rest) =
+  let r : Option Range = Some (name, (width-type wide, ends)) in
+  let first = one-group file fields name place ordered wide test ends group found order safe fits honest (leb_ℤ ends.0 ends.1) refl in
+  let later = ordered-groups file fields name place ordered wide test ends more found order safe rest in
+  ap (λ result. on_thrift result (λ (rows : List A).
+        on_thrift (pruned file fields r test more) (λ tail. Ok (rows ++ tail)))) first
+    ∙ ap (λ result. on_thrift result (λ tail. Ok (residual test group ++ tail))) later
+
+-- No predicate, overlap decision, or per-group parity premise is
+-- supplied by the caller. Both sides run the original nullable tests.
+pub paired-scan-parity : {A : Type 0} (file : Thrift) (fields : Fields) (name : List ℕ)
+  (place : ℕ) (ordered wide either : Bool) (a b : Term) (left right : ℤ × ℤ) (groups : List (Decoded A))
+  → intervals wide a ≡ Some left → intervals wide b ≡ Some right
+  → seat 0 name fields ≡ Some (place, width-type wide) → ordered_in file place (length fields) ≡ Ok ordered
+  → Valid place ordered wide groups
+  → pruned file fields (range_of (paired wide name either a b) None) (predicate either a b) groups
+    ≡ Ok (full (predicate either a b) groups)
+paired-scan-parity file fields name place ordered wide either a b left right groups one two found order valid =
+  let test = predicate either a b in
+  let plan = paired-range wide name either a b left right one two in
+  ap (λ r. pruned file fields r test groups) plan
+    ∙ ordered-groups file fields name place ordered wide test (hull either left right) groups found order
+        (paired-sound wide either a b left right one two) valid

@@ -1,0 +1,80 @@
+from Rattle.dataframe.specs.Columns use same_name
+from Rattle.dataframe.specs.ParquetPlans use Range
+from Rattle.dataframe.specs.Pruning use names_read, range_of
+from Rattle.dataframe.specs.Requests use Aggs
+from Rattle.dataframe.specs.Running use reused_difference
+from Rattle.dataframe.specs.Schemas use Fields, same_type, seat
+from Rattle.dataframe.types use batch-DataType, expr-Expr, expr-Step, scan-explain-NamedPlan, scan-explain-NamedStep, scan-explain-SqlPrefilter, scan-grouped-Reduction, scan-steps-Operation
+from RattleGenerated.Prelude use List, Option, None, Some, [], true, false, ◌∷◌, length, ℕ
+from RattleIntegers.Integer use leb_ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+-- A necessary source condition, derived from the very same leading
+-- predicates as the scan planner. The optional SQL bridge takes Int64.
+abbrev pub sql_prefilter : Fields → Option Range → scan-explain-SqlPrefilter
+sql_prefilter _ None = scan-explain-SqlPrefilter.NoLeadingRange
+sql_prefilter fields (Some (name, (ty, (low, high)))) = elim (seat 0 name fields) [
+    None ↦ scan-explain-SqlPrefilter.MissingColumn name
+  | Some pair ↦ cond (same_type pair.1 ty)
+      (cond (same_type pair.1 batch-DataType.Int64)
+        (cond (leb_ℤ low high) (scan-explain-SqlPrefilter.Between name low high) (scan-explain-SqlPrefilter.Empty name))
+        (scan-explain-SqlPrefilter.UnsupportedType name))
+      (scan-explain-SqlPrefilter.TypeMismatch name)
+  ]
+
+abbrev pub mentions : List (List ℕ) → List ℕ → Bool
+mentions [] _ = false
+mentions (input ∷ more) name = same_name input name || mentions more name
+
+-- Only an adjacent, matching definition can enable the builder's
+-- difference rewrite. A saved read can also occur in a later expression.
+abbrev pub preceding : scan-steps-Operation → List ℕ → Option (RefValue expr-Expr)
+preceding (scan-steps-Operation.WithExpr output expr) name =
+  cond (same_name output name) (Some (record { now = expr })) None
+preceding _ _ = None
+
+abbrev pub shortens : List ℕ → List expr-Step → List expr-Step → Bool
+shortens name value predicate = ltb (length (reused_difference name value predicate)) (length predicate)
+
+abbrev pub describe_step : scan-steps-Operation → List ℕ → Bool → Option (RefValue expr-Expr)
+  → scan-explain-NamedStep × Bool
+describe_step (scan-steps-Operation.WithExpr output expr) name live _ =
+  let inputs = names_read expr.steps in
+  (scan-explain-NamedStep.Project output inputs (live && mentions inputs name), live || same_name output name)
+describe_step (scan-steps-Operation.Filter predicate) name live previous =
+  let inputs = names_read predicate.steps in
+  let shorter : Bool = elim previous [ None ↦ false | Some expr ↦ shortens name expr.now.steps predicate.steps ] in
+  (scan-explain-NamedStep.Filter inputs (live && mentions inputs name) shorter, live)
+describe_step (scan-steps-Operation.Select columns) name live _ =
+  let kept = live && mentions columns name in (scan-explain-NamedStep.Select kept, kept)
+describe_step (scan-steps-Operation.Limit rows) _ live _ = (scan-explain-NamedStep.Limit rows, live)
+describe_step _ _ _ _ = (scan-explain-NamedStep.Barrier, false)
+
+abbrev pub trace_named : List scan-steps-Operation → List ℕ → Bool → Option (RefValue expr-Expr)
+  → List scan-explain-NamedStep → List scan-explain-NamedStep × Bool
+trace_named [] _ live _ steps = (steps, live)
+trace_named (step ∷ rest) name live previous steps =
+  let described = describe_step step name live previous in
+  trace_named rest name described.1 (preceding step name) (steps ++ [ described.0 ])
+
+abbrev pub report_aggs : scan-grouped-Reduction → Aggs
+report_aggs (scan-grouped-Reduction.Groups report) = report.aggs
+report_aggs (scan-grouped-Reduction.Time report) = report.aggs
+
+abbrev pub named_consumers : Aggs → List ℕ → List (List ℕ) → List (List ℕ)
+named_consumers [] _ out = out
+named_consumers (agg ∷ rest) name out = named_consumers rest name
+  (elim agg.input [ None ↦ out | Some input ↦ cond (same_name input name) (out ++ [ agg.output ]) out ])
+
+abbrev pub named_plan : List scan-steps-Operation → Fields → List ℕ → Aggs → scan-explain-NamedPlan
+named_plan operations fields name aggs =
+  let traced = trace_named operations name false None [] in
+  record {
+    name = name;
+    steps = traced.0;
+    aggregates = cond traced.1 (named_consumers aggs name []) [];
+    sql = sql_prefilter fields (range_of operations None)
+  }

@@ -1,0 +1,143 @@
+//! Incremental grouping for external runs of unsigned key and amount pairs.
+//! The caller chooses where to write each complete run.
+use std::io::Write;
+
+type Total = (u64, u64);
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum SpillError {
+    ZeroBudget,
+    RecordSize(usize),
+    Overflow(u64),
+    Unsorted(u64),
+}
+
+/// The open group uses one slot. The earlier groups have distinct smaller keys.
+#[derive(Debug, Drop)]
+pub struct SpillRun {
+    room: usize,
+    closed: Vec<Total>,
+    current: Option<Total>,
+}
+
+fn add(key: u64, amount: u64, extra: u64) -> Result<u64, SpillError>
+    ensures { result ≡ specs.spill_add key amount extra }
+{
+    match amount.checked_add(extra) {
+        Some(total) => Ok(total),
+        None => Err(SpillError::Overflow(key)),
+    }
+}
+
+impl SpillRun {
+    /// Limit the number of distinct keys in a single run.
+    pub fn new(groups: usize) -> Result<Self, SpillError>
+        ensures { result ≡ specs.spill_new groups }
+    {
+        if groups == 0 { return Err(SpillError::ZeroBudget); }
+        Ok(Self { room: groups - 1, closed: Vec::new(), current: None })
+    }
+
+    /// Write any nonempty returned run before pushing another row.
+    /// A decreasing key starts a fresh run even when there is room.
+    pub fn push(self, key: u64, amount: u64) -> Result<(Self, Vec<Total>), SpillError>
+        ensures { result ≡ specs.spill_push self key amount }
+    {
+        let Self { room, mut closed, current } = self;
+        let row = Some((key, amount));
+        let Some((prior, total)) = current else {
+            return Ok((Self { room, closed, current: row }, Vec::new()));
+        };
+        if key == prior {
+            let sum = add(key, total, amount)?;
+            return Ok((Self { room, closed, current: Some((key, sum)) }, Vec::new()));
+        }
+        let full = closed.len() >= room;
+        closed.push((prior, total));
+        if key < prior || full {
+            Ok((Self { room, closed: Vec::new(), current: row }, closed))
+        } else {
+            Ok((Self { room, closed, current: row }, Vec::new()))
+        }
+    }
+
+    /// Close the last run, including its pending group.
+    pub fn finish(self) -> Vec<Total>
+        ensures { result ≡ specs.spill_finish self }
+    {
+        let Self { mut closed, current, .. } = self;
+        if let Some(row) = current { closed.push(row); }
+        closed
+    }
+}
+
+/// Emit (key, total) and replace exactly the heads marked true.
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub struct SpillStep {
+    pub key: u64,
+    pub total: u64,
+    pub left: bool,
+    pub right: bool,
+}
+
+fn emit(previous: Option<u64>, key: u64, amount: u64, extra: u64, left: bool, right: bool)
+    -> Result<Option<SpillStep>, SpillError>
+    ensures { result ≡ specs.spill_emit previous key amount extra left right }
+{
+    if let Some(last) = previous {
+        if key <= last { return Err(SpillError::Unsorted(key)); }
+    }
+    let total = add(key, amount, extra)?;
+    Ok(Some(SpillStep { key, total, left, right }))
+}
+
+impl SpillRun {
+    /// Inspect one head per run. Start with no previous key, then pass the
+    /// last emitted key. None in a head position means that run is exhausted.
+    pub fn merge(previous: Option<u64>, left: Option<Total>, right: Option<Total>)
+        -> Result<Option<SpillStep>, SpillError>
+        ensures { result ≡ specs.spill_merge previous left right }
+    {
+        match (left, right) {
+            (None, None) => Ok(None),
+            (Some(a), None) => emit(previous, a.0, a.1, 0, true, false),
+            (None, Some(b)) => emit(previous, b.0, b.1, 0, false, true),
+            (Some(a), Some(b)) => {
+                if a.0 < b.0 { return emit(previous, a.0, a.1, 0, true, false); }
+                if b.0 < a.0 { return emit(previous, b.0, b.1, 0, false, true); }
+                emit(previous, a.0, a.1, b.1, true, true)
+            }
+        }
+    }
+}
+
+fn word(bytes: &[u8]) -> Result<u64, SpillError>
+    ensures { result ≡ specs.spill_word bytes.now }
+{
+    match *bytes {
+        [a, b, c, d, e, f, g, h] => Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h])),
+        _ => Err(SpillError::RecordSize(bytes.len())),
+    }
+}
+
+impl SpillRun {
+    /// A record is exactly two little-endian u64 words. Discard the
+    /// unfinished file on error, including any prefix already written.
+    pub fn write_record<W: Drop + Write>(writer: &mut W, row: Total) -> std::io::Result<()>
+        ensures { W-Write.write_all_gives writer.old (specs.spill_bytes row) result writer.new }
+    {
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&row.0.to_le_bytes());
+        bytes.extend_from_slice(&row.1.to_le_bytes());
+        writer.write_all(&bytes)
+    }
+
+    /// Decode exactly one record from a spill run.
+    pub fn decode_record(bytes: &[u8]) -> Result<Total, SpillError>
+        ensures { result ≡ specs.spill_record bytes.now }
+    {
+        if bytes.len() != 16 { return Err(SpillError::RecordSize(bytes.len())); }
+        let (key, amount) = bytes.split_at(8);
+        Ok((word(key)?, word(amount)?))
+    }
+}

@@ -1,0 +1,81 @@
+use dataframe::{Agg, Column, Expr, ExprError, GroupReport, RecordBatch, ReportError, ScanError, col};
+use dataframe::expr::lit_i64;
+
+fn margin() -> Expr { col("sales").sub(col("cost")) }
+
+fn keep(value: Expr) -> Expr { value.gt(lit_i64(0)).or(col("sales").is_null()) }
+
+// The direct plan evaluates the same expression separately for each input and the predicate.
+fn direct(batches: Vec<RecordBatch>, limit: usize) -> RecordBatch {
+    let mut report = GroupReport::new(&["team"], &[
+        Agg::sum("a", "profit"), Agg::min("b", "low"), Agg::count("c", "known"), Agg::size("n"),
+    ]).unwrap();
+    let mut left = limit;
+    for batch in batches {
+        let source = if left == 0 { batch.slice(0, 0) } else { batch };
+        let projected = source.with_expr("a".into(), &margin()).unwrap()
+            .with_expr("b".into(), &margin()).unwrap()
+            .with_expr("c".into(), &margin()).unwrap();
+        let rows = projected.filter_expr(&keep(margin())).unwrap();
+        let kept = rows.slice(0, left.min(rows.len()));
+        report.update(&kept).unwrap();
+        left -= kept.len();
+        if left == 0 { break; }
+    }
+    report.finish().unwrap()
+}
+
+fn main() {
+    let data = RecordBatch::new(vec![
+        ("team".into(), Column::Int64(vec![Some(2), Some(1), Some(2), Some(2), None, Some(1)])),
+        ("sales".into(), Column::Int64(vec![Some(9), None, Some(5), Some(8), Some(8), Some(4)])),
+        ("cost".into(), Column::Int64(vec![Some(2), Some(1), Some(5), Some(5), Some(3), None])),
+    ]).unwrap();
+    let aggs = [
+        Agg::sum("net", "profit"), Agg::min("net", "low"), Agg::count("net", "known"), Agg::size("n"),
+    ];
+    for cut in 0..=data.len() {
+        for limit in [0usize, 1, 3, usize::MAX] {
+            let first = data.slice(0, cut);
+            let second = data.slice(cut, data.len() - cut);
+            let expected = direct(vec![first.clone(), second.clone()], limit);
+            let got = GroupReport::aggregate_expr_batches(vec![first, second], &["team"], &aggs,
+                "net", &margin(), Some(&keep(col("net"))), limit).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+    let full = GroupReport::aggregate_expr_batches(vec![data.clone()], &["team"], &aggs,
+        "net", &margin(), Some(&keep(col("net"))), usize::MAX).unwrap();
+    assert_eq!(full.int64("team").unwrap(), &[Some(2), Some(1), None]);
+    assert_eq!(full.int64("profit").unwrap(), &[Some(10), None, Some(5)]);
+    assert_eq!(full.int64("known").unwrap(), &[Some(2), Some(0), Some(1)]);
+    assert_eq!(full.int64("n").unwrap(), &[Some(2), Some(1), Some(1)]);
+    let replaced = GroupReport::aggregate_expr_batches(vec![data], &["team"],
+        &[Agg::sum("sales", "total")], "sales", &margin(), Some(&col("sales").gt(lit_i64(4))), 2).unwrap();
+    assert_eq!(replaced.int64("total").unwrap(), &[Some(7), Some(5)]);
+    failures();
+    println!("ok shared aggregate inputs, nulls, replacement, first errors and batch limits");
+}
+
+fn failures() {
+    let data = RecordBatch::new(vec![
+        ("sales".into(), Column::Int64(vec![Some(7), Some(i64::MIN)])),
+        ("cost".into(), Column::Int64(vec![Some(1), Some(1)])),
+    ]).unwrap();
+    let aggs = [Agg::sum("net", "total")];
+    let bad = col("net").gt(lit_i64(1).div(lit_i64(0)));
+    assert_eq!(GroupReport::aggregate_expr_batches(vec![data.clone()], &[], &aggs,
+        "net", &margin(), None, 1), Err(ScanError::Report(ReportError::NoKeys)));
+    assert_eq!(GroupReport::aggregate_expr_batches(vec![], &["cost"], &aggs,
+        "net", &margin(), None, 0), Err(ScanError::Report(ReportError::NoBatches)));
+    assert_eq!(GroupReport::aggregate_expr_batches(vec![data.clone()], &["cost"], &aggs,
+        "net", &margin(), Some(&bad), 1), Err(ScanError::Expr(ExprError::Overflow(1))));
+    assert_eq!(GroupReport::aggregate_expr_batches(vec![data.slice(0, 1), data.slice(1, 1)],
+        &["cost"], &aggs, "net", &margin(), Some(&bad), 1),
+        Err(ScanError::Expr(ExprError::DivisionByZero(0))));
+    let one = GroupReport::aggregate_expr_batches(vec![data.slice(0, 1), data.slice(1, 1)],
+        &["cost"], &aggs, "net", &margin(), None, 1).unwrap();
+    assert_eq!(one.int64("total").unwrap(), &[Some(6)]);
+    assert_eq!(GroupReport::aggregate_expr_batches(vec![data], &["missing"], &aggs,
+        "net", &margin(), None, 0), Err(ScanError::Report(ReportError::UnknownColumn("missing".into()))));
+}

@@ -1,16 +1,19 @@
 from Rattle.dataframe.specs.Buckets use BucketsAfter, bucket_fault, resampled
-from Rattle.dataframe.specs.Changes use filtered_by
-from Rattle.dataframe.specs.Columns use Table, same_name
+from Rattle.dataframe.specs.Changes use filtered_by, placed_by
+from Rattle.dataframe.specs.Columns use Table, height, on_rows, same_name
 from Rattle.dataframe.specs.Pruning use Explained
 from Rattle.dataframe.specs.ParquetScans use ExplainsParquet
 from Rattle.dataframe.specs.Reports use ReportAfter, report_fault, reported, request_fault
 from Rattle.dataframe.specs.Requests use Aggs
 from Rattle.dataframe.specs.Running use Runs
-from Rattle.dataframe.specs.Scans use Scanned, in_scan, with_step
+from Rattle.dataframe.specs.Scans use Scanned, in_scan, up_to_rows, with_step
 from Rattle.dataframe.specs.Talks use Answer, Question
 from Rattle.dataframe.types use batch-RecordBatch, expr-Expr, report-ReportError, scan-Scan, scan-ScanError, scan-grouped-Fold, scan-grouped-GroupedScan, scan-grouped-Reduction, scan-steps-Operation, time_window-TimeWindowError
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, ℕ, ℤ, ⊤
 from RattleOwnership.References use RefValue
+from Prim.Native.Nat use ◌-◌
+from native.Bool use eqb
+from native.List use take
 from std.Bool use Bool, cond, ◌||◌
 from std.List use ◌++◌
 
@@ -83,6 +86,35 @@ abbrev pub Aggregated : List (List ℕ) → Aggs → Option (RefValue expr-Expr)
 Aggregated names aggs filter batches result = elim (request_fault names aggs) [
     Some error ↦ result ≡ Err (scan-ScanError.Report error)
   | None ↦ Aggregating (by_keys names aggs) filter [] batches result ]
+
+-- An exhausted initial limit still checks the first schema without evaluating any rows.
+abbrev pub report_source : ℕ → Table → Table
+report_source left table = cond (eqb left 0) (on_rows (λ _ rows. take 0 rows) table) table
+
+-- Bind once, filter the resulting table, then charge only the delivered prefix.
+abbrev pub AggregatingExpr : Query → List ℕ → expr-Expr → Option (RefValue expr-Expr)
+  → ℕ → List Table → List batch-RecordBatch → Scanned → Type 0
+AggregatingExpr query _ _ _ _ past [] result = result ≡ query_answer query past
+AggregatingExpr query name expr filter left past (batch ∷ rest) result =
+  let source = report_source left batch.columns in
+  (value : _) × Runs source expr.steps [] value
+    × elim (in_scan scan-ScanError.Expr (placed_by name source value)) [
+        Err error ↦ result ≡ Err error
+      | Ok projected ↦ (rows : Scanned) × ReportRows filter projected rows × elim rows [
+            Err error ↦ result ≡ Err error
+          | Ok filtered ↦
+              let kept = up_to_rows left filtered in
+              let next = left - height kept in
+              elim (query_fault query past kept) [
+                  Some error ↦ result ≡ Err error
+                | None ↦ cond (eqb next 0) (result ≡ query_answer query (past ++ [ kept ]))
+                    (AggregatingExpr query name expr filter next (past ++ [ kept ]) rest result) ] ] ]
+
+abbrev pub AggregatedExpr : List (List ℕ) → Aggs → List ℕ → expr-Expr → Option (RefValue expr-Expr)
+  → ℕ → List batch-RecordBatch → Scanned → Type 0
+AggregatedExpr names aggs name expr filter limit batches result = elim (request_fault names aggs) [
+    Some error ↦ result ≡ Err (scan-ScanError.Report error)
+  | None ↦ AggregatingExpr (by_keys names aggs) name expr filter limit [] batches result ]
 
 -- ---- Feeding a report
 

@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Collecting {𝓁} ⦃this_target : ThisTarget⦄ where
 
+from Rattle.dataframe.crate.needs use scan-grouped-impl-GroupReport-aggregate_expr_batches-loop-batch-preserved-goal
 from Rattle.dataframe.crate.needs use report-table-impl-GroupReport-validate_schema-returns-goal
 from Rattle.dataframe.crate.needs use scan-files-impl-Scan-collect_files-returns-goal
 from Rattle.dataframe.crate.needs use scan-grouped-impl-Fold-add-returns-goal
@@ -19,18 +20,20 @@ from Rattle.dataframe.crate.needs use scan-sources-impl-Scan-collect_jsonl-retur
 from Rattle.dataframe.crate.needs use time_window-resample-impl-Resample-validate_schema-returns-goal
 from Rattle.dataframe.crate.proofs.Carrying use csv-seen, file-seen, files-seen, jsonl-seen, parquet-seen, stream-seen
 from Rattle.dataframe.specs use Answers, Folded, Same, SameFold, Folds, FoldsAs, Gathers, Query, Seekers, Table, all_kept, bucket_fault, report_fault, grouped_as, query_fault, table_given
+from Rattle.dataframe.specs use AggregatingExpr, Outcome, Scanned, contents_of, height, placed_by, query_answer, report_source, step_table, up_to_rows
 from Rattle.dataframe.specs use ReportInput, ReportRows, Runs, filtered_by, in_scan
 from Rattle.dataframe.types use batch-RecordBatch, expr-Expr, expr-ExprError, scan-ScanError, scan-grouped-Fold, scan-grouped-Reduction
 from RattleOwnership.References use MutValue, RefValue
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Auto use auto, with_exact_clones
-from std.Bool use Bool, false, true
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
 from Prim.Native.Nat use ◌^◌, ◌-◌
 from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
 from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
 from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
-from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, usize_bits, ⊤
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, usize_bits, ℕ, ⊤
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -240,6 +243,73 @@ scan-grouped-impl-Fold-add-returns known = go
             let is = subst (Told query past) way.in-Err.is told in
             ( (past, Some way.in-Err.field-0), gave-up query past batch way.in-Err.field-0 is way.value-is
             , subst (λ it. FoldsAs query it (past, Some way.in-Err.field-0)) (sym known.end-self) way.self-failure-is ) ]
+
+-- ---- Continuing after a projected batch
+
+-- Replay the successful prefix in the specification. The next batch starts
+-- with the budget remaining after the rows actually added to this report.
+continue-report : (query : Query) (name : List ℕ) (expr : expr-Expr) (filter : Option (RefValue expr-Expr))
+  (left : ℕ) (past : List Table) (batch : batch-RecordBatch) (rest : List batch-RecordBatch)
+  (value : Outcome) (projected rows kept : Table) (next : ℕ) (result : Scanned)
+  → Runs (report_source left batch.columns) expr.steps [] value
+  → in_scan scan-ScanError.Expr (placed_by name (report_source left batch.columns) value) ≡ Ok projected
+  → ReportRows filter projected (Ok rows) → kept ≡ up_to_rows left rows
+  → query_fault query past kept ≡ None → next ≡ left - height kept → eqb next 0 ≡ false
+  → AggregatingExpr query name expr filter next (past ++ [ kept ]) rest result
+  → AggregatingExpr query name expr filter left past (batch ∷ rest) result
+continue-report query name expr filter left past batch rest value projected rows kept next result
+  runs placed filtered prefix accepted remaining more later =
+  (value, runs, subst Projected (sym placed)
+    (Ok rows, filtered, subst (λ table. Checked table (query_fault query past table)) prefix
+      (subst (Checked kept) (sym accepted)
+        (subst (λ n. Further kept n (eqb n 0)) remaining (subst (Further kept next) (sym more) later)))))
+  where
+    Further : Table → ℕ → Bool → Type 0
+    Further table n spent = cond spent (result ≡ query_answer query (past ++ [ table ]))
+      (AggregatingExpr query name expr filter n (past ++ [ table ]) rest result)
+    Checked : Table → Option scan-ScanError → Type 0
+    Checked table fault = elim fault [
+        Some error ↦ result ≡ Err error
+      | None ↦ Further table (left - height table) (eqb (left - height table) 0) ]
+    Projected : Scanned → Type 0
+    Projected made = elim made [
+        Err error ↦ result ≡ Err error
+      | Ok table ↦ (found : Scanned) × ReportRows filter table found × elim found [
+            Err error ↦ result ≡ Err error
+          | Ok out ↦ Checked (up_to_rows left out) (query_fault query past (up_to_rows left out)) ] ]
+
+pub scan-grouped-impl-GroupReport-aggregate_expr_batches-loop-batch-preserved : scan-grouped-impl-GroupReport-aggregate_expr_batches-loop-batch-preserved-goal {𝓁}
+scan-grouped-impl-GroupReport-aggregate_expr_batches-loop-batch-preserved known =
+  let now = known.loop-batch in
+  let name = known.args.name.now in
+  let expr = known.args.expr.now in
+  let filter = known.args.filter in
+  let query = Query.by_keys (contents_of known.args.keys.now) known.args.aggs.now in
+  let (past, answers, finish) = now.invariant in
+  let batch = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let ahead : now.batch-iterator ≡ batch ∷ rest = grind (auto, known.next.ensures.value, known.in-Some.is) in
+  let projected = known.in_ok-projected.field-0.columns in
+  let rows = known.in_ok-rows.field-0.columns in
+  let kept = known.report_prefix-kept.result.columns in
+  let source = known.report_source-source.ensures.value in
+  let (value, ran, made) = known.with_expr-projected.ensures.value in
+  let runs = subst (λ table. Runs table expr.steps [] value) source ran in
+  let placed : in_scan scan-ScanError.Expr (placed_by name (report_source now.left batch.columns) value) ≡ Ok projected =
+    ap (λ table. in_scan scan-ScanError.Expr (placed_by name table value)) (sym source)
+      ∙ sym made ∙ ap step_table known.in_ok-projected.is in
+  let filtered = subst (ReportRows filter projected) (ap step_table known.in_ok-rows.is) known.report_rows-rows.ensures.value in
+  let (accepted, updated) = subst (λ (it : Result ⊤ scan-ScanError). elim it as (λ _. Type 0) [
+        Err error ↦ query_fault query past kept ≡ Some error
+      | Ok _ ↦ (query_fault query past kept ≡ None) × Answers query (past ++ [ kept ]) known.borrow-update.new ])
+      known.in_ok-update.is (known.update.ensures.value query past answers) in
+  let next = known.saturating_sub-left.result in
+  let remaining = known.saturating_sub-left.ensures.value ∙ ap (λ n. now.left - n) known.len.ensures.value in
+  let more : eqb known.saturating_sub-left.result 0 ≡ false = grind only known.if-left-eq0.is in
+  (past ++ [ kept ], updated, λ result later. finish result
+    (subst (λ batches. AggregatingExpr query name expr filter now.left past batches result) (sym ahead)
+      (continue-report query name expr filter now.left past batch rest value projected rows kept next result
+        runs placed filtered known.report_prefix-kept.ensures.value accepted remaining more later)))
 
 -- ---- Filtering the input to a report
 

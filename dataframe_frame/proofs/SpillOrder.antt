@@ -1,0 +1,154 @@
+-- Repartitioning an ordered bucket into pages changes neither the pair
+-- sequence nor the first failed record. Page size is checked separately.
+mod SpillOrder where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.dataframe_frame.specs.Spill use SpillEntry
+from Rattle.dataframe_frame.specs.SpillJoin use PositionPair, ProbeStep, ProbePage, index_then, index_step, index_run, index_page, index_output, index_finish, index_begin
+from Rattle.dataframe_frame.types use spill_join-SpillJoin, spill_join-SpillProbe, spill_join-SpillJoinError
+from RattleGenerated.Prelude use Option, None, Some, Ok, Err
+from native.List use length, length-append
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc, append-nil
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Probe : Type 0
+Probe = spill_join-SpillProbe
+
+abbrev Pairs : Type 0
+Pairs = List PositionPair
+
+abbrev Page : Type 0
+Page = Probe × Pairs
+
+abbrev prepend : Pairs → ProbePage → ProbePage
+prepend prefix (Err e) = Err e
+prepend prefix (Ok it) = Ok (it.0, prefix ++ it.1)
+
+abbrev pub resume : ProbePage → List SpillEntry → ProbePage
+resume (Err e) rows = Err e
+resume (Ok it) rows = prepend it.1 (index_run it.0 rows [])
+
+through : (step : ProbeStep) (left right : Probe → Option PositionPair → ProbePage)
+  (finish : ProbePage → ProbePage) → ((e : spill_join-SpillJoinError) → finish (Err e) ≡ Err e)
+  → ((next : Probe) (pair : Option PositionPair) → left next pair ≡ finish (right next pair))
+  → index_then step left ≡ finish (index_then step right)
+through (Err e) left right finish failed each = sym (failed e)
+through (Ok it) left right finish failed each = each it.0 it.1
+
+prefix-output : (prefix done : Pairs) (pair : Option PositionPair)
+  → index_output (prefix ++ done) pair ≡ prefix ++ index_output done pair
+prefix-output prefix done None = refl
+prefix-output prefix done (Some pair) = append_assoc prefix done [ pair ]
+
+prefix-run : (s : Probe) (rows : List SpillEntry) (prefix done : Pairs)
+  → index_run s rows (prefix ++ done) ≡ prepend prefix (index_run s rows done)
+prefix-run s [] prefix done = refl
+prefix-run s (x ∷ xs) prefix done =
+  through (index_step s x)
+    (λ next pair. index_run next xs (index_output (prefix ++ done) pair))
+    (λ next pair. index_run next xs (index_output done pair))
+    (prepend prefix) (λ e. refl) λ next pair.
+      ap (index_run next xs) (prefix-output prefix done pair)
+      ∙ prefix-run next xs prefix (index_output done pair)
+
+each-part : (s : Probe) (left right : List SpillEntry) (done : Pairs)
+  → index_run s (left ++ right) done ≡ resume (index_run s left done) right
+each-part s [] right done =
+  ap (index_run s right) (sym (append-nil done)) ∙ prefix-run s right done []
+each-part s (x ∷ xs) right done =
+  through (index_step s x)
+    (λ next pair. index_run next (xs ++ right) (index_output done pair))
+    (λ next pair. index_run next xs (index_output done pair))
+    (λ page. resume page right) (λ e. refl) λ next pair.
+      each-part next xs right (index_output done pair)
+
+pub page-order : (s : Probe) (left right : List SpillEntry)
+  → index_run s (left ++ right) [] ≡ resume (index_run s left []) right
+page-order s left right = each-part s left right []
+
+-- One accepted position spends either zero or one unit, exactly according
+-- to whether it was emitted. Only a match during the left pass emits.
+step-cost : (s : Probe) (row : SpillEntry) (done : Pairs) (next : Probe) (pair : Option PositionPair)
+  → index_step s row ≡ Ok (next, pair)
+  → (next.join.remaining + length (index_output done pair) ≡ s.join.remaining + length done)
+    × (length (index_output done pair) ≤ length done + 1)
+step-cost s row done next None ok = (grind only ok, omega)
+step-cost s row done next (Some pair) ok =
+  let size = length-append done [ pair ] in
+  (grind only (size, ok), omega only size)
+
+accepted : (step : ProbeStep) (more : Probe → Option PositionPair → ProbePage) (out : Page) (P : Type 0)
+  → index_then step more ≡ Ok out
+  → ((next : Probe) (pair : Option PositionPair) → step ≡ Ok (next, pair) → more next pair ≡ Ok out → P)
+  → P
+accepted (Err e) more out P ok each = grind only ok
+accepted (Ok it) more out P ok each = each it.0 it.1 refl ok
+
+abbrev Bounded : Probe → List SpillEntry → Pairs → Page → Type 0
+Bounded s rows done out =
+  (out.0.join.remaining + length out.1 ≡ s.join.remaining + length done)
+    × (length out.1 ≤ length done + length rows)
+
+run-cost : (s : Probe) (rows : List SpillEntry) (done : Pairs) (out : Page)
+  → index_run s rows done ≡ Ok out → Bounded s rows done out
+run-cost s [] done out ok = (grind only ok, grind only ok)
+run-cost s (x ∷ xs) done out ok =
+  accepted (index_step s x) (λ next pair. index_run next xs (index_output done pair)) out
+    (Bounded s (x ∷ xs) done out) ok λ next pair used rest.
+      let first = step-cost s x done next pair used in
+      let later = run-cost next xs (index_output done pair) out rest in
+      (later.0 ∙ first.0, omega only (first.1, later.1))
+
+pub page-cost : (s : Probe) (rows : List SpillEntry) (out : Page)
+  → index_page s rows ≡ Ok out
+  → (out.0.join.remaining + length out.1 ≡ s.join.remaining) × (length out.1 ≤ s.join.rows)
+page-cost s rows out ok =
+  let fits : length rows ≤ s.join.rows = grind only ok in
+  let counted = run-cost s rows [] out (grind only ok) in
+  (omega only counted.0, omega only (counted.1, fits))
+
+pub finish-cost : (s : Probe) (next : spill_join-SpillJoin) (pair : Option PositionPair)
+  → index_finish s ≡ Ok (next, pair)
+  → next.remaining + length (index_output [] pair) ≡ s.join.remaining
+finish-cost s next None ok = grind only ok
+finish-cost s next (Some pair) ok = grind only ok
+
+pub match-position : (s next : Probe) (row : SpillEntry) (pair : PositionPair)
+  → index_step s row ≡ Ok (next, Some pair)
+  → (s.join.tail ≡ false) × (row.0 ≡ s.key) × (pair ≡ (Some s.position, Some row.1))
+match-position s next row pair ok = (grind only ok, grind only ok, grind only ok)
+
+pub ordered : (s next : Probe) (row : SpillEntry) (pair : Option PositionPair) (previous : ℕ)
+  → s.last ≡ Some previous → index_step s row ≡ Ok (next, pair)
+  → (previous < row.1) × (next.last ≡ Some row.1)
+ordered s next row pair previous last ok = (grind only (last, ok), grind only ok)
+
+pub matched-once : (s : Probe)
+  → s.found ≡ true → index_finish s ≡ Ok (s.join, None)
+matched-once s found = grind only found
+
+pub begin-budget : (s : spill_join-SpillJoin) (key position : ℕ) (tail : Bool) (next : Probe)
+  → index_begin s key position tail ≡ Ok next → next.join.remaining ≡ s.remaining
+begin-budget s key position tail next ok = grind only ok
+
+-- Matching one candidate is enough to exclude an unmatched row, however
+-- many later pages contain only other keys from the same partition.
+still-found : (s next : Probe) (row : SpillEntry) (pair : Option PositionPair)
+  → s.found ≡ true → index_step s row ≡ Ok (next, pair) → next.found ≡ true
+still-found s next row pair found ok = grind only (found, ok)
+
+kept-found : (s : Probe) (rows : List SpillEntry) (done : Pairs) (out : Page)
+  → s.found ≡ true → index_run s rows done ≡ Ok out → out.0.found ≡ true
+kept-found s [] done out found ok = grind only (found, ok)
+kept-found s (x ∷ xs) done out found ok =
+  accepted (index_step s x) (λ next pair. index_run next xs (index_output done pair)) out
+    (out.0.found ≡ true) ok λ next pair took rest.
+      kept-found next xs (index_output done pair) out (still-found s next x pair found took) rest
+
+pub no-unmatched-after-hit : (s next : Probe) (row : SpillEntry) (pair : Option PositionPair)
+  (rows : List SpillEntry) (done : Pairs) (out : Page)
+  → row.0 ≡ s.key → index_step s row ≡ Ok (next, pair)
+  → index_run next rows done ≡ Ok out → index_finish out.0 ≡ Ok (out.0.join, None)
+no-unmatched-after-hit s next row pair rows done out same took rest =
+  let found : next.found ≡ true = grind only (same, took) in
+  matched-once out.0 (kept-found next rows done out found rest)

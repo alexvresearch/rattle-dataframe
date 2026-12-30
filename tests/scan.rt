@@ -259,9 +259,67 @@ fn skipped_checksum() {
         Err(ScanError::Parquet(parquet::Error::InvalidPage)));
 }
 
+// The reference never consults the scan's candidate list. Distinct payloads
+// expose both lost duplicates and permutations across group boundaries.
+fn compare_decoded(bytes: &[u8], predicate: dataframe::Expr, payload: &str) -> Vec<usize> {
+    let mut expected = Vec::new();
+    for batch in parquet::read_file(bytes).unwrap() {
+        let kept = batch.filter_expr(&predicate).unwrap();
+        if !kept.is_empty() { expected.push(kept.project(&[payload]).unwrap()); }
+    }
+    let query = Scan::new().filter(predicate).select(&[payload]);
+    let mut source = Source::new(bytes.to_vec());
+    let plan = query.explain_parquet(&mut source).unwrap();
+    assert_eq!(query.collect_parquet(&mut source).unwrap(), expected);
+    plan.candidate_groups.clone()
+}
+
+fn paired_i32() {
+    let batch = |base: i64, keys: Vec<Option<i32>>| RecordBatch::new(vec![
+        ("ordinal".to_string(), Column::Int64(vec![Some(base), Some(base + 1), Some(base + 2)])),
+        ("k".to_string(), Column::Int32(keys)),
+    ]).unwrap();
+    let bytes = parquet::write_file(&[
+        batch(0, vec![Some(i32::MIN), Some(-4), Some(-4)]),
+        batch(3, vec![None; 3]),
+        batch(6, vec![Some(0), None, Some(1)]),
+        batch(9, vec![Some(8), Some(8), Some(i32::MAX)]),
+        batch(12, vec![Some(-4), Some(8), None]),
+    ]).unwrap();
+    let terms = [
+        lit_i32(i32::MIN).gt(col("k")),
+        col("k").le(lit_i32(-4)),
+        lit_i32(-4).eq(col("k")),
+        lit_i32(0).lt(col("k")),
+        col("k").ge(lit_i32(8)),
+        col("k").gt(lit_i32(i32::MAX)),
+    ];
+    for a in &terms {
+        for b in &terms {
+            for expr in [a.clone().and(b.clone()), a.clone().or(b.clone())] {
+                let groups = compare_decoded(&bytes, expr, "ordinal");
+                assert!(!groups.contains(&1));
+            }
+        }
+    }
+    let ends = col("k").eq(lit_i32(-4)).or(lit_i32(8).eq(col("k")));
+    assert_eq!(compare_decoded(&bytes, ends, "ordinal"), vec![0, 2, 3, 4]);
+}
+
 fn compound_statistics() {
-    let query = Scan::new().filter(col("id").ge(lit_i64(10)).and(col("id").lt(lit_i64(20))));
-    let expected = query.collect_parquet(&mut Source::new(file())).unwrap();
+    let interval = col("id").ge(lit_i64(10)).and(col("id").lt(lit_i64(20)));
+    let gaps = lit_i64(10).eq(col("id")).or(col("id").eq(lit_i64(27)));
+    let hits = col("id").eq(lit_i64(14)).or(lit_i64(34).eq(col("id")));
+    // The final footer field contains three ColumnOrder structs. Replace
+    // TYPE_ORDER on id with an unknown alternative of the same wire type.
+    let mut unordered = file();
+    let orders = [0x19u8, 0x3c, 0x1c, 0, 0, 0x1c, 0, 0, 0x1c, 0, 0, 0];
+    let first = unordered.windows(orders.len()).rposition(|w| w == orders).unwrap();
+    assert_eq!(first + orders.len(), unordered.len() - 8);
+    unordered[first + 2] = 0x2c;
+    assert_eq!(compare_decoded(&unordered, interval.clone(), "id"), vec![0, 1, 2, 3]);
+    assert_eq!(compare_decoded(&unordered, gaps.clone(), "id"), vec![0, 1, 2, 3]);
+
     let mut bytes = file();
     // Last Int64 minimum: field 6 follows field 5, with an eight-byte value.
     let marker = [0x18u8, 8, 30, 0, 0, 0, 0, 0, 0, 0];
@@ -269,12 +327,13 @@ fn compound_statistics() {
     assert!(at > bytes.len() - framing(&bytes));
     // Unknown optional field instead of the minimum. Keep group 3 for decoding.
     bytes[at] = 0x58;
-    let mut source = Source::new(bytes.clone());
-    assert_eq!(query.explain_parquet(&mut source).unwrap().candidate_groups, vec![1, 3]);
-    assert_eq!(query.collect_parquet(&mut source).unwrap(), expected);
+    assert_eq!(compare_decoded(&bytes, interval.clone(), "id"), vec![1, 3]);
+    assert_eq!(compare_decoded(&bytes, gaps, "id"), vec![1, 2, 3]);
+    assert_eq!(compare_decoded(&bytes, hits, "id"), vec![1, 2, 3]);
     // Restore the minimum but make it larger than the maximum of 37.
     bytes[at] = 0x18;
     bytes[at + 2] = 38;
+    let query = Scan::new().filter(interval);
     assert_eq!(query.collect_parquet(&mut Source::new(bytes)),
         Err(ScanError::Parquet(parquet::Error::InvalidMetadata)));
 }
@@ -359,6 +418,7 @@ fn main() {
     empty_results();
     compound_ranges();
     compound_statistics();
+    paired_i32();
     skipped_checksum();
     compound_parity();
     int32_groups();

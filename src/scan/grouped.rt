@@ -1,5 +1,5 @@
 use super::{Scan, ScanError, ScanPlan};
-use super::steps::{owned, views};
+use super::steps::{owned, report_rows, views, with_expr};
 use crate::{Agg, Expr, GroupReport, RecordBatch, ReportError, Resample, TimeWindowError, csv, jsonl};
 use std::io::{Read, Seek};
 
@@ -94,6 +94,18 @@ impl Reduction {
     }
 }
 
+fn report_source(batch: RecordBatch, left: usize) -> RecordBatch
+    ensures { result.columns ≡ specs.report_source left batch.columns }
+{
+    if left == 0 { batch.slice(0, 0) } else { batch }
+}
+
+fn report_prefix(rows: RecordBatch, left: usize) -> RecordBatch
+    ensures { result.columns ≡ specs.up_to_rows left rows.columns }
+{
+    if rows.len() > left { rows.slice(0, left) } else { rows }
+}
+
 impl GroupReport {
     /// Filter each batch, then group all retained rows in one report.
     /// None keeps every row. At least one batch is needed to bind the types.
@@ -108,6 +120,33 @@ impl GroupReport {
         };
         for batch in batches {
             report.update_filtered(batch, filter)?;
+        }
+        report.finish()
+    }
+
+    /// Evaluate one column per batch for the predicate, keys and aggregates to share.
+    /// The limit counts rows after filtering. Zero binds only the first batch's schema.
+    pub fn aggregate_expr_batches(
+        batches: Vec<RecordBatch>, keys: &[&str], aggs: &[Agg], name: &str,
+        expr: &Expr, filter: Option<&Expr>, limit: usize,
+    ) -> Result<RecordBatch, ScanError>
+        ensures {
+            specs.AggregatedExpr (specs.contents_of keys.now) aggs.now name.now expr.now filter limit batches (specs.table_given result)
+        }
+    {
+        let mut report = match Self::new(keys, aggs) {
+            Ok(report) => Reduction::Groups(report),
+            Err(error) => return Err(ScanError::Report(error)),
+        };
+        let mut left = limit;
+        for batch in batches {
+            let source = report_source(batch, left);
+            let projected = with_expr(name, expr, source)?;
+            let rows = report_rows(filter, projected)?;
+            let kept = report_prefix(rows, left);
+            report.update(&kept)?;
+            left = left.saturating_sub(kept.len());
+            if left == 0 { return report.finish(); }
         }
         report.finish()
     }
@@ -206,6 +245,20 @@ impl Fold {
 }
 
 impl GroupedScan {
+    /// Include aggregate outputs that read the tracked projection.
+    pub fn explain_named(&self, schema: &crate::Schema, name: &str) -> super::NamedPlan
+        ensures {
+            result ≡ specs.named_plan self.now.scan.operations schema.now.fields name.now
+                (specs.report_aggs self.now.report)
+        }
+    {
+        let aggs = match &self.report {
+            Reduction::Groups(report) => report.aggregates(),
+            Reduction::Time(report) => report.aggregates(),
+        };
+        self.scan.named_plan(schema, name, aggs)
+    }
+
     /// Explain the physical input to the aggregation.
     pub fn explain_parquet<R: Drop + Read + Seek>(&self, reader: &mut R) -> Result<ScanPlan, ScanError>
         ensures {

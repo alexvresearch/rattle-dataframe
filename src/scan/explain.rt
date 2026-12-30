@@ -1,0 +1,148 @@
+//! Inspect stored expression steps without opening a reader.
+use super::Scan;
+use super::pruning::range;
+use super::steps::{Operation, owned};
+use crate::{Agg, DataType, Expr, Schema};
+use crate::batch::{same_name, same_type};
+
+ghost { from RattleGenerated.Prelude use None, Some, [], false };
+
+/// A necessary condition on the source, conditional on matching SQL
+/// semantics. The caller must keep the local predicate, including OR gaps.
+#[derive(Debug, PartialEq, Drop)]
+pub enum SqlPrefilter {
+    NoLeadingRange,
+    MissingColumn(String),
+    TypeMismatch(String),
+    /// The optional Query adapter requires Int64 for integer input.
+    UnsupportedType(String),
+    Empty(String),
+    /// Inclusive lower and upper parameters for the named Int64 column.
+    Between(String, i64, i64),
+}
+
+/// One entry per stored operation. Inputs are in expression order,
+/// including duplicates. Reads refer to the most recent tracked projection.
+#[derive(Debug, PartialEq, Drop)]
+pub enum NamedStep {
+    Project { output: String, inputs: Vec<String>, reads_saved: bool },
+    /// can_rewrite asks whether with_expr_filtered could shorten the stored predicate.
+    Filter { inputs: Vec<String>, reads_saved: bool, can_rewrite: bool },
+    /// Whether a tracked result survives this explicit selection.
+    Select(bool),
+    Limit(usize),
+    /// A join, window or schema-dependent selector ends name tracking.
+    Barrier,
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub struct NamedPlan {
+    pub name: String,
+    pub steps: Vec<NamedStep>,
+    /// Output aliases in request order, excluding row counts without inputs.
+    pub aggregates: Vec<String>,
+    pub sql: SqlPrefilter,
+}
+
+fn prefilter(schema: &Schema, bounds: Option<(&str, DataType, i64, i64)>) -> SqlPrefilter
+    ensures { result ≡ specs.sql_prefilter schema.now.fields (specs.range_now bounds) }
+{
+    let Some((name, ty, low, high)) = bounds else { return SqlPrefilter::NoLeadingRange; };
+    let Some((_, kind)) = schema.position(name) else { return SqlPrefilter::MissingColumn(name.to_string()); };
+    if !same_type(kind, ty) { return SqlPrefilter::TypeMismatch(name.to_string()); }
+    if !same_type(kind, DataType::Int64) { return SqlPrefilter::UnsupportedType(name.to_string()); }
+    if !(low <= high) { return SqlPrefilter::Empty(name.to_string()); }
+    SqlPrefilter::Between(name.to_string(), low, high)
+}
+
+fn mentions(inputs: &[String], name: &str) -> bool
+    ensures { result ≡ specs.mentions inputs.now name.now }
+{
+    for input in inputs {
+        if same_name(input, name) { return true; }
+    }
+    false
+}
+
+fn preceding<'a>(step: &'a Operation, name: &str) -> Option<&'a Expr>
+    ensures { result ≡ specs.preceding step.now name.now }
+{
+    if let Operation::WithExpr(output, expr) = step {
+        if same_name(output, name) { return Some(expr); }
+    }
+    None
+}
+
+fn describe(step: &Operation, name: &str, live: bool, previous: Option<&Expr>) -> (NamedStep, bool)
+    ensures { result ≡ specs.describe_step step.now name.now live previous }
+{
+    match step {
+        Operation::WithExpr(output, expr) => {
+            let inputs = owned(&expr.input_names());
+            let reads_saved = live && mentions(&inputs, name);
+            let next = live || same_name(output, name);
+            (NamedStep::Project { output: output.clone(), inputs, reads_saved }, next)
+        }
+        Operation::Filter(predicate) => {
+            let inputs = owned(&predicate.input_names());
+            let reads_saved = live && mentions(&inputs, name);
+            let can_rewrite = match previous {
+                Some(expr) => expr.would_reuse(name, predicate),
+                None => false,
+            };
+            (NamedStep::Filter { inputs, reads_saved, can_rewrite }, live)
+        }
+        Operation::Select(columns) => {
+            let kept = live && mentions(columns, name);
+            (NamedStep::Select(kept), kept)
+        }
+        Operation::Limit(rows) => (NamedStep::Limit(*rows), live),
+        _ => (NamedStep::Barrier, false),
+    }
+}
+
+fn trace(operations: &[Operation], name: &str) -> (Vec<NamedStep>, bool)
+    ensures { result ≡ specs.trace_named operations.now name.now false None [] }
+{
+    let mut steps = Vec::with_capacity(operations.len());
+    let mut live = false;
+    let mut previous: Option<&Expr> = None;
+    for step in operations {
+        let (description, next) = describe(step, name, live, previous);
+        steps.push(description);
+        live = next;
+        previous = preceding(step, name);
+    }
+    (steps, live)
+}
+
+fn consumers(aggs: &[Agg], name: &str) -> Vec<String>
+    ensures { result ≡ specs.named_consumers aggs.now name.now [] }
+{
+    let mut out = Vec::new();
+    for agg in aggs {
+        if let Some(input) = &agg.input {
+            if same_name(input, name) { out.push(agg.output.clone()); }
+        }
+    }
+    out
+}
+
+impl Scan {
+    pub(super) fn named_plan(&self, schema: &Schema, name: &str, aggs: &[Agg]) -> NamedPlan
+        ensures { result ≡ specs.named_plan self.now.operations schema.now.fields name.now aggs.now }
+    {
+        let sql = prefilter(schema, range(&self.operations));
+        let (steps, live) = trace(&self.operations, name);
+        let aggregates = if live { consumers(aggs, name) } else { Vec::new() };
+        NamedPlan { name: name.to_string(), steps, aggregates, sql }
+    }
+
+    /// Explain a projected name. The schema checks the leading range key
+    /// only. This neither validates the whole plan nor sends SQL.
+    pub fn explain_named(&self, schema: &Schema, name: &str) -> NamedPlan
+        ensures { result ≡ specs.named_plan self.now.operations schema.now.fields name.now [] }
+    {
+        self.named_plan(schema, name, &[])
+    }
+}

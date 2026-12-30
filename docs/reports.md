@@ -35,6 +35,58 @@ Depot 2 shipped 6 units in the morning. Its afternoon shipments had
 `Agg::count` counts the three known quantities and `Agg::size` counts
 all four shipments. Depot 3 had one shipment with no quantity.
 
+## Share a calculated column
+
+Run `./run tests/aggregate_expr.rt` on main. For batches with `team`,
+`sales` and `cost` columns, compute each margin once. Use it to choose
+rows and to calculate both the total and the smallest profit per team.
+
+```rust
+use dataframe::{Agg, Column, GroupReport, RecordBatch, col};
+use dataframe::expr::lit_i64;
+
+let batches = vec![RecordBatch::new(vec![
+    ("team".into(), Column::Int64(vec![Some(2), Some(1), Some(2)])),
+    ("sales".into(), Column::Int64(vec![Some(9), None, Some(8)])),
+    ("cost".into(), Column::Int64(vec![Some(2), Some(3), Some(5)])),
+]).unwrap()];
+let margin = col("sales").sub(col("cost"));
+let positive = col("net").gt(lit_i64(0));
+let output = GroupReport::aggregate_expr_batches(
+    batches, &["team"], &[Agg::sum("net", "profit"), Agg::min("net", "low")],
+    "net", &margin, Some(&positive), 100,
+).unwrap();
+assert_eq!(output.int64("profit").unwrap(), &[Some(10)]);
+assert_eq!(output.int64("low").unwrap(), &[Some(3)]);
+```
+
+The call takes ownership of the input vector. It projects one batch at
+a time and shares the named result with the predicate, keys and aggregates.
+A matching name replaces the old column. Repeating the arithmetic inside
+the predicate evaluates it again. The input vector and group state still
+occupy memory. The test compares three separately projected columns with
+one shared column, including a group with only null margins.
+
+[Measure grouped margin reuse](../benches/margin/README.md) with one
+million rows. The benchmark compares separate calculations, a named
+column with borrowed filtering and the consuming report. It checks
+every group before reporting elapsed time and peak process memory.
+
+The report checks the request first. Each projection finishes before the
+predicate, so a late overflow in that batch can precede a predicate error.
+Only true rows pass. Use `None` to retain nulls as well. The first 100
+retained rows across all batches reach the report, in arrival order.
+Later batches are skipped. A zero limit checks the first batch with no
+rows, and an empty vector gives `NoBatches` for a valid request.
+Use `usize::MAX` for the largest row budget.
+
+This method runs locally on materialized batches. It sends no query to
+a SQL source. A SQL caller can select the required source columns and
+apply any earlier filters whose null and error behavior matches the
+local plan. Moving a filter or limit ahead of the calculation can hide
+an overflow. For Parquet, only [eligible leading comparisons](scans.md#inspect-a-parquet-query)
+can prune row groups. A predicate on a calculated margin stays local.
+
 ## Sort the finished report
 
 Ben's invoice arrives first. You want the final report in alphabetical

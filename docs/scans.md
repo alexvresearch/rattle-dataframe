@@ -56,6 +56,65 @@ A later limit cannot hide an overflow in that projection. A missing
 margin fails the positive test. The scan keeps no values between batches
 for reuse. This local substitution adds no SQL pushdown or Parquet range.
 
+## Inspect a saved column
+
+On main, use `explain_named` to check how a proposed plan reads one
+projection. Here the direct filter still subtracts two columns. Switching
+to `with_expr_filtered` saves that subtraction, and both aggregates
+read the resulting margin.
+
+```rust
+use dataframe::{Agg, DataType, NamedStep, Scan, Schema, SqlPrefilter, col};
+use dataframe::expr::lit_i64;
+
+let schema = Schema::new(&[("team", DataType::Int64),
+    ("price", DataType::Int64), ("cost", DataType::Int64)]).unwrap();
+let margin = col("price").sub(col("cost"));
+let positive = margin.clone().gt(lit_i64(0));
+let source = Scan::new().filter(col("price").ge(lit_i64(5)));
+let direct = source.clone().with_expr("margin", margin.clone()).filter(positive.clone());
+let before = direct.explain_named(&schema, "margin");
+assert!(matches!(&before.steps[2], NamedStep::Filter { can_rewrite: true, .. }));
+
+let report = source.with_expr_filtered("margin", margin, positive)
+    .group_by(&["team"], &[Agg::sum("margin", "profit"), Agg::count("margin", "known")]).unwrap();
+let plan = report.explain_named(&schema, "margin");
+assert!(matches!(&plan.steps[2], NamedStep::Filter {
+    reads_saved: true, can_rewrite: false, ..
+}));
+assert_eq!(plan.aggregates, vec!["profit".to_string(), "known".to_string()]);
+assert_eq!(plan.sql, SqlPrefilter::Between("price".to_string(), 5, i64::MAX));
+```
+
+The steps follow storage order, including the final input selection for
+a grouped report. `inputs` lists each occurrence in expression order.
+`reads_saved` covers both explicit name reads and optimizer substitutions.
+`can_rewrite` asks the same optimizer about the stored predicate immediately
+after that projection. An intervening limit ends the rewrite opportunity
+but keeps the value available. `Select(false)` means the tracked value is
+unavailable after that selection. A join, window or selector reports
+`Barrier` and ends tracking until a new definition. Aggregate aliases
+follow request order. A row count such as `Agg::size` has no input.
+
+### Use a source bound carefully
+
+`plan.sql` checks only the leading integer range against the supplied
+schema. It shares the Parquet range planner and restricts suggestions to
+Int64, the integer input accepted by the [Query adapter](../examples/query/README.md).
+In the example a caller could bind 5 and the largest signed 64-bit integer
+to `WHERE price >= ? AND price <= ?` on a compatible source. Use a trusted
+column mapping. **Keep the local filters.** For `price = 5 OR price = 20`,
+the range also admits 6 through 19. The calculated margin and grouping
+stay local.
+
+`NoLeadingRange` means no supported prefix. `MissingColumn`, `TypeMismatch`
+and `UnsupportedType` identify the blocking key. `Empty` means the integer
+interval contains no values. The report does not validate the rest of the
+plan or authorize skipping validation. Only apply a bound where integer
+and null semantics, row order, batch boundaries and error behavior are
+preserved. Neither scan method sends SQL. The optional adapter executes
+a caller's prepared statement locally after collection.
+
 ## Inspect a Parquet query
 
 On `main`, find the first two readings from station IDs 20 through 29. The file has
@@ -120,6 +179,15 @@ fail planning, including reversed bounds when the reader checks them.
 The reader validates chunk locations even for skipped groups. It skips
 payload decoding and checksum checks in those groups and in unselected
 columns. Within a candidate group it reads each selected chunk in full.
+
+The [paired-filter proof](../proofs/PairedScans.antt) compares the ordered
+rows from candidate groups with the rows from filtering every decoded
+group. It covers one leading pair on a single integer column, including
+reversed operands, empty intervals and missing statistics. It assumes
+valid decoded groups with one key per row, bounds covering every present
+key when used, and truthful all-null claims. It does not check the page
+decoder, physical reads or the contents of skipped pages. The
+[scan tests](../tests/scan.rt) compare both paths on actual files.
 
 ## Process results as they arrive
 

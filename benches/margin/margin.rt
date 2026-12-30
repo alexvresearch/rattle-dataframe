@@ -1,0 +1,91 @@
+// Fresh process per mode and budget. Only the grouped workflow is timed.
+use dataframe::{col, Agg, Column, Expr, GroupReport, RecordBatch};
+use dataframe::expr::lit_i64;
+use std::time::Instant;
+
+fn peak() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") { return line.to_string(); }
+    }
+    panic!("Linux VmHWM unavailable")
+}
+
+fn batch(first: usize, n: usize) -> RecordBatch {
+    let mut sales = Vec::with_capacity(n);
+    let mut cost = Vec::with_capacity(n);
+    for i in first..first + n {
+        sales.push(if i % 31 == 0 { None } else { Some((i * 37 % 101) as i64) });
+        cost.push(if i % 43 == 0 { None } else { Some((i * 7 % 83) as i64) });
+    }
+    RecordBatch::new(vec![
+        ("sales".into(), Column::Int64(sales)),
+        ("cost".into(), Column::Int64(cost)),
+    ]).unwrap()
+}
+
+fn run(mode: &str, batches: Vec<RecordBatch>, limit: usize) -> RecordBatch {
+    let net = col("sales").sub(col("cost"));
+    let direct = mode == "direct";
+    let value: Expr = if direct { net.clone() } else { col("net") };
+    let keep = value.gt(lit_i64(0)).or(col("sales").is_null());
+    let aggs = [
+        Agg::sum(if direct { "a" } else { "net" }, "profit"),
+        Agg::count(if direct { "b" } else { "net" }, "known"),
+        Agg::size("n"),
+    ];
+    if mode == "reuse" {
+        return GroupReport::aggregate_expr_batches(batches, &["net"], &aggs,
+            "net", &net, Some(&keep), limit).unwrap();
+    }
+    let mut report = GroupReport::new(&["net"], &aggs).unwrap();
+    let mut left = limit;
+    for batch in batches {
+        let source = if left == 0 { batch.slice(0, 0) } else { batch };
+        let projected = source.with_expr("net".into(), &net).unwrap();
+        let inputs = if direct {
+            projected.with_expr("a".into(), &net).unwrap().with_expr("b".into(), &net).unwrap()
+        } else { projected };
+        let rows = inputs.filter_expr(&keep).unwrap();
+        let kept = if rows.len() > left { rows.slice(0, left) } else { rows };
+        report.update(&kept).unwrap();
+        left -= kept.len();
+        if left == 0 { break; }
+    }
+    report.finish().unwrap()
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let budget = std::env::args().nth(2).unwrap();
+    assert!(mode == "direct" || mode == "named" || mode == "reuse");
+    assert!(budget == "all" || budget == "cap");
+    let limit = if budget == "all" { usize::MAX } else { 200_003usize };
+    let mut batches = Vec::new();
+    for i in 0..4usize { batches.push(batch(i * 250_000, 250_000)); }
+    let before = peak();
+    let start = Instant::now();
+    let actual = run(&mode, batches, limit);
+    let ns = start.elapsed().as_nanos();
+    let after = peak();
+    assert_eq!(actual.columns().len(), 4);
+    assert_eq!(actual.columns()[0].0, "net");
+    assert_eq!(actual.columns()[1].0, "profit");
+    assert_eq!(actual.columns()[2].0, "known");
+    assert_eq!(actual.columns()[3].0, "n");
+    let keys = actual.int64("net").unwrap();
+    let sums = actual.int64("profit").unwrap();
+    let counts = actual.int64("known").unwrap();
+    let sizes = actual.int64("n").unwrap();
+    println!("{mode} {budget} 1000000 rows {ns} ns before {before} after {after}");
+    for i in 0..actual.len() {
+        let key = keys[i].unwrap_or(-1);
+        let sum = sums[i].unwrap_or(-1);
+        let count = counts[i].unwrap();
+        let size = sizes[i].unwrap();
+        assert!(keys[i].is_none() || key > 0);
+        assert!(sums[i].is_none() || sum > 0);
+        println!("{key} {sum} {count} {size}");
+    }
+    assert_eq!(run(&mode, vec![batch(0, 16)], 0).len(), 0);
+}

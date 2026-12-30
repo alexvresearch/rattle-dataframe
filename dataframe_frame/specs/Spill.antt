@@ -1,0 +1,91 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use Result, Ok, Err, Option, Some, None
+from Rattle.dataframe_frame.types use spill-SpillError, spill-SpillRun, spill-SpillStep
+from native.Bool use eqb, leb, ltb
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use length, take, drop
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+abbrev pub SpillEntry : Type 0
+SpillEntry = ℕ × ℕ
+
+abbrev pub SpillBatch : Type 0
+SpillBatch = Result (spill-SpillRun × List SpillEntry) spill-SpillError
+
+abbrev pub spill_add : ℕ → ℕ → ℕ → Result ℕ spill-SpillError
+spill_add key amount extra =
+  cond (ltb (amount + extra) 18446744073709551616)
+    (Ok (amount + extra)) (Err (spill-SpillError.Overflow key))
+
+abbrev pub spill_state : ℕ → List SpillEntry → Option SpillEntry → spill-SpillRun
+spill_state room closed current = record { room = room; closed = closed; current = current; }
+
+abbrev pub spill_new : ℕ → Result spill-SpillRun spill-SpillError
+spill_new groups = cond (eqb groups 0) (Err spill-SpillError.ZeroBudget)
+  (Ok (spill_state (groups - 1) [] None))
+
+abbrev pub spill_rows : List SpillEntry → Option SpillEntry → List SpillEntry
+spill_rows closed None = closed
+spill_rows closed (Some row) = closed ++ [ row ]
+
+abbrev pub spill_finish : spill-SpillRun → List SpillEntry
+spill_finish s = spill_rows s.closed s.current
+
+abbrev pub spill_same : ℕ → List SpillEntry → ℕ → Result ℕ spill-SpillError → SpillBatch
+spill_same _ _ _ (Err e) = Err e
+spill_same room closed key (Ok sum) = Ok (spill_state room closed (Some (key, sum)), [])
+
+abbrev pub spill_accept : ℕ → List SpillEntry → Option SpillEntry → ℕ → ℕ → SpillBatch
+spill_accept room closed None key amount = Ok (spill_state room closed (Some (key, amount)), [])
+spill_accept room closed (Some prior) key amount =
+  let run = closed ++ [ prior ] in
+  let row = Some (key, amount) in
+  cond (eqb key prior.0)
+    (spill_same room closed key (spill_add key prior.1 amount))
+    (cond (ltb key prior.0 || leb room (length closed))
+      (Ok (spill_state room [] row, run))
+      (Ok (spill_state room run row, [])))
+
+abbrev pub spill_push : spill-SpillRun → ℕ → ℕ → SpillBatch
+spill_push s = spill_accept s.room s.closed s.current
+
+abbrev pub SpillResult : Type 0
+SpillResult = Result (Option spill-SpillStep) spill-SpillError
+
+abbrev pub spill_total : ℕ → Bool → Bool → Result ℕ spill-SpillError → SpillResult
+spill_total _ _ _ (Err e) = Err e
+spill_total key left right (Ok sum) =
+  Ok (Some (record { key = key; total = sum; left = left; right = right; }))
+
+abbrev pub spill_stale : Option ℕ → ℕ → Bool
+spill_stale None _ = false
+spill_stale (Some last) key = leb key last
+
+abbrev pub spill_emit : Option ℕ → ℕ → ℕ → ℕ → Bool → Bool → SpillResult
+spill_emit previous key amount extra left right =
+  cond (spill_stale previous key) (Err (spill-SpillError.Unsorted key))
+    (spill_total key left right (spill_add key amount extra))
+
+-- Consume every occurrence of the smallest available key in one step.
+abbrev pub spill_merge : Option ℕ → Option SpillEntry → Option SpillEntry → SpillResult
+spill_merge previous None None = Ok None
+spill_merge previous (Some a) None = spill_emit previous a.0 a.1 0 true false
+spill_merge previous None (Some b) = spill_emit previous b.0 b.1 0 false true
+spill_merge previous (Some a) (Some b) =
+  cond (ltb a.0 b.0) (spill_emit previous a.0 a.1 0 true false)
+    (cond (ltb b.0 a.0) (spill_emit previous b.0 b.1 0 false true)
+      (spill_emit previous a.0 a.1 b.1 true true))
+
+abbrev pub spill_bytes : SpillEntry → List ℕ
+spill_bytes row = little_endian 8 row.0 ++ little_endian 8 row.1
+
+abbrev pub spill_word : List ℕ → Result ℕ spill-SpillError
+spill_word bytes = cond (eqb (length bytes) 8) (Ok (of_little_endian bytes))
+  (Err (spill-SpillError.RecordSize (length bytes)))
+
+abbrev pub spill_record : List ℕ → Result SpillEntry spill-SpillError
+spill_record bytes =
+  cond (eqb (length bytes) 16)
+    (Ok (of_little_endian (take 8 bytes), of_little_endian (drop 8 bytes)))
+    (Err (spill-SpillError.RecordSize (length bytes)))

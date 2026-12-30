@@ -1,0 +1,114 @@
+-- A successful push preserves the slot budget. A successful merge step
+-- emits the least head exactly once, with the full mathematical sum.
+mod SpillBounds where
+from Prim.Native.Nat use ℕ, suc, zero, ◌/◌, ◌^◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.dataframe_frame.specs.Spill use SpillEntry, spill_state, spill_bytes, spill_record, spill_accept, spill_add, spill_emit, spill_finish, spill_merge, spill_new, spill_push, spill_rows
+from Rattle.dataframe_frame.types use spill-SpillError, spill-SpillRun, spill-SpillStep
+from RattleGenerated.Prelude use Ok, Err, Option, Some, None
+from native.List use length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from std.Path use ◌≡◌
+
+abbrev Page : Type 0
+Page = spill-SpillRun × List SpillEntry
+
+abbrev Fits : ℕ → spill-SpillRun → Type 0
+Fits groups s = (s.room + 1 ≡ groups) × (length s.closed ≤ s.room)
+
+pub starts : (groups : ℕ) (s : spill-SpillRun) → spill_new groups ≡ Ok s → Fits groups s
+starts groups s ok = (grind only ok, grind only ok)
+
+bounded : (room : ℕ) (closed : List SpillEntry) (current : Option SpillEntry) (key amount : ℕ) (page : Page)
+  → length closed ≤ room → spill_accept room closed current key amount ≡ Ok page
+  → Fits (room + 1) page.0 × (length page.1 ≤ room + 1)
+bounded room closed None key amount page fits ok =
+  ((grind only ok, grind only (fits, ok)), grind only ok)
+bounded room closed (Some row) key amount page fits ok =
+  let size = length-append closed [ row ] in
+  ((grind only ok, grind only (fits, ok, size)), grind only (fits, ok, size))
+
+pub push-bound : (s : spill-SpillRun) (key amount : ℕ) (page : Page)
+  → length s.closed ≤ s.room → spill_push s key amount ≡ Ok page
+  → Fits (s.room + 1) page.0 × (length page.1 ≤ s.room + 1)
+push-bound s = bounded s.room s.closed s.current
+
+last-size : (closed : List SpillEntry) (current : Option SpillEntry)
+  → length (spill_rows closed current) ≤ length closed + 1
+last-size closed None = omega
+last-size closed (Some row) = omega only (length-append closed [ row ])
+
+pub finish-bound : (groups : ℕ) (s : spill-SpillRun)
+  → Fits groups s → length (spill_finish s) ≤ groups
+finish-bound groups s (budget, fits) = omega only (budget, fits, last-size s.closed s.current)
+
+pub exact-add : (key amount extra sum : ℕ)
+  → spill_add key amount extra ≡ Ok sum
+  → (sum ≡ amount + extra) × (sum < 18446744073709551616)
+exact-add key amount extra sum ok = (grind only ok, grind only ok)
+
+pub overflow : (key amount extra : ℕ)
+  → 18446744073709551616 ≤ amount + extra
+  → spill_add key amount extra ≡ Err (spill-SpillError.Overflow key)
+overflow key amount extra over = grind only over
+
+-- Each caller carries just the previous key between decisions.
+emitted : (last key amount extra : ℕ) (left right : Bool) (step : spill-SpillStep)
+  → spill_emit (Some last) key amount extra left right ≡ Ok (Some step) → last < step.key
+emitted last key amount extra left right step ok = grind only ok
+
+pub increasing : (last : ℕ) (a b : Option SpillEntry) (step : spill-SpillStep)
+  → spill_merge (Some last) a b ≡ Ok (Some step) → last < step.key
+increasing last None None step ok = grind only ok
+increasing last (Some a) None step ok = emitted last a.0 a.1 0 true false step ok
+increasing last None (Some b) step ok = emitted last b.0 b.1 0 false true step ok
+increasing last (Some a) (Some b) step ok =
+  let one = emitted last a.0 a.1 0 true false step in
+  let two = emitted last b.0 b.1 0 false true step in
+  let both = emitted last a.0 a.1 b.1 true true step in
+  grind only (one, two, both, ok)
+
+pub least : (previous : Option ℕ) (a b : SpillEntry) (step : spill-SpillStep)
+  → spill_merge previous (Some a) (Some b) ≡ Ok (Some step)
+  → (step.key ≤ a.0) × (step.key ≤ b.0)
+least None a b step ok = (grind only ok, grind only ok)
+least (Some last) a b step ok = (grind only ok, grind only ok)
+
+pub tied : (previous : Option ℕ) (key x y : ℕ) (step : spill-SpillStep)
+  → spill_merge previous (Some (key, x)) (Some (key, y)) ≡ Ok (Some step)
+  → (step.key ≡ key) × (step.left ≡ true) × (step.right ≡ true) × (step.total ≡ x + y)
+tied None key x y step ok = (grind only ok, grind only ok, grind only ok, grind only ok)
+tied (Some last) key x y step ok = (grind only ok, grind only ok, grind only ok, grind only ok)
+
+-- The storage boundary is a pair of eight-byte little-endian words.
+read-back : (count n : ℕ) → n < 256 ^ count → of_little_endian (little_endian count n) ≡ n
+read-back zero n small = omega small
+read-back (suc count) n small =
+  let less : n / 256 < 256 ^ count = omega small in
+  let rest = read-back count (n / 256) less in
+  omega rest
+
+pub round-trip : (key amount : ℕ)
+  → key < 18446744073709551616 → amount < 18446744073709551616
+  → spill_record (spill_bytes (key, amount)) ≡ Ok (key, amount)
+round-trip key amount small fits =
+  let first = read-back 8 key small in
+  let second = read-back 8 amount fits in
+  λ i. Ok (first i, second i)
+
+-- A run grows only towards larger keys. On a decrease, the old run is
+-- returned intact and the next one starts at the incoming group.
+pub ordered-growth : (room : ℕ) (closed : List SpillEntry) (prior : SpillEntry)
+  (key amount : ℕ) (page : Page)
+  → spill_accept room closed (Some prior) key amount ≡ Ok page
+  → page.0.closed ≡ closed ++ [ prior ] → prior.0 < key
+ordered-growth room closed prior key amount page ok longer =
+  let size = length-append closed [ prior ] in
+  grind only (size, ok, longer)
+
+pub restart : (room : ℕ) (closed : List SpillEntry) (prior : SpillEntry)
+  (key amount : ℕ) → key < prior.0
+  → spill_accept room closed (Some prior) key amount
+      ≡ Ok (spill_state room [] (Some (key, amount)), closed ++ [ prior ])
+restart room closed prior key amount lower = grind only lower

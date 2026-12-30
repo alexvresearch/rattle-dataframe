@@ -1,0 +1,121 @@
+use dataframe::{Agg, Column, DataType, Input, NamedStep, RecordBatch, Scan, Schema, Selector, SqlPrefilter, TimeUnit, TimeZone, col, parquet};
+use std::io::Cursor;
+use dataframe::expr::{lit_i32, lit_i64};
+
+fn schema() -> Schema {
+    Schema::new(&[("team", DataType::Int64), ("sales", DataType::Int64),
+                  ("cost", DataType::Int64), ("rank", DataType::Int32)]).unwrap()
+}
+
+fn names(xs: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in xs { out.push(x.to_string()); }
+    out
+}
+
+fn main() {
+    let source = schema();
+    let margin = col("sales").sub(col("cost"));
+    let predicate = margin.clone().gt(lit_i64(0));
+    let direct = Scan::new().with_expr("net", margin.clone()).filter(predicate.clone());
+    let before = direct.explain_named(&source, "net");
+    assert_eq!(before.steps, vec![
+        NamedStep::Project { output: "net".into(), inputs: names(&["sales", "cost"]), reads_saved: false },
+        NamedStep::Filter { inputs: names(&["sales", "cost"]), reads_saved: false, can_rewrite: true },
+    ]);
+    assert_eq!(before.sql, SqlPrefilter::NoLeadingRange);
+    assert!(before.aggregates.is_empty());
+
+    let query = Scan::new().filter(col("sales").ge(lit_i64(2)))
+        .with_expr_filtered("net", margin.clone(), predicate.clone())
+        .with_expr("twice", col("net").add(col("net"))).limit(2);
+    let group = query.group_by(&["team"], &[
+        Agg::sum("net", "profit"), Agg::size("rows"), Agg::count("net", "known"), Agg::max("twice", "peak"),
+    ]).unwrap();
+    let explanation = group.explain_named(&source, "net");
+    assert_eq!(explanation.name, "net".to_string());
+    assert_eq!(explanation.steps, vec![
+        NamedStep::Filter { inputs: names(&["sales"]), reads_saved: false, can_rewrite: false },
+        NamedStep::Project { output: "net".into(), inputs: names(&["sales", "cost"]), reads_saved: false },
+        NamedStep::Filter { inputs: names(&["net"]), reads_saved: true, can_rewrite: false },
+        NamedStep::Project { output: "twice".into(), inputs: names(&["net", "net"]), reads_saved: true },
+        NamedStep::Limit(2), NamedStep::Select(true),
+    ]);
+    assert_eq!(explanation.aggregates, names(&["profit", "known"]));
+    assert_eq!(explanation.sql, SqlPrefilter::Between("sales".into(), 2, i64::MAX));
+    assert_eq!(group.explain_named(&source, "twice").aggregates, names(&["peak"]));
+    assert!(group.explain_named(&source, "team").aggregates.is_empty());
+    let rows = RecordBatch::new(vec![
+        ("team".into(), Column::Int64(vec![Some(1); 3])),
+        ("sales".into(), Column::Int64(vec![Some(9), None, Some(7)])),
+        ("cost".into(), Column::Int64(vec![Some(2), Some(1), Some(5)])),
+        ("rank".into(), Column::Int32(vec![Some(1); 3])),
+    ]).unwrap();
+    let result = group.collect_files(&source, [Input::batch(rows)]).unwrap();
+    assert_eq!(result.int64("profit").unwrap(), &[Some(9)]);
+    assert_eq!(result.int64("peak").unwrap(), &[Some(14)]);
+
+    // Shadowing changes the second read. It uses the newly stored sales
+    // column but cannot replace the subtraction with a single load.
+    let alias = Scan::new().with_expr_filtered("sales", margin.clone(), predicate.clone());
+    assert_eq!(alias.explain_named(&source, "sales").steps[1],
+        NamedStep::Filter { inputs: names(&["sales", "cost"]), reads_saved: true, can_rewrite: false });
+    let reversed = Scan::new().with_expr("net", margin.clone())
+        .filter(col("cost").sub(col("sales")).gt(lit_i64(0)));
+    assert_eq!(reversed.explain_named(&source, "net").steps[1],
+        NamedStep::Filter { inputs: names(&["cost", "sales"]), reads_saved: false, can_rewrite: false });
+    let delayed = Scan::new().with_expr("net", margin.clone()).limit(1).filter(predicate);
+    assert_eq!(delayed.explain_named(&source, "net").steps[2],
+        NamedStep::Filter { inputs: names(&["sales", "cost"]), reads_saved: false, can_rewrite: false });
+    let removed = Scan::new().with_expr("net", margin).select(&["team"]);
+    assert_eq!(removed.explain_named(&source, "net").steps[1], NamedStep::Select(false));
+    let blocked = Scan::new().with_expr("net", col("sales")).select_by(Selector::all())
+        .filter(col("net").gt(lit_i64(1))).explain_named(&source, "net");
+    assert_eq!(blocked.steps[1], NamedStep::Barrier);
+    assert_eq!(blocked.steps[2], NamedStep::Filter { inputs: names(&["net"]), reads_saved: false, can_rewrite: false });
+    let clock = Schema::new(&[("ts", DataType::Timestamp(TimeUnit::Millisecond, TimeZone::Utc)),
+        ("sales", DataType::Int64)]).unwrap();
+    let bins = Scan::new().with_expr("net", col("sales"))
+        .resample(&[], "ts", 10, &[Agg::sum("net", "profit"), Agg::size("count")]).unwrap();
+    assert_eq!(bins.explain_named(&clock, "net").aggregates, names(&["profit"]));
+    eligibility(&source);
+    residual();
+    println!("ok named reads, difference opportunities, aggregate consumers and source bounds");
+}
+
+fn eligibility(source: &Schema) {
+    let gap = col("sales").eq(lit_i64(5)).or(lit_i64(20).eq(col("sales")));
+    let query = Scan::new().filter(gap.clone()).filter(col("sales").ge(lit_i64(7)));
+    assert_eq!(query.explain_named(source, "net").sql, SqlPrefilter::Between("sales".into(), 7, 20));
+    assert_eq!(Scan::new().limit(2).filter(gap).explain_named(source, "net").sql,
+        SqlPrefilter::NoLeadingRange);
+    assert_eq!(Scan::new().filter(col("sales").gt(lit_i64(i64::MAX))).explain_named(source, "net").sql,
+        SqlPrefilter::Empty("sales".into()));
+    assert_eq!(Scan::new().filter(col("rank").eq(lit_i32(1))).explain_named(source, "net").sql,
+        SqlPrefilter::UnsupportedType("rank".into()));
+    assert_eq!(Scan::new().filter(col("sales").eq(lit_i32(1))).explain_named(source, "net").sql,
+        SqlPrefilter::TypeMismatch("sales".into()));
+    assert_eq!(Scan::new().filter(col("absent").eq(lit_i64(1))).explain_named(source, "net").sql,
+        SqlPrefilter::MissingColumn("absent".into()));
+    let risky = col("sales").gt(lit_i64(0)).and(col("sales").div(col("cost")).gt(lit_i64(2)));
+    assert_eq!(Scan::new().filter(risky).explain_named(source, "net").sql, SqlPrefilter::NoLeadingRange);
+}
+
+fn residual() {
+    let rows = RecordBatch::new(vec![("sales".into(), Column::Int64(vec![
+        None, Some(4), Some(5), Some(9), Some(20), Some(5), Some(21),
+    ]))]).unwrap();
+    let schema = Schema::union(&[&rows]).unwrap();
+    let expr = col("sales").eq(lit_i64(5)).or(lit_i64(20).eq(col("sales")));
+    let query = Scan::new().filter(expr);
+    let SqlPrefilter::Between(key, low, high) = query.explain_named(&schema, "net").sql
+        else { panic!("missing leading range"); };
+    let mut file = Cursor::new(parquet::write_file(&[rows.clone()]).unwrap());
+    assert_eq!(query.explain_parquet(&mut file).unwrap().range, Some((key.clone(), low, high)));
+    let candidates = rows.filter_expr(&col(&key).ge(lit_i64(low)).and(col(&key).le(lit_i64(high)))).unwrap();
+    assert_eq!(candidates.int64("sales").unwrap(), &[Some(5), Some(9), Some(20), Some(5)]);
+    let expected = query.collect_files(&schema, [Input::batch(rows)]).unwrap();
+    let actual = query.collect_files(&schema, [Input::batch(candidates)]).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual[0].int64("sales").unwrap(), &[Some(5), Some(20), Some(5)]);
+}

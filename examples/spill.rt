@@ -1,0 +1,80 @@
+// Sum shipped units by warehouse with two groups per run. The caller owns
+// the working directory and replaces the totals only after a complete pass.
+use dataframe::{DataFrame, SpillError, SpillRun};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+
+type Row = (u64, u64);
+const DIR: &str = "/tmp/warehouse-totals";
+const ALL: &str = "/tmp/warehouse-totals/all";
+const NEXT: &str = "/tmp/warehouse-totals/next";
+
+#[derive(Debug, Drop)]
+enum Failure {
+    Storage,
+    Group(SpillError),
+}
+
+fn head(file: &mut File) -> Result<Option<Row>, Failure> {
+    let mut record = [0u8; 16];
+    // Only EOF at a record boundary ends a run.
+    if file.read(&mut record[..1]).map_err(|_| Failure::Storage)? == 0 {
+        return Ok(None);
+    }
+    file.read_exact(&mut record[1..]).map_err(|_| Failure::Storage)?;
+    Ok(Some(SpillRun::decode_record(&record).map_err(Failure::Group)?))
+}
+
+fn merge(run: Vec<Row>) -> Result<(), Failure> {
+    let mut old = File::open(ALL).map_err(|_| Failure::Storage)?;
+    let mut out = OpenOptions::new().write(true).create(true).truncate(true)
+        .open(NEXT).map_err(|_| Failure::Storage)?;
+    let mut previous = None;
+    let mut left = head(&mut old)?;
+    let mut rows = run.into_iter();
+    let mut right = rows.next();
+    loop {
+        let Some(step) = SpillRun::merge(previous, left, right).map_err(Failure::Group)? else { break; };
+        SpillRun::write_record(&mut out, (step.key, step.total)).map_err(|_| Failure::Storage)?;
+        previous = Some(step.key);
+        if step.left { left = head(&mut old)?; }
+        if step.right { right = rows.next(); }
+    }
+    out.flush().map_err(|_| Failure::Storage)?;
+    Ok(())
+}
+
+fn store(run: Vec<Row>) -> Result<(), Failure> {
+    if !run.is_empty() {
+        merge(run)?;
+        fs::rename(NEXT, ALL).map_err(|_| Failure::Storage)?;
+    }
+    Ok(())
+}
+
+fn report(input: &DataFrame<Row>) -> Result<(), Failure> {
+    fs::write(ALL, "").map_err(|_| Failure::Storage)?;
+    let mut state = SpillRun::new(2).map_err(Failure::Group)?;
+    for &(warehouse, units) in input.rows() {
+        let (next, run) = state.push(warehouse, units).map_err(Failure::Group)?;
+        store(run)?;
+        state = next;
+    }
+    store(state.finish())?;
+    let mut totals = File::open(ALL).map_err(|_| Failure::Storage)?;
+    while let Some((key, total)) = head(&mut totals)? {
+        println!("warehouse {} shipped {}", key, total);
+    }
+    Ok(())
+}
+
+fn main() {
+    let shipments = DataFrame::new(vec![
+        (1u64, 2u64), (1, 3), (2, 9), (4, 5), (1, 8), (3, 6), (4, 7),
+    ]);
+    // Never reuse or clean up a directory we did not create.
+    fs::create_dir(DIR).unwrap();
+    let result = report(&shipments);
+    fs::remove_dir_all(DIR).unwrap();
+    result.unwrap();
+}

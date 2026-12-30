@@ -1,0 +1,101 @@
+// Reconcile shipments with orders without holding either index in RAM.
+// File records are (order number, original row position).
+use dataframe::{SpillError, SpillJoin, SpillJoinError, SpillProbe, SpillRun};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+
+const DIR: &str = "/tmp/delivery-join";
+const ORDER: &str = "/tmp/delivery-join/order";
+const PARTS: u64 = 3;
+const PAGE: usize = 2;
+
+#[derive(Debug, Drop)]
+enum Failure {
+    Storage,
+    Record(SpillError),
+    Join(SpillJoinError),
+}
+
+fn name(side: &str, part: u64) -> String { format!("{}/{}-{}", DIR, side, part) }
+
+fn create(path: &str) -> Result<File, Failure> {
+    OpenOptions::new().write(true).create(true).truncate(true).open(path).map_err(|_| Failure::Storage)
+}
+
+fn buckets(side: &str) -> Result<Vec<File>, Failure> {
+    let mut files = Vec::new();
+    for part in 0u64..PARTS { files.push(create(&name(side, part))?); }
+    Ok(files)
+}
+
+fn next_row(file: &mut File) -> Result<Option<(u64, u64)>, Failure> {
+    let mut record = [0u8; 16];
+    if file.read(&mut record[..1]).map_err(|_| Failure::Storage)? == 0 { return Ok(None); }
+    file.read_exact(&mut record[1..]).map_err(|_| Failure::Storage)?;
+    Ok(Some(SpillRun::decode_record(&record).map_err(Failure::Record)?))
+}
+
+fn index_orders(state: &SpillJoin) -> Result<(), Failure> {
+    let mut right = buckets("right")?;
+    let mut order = create(ORDER)?;
+    for (i, key) in [8u64, 5, 2, 5, 3, 5, 8].into_iter().enumerate() {
+        let part = state.partition(key) as usize;
+        SpillRun::write_record(&mut right[part], (key, i as u64)).map_err(|_| Failure::Storage)?;
+        SpillRun::write_record(&mut order, (key, i as u64)).map_err(|_| Failure::Storage)?;
+    }
+    for file in right.iter_mut() { file.flush().map_err(|_| Failure::Storage)?; }
+    order.flush().map_err(|_| Failure::Storage)
+}
+
+// No partition has to fit in memory. Drain each output page before the next read.
+fn visit(mut probe: SpillProbe, path: &str) -> Result<SpillJoin, Failure> {
+    let mut file = File::open(path).map_err(|_| Failure::Storage)?;
+    let mut page = Vec::with_capacity(PAGE);
+    loop {
+        page.clear();
+        while page.len() < PAGE {
+            let Some(row) = next_row(&mut file)? else { break; };
+            page.push(row);
+        }
+        if page.is_empty() { break; }
+        let (next, pairs) = probe.page(&page).map_err(Failure::Join)?;
+        for pair in pairs { println!("{:?}", pair); }
+        probe = next;
+    }
+    let (state, extra) = probe.finish().map_err(Failure::Join)?;
+    if let Some(pair) = extra { println!("{:?}", pair); }
+    Ok(state)
+}
+
+fn deliveries(mut state: SpillJoin) -> Result<SpillJoin, Failure> {
+    let mut left = buckets("left")?;
+    for (i, key) in [5u64, 3, 5, 7].into_iter().enumerate() {
+        let part = state.partition(key);
+        SpillRun::write_record(&mut left[part as usize], (key, i as u64)).map_err(|_| Failure::Storage)?;
+        let probe = state.probe(key, i as u64).map_err(Failure::Join)?;
+        state = visit(probe, &name("right", part))?;
+    }
+    for file in left.iter_mut() { file.flush().map_err(|_| Failure::Storage)?; }
+    Ok(state)
+}
+
+fn report() -> Result<usize, Failure> {
+    let join = SpillJoin::full(PARTS, PAGE, 11).map_err(Failure::Join)?;
+    index_orders(&join)?;
+    let mut state = deliveries(join)?;
+    let mut order = File::open(ORDER).map_err(|_| Failure::Storage)?;
+    while let Some((key, pos)) = next_row(&mut order)? {
+        let part = state.partition(key);
+        let probe = state.unmatched(key, pos).map_err(Failure::Join)?;
+        state = visit(probe, &name("left", part))?;
+    }
+    Ok(state.remaining())
+}
+
+fn main() {
+    // Only remove our own newly created directory. Close files before cleanup.
+    fs::create_dir(DIR).unwrap();
+    let result = report();
+    fs::remove_dir_all(DIR).unwrap();
+    assert_eq!(result.unwrap(), 0);
+}
