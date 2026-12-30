@@ -1,0 +1,113 @@
+use dataframe::{SpillBuffer, SpillJoin, SpillRun};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+
+fn guards() {
+    use dataframe::SpillBufferError::*;
+    assert_eq!(SpillBuffer::new(0, 64).unwrap_err(), NoPartitions);
+    for bytes in [0usize, 15, 16, 31] {
+        assert_eq!(SpillBuffer::new(2, bytes).unwrap_err(), TooSmall(bytes));
+    }
+    let mut b = SpillBuffer::new(2, 63).unwrap();
+    assert_eq!(b.capacity(), 1);
+    assert_eq!(b.partition(2), Err(UnknownPartition(2)));
+    assert!(b.partition(0).unwrap().is_empty());
+    assert_eq!(b.push(2, 9), Ok(true));
+    assert_eq!(b.push(1, 10), Err(Full));
+    assert_eq!(b.push(1, 9), Err(Full));
+    let bytes = b.partition(0).unwrap();
+    assert_eq!(SpillRun::decode_record(&bytes).unwrap(), (2, 9));
+    b.clear();
+    assert_eq!(b.push(1, 9), Err(Unsorted(9)));
+    assert_eq!(b.push(1, 8), Err(Unsorted(8)));
+    assert!(b.partition(1).unwrap().is_empty());
+    assert_eq!(b.push(u64::MAX, u64::MAX), Ok(true));
+    assert_eq!(SpillRun::decode_record(&b.partition(1).unwrap()).unwrap(), (u64::MAX, u64::MAX));
+    assert_eq!(SpillBuffer::new(u64::MAX, usize::MAX).unwrap().capacity(), 65536);
+    println!("ok shared byte limit, retained state on error and cross-flush positions");
+}
+
+fn drain(b: &mut SpillBuffer, part: u64, out: &mut Vec<u8>) {
+    let block = b.partition(part).unwrap();
+    assert!(block.len() <= 16 * b.capacity());
+    out.extend_from_slice(&block);
+    b.clear();
+}
+
+fn splits() {
+    let join = SpillJoin::full(3, 1, 64).unwrap();
+    let keys = [7u64, 7, 1, 7, 7, 3, 0, 7, 7, 7, 7, 2, 7, 7, 7, 7, 7];
+    for part in 0u64..3 {
+        let mut reference = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            if join.partition(*key) == part {
+                SpillRun::write_record(&mut reference, (*key, i as u64)).unwrap();
+            }
+        }
+        for slots in 1usize..6 {
+            for split in 0usize..=keys.len() {
+                let mut b = SpillBuffer::new(3, 32 * slots).unwrap();
+                let mut bytes = Vec::new();
+                for i in 0usize..keys.len() {
+                    if i == split { drain(&mut b, part, &mut bytes); }
+                    if b.push(keys[i], i as u64).unwrap() { drain(&mut b, part, &mut bytes); }
+                }
+                drain(&mut b, part, &mut bytes);
+                assert_eq!(bytes, reference);
+            }
+        }
+    }
+    println!("ok every source split, one to five slots, skew and collisions");
+}
+
+const DIR: &str = "/tmp/df-spill-buffer-test";
+const INDEX: &str = "/tmp/df-spill-buffer-test/index";
+const REPLAY: &str = "/tmp/df-spill-buffer-test/replay";
+
+// Fail the replay after real index data has reached disk. The caller must
+// discard the directory even if every earlier write succeeded.
+fn write_index(room: &mut [u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(INDEX)?;
+    let mut mirror = OpenOptions::new().write(true).create(true).truncate(true).open(REPLAY)?;
+    let mut b = SpillBuffer::new(1, 64).unwrap();
+    let mut sink = room;
+    for i in 0u64..4 {
+        if b.push(3, i).unwrap() {
+            let bytes = b.partition(0).unwrap();
+            file.write_all(&bytes)?;
+            file.flush()?;
+            // Mirror exactly the prefix accepted by the bounded writer.
+            let before = sink.len();
+            let result = sink.write_all(&bytes);
+            mirror.write_all(&bytes[..before - sink.len()])?;
+            mirror.flush()?;
+            result?;
+            b.clear();
+        }
+    }
+    Ok(())
+}
+
+fn cleanup() {
+    for size in [0usize, 1, 15, 16, 31, 32, 47, 63, 64] {
+        fs::create_dir(DIR).unwrap();
+        let mut replay = [0u8; 64];
+        let result = write_index(&mut replay[..size]);
+        let prefix = fs::read(REPLAY).unwrap();
+        let index = fs::read(INDEX).unwrap();
+        fs::remove_dir_all(DIR).unwrap();
+        assert_eq!(result.is_ok(), size == 64);
+        assert_eq!(index.len(), if size < 32 { 32 } else { 64 });
+        assert_eq!(&prefix[..], &replay[..size]);
+        assert_eq!(&replay[..size], &index[..size]);
+        assert!(File::open(INDEX).is_err());
+        assert!(File::open(REPLAY).is_err());
+    }
+    println!("ok short writes discard incomplete index and replay files");
+}
+
+fn main() {
+    guards();
+    splits();
+    cleanup();
+}

@@ -1,0 +1,101 @@
+-- Projecting an index block commutes with every source split. In the
+-- worst case all rows target one partition, including all collisions.
+mod SpillBuffer where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe_frame.specs.Spill use SpillEntry, spill_bytes
+from Rattle.dataframe_frame.specs.SpillJoin use index_follows, index_partition
+from Rattle.dataframe_frame.specs.SpillBuffer use buffer_new, buffer_push, buffer_clear, buffer_partition, buffer_add, buffer_bytes
+from Rattle.dataframe_frame.types use spill_buffer-SpillBuffer as Buffer, spill_buffer-SpillBufferError as Failure
+from RattleGenerated.Prelude use Some, Ok, Err
+from native.Bool use eqb
+from native.List use length, length-append
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Fits : ℕ → Buffer → Type 0
+Fits bytes s = (0 < s.slots) × (s.slots ≤ 65536) × (32 * s.slots ≤ bytes) × (length s.entries ≤ s.slots)
+
+pub starts : (parts bytes : ℕ) (s : Buffer) → buffer_new parts bytes ≡ Ok s → Fits bytes s
+starts parts bytes s ok = (grind only ok, grind only ok, grind only ok, grind only ok)
+
+pub accepted : (bytes : ℕ) (s next : Buffer) (key position : ℕ) (full : Bool)
+  → Fits bytes s → buffer_push s key position ≡ (next, Ok full)
+  → Fits bytes next × (next.entries ≡ s.entries ++ [ (key, position) ])
+    × (index_follows s.last position ≡ true) × (next.last ≡ Some position)
+accepted bytes s next key position full (positive, capped, fits, _) ok =
+  let size = length-append s.entries [ (key, position) ] in
+  ((grind only (ok, positive), grind only (ok, capped), grind only (ok, fits), grind only (ok, size)),
+   grind only ok, grind only ok, grind only ok)
+
+pub rejected : (s next : Buffer) (key position : ℕ) (error : Failure)
+  → buffer_push s key position ≡ (next, Err error) → next ≡ s
+rejected s next key position error failed = grind only failed
+
+pub reused : (bytes : ℕ) (s : Buffer) → Fits bytes s
+  → Fits bytes (buffer_clear s) × ((buffer_clear s).last ≡ s.last)
+reused bytes s (positive, capped, fits, _) = ((positive, capped, fits, omega), refl)
+
+-- Each selected entry contributes exactly the two words of write_record.
+abbrev piece : ℕ → ℕ → SpillEntry → List ℕ
+piece parts part row = cond (eqb (index_partition parts row.0) part) (spill_bytes row) []
+
+abbrev pub ordered : ℕ → ℕ → List SpillEntry → List ℕ
+ordered _ _ [] = []
+ordered parts part (row ∷ rows) = piece parts part row ++ ordered parts part rows
+
+added : (parts part : ℕ) (row : SpillEntry) (out : List ℕ)
+  → buffer_add parts part row out ≡ out ++ piece parts part row
+added parts part row out = by-key (eqb (index_partition parts row.0) part)
+  where
+    by-key : (keep : Bool) → cond keep ((out ++ little_endian 8 row.0) ++ little_endian 8 row.1) out
+      ≡ out ++ cond keep (spill_bytes row) []
+    by-key true = append_assoc out (little_endian 8 row.0) (little_endian 8 row.1)
+    by-key false = sym (append-nil out)
+
+pub stable : (parts part : ℕ) (rows : List SpillEntry) (out : List ℕ)
+  → buffer_bytes parts part rows out ≡ out ++ ordered parts part rows
+stable parts part [] out = sym (append-nil out)
+stable parts part (row ∷ rows) out =
+  stable parts part rows (buffer_add parts part row out)
+  ∙ ap (λ it. it ++ ordered parts part rows) (added parts part row out)
+  ∙ append_assoc out (piece parts part row) (ordered parts part rows)
+
+split : (parts part : ℕ) (left right : List SpillEntry)
+  → ordered parts part (left ++ right) ≡ ordered parts part left ++ ordered parts part right
+split parts part [] right = refl
+split parts part (row ∷ rest) right =
+  ap (λ it. piece parts part row ++ it) (split parts part rest right)
+  ∙ sym (append_assoc (piece parts part row) (ordered parts part rest) (ordered parts part right))
+
+pub split-order : (parts part : ℕ) (left right : List SpillEntry)
+  → buffer_bytes parts part (left ++ right) []
+    ≡ buffer_bytes parts part left [] ++ buffer_bytes parts part right []
+split-order parts part left right =
+  stable parts part (left ++ right) [] ∙ split parts part left right
+  ∙ sym (λ i. stable parts part left [] i ++ stable parts part right [] i)
+
+piece-size : (row : SpillEntry) (keep : Bool) → length (cond keep (spill_bytes row) []) ≤ 16
+piece-size row false = omega
+piece-size row true = omega
+
+size-bound : (parts part : ℕ) (rows : List SpillEntry)
+  → length (ordered parts part rows) ≤ 16 * length rows
+size-bound parts part [] = omega
+size-bound parts part (row ∷ rest) =
+  let first : length (piece parts part row) ≤ 16 = piece-size row (eqb (index_partition parts row.0) part) in
+  omega (first, size-bound parts part rest, length-append (piece parts part row) (ordered parts part rest))
+
+-- Charge the entire staging allocation, even when only partly occupied.
+pub byte-budget : (bytes : ℕ) (s : Buffer) (part : ℕ) (out : List ℕ)
+  → Fits bytes s → buffer_partition s part ≡ Ok out → 16 * s.slots + length out ≤ bytes
+byte-budget bytes s part out (_, _, fits, few) ok =
+  let same : out ≡ buffer_bytes s.parts part s.entries [] = grind only ok in
+  let size = ap length (same ∙ stable s.parts part s.entries []) in
+  omega (fits, few, size, size-bound s.parts part s.entries)
+
+-- The encoder reserves room even for rows that route elsewhere.
+pub requested-budget : (bytes : ℕ) (s : Buffer) → Fits bytes s
+  → 16 * s.slots + 16 * length s.entries ≤ bytes
+requested-budget bytes s (_, _, fits, few) = omega only (fits, few)

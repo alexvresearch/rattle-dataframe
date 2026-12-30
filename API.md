@@ -725,6 +725,37 @@ be detected from positions. A hot key can require repeated disk scans,
 including a scan for each replayed row. Existing scans and `JoinIndex`
 still use resident lookup tables.
 
+#### Build partition files with a shared byte budget
+
+Use one `SpillBuffer::new(parts, bytes)` per input, with the same
+partition count as the join. Zero partitions give `NoPartitions`.
+Fewer than 32 bytes give `TooSmall(bytes)`. The buffer reserves
+`capacity() = min(bytes / 32, 65536)` slots across **all** partitions.
+Each slot accounts for a 16-byte pair and up to 16 bytes of encoded
+output, even if every key goes to one file. The delivery example reuses
+a 64-byte allowance by finishing the right index before starting the left.
+
+1. Call `buffer.push(key, position)` with positions strictly increasing
+   across input batches. `Ok(true)` accepts the entry and fills the last
+   slot. Drain now. A further push gives `Full` before checking order.
+   With space available, a repeated or decreasing position gives
+   `Unsorted(position)`. Neither error changes the buffer.
+2. To drain a full or partial block, call `buffer.partition(part)` for
+   each number in `0..parts`. Other numbers give `UnknownPartition(part)`.
+   Append each nonempty byte vector with `write_all` and flush. Release
+   that vector before requesting the next. The records match
+   `SpillRun::write_record` in source order across arbitrary block splits.
+3. Call `buffer.clear()` only after all partitions succeed. This keeps
+   the last position for the next push. Drain the final partial block
+   at EOF. On failure discard the temporary directory, including any
+   replay file. Retrying a partially appended block can duplicate rows.
+
+The encoder scans each block once per partition. The byte allowance
+covers requested storage for entries and one encoded partition. Budget
+separately for fixed state, allocator overhead or excess capacity, input
+and probe pages, I/O buffers, and any output vectors retained together.
+The caller owns file cleanup and must ensure each block is appended once.
+
 ### Reindex by named keys
 
 `source.reindex(&requests, &["store", "month"])` borrows two

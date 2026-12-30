@@ -1,0 +1,82 @@
+//! Stage one block of index entries across every partition. Emit one
+//! partition at a time, so neither skew nor fan-out multiplies the budget.
+ghost { from std.List use [] };
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum SpillBufferError {
+    NoPartitions,
+    TooSmall(usize),
+    Full,
+    Unsorted(u64),
+    UnknownPartition(u64),
+}
+
+#[derive(Debug, Drop)]
+pub struct SpillBuffer {
+    parts: u64,
+    slots: usize,
+    entries: Vec<(u64, u64)>,
+    last: Option<u64>,
+}
+
+fn encode(parts: u64, part: u64, rows: &[(u64, u64)]) -> Vec<u8>
+    ensures { result ≡ specs.buffer_bytes parts part rows.now [] }
+{
+    let mut out = Vec::with_capacity(16 * rows.len().min(65536));
+    for row in rows {
+        if super::spill_join::partition(parts, row.0) == part {
+            out.extend_from_slice(&row.0.to_le_bytes());
+            out.extend_from_slice(&row.1.to_le_bytes());
+        }
+    }
+    out
+}
+
+impl SpillBuffer {
+    /// Reserve one 16-byte index entry and room for its encoding per slot.
+    /// A block holds at most 65,536 entries even with a larger allowance.
+    pub fn new(parts: u64, bytes: usize) -> Result<Self, SpillBufferError>
+        ensures { result ≡ specs.buffer_new parts bytes }
+    {
+        if parts == 0 { return Err(SpillBufferError::NoPartitions); }
+        if bytes < 32 { return Err(SpillBufferError::TooSmall(bytes)); }
+        let slots = (bytes / 32).min(65536);
+        Ok(Self { parts, slots, entries: Vec::with_capacity(slots), last: None })
+    }
+
+    /// Maximum number of entries in the whole block, across all keys.
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ self.now.slots }
+    { self.slots }
+
+    /// True means the entry was accepted and the block is now full.
+    /// Failures leave the entire block available for retry or inspection.
+    pub fn push(&mut self, key: u64, position: u64) -> Result<bool, SpillBufferError>
+        ensures { (self.new, result) ≡ specs.buffer_push self.old key position }
+    {
+        if self.entries.len() >= self.slots { return Err(SpillBufferError::Full); }
+        if !super::spill_join::follows(self.last, position) {
+            return Err(SpillBufferError::Unsorted(position));
+        }
+        self.entries.push((key, position));
+        self.last = Some(position);
+        Ok(self.entries.len() == self.slots)
+    }
+
+    /// Append these bytes to the corresponding index file. Release them
+    /// before requesting another partition. Empty partitions give no bytes.
+    pub fn partition(&self, part: u64) -> Result<Vec<u8>, SpillBufferError>
+        ensures { result ≡ specs.buffer_partition self.now part }
+    {
+        if part >= self.parts { return Err(SpillBufferError::UnknownPartition(part)); }
+        Ok(encode(self.parts, part, &self.entries))
+    }
+
+    /// After all partitions have been written, reuse the allocation.
+    /// Position validation continues across this boundary.
+    pub fn clear(&mut self)
+        ensures { self.new ≡ specs.buffer_clear self.old }
+    {
+        self.entries.clear();
+    }
+}
