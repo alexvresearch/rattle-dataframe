@@ -48,3 +48,52 @@ pub fn project(
         panics_only_if { ⊥ }
     { price(row) }))
 }
+
+/// One order holds its ID and the weights of its parcels in grams.
+/// Reject excessive length before reading weights. Otherwise report the
+/// first overweight parcel or the full invoice in cents.
+#[total]
+#[never_panics]
+pub fn invoice(order: &(usize, Vec<u32>)) -> Result<(usize, u64), (usize, Option<usize>)>
+    ensures { result ≡ specs.invoice order.now }
+{
+    if order.1.len() > 4096 {
+        return Err((order.0, None));
+    }
+    let mut index = 0usize;
+    let mut total = 0u64;
+    for weight in &order.1 {
+        if *weight > 30000 {
+            return Err((order.0, Some(index)));
+        }
+        total += 300 + 2 * (*weight as u64);
+        index += 1;
+    }
+    Ok((order.0, total))
+}
+
+/// Aggregate independent orders in parallel. Keep invoice order and the
+/// lowest failing order index, even if a later order fails sooner.
+#[partial]
+pub fn invoices(
+    pool: &Pool, orders: &DataFrame<(usize, Vec<u32>)>, max_orders: usize,
+) -> Option<Result<Vec<(usize, u64)>, IndexedError<(usize, Option<usize>)>>>
+    ensures refused { result ≡ None → max_orders < length orders.now.rows }
+    ensures accepted {
+        (response : _) → result ≡ Some response →
+          (length orders.now.rows ≤ max_orders)
+          × ((answer : _) × Tries (λ row value. Lift (value ≡ specs.invoice row.now))
+                0 orders.now.rows [] answer
+            × ((values : _) → response ≡ Ok values → answer ≡ Ok values)
+            × ((failure : _) → response ≡ Err failure → answer ≡ Err (failure.index, failure.error)))
+    }
+{
+    if orders.len() > max_orders {
+        return None;
+    }
+    Some(pool.try_map(orders.rows(), |row|
+        requires { ⊤ }
+        ensures { result ≡ specs.invoice row.now }
+        panics_only_if { ⊥ }
+    { invoice(row) }))
+}

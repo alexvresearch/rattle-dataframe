@@ -103,3 +103,88 @@ These measurements used the [pinned image](../../toolchain.sh) on an
 Apple M4 Pro with an eight-CPU Colima VM, translating Linux x86-64 with
 Rosetta. Repeat the comparison with the actual projection and deployment
 CPU before choosing a pool.
+
+## Invoice independent orders
+
+When each row already contains all parcels from one order, use the
+[partition example](partitions.rt). A row is an order ID and a vector of
+weights in grams. The worker sums the same tariff across that vector.
+There is no grouping step. Equal IDs in two rows still yield two invoices.
+For example, `[(8, []), (8, [0, 30000]), (2, [17])]` gives
+`[(8, 0), (8, 60600), (2, 334)]` in cents.
+
+By default use `orders.try_select(|row| invoice(row))` for a serial table.
+For a bounded parallel call, pass `invoices(&pool, &orders, max_orders)`.
+It returns `None` before dispatch when the order count exceeds the cap.
+Otherwise it returns either `Some(Ok(bills))` in input order or
+`Some(Err(failure))` for the first failing row. At that zero-based
+`failure.index`, read `failure.error` as follows.
+
+* `(id, None)` means the order has more than 4,096 parcels. Length is
+  checked before any weight, even if the first parcel is overweight.
+* `(id, Some(i))` gives the zero-based position of the first weight over
+  30,000 grams in that order.
+
+The total `invoice` contract uses an ordered fold. The loop accounts for
+at most 60,300 cents per parcel, so the largest bill is 246,988,800 cents.
+The same Bazel target above covers the fold and the adapter's ordered
+success and failure contract. Only the adapter inherits the scheduler's
+termination limitation.
+
+The fold borrows the weights and keeps just an index and a running sum.
+Each admitted call reads at most 4,096 weights per order and produces at
+most `max_orders` bills. Allow for simultaneous temporary and merged
+output vectors as in the parcel example, plus the preexisting input and
+each concurrent caller. The order limit bounds logical work and output
+count. It does not constrain input storage or enforce a byte budget.
+Parallel splits between orders. A large order runs on one worker.
+
+From the DataFrame root, run the independent checks and measurement.
+
+```sh
+sh examples/parallel/run.sh /path/to/rattle-parallel partitions
+sh examples/parallel/run.sh /path/to/rattle-parallel partition-bench > orders.csv
+```
+
+Both modes compare with serial `try_select` using the original single-parcel
+`price` function. Nested calls request one, two and four callers sharing
+the corresponding pool. The checks cover exact and exceeded budgets,
+empty orders, repeated IDs, and competing failures within and across rows.
+
+The benchmark then times one caller at grain 16 using `invoice` in both
+methods. For each of 64, 512 and 4,096 orders, balanced input puts 512
+parcels in every order. Clustered input puts 4,096 parcels in each of the
+first eighth of the orders and leaves the rest empty. Both use the same
+sequence of grams cycling through 0 to 30,000. This tests how concentrating
+work in a few adjacent rows affects scheduling.
+
+After one warmup pair, eight pairs alternate the first method. Timing
+includes producing the complete bill vector. Every sample checks all rows
+outside the timer, and printing follows each group of pairs. Read the
+288 CSV observations in pairs by requested budget, actual workers, order
+count, shape and round. Compare parallel nanoseconds divided by serial
+nanoseconds. Ratios below one favor the adapter on that workload.
+
+### When to split the work
+
+In the same translated Linux environment as the projection comparison,
+four workers took less time than `try_select` in all 32 pairs at 512 and
+4,096 orders. At 64 orders they took longer in all 16 pairs. Each cell
+below gives the median of eight paired time ratios.
+
+| Orders | Distribution | One worker | Two workers | Four workers |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | Balanced | 0.64 | 1.47 | 1.77 |
+| 64 | Clustered | 0.61 | 1.77 | 2.40 |
+| 512 | Balanced | 0.64 | 0.59 | 0.44 |
+| 512 | Clustered | 0.65 | 0.73 | 0.46 |
+| 4,096 | Balanced | 0.64 | 0.50 | 0.24 |
+| 4,096 | Clustered | 0.65 | 0.67 | 0.36 |
+
+At 4,096 balanced orders, median elapsed time was 0.87 ms for
+`try_select` and 0.21 ms for the four-worker adapter. Both call the
+same invoice function. The one-worker adapter already takes less time
+than `try_select`, so the improvement combines implementation differences
+with the effect of adding workers. These inputs arrive partitioned.
+Include any cost of grouping raw records when testing your own data.
+The pool remains opt-in.

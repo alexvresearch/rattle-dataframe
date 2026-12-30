@@ -2,13 +2,14 @@
 # Use a committed Parallel snapshot without adding it to the DataFrame library.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "Usage: $0 /path/to/rattle-parallel [bench]" >&2
+    echo "Usage: $0 /path/to/rattle-parallel [check|bench|partitions|partition-bench]" >&2
     exit 2
 fi
 mode=${2:-check}
 case "$mode" in
-    check|bench) ;;
-    *) echo "expected check or bench" >&2; exit 2 ;;
+    check|bench) program=main.rt ;;
+    partitions|partition-bench) program=partitions.rt ;;
+    *) echo "expected check, bench, partitions or partition-bench" >&2; exit 2 ;;
 esac
 peer=$(cd "$1" && pwd -P)
 pin=eef7088f47d8dc3dfc2b24f78c51fbb805bc87ee
@@ -20,7 +21,7 @@ mkdir "$stage/parallel"
 git -C "$peer" archive "$pin" src layout/src mapping/src inplace/src owning/src searching/src sorting/src streams/src > "$stage/peer.tar"
 tar -xf "$stage/peer.tar" -C "$stage/parallel"
 cp -R examples/parallel/src "$stage/adapter"
-cp examples/parallel/main.rt "$stage/"
+cp "examples/parallel/$program" "$stage/main.rt"
 for crate in dataframe_frame dataframe_floats; do
     cp -R "$crate/src" "$stage/$crate"
 done

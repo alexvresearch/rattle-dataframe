@@ -1,0 +1,137 @@
+use dataframe_frame::DataFrame;
+use parallel::Pool;
+use parcel_projection::{invoice, invoices, price};
+use std::time::Instant;
+
+type Order = (usize, Vec<u32>);
+type Bill = (usize, u64);
+type Failure = (usize, Option<usize>);
+
+// Independent oracle, including the order of validation within each partition.
+fn reference(order: &Order) -> Result<Bill, Failure> {
+    let id = order.0;
+    let grams = &order.1;
+    if grams.len() > 4096 { return Err((id, None)); }
+    let mut cents = 0u64;
+    for (i, weight) in grams.iter().enumerate() {
+        match price(&(id, *weight)) {
+            Ok((_, amount)) => cents += amount,
+            Err(parcel) => return Err((parcel, Some(i))),
+        }
+    }
+    Ok((id, cents))
+}
+
+fn check(pool: &Pool, rows: Vec<Order>, limit: usize) {
+    let orders = DataFrame::new(rows);
+    let result = invoices(pool, &orders, limit);
+    if orders.len() > limit {
+        assert!(result.is_none());
+        return;
+    }
+    let next = std::cell::Cell::new(0usize);
+    let expected = orders.try_select(|row| {
+        let index = next.get();
+        next.set(index + 1);
+        match reference(row) {
+            Ok(bill) => Ok(bill),
+            Err(error) => Err((index, error)),
+        }
+    });
+    match expected {
+        Ok(bills) => assert_eq!(result.unwrap().unwrap(), bills.into_rows()),
+        Err(failure) => {
+            let bad = result.unwrap().unwrap_err();
+            assert_eq!((bad.index, bad.error), failure);
+        },
+    }
+}
+
+fn orders(n: usize, clustered: bool) -> Vec<Order> {
+    let mut rows = Vec::with_capacity(n);
+    let mut item = 0usize;
+    for i in 0..n {
+        let count = if !clustered { 512 } else if i < n / 8 { 4096 } else { 0 };
+        let mut grams = Vec::with_capacity(count);
+        for _ in 0..count {
+            grams.push((item % 30001) as u32);
+            item += 1;
+        }
+        rows.push((n - i, grams));
+    }
+    assert_eq!(item, n * 512);
+    rows
+}
+
+fn parity(pool: &Pool) {
+    check(pool, vec![], 0);
+    check(pool, vec![(8, vec![]), (8, vec![0, 30000]), (2, vec![17])], 3);
+    check(pool, vec![(9, vec![30001])], 0);
+    check(pool, vec![(7, vec![30000; 4096])], 1);
+    check(pool, vec![(5, vec![u32::MAX; 4097])], 1);
+    check(pool, orders(64, false), 63);
+    check(pool, orders(64, false), 64);
+    check(pool, orders(64, true), 64);
+    let mut skew = orders(64, true);
+    skew[7].1[4095] = 30001;
+    skew[8].1 = vec![0; 4097];
+    check(pool, skew, 64);
+    for first in [0usize, 15, 16, 31, 32, 63] {
+        let mut rows = orders(64, false);
+        if first < 63 { rows[63].1[0] = u32::MAX; }
+        rows[first].1[511] = 30001;
+        rows[first].1[509] = 40000;
+        check(pool, rows, 64);
+    }
+}
+
+fn callers(pool: &Pool, n: usize) {
+    if n == 1 {
+        parity(pool);
+    } else {
+        pool.join(|| callers(pool, n / 2), || callers(pool, n - n / 2));
+    }
+}
+
+// Time equivalent outputs and the same per-order kernel. The oracle uses price.
+fn measure(pool: &Pool, requested: usize, n: usize, clustered: bool) {
+    let input = DataFrame::new(orders(n, clustered));
+    let expected = input.try_select(|row| reference(row)).unwrap();
+    let mut samples = Vec::with_capacity(16);
+    for round in 0usize..9 {
+        for position in 0usize..2 {
+            let parallel = (round + position) % 2 == 1;
+            let start = Instant::now();
+            let bills = if parallel {
+                invoices(pool, &input, n).unwrap().unwrap()
+            } else {
+                input.try_select(|row| invoice(row)).unwrap().into_rows()
+            };
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(&bills[..], expected.rows());
+            if round > 0 { samples.push((round, position, parallel, ns)); }
+        }
+    }
+    let shape = if clustered { "clustered" } else { "balanced" };
+    for (round, position, parallel, ns) in samples {
+        let mode = if parallel { "parallel" } else { "serial" };
+        println!("{},{},{},{},{},{},{},{},{}", requested, pool.threads(), n, n * 512, shape, round, position, mode, ns);
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let bench = args[1] == "partition-bench";
+    if bench { println!("requested,workers,orders,parcels,shape,round,position,method,ns"); }
+    for workers in [1usize, 2, 4] {
+        let pool = Pool::with_min_len(workers, 16);
+        callers(&pool, workers);
+        if bench {
+            for n in [64usize, 512, 4096] {
+                for clustered in [false, true] { measure(&pool, workers, n, clustered); }
+            }
+        } else {
+            println!("invoice parity for {} callers, {} workers", workers, pool.threads());
+        }
+    }
+}
