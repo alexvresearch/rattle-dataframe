@@ -24,6 +24,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Combine reordered and missing fields across files | [Multi-file scans](files.md) |
 | Calculate trailing means and resample irregular observations | [Time-based windows](time-windows.md) |
 | Calculate lag, running totals and rolling means by key | [Grouped windows across batches](windows.md) |
+| Find leads and forward maxima by sensor (main) | [Forward windows across batches](../API.md#forward-windows-across-batches) |
 | Process a CSV block, Arrow batch or Parquet group at a time | [Reading in batches](reading.md) |
 | Inspect a Parquet plan and limit a file query | [Lazy file queries](scans.md) |
 | Filter and group in-memory batches in one call (main) | [Shipment totals](reports.md#group-in-memory-batches) |

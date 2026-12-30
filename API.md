@@ -346,6 +346,34 @@ let counts = readings.transform_by(|r| r.0, |group| group.len());
 assert_eq!(counts.rows(), &[2, 1, 2]);
 ```
 
+### Forward windows across batches
+
+On main, use `ForwardWindow` with `DataFrame<(i64, i64, Option<i64>)>`
+batches of group, order and reading. Keep the entire stream sorted by
+`(group, order)`. Ties retain arrival order. Drive the state directly
+outside a `Scan` plan.
+
+1. Call `ForwardWindow::new(ahead, max_lookahead, max_rows)`. A request
+   above `max_lookahead` gives `ForwardError::LookaheadLimit`.
+2. For each batch, call `state.push(&batch)`. On success, keep the
+   returned state and emit the accompanying `Vec<ForwardRow>` in order.
+   A group change releases the previous group's remaining rows.
+   `count()` tracks accepted rows and `pending()` counts the unresolved
+   rows, at most `ahead` between batches.
+3. After the last batch, emit `state.finish()` once to include the
+   final group's partial windows.
+
+Each output keeps the original group, order and value. Its `rows` counts
+the current reading and up to `ahead` later readings in that group.
+Missing readings occupy positions. The `maximum` ignores missing values
+and is `None` if all are missing. The `lead` reads exactly `ahead` positions
+later, or `None` beyond the group. Zero lookahead emits immediately.
+
+For each row, `push` checks `RowLimit` before `Unsorted(index)`, where
+the index is zero-based across batches. An error consumes the state and
+returns no output from that push. See the [sensor example](examples/forward_window.rt)
+for a two-row lookahead across a batch boundary.
+
 ### Cumulative and rolling calculations
 
 Window methods read an `i64` or `u64` value per row in the current order. Sort by time first if the input is unsorted. Each result aligns with the corresponding input row.
