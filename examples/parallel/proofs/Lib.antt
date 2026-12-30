@@ -2,11 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.parcel_projection.crate.needs {𝓁} as goal
 pub from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual as default_tactic
-from std.Path use ◌≡◌, subst
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleGenerated.Prelude use Result, Ok, Err
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use length, length-append, length-drop, take, drop
+from std.Bool use Bool, cond, false, true
+from std.Path use ◌≡◌, subst, sym, refl
 from Rattle.mapping.specs use Tries
-from Rattle.parcel_projection.specs use price, invoice
+from Rattle.parcel_projection.specs use price, invoice, Parcels, Run, runs, runs_from, run_invoice
 from std.Logic use Lift
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from RattleLemmas.Proofs.Rules use common_steps
 
 pub project-returns-clause-accepted : goal.project-returns-clause-accepted-goal
@@ -43,3 +49,109 @@ invoice-loop-weight-preserved known =
       cost = grind default_tactic;
       exact = grind (default_tactic, common_steps);
     }
+
+-- The open run adds at least one more order, even when no rows remain.
+more : (id width : ℕ) (pending rows : Parcels) (done : List Run)
+    → length done < length (runs_from id width pending rows done)
+more id width pending [] done =
+    omega only (length-append done [ (id, record { now = pending }) ])
+more id width pending (row ∷ rest) done =
+    let ended : Run = (id, record { now = take width pending }) in
+    by (eqb row.0 id) _ _ (done ++ [ ended ])
+      (more id (width + 1) pending rest done)
+      (more row.0 1 (drop width pending) rest (done ++ [ ended ]))
+      (length-append done [ ended ])
+  where
+    by : (same : Bool) (a b closed : List Run) → length done < length a
+        → length closed < length b → length closed ≡ length done + 1
+        → length done < length (cond same a b)
+    by true a b closed stays _ _ = stays
+    by false a b closed _ next grown = omega only (next, grown)
+
+pub split_orders-returns-then-max_orders-eq0-clause-refused :
+    goal.split_orders-returns-then-max_orders-eq0-clause-refused-goal
+split_orders-returns-then-max_orders-eq0-clause-refused known = λ _.
+    let first = known.in-Some.field-0.0.now in
+    let rest = known.in-Some.field-0.1.now in
+    let nonempty = more first.0 1 (first ∷ rest) rest [] in
+    grind (default_tactic, common_steps, nonempty)
+
+pub split_orders-loop-row-preserved : goal.split_orders-loop-row-preserved-goal
+split_orders-loop-row-preserved known =
+    let now = known.loop-row in
+    let steps : now.row-iterator ≡ known.in-Some-next.field-0.now ∷ known.borrow-next.new =
+      rw known.in-Some-next.is at known.next.ensures.value.lower in
+    let before = rw steps at now.invariant.exact in
+    record {
+      size = grind (default_tactic, common_steps, now.invariant.size);
+      space = now.invariant.space;
+      exact = grind (default_tactic, common_steps, before);
+    }
+
+pub split_orders-loop-row-preserved-2 : goal.split_orders-loop-row-preserved-2-goal
+split_orders-loop-row-preserved-2 known =
+    let now = known.loop-row in
+    let steps : now.row-iterator ≡ known.in-Some-next.field-0.now ∷ known.borrow-next.new =
+      rw known.in-Some-next.is at known.next.ensures.value.lower in
+    let before = rw steps at now.invariant.exact in
+    record {
+      size = grind (default_tactic, common_steps, now.invariant.size, length-drop now.width now.pending.now);
+      space = grind default_tactic;
+      exact = grind (default_tactic, common_steps, before);
+    }
+
+pub split_orders-returns-then-len-max_orders-clause-refused :
+    goal.split_orders-returns-then-len-max_orders-clause-refused-goal
+split_orders-returns-then-len-max_orders-clause-refused known = λ _.
+    let now = known.loop-row in
+    let row = known.in-Some-next.field-0.now in
+    let steps : now.row-iterator ≡ row ∷ known.borrow-next.new =
+      rw known.in-Some-next.is at known.next.ensures.value.lower in
+    let before = rw steps at now.invariant.exact in
+    let longer = more row.0 1 (drop now.width now.pending.now) known.borrow-next.new known.borrow-push.new in
+    grind (default_tactic, common_steps, before, longer)
+
+pub run_invoice-loop-row-preserved : goal.run_invoice-loop-row-preserved-goal
+run_invoice-loop-row-preserved known =
+    let steps : known.loop-row.row-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      rw known.in-Some.is at known.next.ensures.value.lower in
+    let before = rw steps at known.loop-row.invariant.exact in
+    let count = known.loop-row.invariant.room in
+    let cost = known.loop-row.invariant.cost in
+    record {
+      room = grind (default_tactic, common_steps);
+      cost = grind default_tactic;
+      exact = grind (default_tactic, common_steps);
+    }
+
+-- A successful traversal produces one value per order. On failure its
+-- zero-based index must still refer to a real order.
+mod _ {T U E : Type 0} (post : RefValue T → Result U E → Type 0) where
+  abbrev Size : ℕ → Result (List U) (ℕ × E) → Type 0
+  Size n (Ok values) = length values ≡ n
+  Size n (Err failure) = failure.0 < n
+
+  size : (base : ℕ) (rows : List T) (kept : List U) (answer : Result (List U) (ℕ × E))
+      → length kept ≡ base → Tries post base rows kept answer → Size (base + length rows) answer
+  size base [] kept answer count same = subst (Size (base + 0)) (sym same) (omega count)
+  size base (row ∷ rest) kept answer count (Err error, _, same) =
+      subst (Size (base + length (row ∷ rest))) (sym same) omega
+  size base (row ∷ rest) kept answer count (Ok value, _, later) =
+      subst (λ n. Size n answer) (let it : (base + 1) + length rest ≡ base + length (row ∷ rest) = omega in it)
+        (size (base + 1) rest (kept ++ [ value ]) answer (omega (count, length-append kept [ value ])) later)
+
+pub flat_invoices-returns-clause-accepted : goal.flat_invoices-returns-clause-accepted-goal
+flat_invoices-returns-clause-accepted known = λ response accepted.
+    let (answer, ordered, success, failure) = known.try_map.ensures.tried in
+    let same : known.try_map.result ≡ response = grind default_tactic in
+    let groups = runs known.args.parcels.now.rows in
+    let (exact, bound) = known.split_orders-groups.ensures.kept known.in-Some.field-0 known.in-Some.is in
+    let is : known.as_slice.result.now ≡ groups = grind (default_tactic, exact) in
+    let traversal = subst (λ rows. Tries (λ row value. Lift (value ≡ run_invoice row.now)) 0 rows [] answer)
+       is ordered in
+    let sized = size (λ row value. Lift (value ≡ run_invoice row.now)) 0 groups [] answer refl traversal in
+    (grind default_tactic, grind (default_tactic, bound, is), (answer, traversal,
+     (λ values ok. let paid = success values (grind default_tactic) in
+       let count = rw paid at sized in (paid, omega only count)),
+     (λ error bad. let failed = failure error (grind default_tactic) in
+       let inside = rw failed at sized in (failed, omega only inside))))

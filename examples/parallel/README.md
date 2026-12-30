@@ -188,3 +188,62 @@ than `try_select`, so the improvement combines implementation differences
 with the effect of adding workers. These inputs arrive partitioned.
 Include any cost of grouping raw records when testing your own data.
 The pool remains opt-in.
+
+## Start with flat parcel rows
+
+Use `flat_invoices(&pool, &parcels, max_rows, max_orders)` when a
+`DataFrame<(usize, u32)>` holds one **order ID and weight in grams** per
+row. Each adjacent run of equal IDs forms an order. For example,
+`[(8, 0), (8, 30000), (2, 17), (8, 10)]` gives three invoices in order,
+`[(8, 60600), (2, 334), (8, 320)]`. The last 8 starts a new order. Use
+the pre-grouped input above if empty orders or adjacent orders with
+identical IDs must stay separate.
+
+An empty table fits two zero limits and yields an empty bill vector.
+Exceeding either limit returns `None` before any billing, even if an
+earlier row is overweight. For accepted tables the result uses the
+same error convention as `invoices`. The index counts runs from zero.
+An order over 4,096 rows fails on length before its weights are checked.
+Otherwise a weight above 30,000 grams fails at its offset in the run.
+The earliest failing run wins.
+
+The row limit is checked before allocating an index. One serial pass
+over IDs builds at most `max_orders` entries, each an ID and a borrowed
+slice. It stops at the first row of an excess order. No parcel vector
+is copied. Allow for index capacity, worker buffers, the merged bills
+and other callers. The limits apply to logical counts. There is no
+byte cap. The same Bazel target covers the run boundaries, limits,
+invoice fold and ordered response. The pool still determines whether
+a call returns.
+
+```sh
+sh examples/parallel/run.sh /path/to/rattle-parallel flat
+sh examples/parallel/run.sh /path/to/rattle-parallel flat-bench > flat.csv
+```
+
+The [flat driver](flat.rt) times a single caller starting at the flat
+table. The serial method detects runs while adding charges. The parallel
+method includes forming the run index and collecting all bills. The
+driver checks every bill after timing. At 64, 512 and 4,096 orders each
+shape has 512 parcels per order on average. Balanced orders all have
+512. Clustered input gives the first eighth 4,089 parcels each and
+every remaining order one. Compare the eight alternating pairs per
+configuration separately from the pre-grouped measurements above.
+
+### When grouping pays off
+
+With four workers in the translated Linux environment above, the adapter
+won 31 of the 32 pairs at 512 and 4,096 orders and lost all 16 at 64.
+The table gives median elapsed milliseconds for each method, including
+the scan over the incoming rows.
+
+| Orders | Balanced serial | Balanced pool | Clustered serial | Clustered pool |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.024 | 0.033 | 0.025 | 0.036 |
+| 512 | 0.181 | 0.136 | 0.158 | 0.136 |
+| 4,096 | 1.384 | 0.898 | 1.413 | 0.872 |
+
+For small batches start with the serial walk. For larger batches compare
+both approaches on your host with your order sizes. These are successful
+invoices from a single caller. The timings say little about early errors,
+other machines or pools shared with competing work.

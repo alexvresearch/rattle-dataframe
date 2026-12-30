@@ -1,0 +1,184 @@
+use dataframe_frame::DataFrame;
+use parallel::Pool;
+use parcel_projection::flat_invoices;
+use std::time::Instant;
+
+type Parcel = (usize, u32);
+type Bill = (usize, u64);
+type Failure = (usize, (usize, Option<usize>));
+
+// Fuse run detection and billing in one scan. A later order can still
+// exceed the budget, so defer returning the first error until the end.
+fn serial(
+    rows: &[Parcel], max_rows: usize, max_orders: usize,
+) -> Option<Result<Vec<Bill>, Failure>> {
+    if rows.len() > max_rows { return None; }
+    let mut bills = Vec::with_capacity(rows.len().min(max_orders));
+    let mut failure = None;
+    let mut index = 0usize;
+    let mut row = 0usize;
+    while row < rows.len() {
+        if index == max_orders { return None; }
+        let start = row;
+        let id = rows[row].0;
+        let mut overweight = None;
+        let mut cents = 0u64;
+        while row < rows.len() && rows[row].0 == id {
+            let offset = row - start;
+            if offset < 4096 && overweight.is_none() {
+                let weight = rows[row].1;
+                if weight > 30000 {
+                    overweight = Some(offset);
+                } else {
+                    cents += 300 + 2 * (weight as u64);
+                }
+            }
+            row += 1;
+        }
+        if failure.is_none() {
+            if row - start > 4096 {
+                failure = Some((index, (id, None)));
+            } else if overweight.is_some() {
+                failure = Some((index, (id, overweight)));
+            } else {
+                bills.push((id, cents));
+            }
+        }
+        index += 1;
+    }
+    match failure {
+        Some(error) => Some(Err(error)),
+        None => Some(Ok(bills)),
+    }
+}
+
+fn check(pool: &Pool, rows: Vec<Parcel>, max_rows: usize, max_orders: usize) {
+    let input = DataFrame::new(rows);
+    let expected = serial(input.rows(), max_rows, max_orders);
+    let actual = flat_invoices(pool, &input, max_rows, max_orders);
+    match expected {
+        None => assert!(actual.is_none()),
+        Some(Ok(bills)) => assert_eq!(actual.unwrap().unwrap(), bills),
+        Some(Err(failure)) => {
+            let bad = actual.unwrap().unwrap_err();
+            assert_eq!((bad.index, bad.error), failure);
+        },
+    }
+}
+
+// Generate the same stream of weights in both layouts. Compute expected
+// bills directly from the known boundaries, independently of either scan.
+fn parcels(n: usize, clustered: bool) -> (Vec<Parcel>, Vec<Bill>) {
+    let mut rows = Vec::with_capacity(n * 512);
+    let mut bills = Vec::with_capacity(n);
+    for i in 0..n {
+        let id = n - i;
+        let count = if !clustered { 512usize } else if i < n / 8 { 4089 } else { 1 };
+        let mut grams = 0u64;
+        for _ in 0..count {
+            let weight = (rows.len() % 30001) as u32;
+            rows.push((id, weight));
+            grams += weight as u64;
+        }
+        bills.push((id, 300 * (count as u64) + 2 * grams));
+    }
+    assert_eq!(rows.len(), n * 512);
+    assert_eq!(bills.len(), n);
+    (rows, bills)
+}
+
+fn parity(pool: &Pool, client: usize) {
+    check(pool, vec![], 0, 0);
+    check(pool, vec![(usize::MAX, 0)], usize::MAX, usize::MAX);
+    let repeated = vec![(8, 0), (8, 30000), (2, 17), (8, 10)];
+    assert_eq!(serial(&repeated, 4, 3), Some(Ok(vec![(8, 60600), (2, 334), (8, 320)])));
+    check(pool, repeated, 4, 3);
+    check(pool, vec![(8, 0), (8, 0), (2, 0), (8, 0)], 4, 2);
+
+    // Both caps outrank an invalid weight, even in the first order.
+    check(pool, vec![(1, u32::MAX)], 1, 0);
+    check(pool, vec![(1, u32::MAX), (2, 0)], 1, 2);
+    check(pool, vec![(1, u32::MAX), (2, 0)], 2, 1);
+    check(pool, vec![(1, u32::MAX), (2, 0)], 2, 2);
+    check(pool, vec![(4, 0), (4, 1), (0, 0), (4, 0), (4, 30001), (4, u32::MAX)], 6, 3);
+
+    check(pool, vec![(7, 30000); 4095], 4095, 1);
+    check(pool, vec![(7, 30000); 4096], 4096, 1);
+    check(pool, vec![(7, 0); 4097], 4097, 1);
+    let mut long = vec![(7, u32::MAX); 4097];
+    long.push((1, 30001));
+    check(pool, long.clone(), 4098, 1);
+    check(pool, long, 4098, 2);
+    let mut earlier = vec![(2, 1); 4096];
+    earlier[4095].1 = 30001;
+    for _ in 0..4097 { earlier.push((1, 0)); }
+    check(pool, earlier, 8193, 2);
+
+    // Only the run length is limited to 4096. A long alternating stream
+    // must preserve every order, including the final singleton.
+    let singletons = (0usize..4097).map(|i| (i % 2, client as u32)).collect();
+    check(pool, singletons, 4097, 4097);
+
+    // Give concurrent callers different errors around each grain boundary.
+    for first in [0usize, 15, 16, 31, 32, 63] {
+        let (mut rows, _) = parcels(64, false);
+        rows[63 * 512 + 511].1 = u32::MAX;
+        rows[first * 512 + 509 - client].1 = 30001;
+        check(pool, rows, 64 * 512, 64);
+    }
+    let (skew, _) = parcels(64, true);
+    check(pool, skew, 64 * 512, 64);
+}
+
+fn callers(pool: &Pool, client: usize, n: usize) {
+    if n == 1 {
+        parity(pool, client);
+    } else {
+        pool.join(|| callers(pool, client, n / 2), || callers(pool, client + n / 2, n - n / 2));
+    }
+}
+
+// Start both paths from the raw table. Time run detection, allocation,
+// billing and result collection. Compare every order outside the timer.
+fn measure(pool: &Pool, requested: usize, n: usize, clustered: bool) {
+    let (rows, expected) = parcels(n, clustered);
+    let input = DataFrame::new(rows);
+    let mut samples = Vec::with_capacity(16);
+    for round in 0usize..9 {
+        for position in 0usize..2 {
+            let parallel = (round + position) % 2 == 1;
+            let start = Instant::now();
+            let bills = if parallel {
+                flat_invoices(pool, &input, n * 512, n).unwrap().unwrap()
+            } else {
+                serial(input.rows(), n * 512, n).unwrap().unwrap()
+            };
+            let ns = start.elapsed().as_nanos();
+            assert!(ns > 0);
+            assert_eq!(bills, expected);
+            if round > 0 { samples.push((round, position, parallel, ns)); }
+        }
+    }
+    let shape = if clustered { "clustered" } else { "balanced" };
+    for (round, position, parallel, ns) in samples {
+        let mode = if parallel { "parallel" } else { "serial" };
+        println!("{},{},{},{},{},{},{},{},{}", requested, pool.threads(), n, n * 512, shape, round, position, mode, ns);
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let bench = args[1] == "flat-bench";
+    if bench { println!("requested,workers,orders,parcels,shape,round,position,method,ns"); }
+    for workers in [1usize, 2, 4] {
+        let pool = Pool::with_min_len(workers, 16);
+        callers(&pool, 0, workers);
+        if bench {
+            for n in [64usize, 512, 4096] {
+                for clustered in [false, true] { measure(&pool, workers, n, clustered); }
+            }
+        } else {
+            println!("flat invoice parity for {} callers, {} workers", workers, pool.threads());
+        }
+    }
+}

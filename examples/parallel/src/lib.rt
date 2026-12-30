@@ -97,3 +97,91 @@ pub fn invoices(
         panics_only_if { ⊥ }
     { invoice(row) }))
 }
+
+type Parcel = (usize, u32);
+
+// The first row of the next run establishes that another slot is needed.
+// Keep one slot for the open run. Never reserve based on a caller's limit.
+#[total]
+#[never_panics]
+fn split_orders(rows: &[Parcel], max_orders: usize) -> Option<Vec<(usize, &[Parcel])>>
+    ensures refused { result ≡ None → max_orders < length (specs.runs rows.now) }
+    ensures kept {
+        (groups : _) → result ≡ Some groups →
+          (groups ≡ specs.runs rows.now) × (length groups ≤ max_orders)
+    }
+{
+    let mut groups = Vec::new();
+    let Some((first, rest)) = rows.split_first() else { return Some(groups); };
+    if max_orders == 0 { return None; }
+    let mut pending = rows;
+    let mut id = first.0;
+    let mut width = 1usize;
+    for row in rest {
+        if row.0 == id {
+            width += 1;
+            continue;
+        }
+        let (closed, next) = pending.split_at(width);
+        groups.push((id, closed));
+        if groups.len() >= max_orders { return None; }
+        pending = next;
+        id = row.0;
+        width = 1;
+    }
+    groups.push((id, pending));
+    Some(groups)
+}
+
+#[total]
+#[never_panics]
+fn run_invoice(order: &(usize, &[Parcel])) -> Result<(usize, u64), (usize, Option<usize>)>
+    ensures { result ≡ specs.run_invoice order.now }
+{
+    if order.1.len() > 4096 {
+        return Err((order.0, None));
+    }
+    let mut index = 0usize;
+    let mut total = 0u64;
+    for row in order.1 {
+        if row.1 > 30000 {
+            return Err((order.0, Some(index)));
+        }
+        total += 300 + 2 * (row.1 as u64);
+        index += 1;
+    }
+    Ok((order.0, total))
+}
+
+/// Invoice adjacent runs of (order ID, grams). Separated runs with the
+/// same ID are distinct orders. Both limits take precedence over billing.
+/// Failure indices count orders, and the optional offset counts parcels
+/// within the failing order.
+#[partial]
+pub fn flat_invoices(
+    pool: &Pool, parcels: &DataFrame<(usize, u32)>, max_rows: usize, max_orders: usize,
+) -> Option<Result<Vec<(usize, u64)>, IndexedError<(usize, Option<usize>)>>>
+    ensures refused {
+        result ≡ None → length parcels.now.rows ≤ max_rows →
+          max_orders < length (specs.runs parcels.now.rows)
+    }
+    ensures accepted {
+        (response : _) → result ≡ Some response →
+          (length parcels.now.rows ≤ max_rows)
+          × (length (specs.runs parcels.now.rows) ≤ max_orders)
+          × ((answer : _) × Tries (λ row value. Lift (value ≡ specs.run_invoice row.now))
+                0 (specs.runs parcels.now.rows) [] answer
+            × ((values : _) → response ≡ Ok values →
+                (answer ≡ Ok values) × (length values ≡ length (specs.runs parcels.now.rows)))
+            × ((failure : _) → response ≡ Err failure →
+                (answer ≡ Err (failure.index, failure.error)) × (failure.index < length (specs.runs parcels.now.rows))))
+    }
+{
+    if parcels.len() > max_rows { return None; }
+    let Some(groups) = split_orders(parcels.rows(), max_orders) else { return None; };
+    Some(pool.try_map(groups.as_slice(), |order|
+        requires { ⊤ }
+        ensures { result ≡ specs.run_invoice order.now }
+        panics_only_if { ⊥ }
+    { run_invoice(order) }))
+}

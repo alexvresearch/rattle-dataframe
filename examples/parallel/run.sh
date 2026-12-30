@@ -2,14 +2,15 @@
 # Use a committed Parallel snapshot without adding it to the DataFrame library.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "Usage: $0 /path/to/rattle-parallel [check|bench|partitions|partition-bench]" >&2
+    echo "Usage: $0 /path/to/rattle-parallel [check|bench|partitions|partition-bench|flat|flat-bench]" >&2
     exit 2
 fi
 mode=${2:-check}
 case "$mode" in
     check|bench) program=main.rt ;;
     partitions|partition-bench) program=partitions.rt ;;
-    *) echo "expected check, bench, partitions or partition-bench" >&2; exit 2 ;;
+    flat|flat-bench) program=flat.rt ;;
+    *) echo "expected check, bench, partitions, partition-bench, flat or flat-bench" >&2; exit 2 ;;
 esac
 peer=$(cd "$1" && pwd -P)
 pin=eef7088f47d8dc3dfc2b24f78c51fbb805bc87ee
