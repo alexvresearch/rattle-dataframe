@@ -6,8 +6,9 @@ use super::schema::{is_unit, only, text};
 use crate::{Column, DataType, NestedColumn};
 use crate::parquet::{Compression, Error, MAX_CELLS, INT64, DOUBLE, BYTE_ARRAY};
 use crate::parquet::compact::{Cursor, Value};
-use crate::parquet::levels::hybrid;
-use crate::parquet::pages::{page_kind, sum_right, unpacked};
+use crate::parquet::levels::{hybrid, Levels};
+use crate::parquet::pages::{entries, page_kind, sum_right, unpacked};
+use crate::parquet::values::{places, plain as read_plain};
 use crate::parquet::Error::{InvalidMetadata, InvalidPage, InvalidSchema, Limit, Truncated, UnsupportedFeature};
 
 ghost { from std.Path use ◌≡◌ };
@@ -100,6 +101,33 @@ fn codes(items: &[Value<'_>]) -> Result<(), Error>
     else { Err(Error::UnsupportedEncoding) }
 }
 
+fn dictionary_codes(items: &[Value<'_>]) -> Result<(), Error>
+    ensures { result ≡ specs.lp_dictionary_codes items.now }
+{
+    let [a, b, c] = items else { return Err(Error::UnsupportedEncoding); };
+    let x = a.number(5)?;
+    let y = b.number(5)?;
+    let z = c.number(5)?;
+    if (x == 0 || y == 0 || z == 0) && (x == 3 || y == 3 || z == 3)
+        && (x == 8 || y == 8 || z == 8) { Ok(()) }
+    else { Err(Error::UnsupportedEncoding) }
+}
+
+// A dictionary occupies a nonempty prefix of the chunk. The first data
+// page must follow it exactly, with at least one byte left in the chunk.
+fn prefix(meta: &Value<'_>, start: usize, size: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.lp_prefix meta.now start size }
+{
+    if meta.get(11).is_none() {
+        if !large(meta, 9, start) { return Err(InvalidMetadata); }
+        return Ok(0);
+    }
+    if !large(meta, 11, start) { return Err(InvalidMetadata); }
+    let first = meta.large(9)?;
+    if first <= start || first - start >= size { return Err(InvalidMetadata); }
+    Ok(first - start)
+}
+
 fn path(items: &[Value<'_>], field: &[u8]) -> Result<(), Error>
     ensures { result ≡ specs.lp_path items.now field.now }
 {
@@ -110,6 +138,7 @@ fn path(items: &[Value<'_>], field: &[u8]) -> Result<(), Error>
 
 #[derive(Drop)]
 struct Selected {
+    prefix: usize,
     codec: Compression,
     raw: usize,
     start: usize,
@@ -126,22 +155,25 @@ fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize, kind: usize
     }
     column.large(2)?;
     let meta = column.field(3)?;
-    if !small(meta, 1, kind) || (wanted == 0 && !small(meta, 4, 0)) || meta.get(11).is_some() || meta.get(10).is_some() {
+    if !small(meta, 1, kind) || (wanted == 0 && (!small(meta, 4, 0) || meta.get(11).is_some())) || meta.get(10).is_some() {
         return Err(UnsupportedFeature);
     }
     let codec = Compression::from_id(meta.small(4)?)?;
-    codes(meta.field(2)?.items(5)?)?;
+    let tags = meta.field(2)?.items(5)?;
+    if meta.get(11).is_some() { dictionary_codes(tags)?; }
+    else { codes(tags)?; }
     path(meta.field(3)?.items(8)?, field.as_bytes())?;
     let pairs = meta.large(5)?;
     let size = meta.large(7)?;
     let raw = meta.large(6)?;
-    if pairs < rows || size == 0 || raw == 0 || !large(meta, 9, start) {
+    if pairs < rows || size == 0 || raw == 0 {
         return Err(InvalidMetadata);
     }
     if matches!(codec, Compression::Uncompressed) && raw != size {
         return Err(InvalidMetadata);
     }
-    Ok(Selected { codec, raw, start, size, rows, pairs })
+    let prefix = prefix(meta, start, size)?;
+    Ok(Selected { prefix, codec, raw, start, size, rows, pairs })
 }
 
 fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, raw: usize, wanted: usize) -> Result<Selected, Error>
@@ -202,6 +234,8 @@ fn metadata(bytes: &[u8], field: &str, size: usize, wanted: usize) -> Result<Sel
 
 #[derive(Drop)]
 struct Page {
+    // Remaining UTF-8 bytes that dictionary references may copy.
+    room: usize,
     rows: usize,
     nulls: usize,
     active: bool,
@@ -273,7 +307,7 @@ fn entry(mut page: Page, rep: u32, level: u32, value: Option<Cell>) -> Result<Pa
 fn finish(page: Page) -> Result<NestedColumn, Error>
     ensures { result ≡ specs.lp_finish page }
 {
-    let Page { rows, nulls, active: _, starts, valid, children } = page;
+    let Page { room: _, rows, nulls, active: _, starts, valid, children } = page;
     if rows != 0 || nulls != 0 { return Err(InvalidPage); }
     let mut starts = starts;
     starts.push(children.len());
@@ -301,12 +335,71 @@ fn assemble(kind: usize, initial: Page, reps: &[u32], defs: &[u32], data: &[u8])
     Ok(page)
 }
 
+// Resolve only present elements. Check the copy budget before cloning
+// a string, even when many IDs refer to the same dictionary entry.
+fn pick(table: &Column, index: usize, room: usize) -> Result<(Cell, usize), Error>
+    ensures { result ≡ specs.lp_pick table.now index room }
+{
+    match table {
+        Column::Int64(v) => {
+            if index >= v.len() { return Err(InvalidPage); }
+            let Some(n) = v[index] else { return Err(InvalidPage); };
+            Ok((Cell::Integer(n), room))
+        }
+        Column::Float64(v) => {
+            if index >= v.len() { return Err(InvalidPage); }
+            let Some(n) = v[index] else { return Err(InvalidPage); };
+            Ok((Cell::Number(n), room))
+        }
+        Column::Utf8(v) => {
+            if index >= v.len() { return Err(InvalidPage); }
+            let Some(text) = &v[index] else { return Err(InvalidPage); };
+            if text.len() > room { return Err(Limit); }
+            Ok((Cell::Text(text.clone()), room - text.len()))
+        }
+        _ => Err(InvalidPage),
+    }
+}
+
+fn fetch<'a>(table: &Column, ids: &'a [u32], level: u32, room: usize)
+    -> Result<(Option<Cell>, &'a [u32], usize), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it.0, (it.1.now, it.2)) | Err e ↦ Err e ]
+          ≡ specs.lp_fetch table.now ids.now level room
+    }
+{
+    if level != 3 { return Ok((None, ids, room)); }
+    let Some((id, rest)) = ids.split_first() else { return Err(InvalidPage); };
+    let (value, left) = pick(table, *id as usize, room)?;
+    Ok((Some(value), rest, left))
+}
+
+fn indexed(table: &Column, initial: Page, reps: &[u32], defs: &[u32], ids: &[u32]) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_indexed table.now initial reps.now defs.now ids.now }
+{
+    let mut page = initial;
+    let mut levels = defs;
+    let mut remaining = ids;
+    for rep in reps {
+        let Some((level, tail)) = levels.split_first() else { return Err(InvalidPage); };
+        let (value, rest, left) = fetch(table, remaining, *level, page.room)?;
+        page.room = left;
+        page = entry(page, *rep, *level, value)?;
+        levels = tail;
+        remaining = rest;
+    }
+    if !levels.is_empty() || !remaining.is_empty() { return Err(InvalidPage); }
+    if page.rows != 0 || page.nulls != 0 { return Err(InvalidPage); }
+    Ok(page)
+}
+
 // A V2 page starts a new row. Retain offsets, flags and children but
 // close the previous list, even when its final element was present.
-fn body(codec: Compression, raw: usize, kind: usize, prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
-    ensures { result ≡ specs.lp_body codec raw kind prior data.now detail.now rows pairs }
+fn body(table: &Option<Column>, codec: Compression, raw: usize, kind: usize, prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_body table.now codec raw kind prior data.now detail.now rows pairs }
 {
-    if !small(detail, 4, 0) {
+    let direct = small(detail, 4, 0);
+    if !direct && !small(detail, 4, 8) {
         return Err(InvalidPage);
     }
     let page_codec = match detail.get(7) {
@@ -327,13 +420,17 @@ fn body(codec: Compression, raw: usize, kind: usize, prior: Page, data: &[u8], d
     let payload = unpacked(input.rest, expected, page_codec)?;
     let values = payload.bytes();
     if values.len() != expected { return Err(InvalidPage); }
-    let Page { starts, valid, children, rows: _, nulls: _, active: _ } = prior;
-    let page = Page { rows, nulls, active: false, starts, valid, children };
-    assemble(kind, page, &reps, &defs, values)
+    let Page { room, starts, valid, children, rows: _, nulls: _, active: _ } = prior;
+    let page = Page { room, rows, nulls, active: false, starts, valid, children };
+    if direct { return assemble(kind, page, &reps, &defs, values); }
+    let Some(dictionary) = table else { return Err(InvalidPage); };
+    let ids = places(values, pairs - nulls)?;
+    indexed(dictionary, page, &reps, &defs, &ids)
 }
 
 #[derive(Drop)]
 struct Run {
+    table: Option<Column>,
     codec: Compression,
     left: usize,
     kind: usize,
@@ -363,8 +460,8 @@ fn advance(run: Run, raw: usize, detail: &Value<'_>, data: &[u8]) -> Result<Run,
     }
     let left_rows = run.rows - rows;
     let left_pairs = run.pairs - pairs;
-    let page = body(run.codec, raw, run.kind, run.page, data, detail, rows, pairs)?;
-    Ok(Run { codec: run.codec, left: run.left, kind: run.kind, page, rows: left_rows, pairs: left_pairs })
+    let page = body(&run.table, run.codec, raw, run.kind, run.page, data, detail, rows, pairs)?;
+    Ok(Run { table: run.table, codec: run.codec, left: run.left, kind: run.kind, page, rows: left_rows, pairs: left_pairs })
 }
 
 fn next(input: &mut Cursor<'_>, run: Run) -> Result<Run, Error>
@@ -391,17 +488,44 @@ fn complete(run: Run) -> Result<NestedColumn, Error>
     finish(run.page)
 }
 
-fn decode(codec: Compression, raw: usize, kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
-    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start codec raw kind rows pairs) }
+fn empty(kind: usize) -> Column
+    ensures { result ≡ specs.lp_empty kind }
+{
+    if kind == BYTE_ARRAY { Column::Utf8(Vec::new()) }
+    else if kind == DOUBLE { Column::Float64(Vec::new()) }
+    else { Column::Int64(Vec::new()) }
+}
+
+// The whole dictionary body is compressed. Its header and decoded body
+// consume the same raw-byte allowance as the following data pages.
+fn load(run: Run, bytes: &[u8]) -> Result<Run, Error>
+    ensures { result ≡ specs.lp_load run bytes.now }
+{
+    if bytes.is_empty() { return Ok(run); }
+    let mut input = Cursor { rest: bytes };
+    let header = input.object(1024)?;
+    if page_kind(&header)? != 2 { return Err(InvalidPage); }
+    let count = entries(&header)?;
+    if count > run.pairs { return Err(Limit); }
+    let size = header.small(3)?;
+    let raw = header.small(2)?;
+    if size != input.rest.len() || !sum_right(input.rest, &header) { return Err(InvalidPage); }
+    let mut charged = debit(run, bytes.len(), size, raw)?;
+    let payload = unpacked(input.rest, raw, charged.codec)?;
+    let values = payload.bytes();
+    if values.len() != raw { return Err(InvalidPage); }
+    let mut dictionary = empty(charged.kind);
+    let mut room = raw;
+    read_plain(&mut dictionary, values, &Levels::Present(count), &mut room)?;
+    charged.table = Some(dictionary);
+    Ok(charged)
+}
+
+fn decode(initial: Run, bytes: &[u8], pages: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_pages pages bytes.now initial }
 {
     let mut input = Cursor { rest: bytes };
-    let children = if kind == BYTE_ARRAY { Column::Utf8(Vec::new()) }
-        else if kind == DOUBLE { Column::Float64(Vec::new()) }
-        else { Column::Int64(Vec::new()) };
-    let page = Page {
-        rows: 0, nulls: 0, active: false, starts: Vec::new(), valid: Vec::new(), children,
-    };
-    let mut run = Run { codec, left: raw, kind, page, rows, pairs };
+    let mut run = initial;
     let mut left = pages;
     while left > 0 {
         if input.rest.is_empty() { return complete(run); }
@@ -418,7 +542,18 @@ fn selected(kind: usize, data: &[u8], column: Selected, limit: usize) -> Result<
     if column.pairs > limit || column.pairs > MAX_CELLS || column.raw > 134217728 { return Err(Limit); }
     let mut input = Cursor { rest: data };
     input.take(column.start)?;
-    decode(column.codec, column.raw, kind, input.take(column.size)?, column.rows, column.pairs, 16384)
+    let mut chunk = Cursor { rest: input.take(column.size)? };
+    let prefix = chunk.take(column.prefix)?;
+    let page = Page {
+        room: 134217728, rows: 0, nulls: 0, active: false,
+        starts: Vec::new(), valid: Vec::new(), children: empty(kind),
+    };
+    let run = Run {
+        table: None, codec: column.codec, left: column.raw, kind,
+        page, rows: column.rows, pairs: column.pairs,
+    };
+    let initial = load(run, prefix)?;
+    decode(initial, chunk.rest, 16384)
 }
 
 /// Project one named optional LIST of optional INT64 values. The limit

@@ -32,9 +32,40 @@ An incompatible element, overflowing float or nonfinite output gives
 array index. Quoted numbers stay strings. Malformed escapes, unescaped
 controls and invalid JSON numbers follow the scalar syntax rules, with
 one-based byte columns. Invalid UTF-8 identifies the line. Unknown and
-duplicate field names are errors. Only one level is supported.
+duplicate field names are errors. These calls handle one list level.
 
 The older `read_i64_lists` and `write_i64_lists` remain available and
 handle the Int64 branch of the typed API. Run
 `./run tests/jsonl_list_types.rt` for comparisons with the scalar encoder,
 round trips and malformed inputs.
+
+## Two list levels
+
+For a nullable list of nullable lists, use the dedicated reader and writer.
+The element types are the same as above.
+
+```rust
+use dataframe::DataType;
+use dataframe::jsonl::{read_nested_lists, write_nested_lists};
+
+let input = b"{}\n{\"x\":[null,[],[1,null]]}\n";
+let lists = read_nested_lists(input, "x", DataType::Int64, 2, 3, 2).unwrap();
+assert_eq!(lists.levels()[0].offsets(), &[0, 0, 0, 2]);
+assert_eq!(lists.levels()[1].validity(), &[false, true]);
+let bytes = write_nested_lists("x", &lists, 64).unwrap();
+assert_eq!(bytes.as_slice(), &b"{\"x\":null}\n{\"x\":[null,[],[1,null]]}\n"[..]);
+```
+
+The three read limits count rows, inner lists and scalars over the entire
+input. Each null counts at its own level. An empty list counts once and
+adds no children. A missing field becomes a null outer list. On write,
+both kinds of null list hide all physical descendants. Reading the bytes
+back preserves the visible data and drops those hidden slots. The writer
+accepts exactly two list levels. Its budget includes every LF. The same
+1 MiB line limit applies in both directions.
+
+`LayerError::Lists` identifies the first inner list over budget.
+`LayerError::Inner` gives its zero-based list index and a `ListError`,
+so an element error at line 2, list 1, item 3 locates `x[1][3]` on
+the second line. `LayerError::Outer` covers object, row and total
+output errors. Run `./run tests/jsonl_layers.rt` for the full example set.

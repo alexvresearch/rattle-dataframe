@@ -1,0 +1,181 @@
+//! One nullable List<List<T>> column with a declared schema and one batch.
+use super::buffers::{Buffers, layout, null_count};
+use super::lists::{ListIpcError, check_item, named, parents, span_bytes};
+use super::message::{definitions, footer, message, verify};
+use crate::arrow::flat::{Table, size, span, wide, word};
+use crate::arrow::{BATCH, Budget, Compression, Error, MAX_SCHEMA_NAMES, SCHEMA};
+use crate::compact::bitmap_len;
+use crate::nested::check_ends;
+use crate::{DataType, NestedColumn, NestedError};
+
+pub(crate) fn names_fit(name: &str, inner: &str, item: &str) -> bool
+    ensures { result ≡ specs.layer_names name.now inner.now item.now }
+{
+    if name.len() > MAX_SCHEMA_NAMES { return false; }
+    let room = MAX_SCHEMA_NAMES - name.len();
+    inner.len() <= room && item.len() <= room - inner.len()
+}
+
+fn schema(root: &Table<'_>, name: &str, inner: &str, item: &str, element: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.layer_schema element (specs.flat_of root.now) name.now inner.now item.now }
+{
+    if root.short(0)? != 0 { return Err(Error::UnsupportedEncoding); }
+    root.require_empty(2)?;
+    root.require_empty(3)?;
+    let parent = root.sole(1)?;
+    named(&parent, name, 12)?;
+    parent.child(3)?;
+    let middle = parent.sole(5)?;
+    named(&middle, inner, 12)?;
+    middle.child(3)?;
+    check_item(&middle.sole(5)?, item, element)
+}
+
+// Descriptor lengths exclude alignment padding. Each list needs exactly
+// one validity span and one 32-bit offset vector, even beneath null rows.
+fn mask_len(descriptors: &[u8], at: usize, rows: usize) -> Result<(), Error>
+    ensures { result ≡ specs.layer_mask descriptors.now at rows }
+{
+    let len = size(wide(descriptors, at)?)?;
+    if len != 0 && len != bitmap_len(rows) { return Err(Error::InvalidBuffer); }
+    Ok(())
+}
+
+fn parent_sizes(descriptors: &[u8], rows: usize, position: usize) -> Result<(), Error>
+    requires { position ≤ 32 }
+    ensures { result ≡ specs.layer_sizes descriptors.now rows position }
+{
+    if rows > 16777216 { return Err(Error::LimitExceeded); }
+    mask_len(descriptors, position + 8, rows)?;
+    let len = size(wide(descriptors, position + 24)?)?;
+    if rows == 0 && len == 0 { return Ok(()); }
+    if len != (rows + 1) * 4 { return Err(Error::InvalidBuffer); }
+    Ok(())
+}
+
+fn text_sizes(descriptors: &[u8], body: &[u8], n: usize) -> Result<(), Error>
+    requires { n ≤ 16777216 }
+    ensures { result ≡ specs.layer_text_sizes descriptors.now body.now n }
+{
+    let start = size(wide(descriptors, 80)?)?;
+    let length = size(wide(descriptors, 88)?)?;
+    let total = size(wide(descriptors, 104)?)?;
+    if n == 0 && length == 0 && total == 0 { return Ok(()); }
+    if length != 4 * (n + 1) { return Err(Error::InvalidBuffer); }
+    let offsets = span(body, start, length)?;
+    if size(word(offsets, 0)? as i64)? != 0 { return Err(Error::InvalidBuffer); }
+    if size(word(offsets, 4 * n)? as i64)? != total { return Err(Error::InvalidBuffer); }
+    Ok(())
+}
+
+fn leaf_sizes(descriptors: &[u8], body: &[u8], n: usize, element: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.layer_leaf_sizes descriptors.now body.now n element }
+{
+    if n > 16777216 { return Err(Error::LimitExceeded); }
+    mask_len(descriptors, 72, n)?;
+    if matches!(element, DataType::Utf8) { return text_sizes(descriptors, body, n); }
+    if size(wide(descriptors, 88)?)? != 8 * n { return Err(Error::InvalidBuffer); }
+    Ok(())
+}
+
+fn layer(buffers: &mut Buffers<'_>, budget: &mut Budget, rows: usize, absent: usize)
+    -> Result<(Vec<usize>, Vec<bool>), Error>
+    ensures {
+        elim result [ Ok it ↦ Ok (it, (specs.left_now buffers.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+          ≡ specs.layer_next rows absent (specs.left_now buffers.old) (specs.budget_now budget.old)
+    }
+{
+    let bitmap = buffers.validity(rows, absent, budget)?;
+    let raw = buffers.take(budget)?;
+    parents(rows, bitmap.bytes(), raw.bytes())
+}
+
+// Validate physical spans, including hidden ones, against the next
+// FieldNode before asking the decoder to allocate its child column.
+fn shape(offsets: &[usize], flags: usize, children: usize) -> Result<(), NestedError>
+    ensures { result ≡ specs.list_shape children flags offsets.now }
+{
+    let Some((first, ends)) = offsets.split_first() else { return Err(NestedError::Start); };
+    if *first != 0 { return Err(NestedError::Start); }
+    if ends.len() != flags { return Err(NestedError::Validity { rows: ends.len(), flags }); }
+    check_ends(ends, children)
+}
+
+fn batch(meta: &Table<'_>, body: &[u8], element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.layer_batch element (specs.flat_of meta.now) body.now }
+{
+    let mut budget = Budget::new();
+    let (rows, nodes, descriptors, codec) = layout(meta, 3, 0, &mut budget).map_err(|e| ListIpcError::Framing(e))?;
+    if !matches!(codec, Compression::None) { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
+    if descriptors.len() != 32 + span_bytes(element) { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
+    let middle = size(wide(nodes, 16).map_err(|e| ListIpcError::Parent(e))?).map_err(|e| ListIpcError::Parent(e))?;
+    let leaves = size(wide(nodes, 32).map_err(|e| ListIpcError::Items(e))?).map_err(|e| ListIpcError::Items(e))?;
+    budget.take(middle, 1, 0).map_err(|e| ListIpcError::Parent(e))?;
+    budget.take(leaves, 1, 0).map_err(|e| ListIpcError::Items(e))?;
+    parent_sizes(descriptors, rows, 0).map_err(|e| ListIpcError::Parent(e))?;
+    parent_sizes(descriptors, middle, 32).map_err(|e| ListIpcError::Parent(e))?;
+    leaf_sizes(descriptors, body, leaves, element).map_err(|e| ListIpcError::Items(e))?;
+    let outer_nulls = null_count(nodes, 0, rows).map_err(|e| ListIpcError::Parent(e))?;
+    let inner_nulls = null_count(nodes, 1, middle).map_err(|e| ListIpcError::Parent(e))?;
+    let missing = null_count(nodes, 2, leaves).map_err(|e| ListIpcError::Items(e))?;
+    let mut buffers = Buffers { codec, descriptors, body, end: 0 };
+    let outer = layer(&mut buffers, &mut budget, rows, outer_nulls).map_err(|e| ListIpcError::Parent(e))?;
+    shape(&outer.0, outer.1.len(), middle).map_err(|e| ListIpcError::Layout(e))?;
+    let inner = layer(&mut buffers, &mut budget, middle, inner_nulls).map_err(|e| ListIpcError::Parent(e))?;
+    shape(&inner.0, inner.1.len(), leaves).map_err(|e| ListIpcError::Layout(e))?;
+    let values = buffers.column(element, leaves, missing, &mut budget).map_err(|e| ListIpcError::Items(e))?;
+    if !buffers.descriptors.is_empty() || body.len().saturating_sub(buffers.end) >= 8 {
+        return Err(ListIpcError::Framing(Error::InvalidBuffer));
+    }
+    let mut result = NestedColumn::flat(values);
+    result.wrap_list(inner.0, inner.1).map_err(|e| ListIpcError::Layout(e))?;
+    result.wrap_list(outer.0, outer.1).map_err(|e| ListIpcError::Layout(e))?;
+    Ok(result)
+}
+
+fn messages(bytes: &[u8], name: &str, inner: &str, item: &str, element: DataType, file: bool, records: &[u8]) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.layer_messages element bytes.now name.now inner.now item.now file records.now }
+{
+    let start = if file { 8 } else { 0 };
+    let (Some(first), next) = message(bytes, start).map_err(|e| ListIpcError::Framing(e))?
+        else { return Err(ListIpcError::Schema(Error::MissingSchema)); };
+    if first.tag != SCHEMA || !first.body.is_empty() { return Err(ListIpcError::Schema(Error::MissingSchema)); }
+    schema(&first.header, name, inner, item, element).map_err(|e| ListIpcError::Schema(e))?;
+    let (Some(record), at) = message(bytes, next).map_err(|e| ListIpcError::Framing(e))?
+        else { return Err(ListIpcError::Framing(Error::InvalidMetadata)); };
+    if record.tag != BATCH { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
+    if file {
+        let rest = verify(records, record.block).map_err(|e| ListIpcError::Framing(e))?;
+        if !rest.is_empty() { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
+    }
+    let (end, tail) = message(bytes, at).map_err(|e| ListIpcError::Framing(e))?;
+    if end.is_some() || tail != bytes.len() { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
+    batch(&record.header, record.body, element)
+}
+
+/// Decode exactly one uncompressed IPC V5 record batch and end marker.
+/// Both list levels and the scalar leaf must be nullable.
+pub fn read_list2_stream(bytes: &[u8], name: &str, inner: &str, item: &str, element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.layer_stream element bytes.now name.now inner.now item.now }
+{
+    if !names_fit(name, inner, item) { return Err(ListIpcError::Schema(Error::LimitExceeded)); }
+    messages(bytes, name, inner, item, element, false, &[])
+}
+
+/// Decode one uncompressed IPC V5 batch. Both schema copies must match
+/// the declared nullable fields and the footer must index this exact batch.
+pub fn read_list2_file(bytes: &[u8], name: &str, inner: &str, item: &str, element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.layer_file element bytes.now name.now inner.now item.now }
+{
+    if !names_fit(name, inner, item) {
+        return Err(ListIpcError::Schema(Error::LimitExceeded));
+    }
+    let (end, root) = footer(bytes).map_err(|e| ListIpcError::Framing(e))?;
+    let declared = root.child(1).map_err(|e| ListIpcError::Schema(e))?;
+    schema(&declared, name, inner, item, element).map_err(|e| ListIpcError::Schema(e))?;
+    let dictionaries = definitions(&root).map_err(|e| ListIpcError::Framing(e))?;
+    if !dictionaries.is_empty() { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
+    let records = root.vector(3, 24).map_err(|e| ListIpcError::Framing(e))?;
+    if records.len() != 24 { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
+    messages(&bytes[..end], name, inner, item, element, true, records)
+}

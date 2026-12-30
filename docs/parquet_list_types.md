@@ -30,13 +30,13 @@ Parquet. The writer rejects it with `InvalidPage`.
 The reader accepts one nonempty row group of one or two adjacent LIST
 columns with the standard three-level names `list` and `element`.
 It checks both schemas, paths and chunk spans, then decodes only the
-selected column. Use PLAIN DataPageV2 without a dictionary. The typed
+selected column. Use DataPageV2 with PLAIN or RLE_DICTIONARY values. The typed
 reader accepts uncompressed pages or the flat reader's Snappy, Gzip,
-Zstd and LZ4_RAW codecs. Compression applies only to the value bytes.
+Zstd and LZ4_RAW codecs. On a data page, only the values can be compressed.
 A page can opt out even in a compressed chunk. The reader checks the
 stored page CRC, when present, before decompression.
-Each page starts a new list. Counts and optional CRCs are checked per
-page. A selected chunk can contain up to 16,384 pages. The data region
+Each data page starts a new list. A selected chunk can contain up to
+16,384 data pages after an optional dictionary page. The data region
 is limited to 128 MiB and the footer to 1 MiB. The selected chunk's
 declared uncompressed size, including page headers and both level streams,
 is independently limited to 128 MiB. Each page spends part of that
@@ -53,7 +53,7 @@ are limited to 95 MiB to leave room for levels and framing. Use a nonempty
 field name of at most 4,096 UTF-8 bytes. Struct elements, deeper lists,
 and zero-row inputs are outside this format.
 
-The original `read_i64_lists` still requires uncompressed INT64 leaves.
+The original `read_i64_lists` still requires uncompressed PLAIN INT64 leaves.
 The original `write_i64_lists` still accepts optional vectors directly.
 
 ## Check exchange with PyArrow 27.0.0
@@ -87,5 +87,33 @@ python3 tests/parquet_lists_snappy_reference.py --file | ./run examples/parquet_
 
 Expect `8 rows, 2 missing lists, 2 empty lists`. To create a similar
 file with PyArrow, set `data_page_version="2.0"`, `use_dictionary=False`
-and `compression="snappy"`. Dictionary indices and V1 pages remain
-unsupported for LIST columns.
+and `compression="snappy"`. V1 data pages remain unsupported for LIST columns.
+
+## Dictionary columns
+
+With PyArrow, use `data_page_version="2.0"` and `use_dictionary=True`.
+The typed reader accepts a single dictionary at the start of each
+dictionary-encoded column chunk. The metadata must list PLAIN, RLE and
+RLE_DICTIONARY. The reader checks the dictionary page against the first
+data offset, decodes its entire body with the chunk codec and checks its
+entry count against the column's pair count. Its header and body share
+the 128 MiB raw allowance with all following data pages.
+
+An RLE_DICTIONARY page consumes one index per present element. A null
+child keeps its slot without consuming an index. Missing and empty lists
+consume neither a child slot nor an index. The same dictionary applies
+across pages. A later page may fall back to PLAIN. References outside
+the dictionary fail with `InvalidPage`. The reader allows up to 128 MiB
+of copied dictionary string bytes across the selected column, charging
+each repeated reference before copying. This is separate from the raw
+allowance and does not cover allocation overhead.
+
+The [dictionary test](../tests/parquet_lists_dictionary.rt) reads a
+checksummed Snappy file with UTF-8 and Int64 lists and an uncompressed
+Float64 file. The latter has a page containing only missing values and
+an empty list. Reproduce both inputs with PyArrow 27.0.0.
+
+```sh
+python3 tests/parquet_lists_dictionary_reference.py
+./run tests/parquet_lists_dictionary.rt
+```

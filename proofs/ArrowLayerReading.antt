@@ -1,0 +1,326 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ArrowLayerReading {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.dataframe.crate.needs use arrow-decode-layers-batch-returns-in_err-map_err-6-goal,
+  arrow-decode-layers-batch-returns-in_err-map_err-7-goal,
+  arrow-decode-layers-batch-returns-in_err-inner_nulls-goal,
+  arrow-decode-layers-batch-returns-in_err-missing-goal
+from Rattle.dataframe.specs use BudgetNow, FlatTable, IpcListRead, Layout, Left, after_taking, budget_now,
+  flat_of, layer_batch, layer_buffers, layer_checked, layer_layout, layer_leaf_sizes, layer_next,
+  layer_sizes, layer_wrap, layout_from, list_part, list_span_bytes, next_column, nulls_at, on_ok, size_of, wide_at
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-decode-lists-ListIpcError as ListFault, batch-DataType
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- Invert the two possible outcomes of map_err without exploring any later parser.
+passed {𝓀} : {A : Type 0} {Gone : Type 𝓀}
+  (made : arrow-Error → ListFault → Type 𝓀)
+  (source : Result A arrow-Error) (result : Result A ListFault) {value : A}
+  → elim source [ Ok x ↦ (result ≡ Ok x) × Gone
+    | Err e ↦ (out : ListFault) × (result ≡ Err out) × made e out ]
+  → result ≡ Ok value → Ok value ≡ source
+passed _ (Ok x) _ (same, _) got = grind only (same, got)
+passed _ (Err e) _ (_, same, _) got = absurd (grind only (same, got))
+
+stopped {𝓀} : {A : Type 0} {Gone : Type 𝓀}
+  (tag : arrow-Error → ListFault) (made : arrow-Error → ListFault → Type 𝓀)
+  (source : Result A arrow-Error) (result : Result A ListFault)
+  {spec : Result A arrow-Error} {fault : ListFault}
+  → elim source [ Ok x ↦ (result ≡ Ok x) × Gone
+    | Err e ↦ (out : ListFault) × (result ≡ Err out) × made e out ]
+  → ((e : _) (out : _) → made e out → out ≡ tag e)
+  → result ≡ Err fault → source ≡ spec
+  → (next : A → IpcListRead) → Err fault ≡ list_part tag spec next
+stopped _ _ (Ok _) _ (same, _) _ got _ _ = absurd (grind only (same, got))
+stopped tag _ (Err e) _ {fault = fault} (out, same, gave) convert got read next =
+  let cause : fault ≡ out = grind only (same, got) in
+  ap Err (cause ∙ convert e out gave) ∙ ap (λ it. list_part tag it next) read
+
+-- Parameterize the remainder by all three null counts. A failure in the
+-- descriptor or null-count checks is independent of the unread buffers.
+abbrev checks : batch-DataType → (body nodes descriptors : List ℕ) → (rows middle leaves : ℕ)
+  → (ℕ → ℕ → ℕ → IpcListRead) → IpcListRead
+checks element body nodes descriptors rows middle leaves next =
+  list_part ListFault.Parent (layer_sizes descriptors middle 32) (λ _.
+  list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) (λ _.
+  list_part ListFault.Parent (nulls_at nodes 0 rows) (λ absent.
+  list_part ListFault.Parent (nulls_at nodes 1 middle) (λ hidden.
+  list_part ListFault.Items (nulls_at nodes 2 leaves) (next absent hidden)))))
+
+replay : (element : batch-DataType) (meta : FlatTable) (body nodes descriptors : List ℕ)
+  (rows middle leaves : ℕ) (budget room remaining : BudgetNow) (checked : ⊤) (fault : ListFault)
+  → Ok ((rows, (nodes, (descriptors, arrow-Compression.None))), budget) ≡ layout_from meta 3 0 (16777216, (67108864, 268435456))
+  → eqb (length descriptors) (32 + list_span_bytes element) ≡ true
+  → Ok middle ≡ on_ok (wide_at nodes 16) size_of
+  → Ok leaves ≡ on_ok (wide_at nodes 32) size_of
+  → Ok room ≡ after_taking budget middle 1 0
+  → Ok remaining ≡ after_taking room leaves 1 0
+  → Ok checked ≡ layer_sizes descriptors rows 0
+  → ((next : ℕ → ℕ → ℕ → IpcListRead) → Err fault ≡ checks element body nodes descriptors rows middle leaves next)
+  → Err fault ≡ layer_batch element meta body
+replay element meta body nodes descriptors rows middle leaves budget room remaining checked fault
+  found span mid count first second valid halt =
+  let left : Left = (arrow-Compression.None, (descriptors, (body, 0))) in
+  let read : ℕ → ℕ → BudgetNow → ℕ → ℕ → ℕ → IpcListRead = λ m n rest absent hidden missing.
+        list_part ListFault.Parent (layer_next rows absent left rest) (λ outer.
+        layer_checked m outer.0 (λ _.
+        list_part ListFault.Parent (layer_next m hidden outer.1.0 outer.1.1) (λ inner.
+        layer_checked n inner.0 (λ _.
+        list_part ListFault.Items (next_column element n missing inner.1.0 inner.1.1) (λ leaf.
+          cond (eqb (length leaf.1.0.1.0) 0 && ltb (length body - leaf.1.0.1.1.1) 8)
+            (layer_wrap leaf.0 inner.0 outer.0) (Err (ListFault.Framing arrow-Error.InvalidBuffer))))))) in
+  let inspect : ℕ → ℕ → BudgetNow → ⊤ → IpcListRead = λ m n rest _.
+        checks element body nodes descriptors rows m n (read m n rest) in
+  let outer : ℕ → ℕ → BudgetNow → IpcListRead = λ m n rest.
+        list_part ListFault.Parent (layer_sizes descriptors rows 0) (inspect m n rest) in
+  let reserve : ℕ → ℕ → BudgetNow → IpcListRead = λ m n free.
+        list_part ListFault.Items (after_taking free n 1 0) (outer m n) in
+  let charge : ℕ → ℕ → IpcListRead = λ m n.
+        list_part ListFault.Parent (after_taking budget m 1 0) (reserve m n) in
+  let sizes : ℕ → IpcListRead = λ m. list_part ListFault.Items (on_ok (wide_at nodes 32) size_of) (charge m) in
+  halt (read middle leaves remaining)
+    ∙ ap (λ it. list_part ListFault.Parent it (inspect middle leaves remaining)) valid
+    ∙ ap (λ it. list_part ListFault.Items it (outer middle leaves)) second
+    ∙ ap (λ it. list_part ListFault.Parent it (reserve middle leaves)) first
+    ∙ ap (λ it. list_part ListFault.Items it (charge middle)) count
+    ∙ ap (λ it. list_part ListFault.Parent it sizes) mid
+    ∙ ap (λ b. cond b (layer_buffers element body nodes descriptors rows budget)
+        (Err (ListFault.Framing arrow-Error.InvalidMetadata))) (sym span)
+    ∙ ap (λ it. list_part ListFault.Framing it (λ pair. layer_layout element body pair.0 pair.1)) found
+
+pub arrow-decode-layers-batch-returns-in_err-map_err-6 : arrow-decode-layers-batch-returns-in_err-map_err-6-goal {𝓁}
+arrow-decode-layers-batch-returns-in_err-map_err-6 known =
+  let row = known.in_ok-rows.field-0 in
+  let meta = flat_of known.args.meta.now in
+  let element = known.args.element in
+  let body = known.args.body.now in
+  let nodes = row.1.now in
+  let descriptors = row.2.now in
+  let middle = known.in_ok-middle.field-0 in
+  let leaves = known.in_ok-leaves.field-0 in
+  let budget = budget_now known.borrow-layout.new in
+  let room = budget_now known.borrow-take.new in
+  let remaining = budget_now known.borrow-take-2.new in
+  let got = passed _ known.layout.result known.map_err-rows.result known.map_err-rows.ensures.value known.in_ok-rows.is in
+  let codec : row.3 ≡ arrow-Compression.None =
+        grind only (known.matches!match-codec.branch, known.if-not-matches.is) in
+  let found : Ok ((row.0, (nodes, (descriptors, arrow-Compression.None))), budget)
+        ≡ layout_from meta 3 0 (16777216, (67108864, 268435456)) =
+        ap (λ c. Ok ((row.0, (nodes, (descriptors, c))), budget)) (sym codec)
+        ∙ ap (λ it. elim it as (λ _. Result (Layout × BudgetNow) arrow-Error) [
+            Ok x ↦ Ok ((x.0, (x.1.now, (x.2.now, x.3))), budget) | Err e ↦ Err e ]) got
+        ∙ known.layout.ensures.read ∙ ap (layout_from meta 3 0) known.new-budget.ensures.value in
+  let span : eqb (length descriptors) (32 + list_span_bytes element) ≡ true =
+        grind only (known.len.ensures.value, known.span_bytes.ensures.value, known.if-len-span_bytes.is) in
+  let mid : Ok middle ≡ on_ok (wide_at nodes 16) size_of =
+        passed _ known.size.result known.map_err-middle.result known.map_err-middle.ensures.value known.in_ok-middle.is
+        ∙ known.size.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide.result known.map_err.result known.map_err.ensures.value known.in_ok-map_err.is ∙ known.wide.ensures.value) in
+  let count : Ok leaves ≡ on_ok (wide_at nodes 32) size_of =
+        passed _ known.size-2.result known.map_err-leaves.result known.map_err-leaves.ensures.value known.in_ok-leaves.is
+        ∙ known.size-2.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide-2.result known.map_err-2.result known.map_err-2.ensures.value known.in_ok-map_err-2.is ∙ known.wide-2.ensures.value) in
+  let first : Ok room ≡ after_taking budget middle 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok room | Err e ↦ Err e ])
+          (passed _ known.take.result known.map_err-3.result known.map_err-3.ensures.value known.in_ok-map_err-3.is) ∙ known.take.ensures.value in
+  let second : Ok remaining ≡ after_taking room leaves 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok remaining | Err e ↦ Err e ])
+          (passed _ known.take-2.result known.map_err-4.result known.map_err-4.ensures.value known.in_ok-map_err-4.is) ∙ known.take-2.ensures.value in
+  let valid = passed _ known.parent_sizes.result known.map_err-5.result known.map_err-5.ensures.value known.in_ok-map_err-5.is
+        ∙ known.parent_sizes.ensures.value in
+  let stop = stopped ListFault.Parent _ known.parent_sizes-2.result known.map_err-6.result
+        known.map_err-6.ensures.value (λ e out gave. gave.lower.self-returns)
+        known.in_err-map_err-6.is known.parent_sizes-2.ensures.value in
+  replay element meta body nodes descriptors row.0 middle leaves budget room remaining
+    known.in_ok-map_err-5.field-0 known.in_err-map_err-6.field-0 found span mid count first second valid
+    (λ next.
+      let missing : ℕ → ℕ → IpcListRead = λ a b. list_part ListFault.Items (nulls_at nodes 2 leaves) (next a b) in
+      let hidden : ℕ → IpcListRead = λ a. list_part ListFault.Parent (nulls_at nodes 1 middle) (missing a) in
+      let absent : ⊤ → IpcListRead = λ _. list_part ListFault.Parent (nulls_at nodes 0 row.0) hidden in
+      let children : ⊤ → IpcListRead = λ _. list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) absent in
+      stop children)
+
+pub arrow-decode-layers-batch-returns-in_err-map_err-7 : arrow-decode-layers-batch-returns-in_err-map_err-7-goal {𝓁}
+arrow-decode-layers-batch-returns-in_err-map_err-7 known =
+  let row = known.in_ok-rows.field-0 in
+  let meta = flat_of known.args.meta.now in
+  let element = known.args.element in
+  let body = known.args.body.now in
+  let nodes = row.1.now in
+  let descriptors = row.2.now in
+  let middle = known.in_ok-middle.field-0 in
+  let leaves = known.in_ok-leaves.field-0 in
+  let budget = budget_now known.borrow-layout.new in
+  let room = budget_now known.borrow-take.new in
+  let remaining = budget_now known.borrow-take-2.new in
+  let got = passed _ known.layout.result known.map_err-rows.result known.map_err-rows.ensures.value known.in_ok-rows.is in
+  let codec : row.3 ≡ arrow-Compression.None =
+        grind only (known.matches!match-codec.branch, known.if-not-matches.is) in
+  let found : Ok ((row.0, (nodes, (descriptors, arrow-Compression.None))), budget)
+        ≡ layout_from meta 3 0 (16777216, (67108864, 268435456)) =
+        ap (λ c. Ok ((row.0, (nodes, (descriptors, c))), budget)) (sym codec)
+        ∙ ap (λ it. elim it as (λ _. Result (Layout × BudgetNow) arrow-Error) [
+            Ok x ↦ Ok ((x.0, (x.1.now, (x.2.now, x.3))), budget) | Err e ↦ Err e ]) got
+        ∙ known.layout.ensures.read ∙ ap (layout_from meta 3 0) known.new-budget.ensures.value in
+  let span : eqb (length descriptors) (32 + list_span_bytes element) ≡ true =
+        grind only (known.len.ensures.value, known.span_bytes.ensures.value, known.if-len-span_bytes.is) in
+  let mid : Ok middle ≡ on_ok (wide_at nodes 16) size_of =
+        passed _ known.size.result known.map_err-middle.result known.map_err-middle.ensures.value known.in_ok-middle.is
+        ∙ known.size.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide.result known.map_err.result known.map_err.ensures.value known.in_ok-map_err.is ∙ known.wide.ensures.value) in
+  let count : Ok leaves ≡ on_ok (wide_at nodes 32) size_of =
+        passed _ known.size-2.result known.map_err-leaves.result known.map_err-leaves.ensures.value known.in_ok-leaves.is
+        ∙ known.size-2.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide-2.result known.map_err-2.result known.map_err-2.ensures.value known.in_ok-map_err-2.is ∙ known.wide-2.ensures.value) in
+  let first : Ok room ≡ after_taking budget middle 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok room | Err e ↦ Err e ])
+          (passed _ known.take.result known.map_err-3.result known.map_err-3.ensures.value known.in_ok-map_err-3.is) ∙ known.take.ensures.value in
+  let second : Ok remaining ≡ after_taking room leaves 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok remaining | Err e ↦ Err e ])
+          (passed _ known.take-2.result known.map_err-4.result known.map_err-4.ensures.value known.in_ok-map_err-4.is) ∙ known.take-2.ensures.value in
+  let valid = passed _ known.parent_sizes.result known.map_err-5.result known.map_err-5.ensures.value known.in_ok-map_err-5.is
+        ∙ known.parent_sizes.ensures.value in
+  let ok0 = passed _ known.parent_sizes-2.result known.map_err-6.result known.map_err-6.ensures.value known.in_ok-map_err-6.is
+        ∙ known.parent_sizes-2.ensures.value in
+  let stop = stopped ListFault.Items _ known.leaf_sizes.result known.map_err-7.result
+        known.map_err-7.ensures.value (λ e out gave. gave.lower.self-returns)
+        known.in_err-map_err-7.is known.leaf_sizes.ensures.value in
+  replay element meta body nodes descriptors row.0 middle leaves budget room remaining
+    known.in_ok-map_err-5.field-0 known.in_err-map_err-7.field-0 found span mid count first second valid
+    (λ next.
+      let missing : ℕ → ℕ → IpcListRead = λ a b. list_part ListFault.Items (nulls_at nodes 2 leaves) (next a b) in
+      let hidden : ℕ → IpcListRead = λ a. list_part ListFault.Parent (nulls_at nodes 1 middle) (missing a) in
+      let absent : ⊤ → IpcListRead = λ _. list_part ListFault.Parent (nulls_at nodes 0 row.0) hidden in
+      let children : ⊤ → IpcListRead = λ _. list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) absent in
+      stop absent
+        ∙ ap (λ it. list_part ListFault.Parent it children) ok0)
+
+pub arrow-decode-layers-batch-returns-in_err-inner_nulls : arrow-decode-layers-batch-returns-in_err-inner_nulls-goal {𝓁}
+arrow-decode-layers-batch-returns-in_err-inner_nulls known =
+  let row = known.in_ok-rows.field-0 in
+  let meta = flat_of known.args.meta.now in
+  let element = known.args.element in
+  let body = known.args.body.now in
+  let nodes = row.1.now in
+  let descriptors = row.2.now in
+  let middle = known.in_ok-middle.field-0 in
+  let leaves = known.in_ok-leaves.field-0 in
+  let budget = budget_now known.borrow-layout.new in
+  let room = budget_now known.borrow-take.new in
+  let remaining = budget_now known.borrow-take-2.new in
+  let got = passed _ known.layout.result known.map_err-rows.result known.map_err-rows.ensures.value known.in_ok-rows.is in
+  let codec : row.3 ≡ arrow-Compression.None =
+        grind only (known.matches!match-codec.branch, known.if-not-matches.is) in
+  let found : Ok ((row.0, (nodes, (descriptors, arrow-Compression.None))), budget)
+        ≡ layout_from meta 3 0 (16777216, (67108864, 268435456)) =
+        ap (λ c. Ok ((row.0, (nodes, (descriptors, c))), budget)) (sym codec)
+        ∙ ap (λ it. elim it as (λ _. Result (Layout × BudgetNow) arrow-Error) [
+            Ok x ↦ Ok ((x.0, (x.1.now, (x.2.now, x.3))), budget) | Err e ↦ Err e ]) got
+        ∙ known.layout.ensures.read ∙ ap (layout_from meta 3 0) known.new-budget.ensures.value in
+  let span : eqb (length descriptors) (32 + list_span_bytes element) ≡ true =
+        grind only (known.len.ensures.value, known.span_bytes.ensures.value, known.if-len-span_bytes.is) in
+  let mid : Ok middle ≡ on_ok (wide_at nodes 16) size_of =
+        passed _ known.size.result known.map_err-middle.result known.map_err-middle.ensures.value known.in_ok-middle.is
+        ∙ known.size.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide.result known.map_err.result known.map_err.ensures.value known.in_ok-map_err.is ∙ known.wide.ensures.value) in
+  let count : Ok leaves ≡ on_ok (wide_at nodes 32) size_of =
+        passed _ known.size-2.result known.map_err-leaves.result known.map_err-leaves.ensures.value known.in_ok-leaves.is
+        ∙ known.size-2.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide-2.result known.map_err-2.result known.map_err-2.ensures.value known.in_ok-map_err-2.is ∙ known.wide-2.ensures.value) in
+  let first : Ok room ≡ after_taking budget middle 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok room | Err e ↦ Err e ])
+          (passed _ known.take.result known.map_err-3.result known.map_err-3.ensures.value known.in_ok-map_err-3.is) ∙ known.take.ensures.value in
+  let second : Ok remaining ≡ after_taking room leaves 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok remaining | Err e ↦ Err e ])
+          (passed _ known.take-2.result known.map_err-4.result known.map_err-4.ensures.value known.in_ok-map_err-4.is) ∙ known.take-2.ensures.value in
+  let valid = passed _ known.parent_sizes.result known.map_err-5.result known.map_err-5.ensures.value known.in_ok-map_err-5.is
+        ∙ known.parent_sizes.ensures.value in
+  let ok0 = passed _ known.parent_sizes-2.result known.map_err-6.result known.map_err-6.ensures.value known.in_ok-map_err-6.is
+        ∙ known.parent_sizes-2.ensures.value in
+  let ok1 = passed _ known.leaf_sizes.result known.map_err-7.result known.map_err-7.ensures.value known.in_ok-map_err-7.is
+        ∙ known.leaf_sizes.ensures.value in
+  let ok2 = passed _ known.null_count.result known.map_err-outer_nulls.result known.map_err-outer_nulls.ensures.value known.in_ok-outer_nulls.is
+        ∙ known.null_count.ensures.value in
+  let stop = stopped ListFault.Parent _ known.null_count-2.result known.map_err-inner_nulls.result
+        known.map_err-inner_nulls.ensures.value (λ e out gave. gave.lower.self-returns)
+        known.in_err-inner_nulls.is known.null_count-2.ensures.value in
+  replay element meta body nodes descriptors row.0 middle leaves budget room remaining
+    known.in_ok-map_err-5.field-0 known.in_err-inner_nulls.field-0 found span mid count first second valid
+    (λ next.
+      let missing : ℕ → ℕ → IpcListRead = λ a b. list_part ListFault.Items (nulls_at nodes 2 leaves) (next a b) in
+      let hidden : ℕ → IpcListRead = λ a. list_part ListFault.Parent (nulls_at nodes 1 middle) (missing a) in
+      let absent : ⊤ → IpcListRead = λ _. list_part ListFault.Parent (nulls_at nodes 0 row.0) hidden in
+      let children : ⊤ → IpcListRead = λ _. list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) absent in
+      stop (missing known.in_ok-outer_nulls.field-0)
+        ∙ ap (λ it. list_part ListFault.Parent it hidden) ok2
+        ∙ ap (λ it. list_part ListFault.Items it absent) ok1
+        ∙ ap (λ it. list_part ListFault.Parent it children) ok0)
+
+pub arrow-decode-layers-batch-returns-in_err-missing : arrow-decode-layers-batch-returns-in_err-missing-goal {𝓁}
+arrow-decode-layers-batch-returns-in_err-missing known =
+  let row = known.in_ok-rows.field-0 in
+  let meta = flat_of known.args.meta.now in
+  let element = known.args.element in
+  let body = known.args.body.now in
+  let nodes = row.1.now in
+  let descriptors = row.2.now in
+  let middle = known.in_ok-middle.field-0 in
+  let leaves = known.in_ok-leaves.field-0 in
+  let budget = budget_now known.borrow-layout.new in
+  let room = budget_now known.borrow-take.new in
+  let remaining = budget_now known.borrow-take-2.new in
+  let got = passed _ known.layout.result known.map_err-rows.result known.map_err-rows.ensures.value known.in_ok-rows.is in
+  let codec : row.3 ≡ arrow-Compression.None =
+        grind only (known.matches!match-codec.branch, known.if-not-matches.is) in
+  let found : Ok ((row.0, (nodes, (descriptors, arrow-Compression.None))), budget)
+        ≡ layout_from meta 3 0 (16777216, (67108864, 268435456)) =
+        ap (λ c. Ok ((row.0, (nodes, (descriptors, c))), budget)) (sym codec)
+        ∙ ap (λ it. elim it as (λ _. Result (Layout × BudgetNow) arrow-Error) [
+            Ok x ↦ Ok ((x.0, (x.1.now, (x.2.now, x.3))), budget) | Err e ↦ Err e ]) got
+        ∙ known.layout.ensures.read ∙ ap (layout_from meta 3 0) known.new-budget.ensures.value in
+  let span : eqb (length descriptors) (32 + list_span_bytes element) ≡ true =
+        grind only (known.len.ensures.value, known.span_bytes.ensures.value, known.if-len-span_bytes.is) in
+  let mid : Ok middle ≡ on_ok (wide_at nodes 16) size_of =
+        passed _ known.size.result known.map_err-middle.result known.map_err-middle.ensures.value known.in_ok-middle.is
+        ∙ known.size.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide.result known.map_err.result known.map_err.ensures.value known.in_ok-map_err.is ∙ known.wide.ensures.value) in
+  let count : Ok leaves ≡ on_ok (wide_at nodes 32) size_of =
+        passed _ known.size-2.result known.map_err-leaves.result known.map_err-leaves.ensures.value known.in_ok-leaves.is
+        ∙ known.size-2.ensures.value ∙ ap (λ it. on_ok it size_of)
+          (passed _ known.wide-2.result known.map_err-2.result known.map_err-2.ensures.value known.in_ok-map_err-2.is ∙ known.wide-2.ensures.value) in
+  let first : Ok room ≡ after_taking budget middle 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok room | Err e ↦ Err e ])
+          (passed _ known.take.result known.map_err-3.result known.map_err-3.ensures.value known.in_ok-map_err-3.is) ∙ known.take.ensures.value in
+  let second : Ok remaining ≡ after_taking room leaves 1 0 =
+        ap (λ it. elim it as (λ _. Result BudgetNow arrow-Error) [ Ok _ ↦ Ok remaining | Err e ↦ Err e ])
+          (passed _ known.take-2.result known.map_err-4.result known.map_err-4.ensures.value known.in_ok-map_err-4.is) ∙ known.take-2.ensures.value in
+  let valid = passed _ known.parent_sizes.result known.map_err-5.result known.map_err-5.ensures.value known.in_ok-map_err-5.is
+        ∙ known.parent_sizes.ensures.value in
+  let ok0 = passed _ known.parent_sizes-2.result known.map_err-6.result known.map_err-6.ensures.value known.in_ok-map_err-6.is
+        ∙ known.parent_sizes-2.ensures.value in
+  let ok1 = passed _ known.leaf_sizes.result known.map_err-7.result known.map_err-7.ensures.value known.in_ok-map_err-7.is
+        ∙ known.leaf_sizes.ensures.value in
+  let ok2 = passed _ known.null_count.result known.map_err-outer_nulls.result known.map_err-outer_nulls.ensures.value known.in_ok-outer_nulls.is
+        ∙ known.null_count.ensures.value in
+  let ok3 = passed _ known.null_count-2.result known.map_err-inner_nulls.result known.map_err-inner_nulls.ensures.value known.in_ok-inner_nulls.is
+        ∙ known.null_count-2.ensures.value in
+  let stop = stopped ListFault.Items _ known.null_count-3.result known.map_err-missing.result
+        known.map_err-missing.ensures.value (λ e out gave. gave.lower.self-returns)
+        known.in_err-missing.is known.null_count-3.ensures.value in
+  replay element meta body nodes descriptors row.0 middle leaves budget room remaining
+    known.in_ok-map_err-5.field-0 known.in_err-missing.field-0 found span mid count first second valid
+    (λ next.
+      let missing : ℕ → ℕ → IpcListRead = λ a b. list_part ListFault.Items (nulls_at nodes 2 leaves) (next a b) in
+      let hidden : ℕ → IpcListRead = λ a. list_part ListFault.Parent (nulls_at nodes 1 middle) (missing a) in
+      let absent : ⊤ → IpcListRead = λ _. list_part ListFault.Parent (nulls_at nodes 0 row.0) hidden in
+      let children : ⊤ → IpcListRead = λ _. list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) absent in
+      stop (next known.in_ok-outer_nulls.field-0 known.in_ok-inner_nulls.field-0)
+        ∙ ap (λ it. list_part ListFault.Parent it (missing known.in_ok-outer_nulls.field-0)) ok3
+        ∙ ap (λ it. list_part ListFault.Parent it hidden) ok2
+        ∙ ap (λ it. list_part ListFault.Items it absent) ok1
+        ∙ ap (λ it. list_part ListFault.Parent it children) ok0)

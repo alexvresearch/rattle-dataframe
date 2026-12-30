@@ -1,0 +1,79 @@
+use dataframe::{Column, DataType, NestedColumn};
+use dataframe::jsonl::{LayerError, ListError, Error, MAX_LINE_BYTES, read_nested_lists, write_nested_lists};
+
+fn round_trip(items: Column, encoded: &str) {
+    let kind = items.data_type();
+    let mut original = NestedColumn::flat(items);
+    original.wrap_list(vec![0, 0, 0, 2, 3], vec![false, true, true, true]).unwrap();
+    original.wrap_list(vec![0, 0, 0, 3, 4], vec![false, true, true, true]).unwrap();
+    let bytes = write_nested_lists("x", &original, encoded.len()).unwrap();
+    assert_eq!(bytes.as_slice(), encoded.as_bytes());
+    assert_eq!(write_nested_lists("x", &original, encoded.len() - 1),
+        Err(LayerError::Outer(ListError::Bytes { line: 4 })));
+    assert_eq!(read_nested_lists(&bytes, "x", kind, 3, 4, 3).unwrap_err(),
+        LayerError::Outer(ListError::Rows { line: 4 }));
+    assert_eq!(read_nested_lists(&bytes, "x", kind, 4, 3, 3).unwrap_err(),
+        LayerError::Lists { line: 4, index: 0 });
+    assert_eq!(read_nested_lists(&bytes, "x", kind, 4, 4, 2).unwrap_err(),
+        LayerError::Inner { index: 0, error: ListError::Items { line: 4, index: 0 } });
+    let read = read_nested_lists(&bytes, "x", kind, 4, 4, 3).unwrap();
+    assert_eq!(read.depth(), 2);
+    assert_eq!(read.flat_values(), original.flat_values());
+    for i in 0..2 {
+        assert_eq!(read.levels()[i].validity(), original.levels()[i].validity());
+        assert_eq!(read.levels()[i].offsets(), original.levels()[i].offsets());
+    }
+}
+
+fn main() {
+    round_trip(Column::Int64(vec![Some(-2), None, Some(1)]),
+        "{\"x\":null}\n{\"x\":[]}\n{\"x\":[null,[],[-2,null]]}\n{\"x\":[[1]]}\n");
+    round_trip(Column::Utf8(vec![Some("λ\n\"".into()), None, Some(String::new())]),
+        "{\"x\":null}\n{\"x\":[]}\n{\"x\":[null,[],[\"λ\\n\\\"\",null]]}\n{\"x\":[[\"\"]]}\n");
+    round_trip(Column::Float64(vec![Some(-2.5), None, Some(1.25)]),
+        "{\"x\":null}\n{\"x\":[]}\n{\"x\":[null,[],[-2.5,null]]}\n{\"x\":[[1.25]]}\n");
+
+    // Null outer hides the first inner list. Null inner hides the second scalar.
+    let mut hidden = NestedColumn::flat(Column::Float64(vec![Some(f64::INFINITY), Some(f64::NAN), Some(1.25)]));
+    hidden.wrap_list(vec![0, 1, 2, 3], vec![true, false, true]).unwrap();
+    hidden.wrap_list(vec![0, 1, 3], vec![false, true]).unwrap();
+    let bytes = write_nested_lists("x", &hidden, 64).unwrap();
+    assert_eq!(bytes.as_slice(), &b"{\"x\":null}\n{\"x\":[null,[1.25]]}\n"[..]);
+    let mixed = b"{}\r\n {\"\\u0078\" : [ null , [125e-2] ] }";
+    let normalized = read_nested_lists(mixed, "x", DataType::Float64, 2, 2, 1).unwrap();
+    assert_eq!(normalized.levels()[0].offsets(), &[0, 0, 1]);
+    assert_eq!(normalized.levels()[1].offsets(), &[0, 0, 2]);
+    assert_eq!(normalized.flat_values(), Some(&Column::Float64(vec![Some(1.25)])));
+    assert_eq!(write_nested_lists("x", &normalized, 64).unwrap(), bytes);
+    let mut bad = NestedColumn::flat(Column::Float64(vec![None, Some(f64::INFINITY)]));
+    bad.wrap_list(vec![0, 0, 2], vec![true, true]).unwrap();
+    bad.wrap_list(vec![0, 0, 2], vec![true, true]).unwrap();
+    let path = LayerError::Inner { index: 1, error: ListError::Element { line: 2, field: "x".into(), index: 1 } };
+    assert_eq!(write_nested_lists("x", &bad, 64).unwrap_err(), path);
+    for value in ["1e9999", "false", "\"2\""] {
+        let input = format!("{{}}\n{{\"x\":[[],[null,{}]]}}", value);
+        assert_eq!(read_nested_lists(input.as_bytes(), "x", DataType::Float64, 2, 2, 2).unwrap_err(), path);
+    }
+    for input in ["{\"x\":[[1],]}", "{\"x\":[0]}", "{\"x\":[[[2]]]}", "{\"x\":[n ull]}", "{\"x\":[[1 2]]}"] {
+        match read_nested_lists(input.as_bytes(), "x", DataType::Int64, 1, 3, 3) {
+            Err(LayerError::Inner { error: ListError::Json(Error::Syntax { line: 1, column }), .. }) => assert!(column > 5),
+            _ => panic!("expected malformed inner list"),
+        }
+    }
+    assert_eq!(read_nested_lists(b"{\"x\":[],\"x\":[]}", "x", DataType::Int64, 1, 0, 0).unwrap_err(),
+        LayerError::Outer(ListError::Json(Error::DuplicateField { line: 1, field: "x".into() })));
+    let empty = read_nested_lists(b"", "x", DataType::Int64, 0, 0, 0).unwrap();
+    assert!(write_nested_lists("x", &empty, 0).unwrap().is_empty());
+    let flat = NestedColumn::flat(Column::Int64(Vec::new()));
+    assert_eq!(write_nested_lists("x", &flat, 10).unwrap_err(),
+        LayerError::Outer(ListError::Json(Error::UnsupportedType { field: "x".into() })));
+    let long = " ".repeat(MAX_LINE_BYTES + 1);
+    assert_eq!(read_nested_lists(long.as_bytes(), "x", DataType::Utf8, 1, 1, 1).unwrap_err(),
+        LayerError::Outer(ListError::Json(Error::LineTooLarge { line: 1 })));
+    let mut huge = NestedColumn::flat(Column::Utf8(vec![Some(long)]));
+    huge.wrap_list(vec![0, 1], vec![true]).unwrap();
+    huge.wrap_list(vec![0, 1], vec![true]).unwrap();
+    assert_eq!(write_nested_lists("x", &huge, MAX_LINE_BYTES * 2).unwrap_err(),
+        LayerError::Inner { index: 0, error: ListError::Json(Error::LineTooLarge { line: 1 }) });
+    println!("ok JSONL two-level lists");
+}

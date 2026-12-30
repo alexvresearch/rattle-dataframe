@@ -1,0 +1,157 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ⊤, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, span_at, list_field, on_ok, nothing_in, short_field, child_of, wide_at, size_of
+from Rattle.dataframe.specs.ArrowColumns use BufferRead, Layout, Left, layout_from, offset_at, nulls_at, next_validity, next_buffer, next_column
+from Rattle.dataframe.specs.ArrowMessages use MessageNow, message_at, definitions_in, entries_after, footer_in
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow, after_taking
+from Rattle.dataframe.specs.Compact use bitmap_len
+from Rattle.dataframe.specs.Nested use nested_flat, nested_list, list_shape
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-decode-lists-ListIpcError as ListFault, batch-Column, batch-DataType, nested-NestedColumn
+from native.Bool use eqb, leb, ltb
+from native.List use take
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+
+from Rattle.dataframe.specs.ArrowLists use IpcListRead, list_part, list_named, list_item, sole_table, list_parents, list_span_bytes
+
+abbrev pub layer_names : (name inner item : List ℕ) → Bool
+layer_names name inner item = leb (length name) 1048576 &&
+  (leb (length inner) (1048576 - length name) && leb (length item) (1048576 - length name - length inner))
+
+abbrev pub layer_schema : batch-DataType → FlatTable → (name inner item : List ℕ) → Result ⊤ arrow-Error
+layer_schema element table name inner item =
+  on_ok (short_field table 0 0) (λ order. cond (eqb order 0)
+    (on_ok (nothing_in table 2) (λ _. on_ok (nothing_in table 3) (λ _.
+      on_ok (sole_table table 1) (λ parent. on_ok (list_named parent name 12) (λ _.
+        on_ok (child_of parent 3) (λ _. on_ok (sole_table parent 5) (λ middle.
+          on_ok (list_named middle inner 12) (λ _. on_ok (child_of middle 3) (λ _.
+            on_ok (sole_table middle 5) (λ child. list_item element child item))))))))))
+    (Err arrow-Error.UnsupportedEncoding))
+
+abbrev pub layer_mask : List ℕ → (at rows : ℕ) → Result ⊤ arrow-Error
+layer_mask descriptors at rows = on_ok (on_ok (wide_at descriptors at) size_of) (λ len.
+  cond (eqb len 0 || eqb len (bitmap_len rows)) (Ok tt) (Err arrow-Error.InvalidBuffer))
+
+abbrev pub layer_sizes : List ℕ → (rows position : ℕ) → Result ⊤ arrow-Error
+layer_sizes descriptors rows position = cond (ltb 16777216 rows) (Err arrow-Error.LimitExceeded)
+  (on_ok (layer_mask descriptors (position + 8) rows) (λ _.
+    on_ok (on_ok (wide_at descriptors (position + 24)) size_of) (λ len.
+      cond ((eqb rows 0 && eqb len 0) || eqb len ((rows + 1) * 4)) (Ok tt) (Err arrow-Error.InvalidBuffer))))
+
+abbrev pub layer_text_sizes : (descriptors body : List ℕ) → ℕ → Result ⊤ arrow-Error
+layer_text_sizes descriptors body n =
+  on_ok (on_ok (wide_at descriptors 80) size_of) (λ start.
+  on_ok (on_ok (wide_at descriptors 88) size_of) (λ len.
+  on_ok (on_ok (wide_at descriptors 104) size_of) (λ total.
+    cond (eqb n 0 && eqb len 0 && eqb total 0) (Ok tt)
+      (cond (eqb len (4 * (n + 1)))
+        (on_ok (span_at body start len) (λ raw.
+          on_ok (offset_at raw 0) (λ first. cond (eqb first 0)
+            (on_ok (offset_at raw n) (λ end. cond (eqb end total) (Ok tt) (Err arrow-Error.InvalidBuffer)))
+            (Err arrow-Error.InvalidBuffer))))
+        (Err arrow-Error.InvalidBuffer)))))
+
+abbrev pub layer_leaf_sizes : (descriptors body : List ℕ) → ℕ → batch-DataType → Result ⊤ arrow-Error
+layer_leaf_sizes descriptors body n element = cond (ltb 16777216 n) (Err arrow-Error.LimitExceeded)
+  (on_ok (layer_mask descriptors 72 n) (λ _. elim element [
+    batch-DataType.Utf8 ↦ layer_text_sizes descriptors body n
+    | _ ↦ on_ok (on_ok (wide_at descriptors 88) size_of) (λ len.
+      cond (eqb len (8 * n)) (Ok tt) (Err arrow-Error.InvalidBuffer)) ]))
+
+abbrev pub layer_next : (rows absent : ℕ) → Left → BudgetNow → BufferRead (List ℕ × List Bool)
+layer_next rows absent left room =
+  on_ok (next_validity rows absent left room) (λ bitmap.
+  on_ok (next_buffer bitmap.1.0 bitmap.1.1) (λ raw.
+  on_ok (list_parents rows bitmap.0 raw.0) (λ parts. Ok (parts, raw.1))))
+
+abbrev pub layer_wrap : batch-Column → (inner outer : List ℕ × List Bool) → IpcListRead
+layer_wrap values inner outer =
+  let mid = nested_list (nested_flat values) inner.0 inner.1 in
+  elim mid.1 [ Err error ↦ Err (ListFault.Layout error) | Ok _ ↦
+    let out = nested_list mid.0 outer.0 outer.1 in
+    elim out.1 [ Err error ↦ Err (ListFault.Layout error) | Ok _ ↦ Ok out.0 ] ]
+
+abbrev pub layer_checked : ℕ → (List ℕ × List Bool) → (⊤ → IpcListRead) → IpcListRead
+layer_checked children parts next = elim (list_shape children (length parts.1) parts.0) [
+    Err error ↦ Err (ListFault.Layout error)
+  | Ok it ↦ next it ]
+
+abbrev pub layer_buffers : batch-DataType → (body nodes descriptors : List ℕ) → (rows : ℕ) → BudgetNow → IpcListRead
+layer_buffers element body nodes descriptors rows budget =
+  let left : Left = (arrow-Compression.None, (descriptors, (body, 0))) in
+  list_part ListFault.Parent (on_ok (wide_at nodes 16) size_of) (λ middle.
+  list_part ListFault.Items (on_ok (wide_at nodes 32) size_of) (λ leaves.
+  list_part ListFault.Parent (after_taking budget middle 1 0) (λ room.
+  list_part ListFault.Items (after_taking room leaves 1 0) (λ remaining.
+  list_part ListFault.Parent (layer_sizes descriptors rows 0) (λ _.
+  list_part ListFault.Parent (layer_sizes descriptors middle 32) (λ _.
+  list_part ListFault.Items (layer_leaf_sizes descriptors body leaves element) (λ _.
+  list_part ListFault.Parent (nulls_at nodes 0 rows) (λ absent.
+  list_part ListFault.Parent (nulls_at nodes 1 middle) (λ hidden.
+  list_part ListFault.Items (nulls_at nodes 2 leaves) (λ missing.
+  list_part ListFault.Parent (layer_next rows absent left remaining) (λ outer.
+  layer_checked middle outer.0 (λ _.
+  list_part ListFault.Parent (layer_next middle hidden outer.1.0 outer.1.1) (λ inner.
+  layer_checked leaves inner.0 (λ _.
+  list_part ListFault.Items (next_column element leaves missing inner.1.0 inner.1.1) (λ leaf.
+    cond (eqb (length leaf.1.0.1.0) 0 && ltb (length body - leaf.1.0.1.1.1) 8)
+      (layer_wrap leaf.0 inner.0 outer.0) (Err (ListFault.Framing arrow-Error.InvalidBuffer)))))))))))))))))
+
+abbrev pub layer_layout : batch-DataType → List ℕ → Layout → BudgetNow → IpcListRead
+layer_layout element body (rows, (nodes, (descriptors, arrow-Compression.None))) budget =
+  cond (eqb (length descriptors) (32 + list_span_bytes element)) (layer_buffers element body nodes descriptors rows budget)
+    (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+layer_layout element _ _ _ = Err (ListFault.Framing arrow-Error.UnsupportedEncoding)
+
+abbrev pub layer_batch : batch-DataType → FlatTable → List ℕ → IpcListRead
+layer_batch element meta body = list_part ListFault.Framing (layout_from meta 3 0 (16777216, (67108864, 268435456)))
+  (λ it. layer_layout element body it.0 it.1)
+
+abbrev pub layer_eos : batch-DataType → List ℕ → MessageNow → (Option MessageNow × ℕ) → IpcListRead
+layer_eos element bytes frameMessage (None, tail) = cond (eqb tail (length bytes))
+  (layer_batch element frameMessage.1.0 frameMessage.1.1.0) (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+layer_eos element _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+-- The file index describes the actual message, including its eight-byte prefix.
+-- The stream case has no index. Both cases require EOS at the exact boundary.
+abbrev pub layer_record : batch-DataType → List ℕ → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+layer_record element bytes file records (Some msg, at) =
+  let finish = list_part ListFault.Framing (message_at bytes at) (layer_eos element bytes msg) in
+  cond (eqb msg.0 3)
+    (cond file (list_part ListFault.Framing (entries_after records msg.1.1.1) (λ rest.
+      cond (eqb (length rest) 0) finish (Err (ListFault.Framing arrow-Error.InvalidMetadata)))) finish)
+    (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))
+layer_record element _ _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+abbrev pub layer_stream_first : batch-DataType → (bytes name inner item : List ℕ) → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+layer_stream_first element bytes name inner item file records (Some first, next) = cond (eqb first.0 1 && eqb (length first.1.1.0) 0)
+  (list_part ListFault.Schema (layer_schema element first.1.0 name inner item) (λ _.
+    list_part ListFault.Framing (message_at bytes next) (layer_record element bytes file records)))
+  (Err (ListFault.Schema arrow-Error.MissingSchema))
+layer_stream_first element _ _ _ _ _ _ _ = Err (ListFault.Schema arrow-Error.MissingSchema)
+
+abbrev pub layer_messages : batch-DataType → (bytes name inner item : List ℕ) → Bool → List ℕ → IpcListRead
+layer_messages element bytes name inner item file records =
+  list_part ListFault.Framing (message_at bytes (cond file 8 0)) (layer_stream_first element bytes name inner item file records)
+
+abbrev pub layer_stream : batch-DataType → (bytes name inner item : List ℕ) → IpcListRead
+layer_stream element bytes name inner item =
+  cond (layer_names name inner item) (layer_messages element bytes name inner item false [])
+    (Err (ListFault.Schema arrow-Error.LimitExceeded))
+
+-- Check the repeated declaration independently and keep every message
+-- read inside the prefix ending at the beginning of the footer.
+abbrev pub layer_indexed : batch-DataType → (bytes name inner item : List ℕ) → FlatTable → IpcListRead
+layer_indexed element bytes name inner item root =
+  list_part ListFault.Schema (on_ok (child_of root 1) (λ declared. layer_schema element declared name inner item)) (λ _.
+  list_part ListFault.Framing (definitions_in root) (λ dictionaries.
+    cond (eqb (length dictionaries) 0)
+      (list_part ListFault.Framing (list_field root 3 24) (λ records.
+        cond (eqb (length records) 24) (layer_messages element bytes name inner item true records)
+          (Err (ListFault.Framing arrow-Error.InvalidMetadata))))
+      (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))))
+
+abbrev pub layer_file : batch-DataType → (bytes name inner item : List ℕ) → IpcListRead
+layer_file element bytes name inner item =
+  cond (layer_names name inner item)
+    (list_part ListFault.Framing (footer_in bytes) (λ it. layer_indexed element (take it.0 bytes) name inner item it.1))
+    (Err (ListFault.Schema arrow-Error.LimitExceeded))

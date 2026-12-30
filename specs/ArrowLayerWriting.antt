@@ -1,0 +1,97 @@
+from RattleGenerated.Prelude use List, Option, Some, None, Result, Ok, Err, [], ◌∷◌, length, ℕ, true, false
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe.specs.ArrowBuilding use Tabled, field_name, last_table, referring, with_at, with_field, with_table, with_vector
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.ArrowWriting use after_taking, blocks_of, end_mark, file_start, footer_from, footer_start, message_start, spans_of, with_message, with_record
+from Rattle.dataframe.specs.Columns use nulls, cells, type_of, of_cells
+from Rattle.dataframe.specs.Nested use nested_cells
+from Rattle.dataframe.types use arrow-Block, arrow-Compression, arrow-Error, batch-Column, batch-DataType, nested-ListLevel, nested-NestedColumn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, replicate
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use ◌++◌
+
+from Rattle.dataframe.specs.ArrowLayers use layer_names
+from Rattle.dataframe.specs.ArrowListWriting use IpcBytes, ListBuffers, ipc_flags, ipc_offsets, ipc_append, ipc_supported
+from Rattle.dataframe.specs.ArrowStructWriting use struct_mark, struct_add
+
+abbrev pub layer_parent : ℕ → (name bytes : List ℕ) → List ℕ
+layer_parent slot name bytes =
+  let parent = with_table (4 ∷ 8 ∷ 9 ∷ 12 ∷ 0 ∷ 16 ∷ []) 20 bytes in
+  let at = last_table 20 parent in
+  let named = field_name at name (with_at (at + 8) (1 ∷ 12 ∷ []) (referring slot at parent)) in
+  let detail = with_table [] 4 named in
+  let children = with_vector (at + 16) 1 (referring (at + 12) (last_table 4 detail) detail) in
+  children ++ replicate 4 0
+
+abbrev pub layer_declaration : batch-DataType → (name inner item bytes : List ℕ) → List ℕ
+layer_declaration element name inner item bytes =
+  let root = with_table (0 ∷ 4 ∷ []) 8 bytes in
+  let start = last_table 8 root in
+  let fields = with_vector (start + 4) 1 (referring 24 start root) in
+  let outer = layer_parent (length fields) name (fields ++ replicate 4 0) in
+  let mid = layer_parent (length outer - 4) inner outer in
+  with_field (length mid - 4) item element mid
+
+abbrev pub layer_add : ListBuffers → nested-ListLevel → Result ListBuffers arrow-Error
+layer_add state level = on_ok (ipc_offsets [] level.offsets) (λ ends.
+  Ok (ipc_append (struct_mark state (ipc_flags [] level.validity)) ends))
+
+abbrev pub layer_node : List ℕ → (count absent : ℕ) → List ℕ
+layer_node bytes count absent = (bytes ++ little_endian 8 count) ++ little_endian 8 absent
+
+abbrev pub layer_nodes : (rows absent middle hidden leaves missing : ℕ) → List (ℕ × ℕ) → Tabled → List ℕ
+layer_nodes rows absent middle hidden leaves missing buffers (bytes, at) =
+  let root = with_at (at + 8) (little_endian 8 rows) (referring 24 at bytes) in
+  let nodes = with_vector (at + 16) 3 root in
+  let parent = layer_node nodes rows absent in
+  let child = layer_node (layer_node parent middle hidden) leaves missing in
+  with_vector (at + 20) (length buffers) child ++ spans_of buffers
+
+abbrev pub layer_metadata : (rows absent middle hidden leaves missing size : ℕ) → List (ℕ × ℕ) → List ℕ
+layer_metadata rows absent middle hidden leaves missing size buffers =
+  layer_nodes rows absent middle hidden leaves missing buffers (with_record arrow-Compression.None (message_start 3 size))
+
+abbrev pub layer_footer : batch-DataType → (name inner item : List ℕ) → arrow-Block → List ℕ → IpcBytes
+layer_footer element name inner item block out =
+  footer_from (with_vector 28 1 (layer_declaration element name inner item footer_start) ++ blocks_of [ block ]) out
+
+abbrev pub layer_frame : batch-DataType → Bool → (name inner item metadata «data» : List ℕ) → IpcBytes
+layer_frame element file name inner item metadata «data» =
+  on_ok (with_message (file_start file) (layer_declaration element name inner item (message_start 1 0))) (λ head.
+  on_ok (with_message head metadata) (λ prefix.
+    let out = (prefix ++ «data») ++ end_mark in
+    cond file (layer_footer element name inner item
+      (record { offset = length head; metadata = length prefix - length head; body = length «data» }) out) (Ok out)))
+
+abbrev pub layer_encode : Bool → (name inner item : List ℕ) → (outer middle : nested-ListLevel) → batch-Column → IpcBytes
+layer_encode file name inner item outer middle column =
+  let rows = length outer.validity in
+  let count = length middle.validity in
+  cond (ipc_supported (type_of column) false)
+    (on_ok (after_taking (16777216, (67108864, 268435456)) rows 3 0) (λ budget.
+     on_ok (after_taking budget count 1 0) (λ room.
+     on_ok (after_taking room (cells column) 1 0) (λ _.
+     on_ok (layer_add ([], []) outer) (λ first.
+     on_ok (layer_add first middle) (λ second.
+     on_ok (struct_add second column) (λ body.
+       let meta = layer_metadata rows (nulls (ipc_flags [] outer.validity))
+                    count (nulls (ipc_flags [] middle.validity)) (cells column)
+                    (of_cells (λ _. nulls) column) (length body.0) body.1 in
+       layer_frame (type_of column) file name inner item meta body.0)))))))
+    (Err arrow-Error.UnsupportedType)
+
+abbrev pub layer_column : Bool → (name inner item : List ℕ) → ℕ → Option nested-ListLevel → Option nested-ListLevel → Option batch-Column → IpcBytes
+layer_column file name inner item limit (Some outer) (Some middle) (Some column) =
+  on_ok (layer_encode file name inner item outer middle column) (λ bytes.
+    cond (ltb limit (length bytes)) (Err arrow-Error.LimitExceeded) (Ok bytes))
+layer_column _ _ _ _ _ _ _ _ = Err arrow-Error.UnsupportedType
+
+abbrev pub layer_write : Bool → nested-NestedColumn → (name inner item : List ℕ) → ℕ → IpcBytes
+layer_write file lists name inner item limit =
+  cond (layer_names name inner item)
+    (cond (eqb (length lists.levels) 2)
+      (layer_column file name inner item limit (get_elem? lists.levels 1) (get_elem? lists.levels 0) (nested_cells lists.values))
+      (Err arrow-Error.UnsupportedType))
+    (Err arrow-Error.LimitExceeded)

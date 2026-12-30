@@ -1,0 +1,112 @@
+//! Walk the two visible ranges. Null ancestors hide all physical descendants.
+use super::null;
+use super::string::quote;
+use super::typed::children;
+use crate::{BatchError, Column, DataType, ListLevel, NestedColumn};
+use crate::jsonl::{Error, LayerError, ListError, MAX_LINE_BYTES};
+
+fn unsupported(field: &str) -> LayerError
+    ensures { result ≡ specs.layer_unsupported field.now }
+{
+    LayerError::Outer(ListError::Json(Error::UnsupportedType { field: field.to_string() }))
+}
+
+fn inner(out: &mut Vec<u8>, field: &str, items: &Column, level: &ListLevel, line: usize, start: usize, i: usize)
+    -> Result<(), ListError>
+    ensures { specs.LayerInner field.now items.now level.now line start i out.old result out.new }
+{
+    if i != start { out.push(b','); }
+    match level.range(i) {
+        Err(error) => return Err(ListError::Layout(error)),
+        Ok(None) => { null(out); }
+        Ok(Some((lo, hi))) => {
+            if lo > hi || hi > items.len() {
+                return Err(ListError::Json(Error::UnsupportedType { field: field.to_string() }));
+            }
+            out.push(b'[');
+            children(out, field, items, line, lo, hi)?;
+            out.push(b']');
+        }
+    }
+    if out.len() >= MAX_LINE_BYTES { return Err(ListError::Json(Error::LineTooLarge { line })); }
+    Ok(())
+}
+
+fn groups(out: &mut Vec<u8>, field: &str, items: &Column, level: &ListLevel, line: usize, start: usize, end: usize)
+    -> Result<(), LayerError>
+    requires { start ≤ end }
+    ensures { specs.LayerGroups field.now items.now level.now line start end out.old result out.new }
+{
+    let mut i = start;
+    while i < end {
+        if let Err(error) = inner(out, field, items, level, line, start, i) {
+            return Err(LayerError::Inner { index: i - start, error });
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn payload(out: &mut Vec<u8>, field: &str, items: &Column, level: &ListLevel, outer: &ListLevel, row: usize)
+    -> Result<(), LayerError>
+    ensures { specs.LayerPayload field.now items.now level.now outer.now row out.old result out.new }
+{
+    let line = row.saturating_add(1);
+    match outer.range(row) {
+        Err(error) => return Err(LayerError::Outer(ListError::Layout(error))),
+        Ok(None) => { null(out); }
+        Ok(Some((start, end))) => {
+            if start > end || end > level.validity().len() { return Err(unsupported(field)); }
+            out.push(b'[');
+            groups(out, field, items, level, line, start, end)?;
+            out.push(b']');
+        }
+    }
+    Ok(())
+}
+
+fn line_bytes(field: &str, items: &Column, level: &ListLevel, outer: &ListLevel, row: usize,
+              out: &mut Vec<u8>, bytes: &mut Vec<u8>, budget: usize) -> Result<(), LayerError>
+    ensures { specs.LayerLine field.now items.now level.now outer.now row bytes.old budget result bytes.new }
+{
+    let line = row.saturating_add(1);
+    out.clear();
+    out.push(b'{');
+    if !quote(out, field) { return Err(LayerError::Outer(ListError::Json(Error::LineTooLarge { line }))); }
+    out.push(b':');
+    payload(out, field, items, level, outer, row)?;
+    out.push(b'}');
+    if out.len() > MAX_LINE_BYTES { return Err(LayerError::Outer(ListError::Json(Error::LineTooLarge { line }))); }
+    out.push(b'\n');
+    if out.len() > budget.saturating_sub(bytes.len()) { return Err(LayerError::Outer(ListError::Bytes { line })); }
+    bytes.extend_from_slice(out);
+    Ok(())
+}
+
+fn encode(field: &str, items: &Column, level: &ListLevel, outer: &ListLevel, budget: usize)
+    -> Result<Vec<u8>, LayerError>
+    ensures { specs.LayerEncoded field.now items.now level.now outer.now budget result }
+{
+    let mut bytes = Vec::new();
+    let mut out = Vec::new();
+    let mut row = 0usize;
+    while row < outer.validity().len() {
+        line_bytes(field, items, level, outer, row, &mut out, &mut bytes, budget)?;
+        row += 1;
+    }
+    Ok(bytes)
+}
+
+/// Emit one field per row. The byte budget includes the final LF.
+pub fn write_nested_lists(field: &str, lists: &NestedColumn, max_bytes: usize) -> Result<Vec<u8>, LayerError>
+    ensures { specs.LayerWritten field.now lists.now max_bytes result }
+{
+    if field.is_empty() { return Err(LayerError::Outer(ListError::Json(Error::Schema(BatchError::EmptyName(0))))); }
+    if lists.depth() != 2 || lists.levels().len() != 2 { return Err(unsupported(field)); }
+    let Some(items) = lists.flat_values() else { return Err(unsupported(field)); };
+    match items.data_type() {
+        DataType::Int64 | DataType::Float64 | DataType::Utf8 =>
+            encode(field, items, &lists.levels()[0], &lists.levels()[1], max_bytes),
+        _ => Err(unsupported(field)),
+    }
+}

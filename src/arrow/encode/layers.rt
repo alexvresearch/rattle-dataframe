@@ -1,0 +1,157 @@
+//! One nullable List<List<T>> batch. The outermost offsets go on the wire first.
+use super::{blocks, emit, message, record, spans};
+use super::build::{field, link, set, table, vector};
+use super::lists::{append, flags, offsets, supported};
+use super::structures::{bitmap, child};
+use crate::arrow::decode::layers::names_fit;
+use crate::arrow::{BATCH, Block, Budget, Compression, Error, SCHEMA, VERSION};
+use crate::batch::count_nulls;
+use crate::{Column, DataType, ListLevel, NestedColumn};
+
+// Emit a nullable List and leave its single child slot ready to populate.
+fn parent(bytes: &mut Vec<u8>, slot: usize, name: &str) -> usize
+    requires inside { slot + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.layer_parent slot name.now bytes.old }
+    ensures place { result + 4 ≡ length bytes.new }
+    ensures grows { length bytes.old ≤ result }
+{
+    let at = table(bytes, &[4, 8, 9, 12, 0, 16], 20);
+    link(bytes, slot, at);
+    set(bytes, at + 8, &[1, 12]);
+    vector(bytes, at + 4, name.len());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let detail = table(bytes, &[], 4);
+    link(bytes, at + 12, detail);
+    vector(bytes, at + 16, 1);
+    let next = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    next
+}
+
+fn schema(bytes: &mut Vec<u8>, name: &str, inner: &str, item: &str, element: DataType)
+    requires room { 28 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.layer_declaration element name.now inner.now item.now bytes.old }
+    ensures grows { length bytes.old ≤ length bytes.new }
+{
+    let root = table(bytes, &[0, 4], 8);
+    link(bytes, 24, root);
+    vector(bytes, root + 4, 1);
+    let slot = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    let middle = parent(bytes, slot, name);
+    let leaf = parent(bytes, middle, inner);
+    field(bytes, leaf, item, element);
+}
+
+fn add_level(state: (Vec<u8>, Vec<(usize, usize)>), level: &ListLevel)
+    -> Result<(Vec<u8>, Vec<(usize, usize)>), Error>
+    ensures { result ≡ specs.layer_add state level.now }
+{
+    let (mut data, mut buffers) = state;
+    let ends = offsets(level.offsets())?;
+    append(&mut data, &mut buffers, &bitmap(&flags(level.validity())));
+    append(&mut data, &mut buffers, &ends);
+    Ok((data, buffers))
+}
+
+fn node(bytes: &mut Vec<u8>, count: usize, absent: usize)
+    ensures { bytes.new ≡ specs.layer_node bytes.old count absent }
+{
+    bytes.extend_from_slice(&(count as u64).to_le_bytes());
+    bytes.extend_from_slice(&(absent as u64).to_le_bytes());
+}
+
+fn describe(rows: usize, absent: usize, middle: usize, hidden: usize, leaves: usize,
+            missing: usize, size: usize, buffers: &[(usize, usize)]) -> Vec<u8>
+    ensures { result ≡ specs.layer_metadata rows absent middle hidden leaves missing size buffers.now }
+{
+    let mut bytes = message(BATCH, size);
+    let start = record(&mut bytes, Compression::None);
+    link(&mut bytes, 24, start);
+    set(&mut bytes, start + 8, &(rows as u64).to_le_bytes());
+    vector(&mut bytes, start + 16, 3);
+    node(&mut bytes, rows, absent);
+    node(&mut bytes, middle, hidden);
+    node(&mut bytes, leaves, missing);
+    vector(&mut bytes, start + 20, buffers.len());
+    spans(&mut bytes, buffers);
+    bytes
+}
+
+fn finish(mut out: Vec<u8>, name: &str, inner: &str, item: &str, element: DataType, block: Block) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_footer element name.now inner.now item.now block out }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[16, 0, 0, 0, 12, 0, 16, 0, 4, 0, 8, 0, 0, 0, 12, 0, 12, 0, 0, 0, VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    schema(&mut bytes, name, inner, item, element);
+    vector(&mut bytes, 28, 1);
+    blocks(&mut bytes, &[block]);
+    if bytes.len() > i32::MAX as usize { return Err(Error::LimitExceeded); }
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"ARROW1");
+    Ok(out)
+}
+
+fn frame(file: bool, name: &str, inner: &str, item: &str, element: DataType, metadata: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_frame element file name.now inner.now item.now metadata «data» }
+{
+    let mut out = Vec::new();
+    if file { out.extend_from_slice(b"ARROW1\0\0"); }
+    let mut header = message(SCHEMA, 0);
+    schema(&mut header, name, inner, item, element);
+    emit(&mut out, header)?;
+    let offset = out.len();
+    emit(&mut out, metadata)?;
+    let long = out.len().saturating_sub(offset);
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+    if !file { return Ok(out); }
+    finish(out, name, inner, item, element, Block { offset, metadata: long, body: data.len() })
+}
+
+fn encode(file: bool, name: &str, inner: &str, item: &str,
+          outer: &ListLevel, middle: &ListLevel, column: &Column) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_encode file name.now inner.now item.now outer.now middle.now column.now }
+{
+    if !supported(column.data_type(), false) { return Err(Error::UnsupportedType); }
+    let rows = outer.validity().len();
+    let count = middle.validity().len();
+    let mut budget = Budget::new();
+    budget.take(rows, 3, 0)?;
+    budget.take(count, 1, 0)?;
+    budget.take(column.len(), 1, 0)?;
+    let first = add_level((Vec::new(), Vec::new()), outer)?;
+    let second = add_level(first, middle)?;
+    let (data, buffers) = child(second, column)?;
+    let absent = count_nulls(&flags(outer.validity()));
+    let hidden = count_nulls(&flags(middle.validity()));
+    let meta = describe(rows, absent, count, hidden, column.len(), column.null_count(), data.len(), &buffers);
+    frame(file, name, inner, item, column.data_type(), meta, data)
+}
+
+fn write(file: bool, lists: &NestedColumn, name: &str, inner: &str, item: &str, limit: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_write file lists.now name.now inner.now item.now limit }
+{
+    if !names_fit(name, inner, item) { return Err(Error::LimitExceeded); }
+    if lists.levels().len() != 2 { return Err(Error::UnsupportedType); }
+    let Some(column) = lists.flat_values() else { return Err(Error::UnsupportedType); };
+    let bytes = encode(file, name, inner, item, &lists.levels()[1], &lists.levels()[0], column)?;
+    if bytes.len() > limit { return Err(Error::LimitExceeded); }
+    Ok(bytes)
+}
+
+/// Write exactly two nullable list layers around an Int64, Float64 or Utf8 column.
+pub fn write_list2_stream(lists: &NestedColumn, name: &str, inner: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_write false lists.now name.now inner.now item.now max_bytes }
+{
+    write(false, lists, name, inner, item, max_bytes)
+}
+
+/// Include both schema declarations and the file index in the size check.
+pub fn write_list2_file(lists: &NestedColumn, name: &str, inner: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.layer_write true lists.now name.now inner.now item.now max_bytes }
+{
+    write(true, lists, name, inner, item, max_bytes)
+}

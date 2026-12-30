@@ -1,0 +1,218 @@
+from RattleGenerated.Prelude use List, Result, Ok, Err, Some, None, [], true, false, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Columns use cells, type_of
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.Nested use list_range, nested_cells, nested_flat, nested_list
+from Rattle.dataframe.specs.JsonLists use ListKey, list_syntax, list_unsupported
+from Rattle.dataframe.specs.JsonStreams use json_next, line_limit
+from Rattle.dataframe.specs.JsonText use Ends, after_space, comes, literal_in
+from Rattle.dataframe.specs.JsonValues use null_text
+from Rattle.dataframe.specs.JsonWriting use quoted_text
+from Rattle.dataframe.specs.TypedLists use TypedMark, TypedArray, TypedEnd, TypedChildren, BytePrefix, ByteStep, typed_count
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, jsonl-Error, jsonl-lists-ListError, jsonl-layers-Groups, jsonl-layers-Rows, jsonl-layers-LayerError, nested-ListLevel, nested-NestedColumn
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌, ◌∷◌
+
+abbrev pub layer_unsupported : List ℕ → jsonl-layers-LayerError
+layer_unsupported field = jsonl-layers-LayerError.Outer (list_unsupported field)
+
+abbrev empty_layer : jsonl-layers-LayerError
+empty_layer = jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Json (jsonl-Error.Schema (batch-BatchError.EmptyName 0)))
+
+abbrev pub LayerOpen : List ℕ → ℕ → ℕ → Result (Bool × ℕ) jsonl-lists-ListError → Type 0
+LayerOpen text pos line result = cond (comes 91 (drop pos text))
+  ((mark : _) × TypedMark text pos line 91 mark × (result ≡ elim mark [
+    Err error ↦ Err error | Ok at ↦ Ok (true, at) ]))
+  ((word : _) × Ends text word (literal_in null_text (drop pos text)) × elim word [
+      Err at ↦ result ≡ Err (list_syntax line at)
+    | Ok at ↦ cond (ltb (length text) at) (result ≡ Err (list_syntax line pos))
+        ((next : ℕ) × (at ≤ next) × (next ≤ length text) × (drop next text ≡ after_space (drop at text))
+          × (result ≡ Ok (false, next))) ])
+
+abbrev LayerClose : jsonl-layers-Groups → Bool → ℕ → Result ℕ jsonl-lists-ListError → jsonl-layers-Groups → Type 0
+LayerClose old present next result after = (result ≡ Ok next) × (after.flags ≡ old.flags ++ [ present ])
+  × (after.offsets ≡ old.offsets ++ [ cells after.items ])
+
+abbrev pub LayerGroup : List ℕ → ℕ → ℕ → List ℕ → ℕ → jsonl-layers-Groups → ℕ → Result ℕ jsonl-lists-ListError → jsonl-layers-Groups → Type 0
+LayerGroup text pos line field index old limit result after =
+  (begin : Result ℕ jsonl-lists-ListError) ×
+  cond (eqb index 0) (begin ≡ Ok pos) (TypedMark text pos line 44 begin) × elim begin [
+    Err error ↦ result ≡ Err error
+  | Ok start ↦ (open_ : _) × LayerOpen text start line open_ × elim open_ [
+      Err error ↦ result ≡ Err error
+    | Ok pair ↦ cond pair.0
+        ((tail : _) × TypedArray text pair.1 line field old.items limit tail after.items × elim tail [
+            Err error ↦ result ≡ Err error
+          | Ok next ↦ LayerClose old true next result after ])
+        ((after.items ≡ old.items) × LayerClose old false pair.1 result after) ] ]
+
+pub data LayerPrefix (text : List ℕ) (start line : ℕ) (field : List ℕ) (first : jsonl-layers-Groups) (cap limit : ℕ)
+    : ℕ → ℕ → jsonl-layers-Groups → Type 0 where
+  no_layer_groups : LayerPrefix text start line field first cap limit start 0 first
+  next_layer_group : {pos index next count : ℕ} {before after : jsonl-layers-Groups}
+    → LayerPrefix text start line field first cap limit pos index before
+    → comes 93 (drop pos text) ≡ false → length before.flags < cap
+    → LayerGroup text pos line field index before limit (Ok next) after
+    → count ≡ typed_count index
+    → LayerPrefix text start line field first cap limit next count after
+
+abbrev pub LayerSequence : List ℕ → ℕ → ℕ → List ℕ → jsonl-layers-Groups → ℕ → ℕ → Result ℕ jsonl-layers-LayerError → jsonl-layers-Groups → Type 0
+LayerSequence text start line field first cap limit result after =
+  (pos index : ℕ) × (before : jsonl-layers-Groups) × LayerPrefix text start line field first cap limit pos index before
+  × cond (comes 93 (drop pos text))
+    ((after ≡ before) × (tail : _) × TypedMark text pos line 93 tail
+      × (result ≡ elim tail [ Ok next ↦ Ok next | Err e ↦ Err (jsonl-layers-LayerError.Outer e) ]))
+    (cond (leb cap (length before.flags)) (result ≡ Err (jsonl-layers-LayerError.Lists line index))
+      ((error : _) × (result ≡ Err (jsonl-layers-LayerError.Inner index error))
+        × LayerGroup text pos line field index before limit (Err error) after))
+
+abbrev pub LayerBody : List ℕ → ℕ → ℕ → List ℕ → jsonl-layers-Groups → ℕ → ℕ → Result (Bool × ℕ) jsonl-layers-LayerError → jsonl-layers-Groups → Type 0
+LayerBody text pos line field first cap limit result after = cond (comes 125 (drop pos text))
+  ((result ≡ Ok (false, pos)) × (after ≡ first))
+  ((key : _) × ListKey text pos field line false key × elim key [
+    Err error ↦ result ≡ Err (jsonl-layers-LayerError.Outer error)
+  | Ok at ↦ (open_ : _) × LayerOpen text at line open_ × elim open_ [
+      Err error ↦ result ≡ Err (jsonl-layers-LayerError.Outer error)
+    | Ok pair ↦ cond pair.0
+        ((tail : _) × LayerSequence text pair.1 line field first cap limit tail after
+          × (result ≡ elim tail [ Ok next ↦ Ok (true, next) | Err error ↦ Err error ]))
+        ((after ≡ first) × (result ≡ Ok (false, pair.1))) ] ])
+
+abbrev pub LayerRow : List ℕ → List ℕ → jsonl-layers-Rows → ℕ → ℕ → ℕ → Result ⊤ jsonl-layers-LayerError → jsonl-layers-Rows → Type 0
+LayerRow text field rows count cap limit result after =
+  let line = typed_count (length rows.flags) in
+  cond (leb count (length rows.flags)) (result ≡ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Rows line)))
+    ((open_ : _) × TypedMark text 0 line 123 open_ × elim open_ [
+      Err error ↦ result ≡ Err (jsonl-layers-LayerError.Outer error)
+    | Ok pos ↦ (body : _) × LayerBody text pos line field rows.groups cap limit body after.groups × elim body [
+        Err error ↦ result ≡ Err error
+      | Ok pair ↦ (closed : _) × TypedEnd text pair.1 line field closed × elim closed [
+          Err error ↦ result ≡ Err (jsonl-layers-LayerError.Outer error)
+        | Ok _ ↦ (result ≡ Ok tt) × (after.flags ≡ rows.flags ++ [ pair.0 ])
+            × (after.offsets ≡ rows.offsets ++ [ length after.groups.flags ]) ] ] ])
+
+abbrev pub layer_finish : jsonl-layers-Rows → Result nested-NestedColumn jsonl-layers-LayerError
+layer_finish rows =
+  let a = nested_list (nested_flat rows.groups.items) rows.groups.offsets rows.groups.flags in
+  let b = nested_list a.0 rows.offsets rows.flags in
+  elim a.1 [
+    Err e ↦ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Layout e))
+  | Ok _ ↦ elim b.1 [
+      Err e ↦ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Layout e))
+    | Ok _ ↦ Ok b.0 ] ]
+
+pub data LayerRows (input field : List ℕ) (kind : batch-DataType) (count cap limit : ℕ) : List ℕ → jsonl-layers-Rows → Type 0 where
+  no_layer_rows : {here : List ℕ} {rows : jsonl-layers-Rows}
+    → here ≡ input → rows.flags ≡ [] → rows.offsets ≡ [ 0 ]
+    → rows.groups.flags ≡ [] → rows.groups.offsets ≡ [ 0 ] → rows.groups.items ≡ blank kind 0
+    → LayerRows input field kind count cap limit here rows
+  next_layer_row : {here text rest : List ℕ} {before after : jsonl-layers-Rows}
+    → LayerRows input field kind count cap limit here before → 0 < length here
+    → json_next (typed_count (length before.flags)) here ≡ Ok (text, rest)
+    → LayerRow text field before count cap limit (Ok tt) after
+    → LayerRows input field kind count cap limit rest after
+
+abbrev pub LayerDecoded : List ℕ → List ℕ → batch-DataType → ℕ → ℕ → ℕ → Result nested-NestedColumn jsonl-layers-LayerError → Type 0
+LayerDecoded input field kind count cap limit result =
+  (here : List ℕ) × (rows : jsonl-layers-Rows) × LayerRows input field kind count cap limit here rows ×
+  cond (eqb (length here) 0) (result ≡ layer_finish rows)
+    (elim (json_next (typed_count (length rows.flags)) here) [
+      Err e ↦ result ≡ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Json e))
+    | Ok pair ↦ (error : _) × (after : _) × LayerRow pair.0 field rows count cap limit (Err error) after × (result ≡ Err error) ])
+
+abbrev pub LayerRead : List ℕ → List ℕ → batch-DataType → ℕ → ℕ → ℕ → Result nested-NestedColumn jsonl-layers-LayerError → Type 0
+LayerRead input field kind count cap limit result = cond (eqb (length field) 0) (result ≡ Err empty_layer)
+  (elim kind [
+      batch-DataType.Int64 ↦ LayerDecoded input field batch-DataType.Int64 count cap limit result
+    | batch-DataType.Utf8 ↦ LayerDecoded input field batch-DataType.Utf8 count cap limit result
+    | batch-DataType.Float64 ↦ LayerDecoded input field batch-DataType.Float64 count cap limit result
+    | _ ↦ result ≡ Err (layer_unsupported field) ])
+
+-- Inner lists use the scalar writer's prefix relation. A null range emits
+-- null without inspecting any physical offsets behind that range.
+abbrev InnerDone : ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+InnerDone line bytes result after = (after ≡ bytes) ×
+  (result ≡ cond (leb line_limit (length bytes)) (Err (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge line))) (Ok tt))
+
+abbrev pub LayerInner : List ℕ → batch-Column → nested-ListLevel → ℕ → ℕ → ByteStep
+LayerInner field items level line start i before result after =
+  let prefix = cond (eqb i start) before (before ++ [ 44 ]) in
+  elim (list_range level i) [
+    Err error ↦ result ≡ Err (jsonl-lists-ListError.Layout error)
+  | Ok part ↦ elim part [
+      None ↦ InnerDone line (prefix ++ null_text) result after
+    | Some span ↦ cond (ltb span.1 span.0 || ltb (cells items) span.1)
+        (result ≡ Err (list_unsupported field))
+        ((bytes : List ℕ) × (outcome : _) × TypedChildren field items line span.0 span.1 (prefix ++ [ 91 ]) outcome bytes
+          × elim outcome [ Err e ↦ result ≡ Err e | Ok _ ↦ InnerDone line (bytes ++ [ 93 ]) result after ]) ] ]
+
+abbrev pub LayerGroups : List ℕ → batch-Column → nested-ListLevel → ℕ → ℕ → ℕ → List ℕ → Result ⊤ jsonl-layers-LayerError → List ℕ → Type 0
+LayerGroups field items level line start end initial result after =
+  let step = LayerInner field items level line start in
+  elim result [
+      Ok _ ↦ BytePrefix step start end initial end after
+    | Err error ↦ (i : ℕ) × (before : List ℕ) × BytePrefix step start end initial i before
+        × (i < end) × (failure : _) × step i before (Err failure) after
+        × (error ≡ jsonl-layers-LayerError.Inner (i - start) failure) ]
+
+abbrev pub LayerPayload : List ℕ → batch-Column → nested-ListLevel → nested-ListLevel → ℕ → List ℕ → Result ⊤ jsonl-layers-LayerError → List ℕ → Type 0
+LayerPayload field items level outer row before result after = elim (list_range outer row) [
+    Err error ↦ result ≡ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Layout error))
+  | Ok part ↦ elim part [
+      None ↦ (result ≡ Ok tt) × (after ≡ before ++ null_text)
+    | Some span ↦ cond (ltb span.1 span.0 || ltb (length level.validity) span.1)
+        (result ≡ Err (layer_unsupported field))
+        ((bytes : List ℕ) × LayerGroups field items level (typed_count row) span.0 span.1 (before ++ [ 91 ]) result bytes
+          × elim result [ Err _ ↦ ⊤ | Ok _ ↦ after ≡ bytes ++ [ 93 ] ]) ] ]
+
+abbrev layer_wide : ℕ → jsonl-layers-LayerError
+layer_wide line = jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge line))
+
+abbrev LayerComplete : ℕ → List ℕ → List ℕ → ℕ → Result ⊤ jsonl-layers-LayerError → List ℕ → Type 0
+LayerComplete line bytes prior budget result after =
+  let closed = bytes ++ [ 125 ] in
+  let full = closed ++ [ 10 ] in
+  cond (ltb line_limit (length closed)) (result ≡ Err (layer_wide line))
+    (cond (ltb (budget - length prior) (length full)) (result ≡ Err (jsonl-layers-LayerError.Outer (jsonl-lists-ListError.Bytes line)))
+      ((result ≡ Ok tt) × (after ≡ prior ++ full)))
+
+abbrev pub LayerLine : List ℕ → batch-Column → nested-ListLevel → nested-ListLevel → ℕ → List ℕ → ℕ → Result ⊤ jsonl-layers-LayerError → List ℕ → Type 0
+LayerLine field items level outer row prior budget result after =
+  let line = typed_count row in
+  (fits : Bool) × cond fits
+    ((value : List ℕ) × (answer : _) × LayerPayload field items level outer row (([ 123 ] ++ quoted_text field) ++ [ 58 ]) answer value
+      × elim answer [ Err error ↦ result ≡ Err error | Ok _ ↦ LayerComplete line value prior budget result after ])
+    ((line_limit ≤ length (quoted_text field)) × (result ≡ Err (layer_wide line)))
+
+pub data LayerLines (field : List ℕ) (items : batch-Column) (level outer : nested-ListLevel) (budget : ℕ) : ℕ → List ℕ → Type 0 where
+  no_layer_lines : {bytes : List ℕ} → bytes ≡ [] → LayerLines field items level outer budget 0 bytes
+  add_layer_line : {i next : ℕ} {before after : List ℕ}
+    → LayerLines field items level outer budget i before → i < length outer.validity
+    → LayerLine field items level outer i before budget (Ok tt) after
+    → next ≡ i + 1 → LayerLines field items level outer budget next after
+
+abbrev pub LayerEncoded : List ℕ → batch-Column → nested-ListLevel → nested-ListLevel → ℕ → Result (List ℕ) jsonl-layers-LayerError → Type 0
+LayerEncoded field items level outer budget result =
+  let count = length outer.validity in
+  elim result [
+      Ok bytes ↦ LayerLines field items level outer budget count bytes
+    | Err error ↦ (row : ℕ) × (prior after : List ℕ) × LayerLines field items level outer budget row prior
+        × (row < count) × LayerLine field items level outer row prior budget (Err error) after ]
+
+abbrev pub LayerWritten : List ℕ → nested-NestedColumn → ℕ → Result (List ℕ) jsonl-layers-LayerError → Type 0
+LayerWritten field column budget result = cond (eqb (length field) 0) (result ≡ Err empty_layer)
+  (cond (eqb column.depth 2)
+    (cond (eqb (length column.levels) 2) (elim (get_elem? column.levels 0) [
+      Some level ↦ elim (get_elem? column.levels 1) [
+        Some outer ↦ elim (nested_cells column.values) [
+          Some items ↦ elim (type_of items) [
+              batch-DataType.Int64 ↦ LayerEncoded field items level outer budget result
+            | batch-DataType.Utf8 ↦ LayerEncoded field items level outer budget result
+            | batch-DataType.Float64 ↦ LayerEncoded field items level outer budget result
+            | _ ↦ result ≡ Err (layer_unsupported field) ]
+        | None ↦ result ≡ Err (layer_unsupported field) ]
+      | None ↦ result ≡ Err (layer_unsupported field) ]
+    | None ↦ result ≡ Err (layer_unsupported field) ]) (result ≡ Err (layer_unsupported field)))
+    (result ≡ Err (layer_unsupported field)))

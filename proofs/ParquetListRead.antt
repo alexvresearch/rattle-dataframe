@@ -8,10 +8,10 @@ from Rattle.dataframe.crate.proofs.Encoding use byte-eq, byte-says, lists-text
 from Rattle.dataframe.specs.Columns use same_name
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.dataframe.specs.ParquetListRead use LPPage, lp_word, lp_entry, lp_assemble, lp_resume, lp_charge, lp_debit
+from Rattle.dataframe.specs.ParquetListRead use LPPage, lp_word, lp_entry, lp_assemble, lp_resume, lp_charge, lp_debit, LPFetch, lp_fetch, lp_room, lp_pick, lp_indexed
 from Rattle.dataframe.specs.ThriftBytes use on_first, on_thrift, thrift_bytes
-from Rattle.dataframe.types use parquet-Error, parquet-reader-lists-Run as Run, parquet-reader-lists-Page as Page
-from RattleGenerated.Prelude use Result, Ok, Err, List, [], ◌∷◌, Option
+from Rattle.dataframe.types use batch-Column, parquet-Error, parquet-reader-lists-Run as Run, parquet-reader-lists-Page as Page
+from RattleGenerated.Prelude use Result, Ok, Err, List, [], ◌∷◌, Option, Some, None
 from Rattle.dataframe.types use parquet-reader-lists-Cell as Cell
 from Rattle.dataframe.specs.Columns use cells
 from native.Bool use eqb, ltb
@@ -132,3 +132,50 @@ pub page-keeps-debit : (before after : Run) (rows pairs : ℕ) (result : LPPage)
   → (after.left ≡ before.left) × (after.codec ≡ before.codec)
 page-keeps-debit before after rows pairs (Err _) done = absurd (grind (auto, done))
 page-keeps-debit before after rows pairs (Ok page) done = grind (auto, done)
+
+-- The ID stream only advances for fully defined elements. In particular
+-- a null child is a real output slot but consumes no dictionary index.
+abbrev pub references : List ℕ → ℕ
+references [] = 0
+references (level ∷ defs) = cond (eqb level 3) 1 0 + references defs
+
+fetch-ok : (got : LPFetch) (next : Option Cell → (List ℕ × ℕ) → LPPage) (out : Page)
+  → on_first got next ≡ Ok out
+  → (cell : Option Cell) × (rest : List ℕ × ℕ) × (got ≡ Ok (cell, rest)) × (next cell rest ≡ Ok out)
+fetch-ok (Err _) _ _ bad = absurd (grind only bad)
+fetch-ok (Ok (cell, rest)) _ _ done = (cell, rest, refl, done)
+
+nonempty-count : (chosen : Result (Cell × ℕ) parquet-Error) (id level room : ℕ)
+  (ids : List ℕ) (cell : Option Cell) (rest : List ℕ × ℕ)
+  → cond (eqb level 3) (on_first {B = Option Cell × (List ℕ × ℕ)} chosen (λ value left. Ok (Some value, (ids, left))))
+      (Ok (None, (id ∷ ids, room))) ≡ Ok (cell, rest)
+  → length (id ∷ ids) ≡ cond (eqb level 3) 1 0 + length rest.0
+nonempty-count (Err _) id level room ids cell rest done = grind (auto, done)
+nonempty-count (Ok (value, left)) id level room ids cell rest done = grind (auto, done)
+
+fetch-count : (table : batch-Column) (ids : List ℕ) (level room : ℕ)
+  (cell : Option Cell) (rest : List ℕ × ℕ)
+  → lp_fetch table ids level room ≡ Ok (cell, rest)
+  → length ids ≡ cond (eqb level 3) 1 0 + length rest.0
+fetch-count table [] level room cell rest done = grind (auto, done)
+fetch-count table (id ∷ ids) level room cell rest done =
+  nonempty-count (lp_pick table id room) id level room ids cell rest done
+
+pub reconciled-indexed : (table : batch-Column) (page : Page) (reps defs ids : List ℕ) (out : Page)
+  → lp_indexed table page reps defs ids ≡ Ok out
+  → (length reps ≡ length defs) × (page.rows ≡ parents reps)
+    × (page.nulls ≡ absent defs) × (length ids ≡ references defs)
+reconciled-indexed table page [] [] ids out done = grind (auto, done)
+reconciled-indexed table page [] (_ ∷ _) ids out bad = absurd (grind only bad)
+reconciled-indexed table page (_ ∷ _) [] ids out bad = absurd (grind only bad)
+reconciled-indexed table page (rep ∷ reps) (level ∷ defs) ids out done =
+  let (cell, rest, took, step) = fetch-ok (lp_fetch table ids level page.room)
+        (λ value tail. on_thrift (lp_entry (lp_room page tail.1) rep level value)
+          (λ next. lp_indexed table next reps defs tail.0)) out done in
+  let current = lp_room page rest.1 in
+  let (next, added, tail) = entry-ok (lp_entry current rep level cell)
+        (λ it. lp_indexed table it reps defs rest.0) out step in
+  let (size, rows, nulls, count) = reconciled-indexed table next reps defs rest.0 out tail in
+  let (one, missing) = credits current next rep level cell added in
+  let used = fetch-count table ids level page.room cell rest took in
+  (omega size, omega (one, rows), omega (missing, nulls), omega (used, count))

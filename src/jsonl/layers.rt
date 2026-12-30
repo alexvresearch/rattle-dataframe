@@ -1,0 +1,142 @@
+//! Two nullable list levels over the same scalar parser as read_lists.
+use super::{Error, ListError};
+use super::lines::Lines;
+use super::lists::{field_name, syntax};
+use super::text::{comes, literal, space};
+use super::typed::{array, end, punctuation};
+use crate::{BatchError, Column, DataType, NestedColumn};
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum LayerError {
+    Outer(ListError),
+    Lists { line: usize, index: usize },
+    /// Zero-based list position within the current row.
+    Inner { index: usize, error: ListError },
+}
+
+#[derive(Drop)]
+struct Groups {
+    items: Column,
+    offsets: Vec<usize>,
+    flags: Vec<bool>,
+}
+
+#[derive(Drop)]
+struct Rows {
+    groups: Groups,
+    offsets: Vec<usize>,
+    flags: Vec<bool>,
+}
+
+// Consume one '[' or exactly the four bytes of null.
+fn open_list(text: &str, pos: usize, line: usize) -> Result<(bool, usize), ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.LayerOpen text.now pos line result }
+    ensures inside { elim result [ Ok pair ↦ pair.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if comes(text.as_bytes(), pos, b'[') {
+        return Ok((true, punctuation(text, pos, line, b'[')?));
+    }
+    let next = literal(text.as_bytes(), pos, b"null").map_err(|at| syntax(line, at))?;
+    if next > text.len() { return Err(syntax(line, pos)); }
+    Ok((false, space(text.as_bytes(), next)))
+}
+
+fn group(text: &str, pos: usize, line: usize, field: &str, index: usize,
+         groups: &mut Groups, limit: usize) -> Result<usize, ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.LayerGroup text.now pos line field.now index groups.old limit result groups.new }
+    ensures nested_inside { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let start = if index == 0 { pos } else { punctuation(text, pos, line, b',')? };
+    let (present, mut next) = open_list(text, start, line)?;
+    if present { next = array(text, next, line, field, &mut groups.items, limit)?; }
+    groups.flags.push(present);
+    groups.offsets.push(groups.items.len());
+    Ok(next)
+}
+
+fn sequence(text: &str, start: usize, line: usize, field: &str,
+            groups: &mut Groups, max_lists: usize, limit: usize) -> Result<usize, LayerError>
+    requires { start ≤ length text.now }
+    ensures { specs.LayerSequence text.now start line field.now groups.old max_lists limit result groups.new }
+    ensures inside { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let mut pos = start;
+    let mut index = 0usize;
+    while !comes(text.as_bytes(), pos, b']') {
+        if groups.flags.len() >= max_lists { return Err(LayerError::Lists { line, index }); }
+        pos = group(text, pos, line, field, index, groups, limit)
+            .map_err(|error| LayerError::Inner { index, error })?;
+        index = index.saturating_add(1);
+    }
+    punctuation(text, pos, line, b']').map_err(|error| LayerError::Outer(error))
+}
+
+fn body(text: &str, pos: usize, line: usize, field: &str,
+        groups: &mut Groups, max_lists: usize, limit: usize) -> Result<(bool, usize), LayerError>
+    requires { pos ≤ length text.now }
+    ensures { specs.LayerBody text.now pos line field.now groups.old max_lists limit result groups.new }
+    ensures nested_inside { elim result [ Ok pair ↦ pair.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if comes(text.as_bytes(), pos, b'}') { return Ok((false, pos)); }
+    let at = field_name(text, pos, field, line, false).map_err(|error| LayerError::Outer(error))?;
+    let (present, next) = open_list(text, at, line).map_err(|error| LayerError::Outer(error))?;
+    if !present { return Ok((false, next)); }
+    Ok((true, sequence(text, next, line, field, groups, max_lists, limit)?))
+}
+
+fn record(text: &str, field: &str, rows: &mut Rows, count: usize, max_lists: usize, limit: usize)
+    -> Result<(), LayerError>
+    ensures { specs.LayerRow text.now field.now rows.old count max_lists limit result rows.new }
+{
+    let line = rows.flags.len().saturating_add(1);
+    if rows.flags.len() >= count { return Err(LayerError::Outer(ListError::Rows { line })); }
+    let pos = punctuation(text, 0, line, b'{').map_err(|error| LayerError::Outer(error))?;
+    let (present, after) = body(text, pos, line, field, &mut rows.groups, max_lists, limit)?;
+    end(text, after, line, field).map_err(|error| LayerError::Outer(error))?;
+    rows.flags.push(present);
+    rows.offsets.push(rows.groups.flags.len());
+    Ok(())
+}
+
+fn finish(rows: Rows) -> Result<NestedColumn, LayerError>
+    ensures { result ≡ specs.layer_finish rows }
+{
+    let mut column = NestedColumn::flat(rows.groups.items);
+    column.wrap_list(rows.groups.offsets, rows.groups.flags)
+        .map_err(|error| LayerError::Outer(ListError::Layout(error)))?;
+    column.wrap_list(rows.offsets, rows.flags)
+        .map_err(|error| LayerError::Outer(ListError::Layout(error)))?;
+    Ok(column)
+}
+
+fn decode(input: &[u8], field: &str, element: DataType, count: usize, max_lists: usize, limit: usize)
+    -> Result<NestedColumn, LayerError>
+    ensures { specs.LayerDecoded input.now field.now element count max_lists limit result }
+{
+    let groups = Groups { items: element.empty(), offsets: vec![0usize], flags: Vec::new() };
+    let mut rows = Rows { groups, offsets: vec![0usize], flags: Vec::new() };
+    let mut source = input;
+    let mut lines = Lines::new();
+    loop {
+        let line = rows.flags.len().saturating_add(1);
+        match lines.next(&mut source, line) {
+            Ok(Some(text)) => record(text, field, &mut rows, count, max_lists, limit)?,
+            Ok(None) => return finish(rows),
+            Err(error) => return Err(LayerError::Outer(ListError::Json(error))),
+        }
+    }
+}
+
+/// Read one nullable list of nullable lists. All three ceilings are cumulative.
+pub fn read_nested_lists(input: &[u8], field: &str, element: DataType,
+                         max_rows: usize, max_lists: usize, max_items: usize) -> Result<NestedColumn, LayerError>
+    ensures { specs.LayerRead input.now field.now element max_rows max_lists max_items result }
+{
+    if field.is_empty() { return Err(LayerError::Outer(ListError::Json(Error::Schema(BatchError::EmptyName(0))))); }
+    match element {
+        DataType::Int64 | DataType::Utf8 | DataType::Float64 => decode(input, field, element, max_rows, max_lists, max_items),
+        _ => Err(LayerError::Outer(ListError::Json(Error::UnsupportedType { field: field.to_string() }))),
+    }
+}
