@@ -1,4 +1,4 @@
-use dataframe::{Column, JoinError, JoinOptions, RecordBatch};
+use dataframe::{Column, JoinError, JoinOptions, Nulls, RecordBatch, SortKey};
 use dataframe::NamedJoin::{Inner, Left, Right, Full, Semi, Anti};
 
 fn ints(keys: &[Option<i64>], label: &str) -> RecordBatch {
@@ -21,9 +21,38 @@ fn main() {
     let joined = a.join_with(&b, &[("id", "id")], options).unwrap();
     assert_eq!(joined.int64("y").unwrap(), &[Some(0), Some(2), Some(3), Some(0), Some(2)]);
     println!("ok named joins: full outer order, nulls, many-to-many and membership");
+    pandas();
     names();
     limits();
     categories();
+}
+
+/// The rows of `a.merge(b, on="id", how=...)` in pandas 3.1.2 for nullable `Int64` keys, in its order.
+fn pandas() {
+    let a = ints(&[Some(7), None, Some(2), Some(7)], "x");
+    let b = ints(&[Some(7), Some(9), Some(7), None], "y");
+    let merge = |left: &RecordBatch, right: &RecordBatch, kind| {
+        left.join_with(right, &[("id", "id")], JoinOptions::new(kind).nulls_equal(true)).unwrap()
+    };
+    let check = |out: &RecordBatch, id: &[Option<i64>], x: &[Option<i64>], y: &[Option<i64>]| {
+        assert_eq!(out.int64("id").unwrap(), id);
+        assert_eq!(out.int64("x").unwrap(), x);
+        assert_eq!(out.int64("y").unwrap(), y);
+    };
+    check(&merge(&a, &b, Inner), &[Some(7), Some(7), None, Some(7), Some(7)],
+        &[Some(0), Some(0), Some(1), Some(3), Some(3)], &[Some(0), Some(2), Some(3), Some(0), Some(2)]);
+    check(&merge(&a, &b, Left), &[Some(7), Some(7), None, Some(2), Some(7), Some(7)],
+        &[Some(0), Some(0), Some(1), Some(2), Some(3), Some(3)], &[Some(0), Some(2), Some(3), None, Some(0), Some(2)]);
+    // pandas keeps the order of the right table for `right`, and sorts by key for `outer`.
+    check(&merge(&b, &a, Left), &[Some(7), Some(7), Some(9), Some(7), Some(7), None],
+        &[Some(0), Some(3), None, Some(0), Some(3), Some(1)], &[Some(0), Some(0), Some(1), Some(2), Some(2), Some(3)]);
+    let full = merge(&a, &b, Full).sort_by_many_with_nulls(&[(SortKey::Asc("id"), Nulls::Last)]).unwrap();
+    check(&full, &[Some(2), Some(7), Some(7), Some(7), Some(7), Some(9), None],
+        &[Some(2), Some(0), Some(0), Some(3), Some(3), None, Some(1)], &[None, Some(0), Some(2), Some(0), Some(2), Some(1), Some(3)]);
+    let only_left = merge(&a, &b, Anti);
+    assert_eq!(only_left, a.take(&[2]).unwrap());
+    assert_eq!(merge(&b, &a, Anti), b.take(&[1]).unwrap());
+    println!("ok the rows of pandas merges with a missing key on both sides");
 }
 
 fn names() {

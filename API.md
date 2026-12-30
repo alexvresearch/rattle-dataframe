@@ -662,7 +662,7 @@ Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or
 | `left.join_with(&right, pairs, options)` | Match `&[(&str, &str)]` pairs of left and right key names. |
 | `left.into_join_on(right, names, kind)`, `left.into_join_with(right, pairs, options)` | Consume both batches. Columns in output order can reuse their buffers. |
 | `JoinOptions::new(kind)` | Choose `NamedJoin::Inner`, `Left`, `Right`, `Full`, `Semi` or `Anti`. |
-| `.nulls_equal(bool)` | Default false. When true, null matches null in the same key position. |
+| `.nulls_equal(bool)` | Default false. When true, null matches null in the same key position, [as in pandas](docs/named-joins.md#get-the-rows-of-a-pandas-merge). |
 | `.suffix(text)` | Append `_right` by default to conflicting right names. |
 | `.max_output_rows(n)` | Allow at most `n` result rows. Default 16,777,216. |
 

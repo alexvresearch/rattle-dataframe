@@ -66,6 +66,30 @@ assert_eq!(out.int32("code_site").unwrap(), &[Some(2), None, Some(3)]);
 assert_eq!(out.int64("id").unwrap(), &[None, None, Some(5)]);
 ```
 
+## Get the rows of a pandas merge
+
+`merge` in pandas matches missing keys with each other. SQL, Polars and this
+library do not unless you ask. Joining `[7, null, 2, 7]` to `[7, 9, 7, null]`
+gives eight rows by default for `Full`, and seven in pandas. To translate a
+`merge`, always add `nulls_equal(true)`:
+
+| pandas `how` | Here, with `nulls_equal(true)` |
+| --- | --- |
+| `"inner"`, `"left"` | `Inner` and `Left` give the same rows in the same order. |
+| `"right"` | Join the right table to the left one with `Left`. `Right` gives the same rows, but unmatched ones come last. |
+| `"outer"` | `Full`, then sort by the key with nulls last, as pandas does. |
+| `"left_anti"` | `Anti` |
+
+```rust
+let options = JoinOptions::new(NamedJoin::Full).nulls_equal(true);
+let out = a.join_with(&b, &[("id", "id")], options)?
+    .sort_by_many_with_nulls(&[(SortKey::Asc("id"), Nulls::Last)])?;
+```
+
+[A test](../tests/named_join.rt) holds these against the output of pandas
+3.1.2. One difference stays: NaN keys match each other in pandas, and never
+here. Turn them into nulls first if they mean a missing key.
+
 ## Limit duplicate expansion
 
 A key repeated `m` times on the left and `n` times on the right produces

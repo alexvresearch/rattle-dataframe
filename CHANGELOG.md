@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Show how to [get the rows of a pandas merge](docs/named-joins.md#get-the-rows-of-a-pandas-merge),
+  which matches missing keys with each other, and test the joins against its output.
+
 - [Nested data](API.md#lists-and-structs) can cross JSON Lines, Arrow IPC
   and Parquet as exact decimal lists, two-level lists and records.
   The guide compares the supported shapes and null handling.
