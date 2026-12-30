@@ -1,0 +1,346 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ResidentJoin ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.crate.needs use named_join-budget-resident-key-returns-goal, named_join-budget-resident-probe-returns-goal
+from Rattle.dataframe.crate.proofs.BudgetReplay use end-of-chain
+from Rattle.dataframe.specs.BudgetJoin use resident_walk
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.crate.proofs.Words use cell-is
+from Rattle.dataframe.crate.proofs.BudgetReplay use ReadBack, by-index, by-scan, mapped, positions, stored, written-back
+from Rattle.dataframe.crate.proofs.Joining use column-match, and-true
+from Rattle.dataframe.crate.proofs.Probing use append-one, append-none, map-one, map-size, enough, too-many
+from Rattle.dataframe.specs use BudgetGather, BudgetJoined, BudgetReady, KeyColumns, budget_inputs, marked_rows, unmatched,  Keys, Match, Resident, Table, assembled, as_join, budget_bucket, budget_disk, budget_emit, budget_failure, budget_result, cell_of, code_of, found_in, height, is_membership, joined_rows, joined_table, keeps_right, keys_fault, keys_match, layout, left_matches, missing, resident_answer, resident_heads, resident_loop, resident_pairs, resident_run, resident_take, resident_words, right_matches, row_matches, shared_names, within
+from Rattle.dataframe.types use batch-BatchError, batch-Column, named_join-JoinError, named_join-JoinOptions, named_join-Pairs, named_join-budget-BudgetJoinError, named_join-budget-Stop
+from RattleGenerated.Prelude use Ok, Err, Result, Option, Some, None, ⊤
+from RattleIntegers.Integer use ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use replicate, get_or, get_or-append, get_or-append_right, length, length-append, take
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use inl, inr
+from std.Path use ◌≡◌, fun_ext, ap, refl, sym, subst, ◌∙◌
+
+pub named_join-budget-resident-key-returns {𝓁} : named_join-budget-resident-key-returns-goal {𝓁}
+named_join-budget-resident-key-returns known =
+  cell-is known.args.values.now known.args.row _ known.cell.ensures.value known.cell.range-variants.Some
+
+-- A probe stops at the sentinel or at zero fuel. Either way there are
+-- no candidates left before the optional unmatched left row.
+pub named_join-budget-resident-probe-returns {𝓁} : named_join-budget-resident-probe-returns-goal {𝓁}
+named_join-budget-resident-probe-returns known =
+  let now = known.loop-fuel in
+  let equal = known.args.options.now.nulls_equal in
+  let sought = known.args.sought in
+  let cells = cell_of known.args.right.now in
+  let links : ℕ → ℕ = λ k. get_or known.args.words.now k missing in
+  let rows = length known.args.right.now in
+  let walk = resident_walk equal sought cells links rows in
+  let empty : walk now.fuel now.j ≡ [] = elim known.after-loop-fuel.branch [
+      inl way ↦ ap (walk now.fuel) way.if-j-eq18446744073709551615.is ∙ end-of-chain equal sought cells links rows now.fuel
+    | inr way ↦ ap (λ n. walk n now.j) (let bound = way.loop-fuel-test.is in let stopped : now.fuel ≡ 0 = grind only bound in stopped) ] in
+  grind (auto, empty)
+
+abbrev Cells : Type 0
+Cells = ℕ → Option ℤ
+abbrev Values : Type 0
+Values = List (Option ℤ)
+abbrev Names : Type 0
+Names = List (Option (List ℕ))
+abbrev Opt : Type 0
+Opt = named_join-JoinOptions
+
+-- The concrete resident vector discharges ReadBack without any storage axiom.
+size : (cells : Cells) (j n : ℕ) → length (resident_words cells j n) ≡ n
+size cells j zero = refl
+size cells j (suc n) =
+  length-append (resident_words cells (suc j) n) [ get_or (resident_heads cells (suc j) n) (budget_bucket (cells j)) missing ]
+    ∙ ap (λ t. t + 1) (size cells (suc j) n) ∙ (let step : n + 1 ≡ suc n = omega in step)
+
+saved : (cells : Cells) (j n k : ℕ) → k < n →
+  get_or (resident_words cells j n) k missing ≡ stored cells (j + n) k
+saved cells j zero k below = absurd (omega only below)
+saved cells j (suc n) k below =
+  split (eqb k n) refl (λ smaller. saved cells (suc j) n k smaller)
+  where
+    old : List ℕ
+    old = resident_words cells (suc j) n
+    word : ℕ
+    word = get_or (resident_heads cells (suc j) n) (budget_bucket (cells j)) missing
+    split : (same : Bool) → eqb k n ≡ same
+      → (k < n → get_or old k missing ≡ stored cells (suc j + n) k)
+      → get_or (old ++ [ word ]) k missing ≡ stored cells (j + suc n) k
+    split false diff ih =
+      let less : k < n = grind only (diff, below) in
+      get_or-append old [ word ] missing k (omega only (less, size cells (suc j) n))
+        ∙ ih less ∙ ap (λ rows. stored cells rows k) (let same : suc j + n ≡ j + suc n = omega in same)
+    split true eq _ =
+      let at : k ≡ n = grind only eq in
+      let index : k - length old ≡ 0 = omega only (at, size cells (suc j) n) in
+      let row : j + suc n - 1 - n ≡ j = omega in
+      get_or-append_right old [ word ] missing k (omega only (at, size cells (suc j) n))
+        ∙ ap (λ i. get_or [ word ] i missing) index
+        ∙ sym (ap (stored cells (j + suc n)) at
+          ∙ ap (λ i. get_or (resident_heads cells (suc i) n) (budget_bucket (cells i)) missing) row)
+
+pub resident-read : (cells : Cells) (n : ℕ) →
+  ReadBack cells n (λ k. get_or (resident_words cells 0 n) k missing)
+resident-read cells n k below = saved cells 0 n k below
+  ∙ ap (λ m. stored cells m k) (let same : 0 + n ≡ n = omega in same)
+
+abbrev bind : Resident → (named_join-Pairs → Resident) → Resident
+bind step next = elim step [ Err e ↦ Err e | Ok out ↦ next out ]
+
+abbrev finish : Resident → Resident
+finish step = bind step (λ out. Ok (record { left = out.left; right = out.right; tail = length out.left }))
+
+stays : (o : Opt) (out : named_join-Pairs) (more : List Match) →
+  eqb (length out.left) missing ≡ true → resident_take o out more ≡ Ok out
+stays _ _ [] _ = refl
+stays o out (_ ∷ _) full = grind only full
+
+compose : (o : Opt) (out : named_join-Pairs) (xs ys : List Match) →
+  resident_take o out (xs ++ ys) ≡ bind (resident_take o out xs) (λ p. resident_take o p ys)
+compose o out [] ys = refl
+compose o out (x ∷ xs) ys =
+  let step = budget_emit out o (code_of x.0) (code_of x.1) in
+  split (eqb (length out.left) missing) refl step.1 (compose o step.0 xs ys)
+  where
+    next : named_join-Pairs
+    next = (budget_emit out o (code_of x.0) (code_of x.1)).0
+    split : (b : Bool) → eqb (length out.left) missing ≡ b → (s : Result ⊤ named_join-budget-Stop)
+      → resident_take o next (xs ++ ys) ≡ bind (resident_take o next xs) (λ p. resident_take o p ys)
+      → cond b (Ok out) (elim s [ Err e ↦ Err e | Ok _ ↦ resident_take o next (xs ++ ys) ])
+        ≡ bind (cond b (Ok out) (elim s [ Err e ↦ Err e | Ok _ ↦ resident_take o next xs ])) (λ p. resident_take o p ys)
+    split true full _ _ = sym (stays o out ys full)
+    split false _ (Err _) _ = refl
+    split false _ (Ok _) ih = ih
+
+flatten : (o : Opt) (l r : Values) (words : List ℕ) (i n : ℕ) (out : named_join-Pairs) →
+  resident_loop o l r (resident_heads (cell_of r) 0 (length r)) words i n out
+    ≡ finish (resident_take o out (left_matches o.kind
+       (by-index o.nulls_equal (cell_of l) (cell_of r) (λ k. get_or words k missing) (length r)) i n))
+flatten o l r words i zero out = refl
+flatten o l r words i (suc n) out =
+  let hits = by-index o.nulls_equal (cell_of l) (cell_of r) (λ k. get_or words k missing) (length r) in
+  let xs = row_matches o.kind i (hits i) in
+  let ys = left_matches o.kind hits (i + 1) n in
+  split (resident_take o out xs) (flatten o l r words (i + 1) n)
+    ∙ sym (ap finish (compose o out xs ys))
+  where
+    loop : named_join-Pairs → Resident
+    loop = resident_loop o l r (resident_heads (cell_of r) 0 (length r)) words (i + 1) n
+    tail : named_join-Pairs → Resident
+    tail p = resident_take o p (left_matches o.kind
+      (by-index o.nulls_equal (cell_of l) (cell_of r) (λ k. get_or words k missing) (length r)) (i + 1) n)
+    split : (step : Resident) → ((p : named_join-Pairs) → loop p ≡ finish (tail p))
+      → bind step loop ≡ finish (bind step tail)
+    split (Err _) _ = refl
+    split (Ok p) ih = ih p
+
+-- Connect each charged emission to the same bounded prefix used by join_with.
+abbrev encoded : Bool → List Match → ℕ → named_join-Pairs
+encoded membership rows n = record {
+  left = map (λ row. code_of row.0) rows;
+  right = cond membership [] (map (λ row. code_of row.1) rows);
+  tail = n }
+
+abbrev charged : Bool → Result (List Match) named_join-JoinError → Resident
+charged _ (Err _) = Err named_join-budget-Stop.Limit
+charged b (Ok rows) = Ok (encoded b rows 0)
+
+abbrev pushed : Bool → named_join-Pairs → Match → named_join-Pairs
+pushed b p x = record {
+  left = p.left ++ [ code_of x.0 ];
+  right = cond b p.right (p.right ++ [ code_of x.1 ]);
+  tail = p.tail }
+
+snoc : (b : Bool) (xs : List Match) (x : Match) →
+  pushed b (encoded b xs 0) x ≡ encoded b (xs ++ [ x ]) 0
+snoc true xs x =
+  ap (λ l. record { left = l; right = []; tail = 0 })
+    (sym (map-one (λ row. code_of row.0) xs x))
+snoc false xs x =
+  ap (λ l. record { left = l; right = map (λ row. code_of row.1) xs ++ [ code_of x.1 ]; tail = 0 })
+    (sym (map-one (λ row. code_of row.0) xs x))
+  ∙ ap (λ r. record { left = map (λ row. code_of row.0) (xs ++ [ x ]); right = r; tail = 0 })
+    (sym (map-one (λ row. code_of row.1) xs x))
+
+abbrev expected : Opt → List Match → Resident
+expected o rows = charged (is_membership o.kind) (within o.max_rows missing rows)
+
+charge : (o : Opt) (done more : List Match) → length done ≤ o.max_rows → length done ≤ missing →
+  resident_take o (encoded (is_membership o.kind) done 0) more ≡ expected o (done ++ more)
+charge o done [] small few =
+  sym (ap (charged (is_membership o.kind)) (enough (done ++ []) done [] o.max_rows missing refl small few (inr refl)))
+charge o done (x ∷ rest) small few =
+  let n = length (map (λ (row : Match). code_of row.0) done) in
+  split (eqb n missing) (leb o.max_rows n) refl refl (charge o (done ++ [ x ]) rest)
+  where
+    b : Bool
+    b = is_membership o.kind
+    out : named_join-Pairs
+    out = encoded b done 0
+    rows : List Match
+    rows = done ++ x ∷ rest
+    count : length out.left ≡ length done
+    count = map-size (λ row. code_of row.0) done
+    split : (full over : Bool) → eqb (length out.left) missing ≡ full → leb o.max_rows (length out.left) ≡ over
+      → (length (done ++ [ x ]) ≤ o.max_rows → length (done ++ [ x ]) ≤ missing →
+          resident_take o (encoded b (done ++ [ x ]) 0) rest ≡ expected o ((done ++ [ x ]) ++ rest))
+      → let step : named_join-Pairs × Result ⊤ named_join-budget-Stop =
+            cond over (out, Err named_join-budget-Stop.Limit) (pushed b out x, Ok tt) in
+        cond full (Ok out) (elim step.1 [ Err e ↦ Err e | Ok _ ↦ resident_take o step.0 rest ])
+          ≡ expected o rows
+    split true _ stop _ _ =
+      sym (ap (charged b) (enough rows done (x ∷ rest) o.max_rows missing refl small few (inl (grind only (count, stop)))))
+    split false true room over _ =
+      sym (ap (charged b) (too-many rows done x rest o.max_rows missing refl
+        (grind only (count, small, over)) few (λ full. grind only (full, count, room))))
+    split false false room below ih =
+      let longer = length-append done [ x ] in
+      let one : length [ x ] ≡ 1 = refl in
+      ap (λ p. resident_take o p rest) (snoc b done x)
+        ∙ ih (grind only (longer, one, count, below)) (grind only (longer, one, count, room, few))
+        ∙ ap (expected o) (append-one done x rest)
+
+abbrev answer : Opt → Names → Keys → Table → Table → Resident → Result Table named_join-budget-BudgetJoinError
+answer o names keys left right step = elim step [
+    Err e ↦ Err (budget_failure e o.max_rows)
+  | Ok p ↦ budget_result p names keys left right ]
+
+abbrev plain : Opt → Names → Keys → Table → Table → List Match → Result Table named_join-JoinError
+plain o names keys left right rows =
+  elim (within o.max_rows missing rows) [
+      Err e ↦ Err e
+    | Ok xs ↦ as_join (assembled (record { shared = shared_names keys []; payload = names;
+        pairs = Some (encoded (is_membership o.kind) xs (length (take missing rows))) }) left right) ]
+
+wrap : (v : Result Table batch-BatchError) →
+  (elim v [ Ok t ↦ Ok t | Err e ↦ Err (named_join-budget-BudgetJoinError.Join (named_join-JoinError.Batch e)) ])
+    ≡ mapped (as_join v)
+wrap (Err _) = refl
+wrap (Ok _) = refl
+
+material : (o : Opt) (names : Names) (keys : Keys) (left right : Table) (rows : List Match) →
+  answer o names keys left right (finish (expected o rows)) ≡ mapped (plain o names keys left right rows)
+material o names keys left right rows = split (ltb o.max_rows (length xs))
+  where
+    xs : List Match
+    xs = take missing rows
+    b : Bool
+    b = is_membership o.kind
+    split : (over : Bool) →
+      let step = cond over (Err (named_join-JoinError.OutputLimit o.max_rows)) (Ok xs) in
+      answer o names keys left right (finish (charged b step))
+        ≡ mapped (elim step [ Err e ↦ Err e | Ok ys ↦ as_join (assembled (record {
+           shared = shared_names keys []; payload = names; pairs = Some (encoded b ys (length xs)) }) left right) ])
+    split true = refl
+    split false =
+      ap (λ n. budget_result (encoded b xs n) names keys left right) (map-size (λ row. code_of row.0) xs)
+        ∙ wrap (assembled (record { shared = shared_names keys []; payload = names;
+            pairs = Some (encoded b xs (length xs)) }) left right)
+
+abbrev scans : Opt → Values → Values → List Match
+scans o l r = left_matches o.kind (by-scan o.nulls_equal (cell_of l) (cell_of r) (length r)) 0 (length l)
+
+pub replay : (o : Opt) (names : Names) (keys : Keys) (left right : Table) (l r : Values) (words : List ℕ)
+  → length r ≤ missing → ReadBack (cell_of r) (length r) (λ k. get_or words k missing)
+  → answer o names keys left right (resident_run o l r (resident_heads (cell_of r) 0 (length r)) words)
+     ≡ mapped (plain o names keys left right (scans o l r))
+replay o names keys left right l r words bound read =
+  let written = written-back (cell_of r) (λ k. get_or words k missing) (length r) 0 (length r) (by-zero (length r)) read in
+  let same = positions o.kind o.nulls_equal (cell_of l) (cell_of r) (λ k. get_or words k missing)
+               (length r) 0 (length l) bound written in
+  let empty : named_join-Pairs = record { left = []; right = []; tail = 0 } in
+  ap (answer o names keys left right)
+    (flatten o l r words 0 (length l) empty
+     ∙ ap finish (ap (resident_take o empty) same ∙ empty-start (is_membership o.kind) (scans o l r)
+        ∙ charge o [] (scans o l r) (omega) (omega)))
+  ∙ material o names keys left right (scans o l r)
+  where
+    by-zero : (n : ℕ) → 0 + n ≡ n
+    by-zero n = omega
+    empty-start : (b : Bool) (rows : List Match) →
+      resident_take o (record { left = []; right = []; tail = 0 }) rows ≡ resident_take o (encoded b [] 0) rows
+    empty-start true _ = refl
+    empty-start false _ = refl
+
+abbrev pair : Values → Values → RefValue batch-Column × RefValue batch-Column
+pair l r = (record { now = batch-Column.Int64 l }, record { now = batch-Column.Int64 r })
+
+-- Resolve the ordinary table specification on one checked Int64 key.
+ordinary : (o : Opt) (names : Names) (keys : Keys) (left right : Table) (l r : Values)
+  → keys_fault keys ≡ None → layout o keys left right ≡ Ok ([ pair l r ], names)
+  → keeps_right o.kind ≡ false → height left ≡ length l → height right ≡ length r
+  → joined_table o keys left right ≡ plain o names keys left right (scans o l r)
+ordinary o names keys left right l r valid plan supported tall wide =
+  let hits = (λ (i : ℕ). found_in (keys_match o.nulls_equal [ pair l r ] i) 0 (height right)) in
+  let found = by-scan o.nulls_equal (cell_of l) (cell_of r) (length r) in
+  let same : found ≡ hits = fun_ext (λ i.
+        ap (λ p. found_in p 0 (length r))
+          (fun_ext (λ j. column-match o.nulls_equal (pair l r) l r refl refl i j ∙ sym (and-true _)))
+        ∙ ap (found_in (keys_match o.nulls_equal [ pair l r ] i) 0) (sym wide)) in
+  let rows = left_matches o.kind hits 0 (height left) in
+  let no-tail : right_matches o.kind hits (height left) (height right) ≡ [] =
+        ap (λ b. cond b (unmatched 0 (marked_rows hits 0 (height left) (replicate (height right) false))) []) supported in
+  let at-left = ap (λ h. left_matches o.kind h 0 (height left)) (sym same)
+        ∙ ap (left_matches o.kind found 0) tall in
+  ap (λ fault. elim fault [ Some e ↦ Err e | None ↦ planned (layout o keys left right) ]) valid
+    ∙ ap planned plan
+    ∙ ap (λ all. elim (within o.max_rows missing all) [
+        Err e ↦ Err e
+      | Ok xs ↦ as_join (assembled (record { shared = shared_names keys []; payload = names;
+          pairs = Some (encoded (is_membership o.kind) xs (length (take missing rows))) }) left right) ])
+        (ap (λ more. rows ++ more) no-tail ∙ append-none rows)
+    ∙ ap (plain o names keys left right) at-left
+  where
+    planned : Result (KeyColumns × Names) named_join-JoinError → Result Table named_join-JoinError
+    planned plan = elim plan [ Err e ↦ Err e
+      | Ok it ↦ joined_rows o o.max_rows missing it.0 it.1 (shared_names keys []) left right ]
+
+-- A complete vector supplies one word for each slot. A missing slot must
+-- never count as an observed end marker, even when the expected word is missing.
+pub replay-exact : (o : Opt) (names : Names) (keys : Keys) (left right : Table) (l r : Values) (words : List ℕ)
+  → keys_fault keys ≡ None → layout o keys left right ≡ Ok ([ pair l r ], names)
+  → keeps_right o.kind ≡ false → height left ≡ length l → height right ≡ length r
+  → length r ≤ missing → length words ≡ length r → ReadBack (cell_of r) (length r) (λ k. get_or words k missing)
+  → answer o names keys left right (resident_run o l r (resident_heads (cell_of r) 0 (length r)) words)
+      ≡ mapped (joined_table o keys left right)
+replay-exact o names keys left right l r words valid plan supported tall wide bound complete read =
+  replay o names keys left right l r words bound read
+    ∙ sym (ap mapped (ordinary o names keys left right l r valid plan supported tall wide))
+
+pub resident-exact : (o : Opt) (names : Names) (keys : Keys) (left right : Table) (l r : Values)
+  (bytes : ℕ) (result : Result Table named_join-budget-BudgetJoinError)
+  → keys_fault keys ≡ None → layout o keys left right ≡ Ok ([ pair l r ], names)
+  → keeps_right o.kind ≡ false → height left ≡ length l → height right ≡ length r
+  → length r ≤ missing → budget_disk bytes (length r) ≡ Ok false
+  → BudgetJoined o keys left right bytes result → result ≡ mapped (joined_table o keys left right)
+resident-exact o names keys left right l r bytes result valid plan supported tall wide bound fits joined =
+  let ready : BudgetReady o keys left right bytes [ pair l r ] names result =
+        subst planned plan (subst checked valid joined) in
+  let concrete = subst selected fits (subst allowed supported ready) in
+  concrete.0 ∙ replay-exact o names keys left right l r (resident_words (cell_of r) 0 (length r))
+    valid plan supported tall wide bound (size (cell_of r) 0 (length r)) (resident-read (cell_of r) (length r))
+  where
+    planned : Result (KeyColumns × Names) named_join-JoinError → Type 0
+    planned p = elim p as (λ _. Type 0) [
+        Err e ↦ result ≡ Err (named_join-budget-BudgetJoinError.Join e)
+      | Ok it ↦ BudgetReady o keys left right bytes it.0 it.1 result ]
+    checked : Option named_join-JoinError → Type 0
+    checked fault = elim fault as (λ _. Type 0) [
+        Some e ↦ result ≡ Err (named_join-budget-BudgetJoinError.Join e)
+      | None ↦ planned (layout o keys left right) ]
+    selected : Result Bool named_join-budget-BudgetJoinError → Type 0
+    selected storage = elim storage as (λ _. Type 0) [
+        Err e ↦ result ≡ Err e
+      | Ok disk ↦ elim disk as (λ _. Type 0) [
+            true ↦ BudgetGather o.max_rows names keys left right result
+          | false ↦ (result ≡ resident_answer o names keys left right l r)
+              × BudgetGather o.max_rows names keys left right result ] ]
+    allowed : Bool → Type 0
+    allowed keep = elim keep as (λ _. Type 0) [
+        true ↦ result ≡ Err (named_join-budget-BudgetJoinError.Join (named_join-JoinError.UnsupportedKind o.kind))
+      | false ↦ selected (budget_disk bytes (length r)) ]

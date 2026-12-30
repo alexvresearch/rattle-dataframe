@@ -1,14 +1,15 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
-from Prim.Native.Nat use ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
 from Rattle.core.specs.Numbers.Int use magnitude
 from Rattle.dataframe.specs.Assembly use Keys, KeyColumns, keys_fault, layout, shared_names, assembled
 from Rattle.dataframe.specs.Columns use Table
-from Rattle.dataframe.specs.Joins use is_membership, keeps_right, missing
-from Rattle.dataframe.types use batch-Column, named_join-JoinError, named_join-JoinOptions, named_join-Pairs, named_join-budget-BudgetJoinError, named_join-budget-Stop, named_join-budget-Links
+from Rattle.dataframe.specs.Joins use is_membership, keeps_right, missing, cell_of, Match, row_matches, code_of, integers_match
+from Rattle.dataframe.types use batch-Column, named_join-JoinError, named_join-JoinOptions, named_join-NamedJoin, named_join-Pairs, named_join-budget-BudgetJoinError, named_join-budget-Stop, named_join-budget-Links
 from RattleIntegers.Integer use ℤ
 from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, cond, ◌&&◌, ◌||◌
-from std.List use ◌++◌
+from native.List use get_or, set, replicate
+from std.List use map, ◌++◌
 
 abbrev pub budget_failure : named_join-budget-Stop → ℕ → named_join-budget-BudgetJoinError
 budget_failure named_join-budget-Stop.Storage _ = named_join-budget-BudgetJoinError.Storage
@@ -41,10 +42,23 @@ budget_address rows j =
 abbrev pub budget_next : ℕ → ℕ → ℕ → Option ℕ
 budget_next row rows next = cond (eqb next missing || (ltb row next && ltb next rows)) (Some next) None
 
-abbrev pub BudgetBuilt : Bool → ℕ → List ℕ → named_join-budget-Links → Type 0
-BudgetBuilt disk n heads (named_join-budget-Links.Memory rows) =
+-- The physical word at slot n is the previous head before row j
+-- installs itself. The suffix contains exactly the rows after j.
+abbrev pub resident_heads : (ℕ → Option ℤ) → ℕ → ℕ → List ℕ
+resident_heads _ _ zero = replicate 16 missing
+resident_heads cells j (suc n) = set (resident_heads cells (suc j) n) (budget_bucket (cells j)) j
+
+abbrev pub resident_words : (ℕ → Option ℤ) → ℕ → ℕ → List ℕ
+resident_words _ _ zero = []
+resident_words cells j (suc n) = resident_words cells (suc j) n
+  ++ [ get_or (resident_heads cells (suc j) n) (budget_bucket (cells j)) missing ]
+
+abbrev pub BudgetBuilt : Bool → Values → ℕ → ℕ → List ℕ → named_join-budget-Links → Type 0
+BudgetBuilt disk cells j n heads (named_join-budget-Links.Memory rows) =
   (disk ≡ false) × (length heads ≡ 16) × (length rows ≡ n)
-BudgetBuilt disk _ heads (named_join-budget-Links.Disk _) = (disk ≡ true) × (length heads ≡ 16)
+    × (heads ≡ resident_heads (cell_of cells) j n) × (rows ≡ resident_words (cell_of cells) j n)
+BudgetBuilt disk cells j n heads (named_join-budget-Links.Disk _) =
+  (disk ≡ true) × (length heads ≡ 16) × (heads ≡ resident_heads (cell_of cells) j n)
 
 abbrev pub budget_storage : named_join-budget-Stop → Type 0
 budget_storage stop = stop ≡ named_join-budget-Stop.Storage
@@ -57,6 +71,52 @@ budget_emit out options i j =
     tail = out.tail } in
   cond (leb options.max_rows (length out.left)) (out, Err named_join-budget-Stop.Limit) (next, Ok tt)
 
+abbrev pub Resident : Type 0
+Resident = Result named_join-Pairs named_join-budget-Stop
+
+-- Cell and position reads are total, even on abstract lists. Each live
+-- iteration consumes one candidate, so right length bounds the walk.
+abbrev pub resident_walk : Bool → Option ℤ → (ℕ → Option ℤ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → List ℕ
+resident_walk _ _ _ _ _ zero _ = []
+resident_walk equal key cells words rows (suc fuel) j =
+  let tail = resident_walk equal key cells words rows fuel (words (rows - 1 - j)) in
+  cond (eqb j missing) [] (cond (integers_match equal key (cells j)) (j ∷ tail) tail)
+
+abbrev pub resident_take : named_join-JoinOptions → named_join-Pairs → List Match → Resident
+resident_take _ out [] = Ok out
+resident_take options out (pair ∷ rest) =
+  let step = budget_emit out options (code_of pair.0) (code_of pair.1) in
+  cond (eqb (length out.left) missing) (Ok out)
+    (elim step.1 [ Err stop ↦ Err stop | Ok _ ↦ resident_take options step.0 rest ])
+
+abbrev pub resident_pending : named_join-NamedJoin → ℕ → Bool → List ℕ → List Match
+resident_pending kind i false hits = row_matches kind i hits
+resident_pending _ i true hits = map (λ j. (Some i, Some j)) hits
+
+abbrev pub resident_probe : named_join-JoinOptions → Values → List ℕ → ℕ → Option ℤ → ℕ → ℕ → Bool → named_join-Pairs → Resident
+resident_probe options right words i key start fuel seen out =
+  let hits = resident_walk options.nulls_equal key (cell_of right) (λ k. get_or words k missing)
+        (length right) fuel start in
+  resident_take options out (resident_pending options.kind i seen hits)
+
+abbrev pub resident_loop : named_join-JoinOptions → Values → Values → List ℕ → List ℕ → ℕ → ℕ → named_join-Pairs → Resident
+resident_loop _ _ _ _ _ _ zero out =
+  Ok (record { left = out.left; right = out.right; tail = length out.left })
+resident_loop options left right heads words i (suc count) out =
+  let key = cell_of left i in
+  let start = get_or heads (budget_bucket key) missing in
+  elim (resident_probe options right words i key start (length right) false out) [
+      Err e ↦ Err e
+    | Ok next ↦ resident_loop options left right heads words (i + 1) count next ]
+
+abbrev pub resident_run : named_join-JoinOptions → Values → Values → List ℕ → List ℕ → Resident
+resident_run options left right heads words =
+  resident_loop options left right heads words 0 (length left) (record { left = []; right = []; tail = 0 })
+
+abbrev pub resident_pairs : named_join-JoinOptions → Values → Values → Resident
+resident_pairs options left right = resident_run options left right
+  (resident_heads (cell_of right) 0 (length right)) (resident_words (cell_of right) 0 (length right))
+
 abbrev Answer : Type 0
 Answer = Result Table named_join-budget-BudgetJoinError
 
@@ -66,6 +126,12 @@ budget_result pairs names keys left right =
       Ok batch ↦ Ok batch
     | Err e ↦ Err (named_join-budget-BudgetJoinError.Join (named_join-JoinError.Batch e))
   ]
+
+abbrev pub resident_answer : named_join-JoinOptions → List (Option (List ℕ)) → Keys → Table → Table → Values → Values → Answer
+resident_answer options names keys left right l r =
+  elim (resident_pairs options l r) [
+      Err e ↦ Err (budget_failure e options.max_rows)
+    | Ok pairs ↦ budget_result pairs names keys left right ]
 
 -- The OS has no read-after-write law. Record which bounded position
 -- vectors were actually handed to the same materializer as a resident join.
@@ -85,7 +151,10 @@ BudgetReady options keys left right bytes columns names answer =
         None ↦ answer ≡ Err named_join-budget-BudgetJoinError.UnsupportedKeys
       | Some both ↦ elim (budget_disk bytes (length both.1)) as (λ _. Type 0) [
           Err e ↦ answer ≡ Err e
-        | Ok _ ↦ BudgetGather options.max_rows names keys left right answer ]
+        | Ok disk ↦ elim disk as (λ _. Type 0) [
+              true ↦ BudgetGather options.max_rows names keys left right answer
+            | false ↦ (answer ≡ resident_answer options names keys left right both.0 both.1)
+                × BudgetGather options.max_rows names keys left right answer ] ]
     ]
   ]
 

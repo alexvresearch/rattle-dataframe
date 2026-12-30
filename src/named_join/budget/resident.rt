@@ -1,0 +1,61 @@
+//! Replay the bounded in-memory link vector without file operations.
+use super::{bucket, cell, emit, index, matches, JoinOptions, NamedJoin, Pairs, Stop, MISSING};
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Ok, Err, false, ⊤ };
+
+pub(super) fn key(values: &[Option<i64>], row: usize) -> Option<i64>
+    ensures { result ≡ specs.cell_of values.now row }
+{
+    cell(values, row)
+}
+
+// Each iteration inspects at most one candidate. A miss in this bucket
+// is a collision. Follow the next link even when this key did not match.
+fn probe(right: &[Option<i64>], words: &[usize], options: &JoinOptions, i: usize,
+         sought: Option<i64>, start: usize, mut out: Pairs) -> Result<Pairs, Stop>
+    requires { length out.left ≤ options.now.max_rows }
+    ensures { result ≡ specs.resident_probe options.now right.now words.now i sought start (length right.now) false out }
+    ensures bounded { elim result [ Ok it ↦ length it.left ≤ options.now.max_rows | Err _ ↦ ⊤ ] }
+{
+    let mut j = start;
+    let mut seen = false;
+    let mut fuel = right.len();
+    while fuel > 0 {
+        if j == MISSING { break; }
+        fuel -= 1;
+        if matches(options.nulls_equal, sought, key(right, j)) {
+            if options.kind == NamedJoin::Anti { return Ok(out); }
+            if out.left.len() == MISSING { return Ok(out); }
+            emit(&mut out, options, i, j)?;
+            if options.kind == NamedJoin::Semi { return Ok(out); }
+            seen = true;
+        }
+        let at = right.len().saturating_sub(1).saturating_sub(j);
+        j = index::place(words, at);
+    }
+    // This private row operation models every join kind. The public
+    // entry point rejects Full and Right before choosing an index.
+    if !seen && matches!(options.kind, NamedJoin::Left | NamedJoin::Anti | NamedJoin::Full)
+        && out.left.len() != MISSING {
+        emit(&mut out, options, i, MISSING)?;
+    }
+    Ok(out)
+}
+
+pub(super) fn run(left: &[Option<i64>], right: &[Option<i64>], options: &JoinOptions,
+                  heads: &[usize], words: &[usize]) -> Result<Pairs, Stop>
+    ensures { result ≡ specs.resident_run options.now left.now right.now heads.now words.now }
+    ensures bounded { elim result [ Ok it ↦ (length it.left ≤ options.now.max_rows) × (it.tail ≡ length it.left) | Err _ ↦ ⊤ ] }
+{
+    let mut out = Pairs { left: Vec::new(), right: Vec::new(), tail: 0 };
+    let mut i = 0;
+    while i < left.len() {
+        let sought = key(left, i);
+        let start = index::place(heads, bucket(sought));
+        out = probe(right, words, options, i, sought, start, out)?;
+        i += 1;
+    }
+    out.tail = out.left.len();
+    Ok(out)
+}

@@ -1,5 +1,6 @@
 //! A bounded hash index for a single nullable Int64 key. The links are
 //! written backwards, so following a bucket visits rows in source order.
+mod resident;
 use super::{Column, JoinError, JoinOptions, NamedJoin, Pairs, RecordBatch, MISSING, gather, index, validate_names};
 use super::gather::Input;
 use crate::batch::cell;
@@ -10,7 +11,7 @@ use std::path::Path;
 
 ghost { from native.List use get_or, set };
 ghost { from Prim.Native.Nat use ◌≤◌ };
-ghost { from RattleGenerated.Prelude use Some, None, Err, Ok, ⊤ };
+ghost { from RattleGenerated.Prelude use Some, None, Err, Ok, true, false, ⊤ };
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum BudgetJoinError {
@@ -104,7 +105,7 @@ enum Links {
 #[unconfined]
 fn build(right: &[Option<i64>], disk: bool, path: &Path)
     -> Result<([usize; 16], Links), Stop>
-    ensures { elim result [ Ok it ↦ specs.BudgetBuilt disk (length right.now) it.0 it.1 | Err error ↦ specs.budget_storage error ] }
+    ensures { elim result [ Ok it ↦ specs.BudgetBuilt disk right.now 0 (length right.now) it.0 it.1 | Err error ↦ (disk ≡ true) × specs.budget_storage error ] }
 {
     let mut heads = [MISSING; 16];
     let mut links = if disk {
@@ -116,7 +117,7 @@ fn build(right: &[Option<i64>], disk: bool, path: &Path)
     let mut j = right.len();
     while j > 0 {
         j -= 1;
-        let next = prepend(&mut heads, right[j], j);
+        let next = prepend(&mut heads, resident::key(right, j), j);
         match &mut links {
             Links::Memory(rows) => rows.push(next),
             Links::Disk(file) => {
@@ -190,8 +191,12 @@ fn probe(links: &mut Links, right: &[Option<i64>], options: &JoinOptions, i: usi
 fn pairs(left: &[Option<i64>], right: &[Option<i64>], options: &JoinOptions, disk: bool, path: &Path)
     -> Result<Pairs, Stop>
     ensures { elim result [ Ok it ↦ (length it.left ≤ options.now.max_rows) × (it.tail ≡ length it.left) | Err _ ↦ ⊤ ] }
+    ensures exact { disk ≡ false → result ≡ specs.resident_pairs options.now left.now right.now }
 {
     let (heads, mut links) = build(right, disk, path)?;
+    if let Links::Memory(words) = &links {
+        return resident::run(left, right, options, &heads, words);
+    }
     let mut out = Pairs { left: Vec::new(), right: Vec::new(), tail: 0 };
     for i in 0..left.len() {
         let key = cell(left, i);

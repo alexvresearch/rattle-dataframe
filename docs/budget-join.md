@@ -59,12 +59,21 @@ an empty file. Creation, removal, write, flush, seek, short-read and invalid
 link errors return `Storage`. A link must point strictly forward within
 the right table or mark the end. This cannot detect every corrupt link.
 
-The public contract checks the budget and output bounds. The
-[replay proof](../proofs/BudgetReplay.antt) shows that following the
-links yields the same ordered matches as a direct scan, provided each
-read returns the link the reverse index construction assigns to that
-position. This includes writing the intended link to the correct offset.
-The file interface alone cannot establish that condition.
+For a resident index the contract specifies the exact link vector, probe
+sequence and materialization result. The [resident equality theorem](../proofs/ResidentJoin.antt)
+compares that result with `join_with` for a valid single Int64 layout,
+matching column heights and a supported kind. Errors from the ordinary
+join are wrapped in `BudgetJoinError::Join`. The probe follows at most
+one link per right row and allocates no additional index.
+
+For spilled data, [ReadBack](../proofs/BudgetReplay.antt) means that
+reading slot `k` returns the bucket head just before inserting right row
+`right.len() - 1 - k`. The replay theorem compares this sequence with
+the same ordinary join, including output limits. This is a theorem about
+replaying a complete vector of observed words, one per right row. The file API has no read trace or
+read-after-write guarantee. The executable file branch retains a bounded
+gather contract and relies on the storage and differential tests below
+to check the connection to replay.
 
 Run `./run tests/budget_join.rt` to compare memory and disk results.
 The [Linux short-write test](../tests/spill_fault/README.md) checks the

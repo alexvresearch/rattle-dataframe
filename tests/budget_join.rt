@@ -71,14 +71,42 @@ fn files() {
     println!("ok exclusive scratch, exact switch threshold, storage failure and cleanup");
 }
 
+// The exact resident threshold must work even if scratch cannot be opened.
+// Every pair of these keys hashes to the same bucket. Exercise collisions
+// before, between and after true matches, including a null versus zero.
+fn resident() {
+    let path = Path::new("/tmp/dataframe-budget-join/missing/unused");
+    let keys = &[("id", "item")];
+    let left = table("id", &[None, Some(16), Some(-16), Some(0), Some(64), Some(16)]);
+    for cells in [
+        vec![], vec![None], vec![Some(0), None, Some(16), Some(-16), Some(16), None, Some(32)],
+        vec![Some(i64::MIN), Some(0), Some(16), Some(i64::MIN), Some(-16)],
+    ] {
+        let right = table("item", &cells);
+        let bytes = 128 + 8 * right.len().max(1);
+        for kind in [Inner, Left, Semi, Anti] {
+            for nulls in [false, true] {
+                for cap in [0usize, 1, 2, 5, 6, 7, 9, 10, usize::MAX] {
+                    let options = JoinOptions::new(kind).nulls_equal(nulls).max_output_rows(cap);
+                    let expected = left.join_with(&right, keys, options.clone()).map_err(BudgetJoinError::Join);
+                    assert_eq!(left.join_with_budget(&right, keys, options, bytes, path), expected);
+                }
+            }
+        }
+    }
+    println!("ok resident joins at exact budget with unusable scratch and one hot bucket");
+}
+
 fn errors() {
     let left = table("id", &[None]);
     let right = table("id", &[None, Some(2)]);
     let keys = &[("id", "id")];
     let path = Path::new(NAME);
     for kind in [Right, Full] {
-        assert_eq!(left.join_with_budget(&right, keys, JoinOptions::new(kind), 136, path).unwrap_err(),
-            BudgetJoinError::Join(JoinError::UnsupportedKind(kind)));
+        for bytes in [135, 136, 144] {
+            assert_eq!(left.join_with_budget(&right, keys, JoinOptions::new(kind), bytes, path).unwrap_err(),
+                BudgetJoinError::Join(JoinError::UnsupportedKind(kind)));
+        }
     }
     let opts = JoinOptions::new(Left);
     assert_eq!(left.join_with_budget(&right, keys, opts.clone(), 135, path).unwrap_err(),
@@ -103,6 +131,7 @@ fn errors() {
 fn main() {
     fs::create_dir(DIR).unwrap();
     rows();
+    resident();
     files();
     errors();
     fs::remove_dir(DIR).unwrap();
