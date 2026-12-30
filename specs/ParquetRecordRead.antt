@@ -1,0 +1,245 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from Rattle.dataframe.specs.Columns use Table, checked, height, projection
+from Rattle.dataframe.specs.ArrowStructures use struct_view
+from Rattle.dataframe.specs.ParquetChunks use sum_right, page_kind
+from Rattle.dataframe.specs.ParquetPages use as_flags, hybrid_values, nulls_in
+from Rattle.dataframe.specs.ParquetPlans use footer_begins
+from Rattle.dataframe.specs.ParquetSchemas use bad_metadata, bad_schema, text_as
+from Rattle.dataframe.specs.ParquetValues use plain_in
+from Rattle.dataframe.specs.ParquetListRead use lp_number, lp_named, lp_plain, lp_root, lp_kind, lp_codes, lp_empty
+from Rattle.dataframe.specs.ParquetRecordWriting use ps_budget
+from Rattle.dataframe.specs.ThriftBytes use Thrift, bytes_first, is_found, items_of, large_at, member, member_needed, object_first, on_first, on_thrift, small_at, thrift_bytes
+from Rattle.dataframe.types use nested-ListLevel, nested-NestedColumn, parquet-Error, parquet-reader-Budget, parquet-compact-Value
+from Rattle.dataframe.types use parquet-reader-records-Leaf as Leaf, parquet-reader-records-Part as Part, parquet-reader-records-Entry as Entry
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ⊤, length
+from RattleIntegers.Integer use pos
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+abbrev pr_bad : {A : Type 0} → Result A parquet-Error
+pr_bad = Err parquet-Error.InvalidPage
+
+abbrev pr_unsupported : {A : Type 0} → Result A parquet-Error
+pr_unsupported = Err parquet-Error.UnsupportedFeature
+
+abbrev pr_has : Thrift → ℕ → Bool
+pr_has node id = is_found (member (pos id) node)
+
+abbrev pr_small : Thrift → ℕ → ℕ → Bool
+pr_small node id = lp_number (small_at (pos id) node)
+
+abbrev pr_large : Thrift → ℕ → ℕ → Bool
+pr_large node id = lp_number (large_at (pos id) node)
+
+abbrev pr_list : Thrift → ℕ → ℕ → Result (List Thrift) parquet-Error
+pr_list node id kind = on_thrift (member_needed (pos id) node) (items_of kind)
+
+-- Decode absent row / absent child / stored scalar independently of
+-- the encoded scalar type. Definition 3 is outside this schema.
+abbrev pub pr_split : List Bool → (flags levels : List ℕ) → Result (List Bool × List ℕ) parquet-Error
+pr_split valid flags [] = Ok (valid, flags)
+pr_split valid flags (level ∷ rest) = cond (ltb 2 level) pr_bad
+  (pr_split (valid ++ [ not (eqb level 0) ]) (flags ++ [ cond (eqb level 2) 1 0 ]) rest)
+
+abbrev pr_flag : Option Thrift → Bool
+pr_flag None = true
+pr_flag (Some (parquet-compact-Value.Num kind _)) = eqb kind 1 || eqb kind 2
+pr_flag _ = false
+
+abbrev pr_values : Leaf → Thrift → ℕ → (levels bytes : List ℕ) → Result Leaf parquet-Error
+pr_values state detail rows levels bytes =
+  on_thrift (hybrid_values rows 2 levels) (λ defs.
+  on_first (pr_split state.valid [] defs) (λ valid flags.
+    let mask = as_flags flags in
+    cond (eqb (length mask) rows && pr_small detail 2 (nulls_in mask))
+      (on_first (plain_in state.column mask bytes (length bytes)) (λ column _.
+        Ok (record { left = state.left - rows; valid = valid; column = column }))) pr_bad))
+
+abbrev pub pr_body : Leaf → Thrift → List ℕ → Result Leaf parquet-Error
+pr_body state detail bytes =
+  on_thrift (small_at (pos 3) detail) (λ rows.
+    cond (eqb rows 0 || ltb state.left rows || not (pr_small detail 1 rows)
+          || not (pr_small detail 4 0) || not (pr_small detail 6 0)
+          || not (pr_flag (member (pos 7) detail))) pr_bad
+      (on_thrift (small_at (pos 5) detail) (λ size.
+        on_first (bytes_first size bytes) (pr_values state detail rows))))
+
+abbrev pr_verified : Leaf → Thrift → (payload rest : List ℕ) → Result (Leaf × List ℕ) parquet-Error
+pr_verified state header payload rest =
+  cond (sum_right payload header)
+    (on_thrift (member_needed (pos 8) header) (λ detail.
+      on_thrift (pr_body state detail payload) (λ next. Ok (next, rest)))) pr_bad
+
+abbrev pub pr_next : List ℕ → Leaf → Result (Leaf × List ℕ) parquet-Error
+pr_next bytes state =
+  on_first (object_first 1024 bytes) (λ header more.
+  on_thrift (page_kind header) (λ kind. cond (eqb kind 3)
+    (on_thrift (small_at (pos 3) header) (λ size.
+      cond (pr_small header 2 size)
+        (on_first (bytes_first size more) (pr_verified state header)) pr_bad))
+    pr_unsupported))
+
+abbrev pub pr_complete : Leaf → Result Leaf parquet-Error
+pr_complete state = cond (eqb state.left 0) (Ok state) pr_bad
+
+abbrev pub pr_pages : ℕ → List ℕ → Leaf → Result Leaf parquet-Error
+pr_pages zero bytes state = cond (eqb (length bytes) 0) (pr_complete state) (Err parquet-Error.Limit)
+pr_pages (suc left) bytes state = cond (eqb (length bytes) 0) (pr_complete state)
+  (on_first (pr_next bytes state) (λ next rest. pr_pages left rest next))
+
+abbrev pub pr_path : List Thrift → (field name : List ℕ) → Result ⊤ parquet-Error
+pr_path (a ∷ b ∷ []) field name = cond (lp_named a field && lp_named b name) (Ok tt) bad_metadata
+pr_path _ _ _ = bad_metadata
+
+abbrev pr_meta : Thrift → (field name : List ℕ) → (rows start kind : ℕ) → Result ℕ parquet-Error
+pr_meta meta field name rows start kind =
+  cond (not (pr_small meta 1 kind) || not (pr_small meta 4 0)
+        || pr_has meta 10 || pr_has meta 11 || pr_has meta 14 || pr_has meta 15) pr_unsupported
+    (on_thrift (on_thrift (pr_list meta 2 5) lp_codes) (λ _.
+     on_thrift (pr_list meta 3 8) (λ path. on_thrift (pr_path path field name) (λ _.
+     on_thrift (large_at (pos 7) meta) (λ size.
+       cond (eqb size 0 || not (pr_large meta 5 rows) || not (pr_large meta 6 size)
+             || not (pr_large meta 9 start)) bad_metadata (Ok size))))))
+
+abbrev pub pr_chunk : Thrift → (field name : List ℕ) → (rows start kind : ℕ) → Result ℕ parquet-Error
+pr_chunk column field name rows start kind =
+  cond (pr_has column 1 || pr_has column 4 || pr_has column 5 || pr_has column 6
+        || pr_has column 7 || pr_has column 8 || pr_has column 9) pr_unsupported
+    (on_thrift (large_at (pos 2) column) (λ _. on_thrift (member_needed (pos 3) column)
+      (λ meta. pr_meta meta field name rows start kind)))
+
+abbrev pub pr_same : (left right : List Bool) → Bool
+pr_same [] [] = true
+pr_same [] (_ ∷ _) = false
+pr_same (_ ∷ _) [] = false
+pr_same (a ∷ left) (b ∷ right) = cond ((a && not b) || (not a && b)) false (pr_same left right)
+
+abbrev pub pr_accept : Part → List ℕ → ℕ → Leaf → Result Part parquet-Error
+pr_accept state name end result =
+  cond (not (eqb (length state.columns) 0) && not (pr_same result.valid state.valid)) pr_bad
+    (Ok (record { start = end; valid = result.valid; columns = state.columns ++ [ (name, result.column) ] }))
+
+abbrev pub pr_entry : (node column : Thrift) → List ℕ → (rows start total : ℕ) → Result Entry parquet-Error
+pr_entry node column field rows start total =
+  let kind = lp_kind node 1 in
+  cond (eqb kind 0 || not (pr_small node 3 1) || pr_has node 5) bad_schema
+    (on_thrift (on_thrift (member_needed (pos 4) node) thrift_bytes) (λ raw.
+      cond (eqb (length raw) 0 || ltb 4096 (length raw)) bad_schema
+        (on_thrift (text_as raw) (λ name.
+          on_thrift (pr_chunk column field raw rows start kind) (λ size.
+            cond (ltb total start || ltb (total - start) size) bad_metadata
+              (Ok (record { name = name; kind = kind; end = start + size })))))))
+
+abbrev pub pr_entries : List Entry → ℕ → (nodes columns : List Thrift) → List ℕ → ℕ → ℕ → Result (List Entry) parquet-Error
+pr_entries entries start [] [] _ _ total = cond (eqb start total) (Ok entries) bad_metadata
+pr_entries entries start (node ∷ tail) (column ∷ rest) field rows total =
+  on_thrift (pr_entry node column field rows start total) (λ item.
+    pr_entries (entries ++ [ item ]) item.end tail rest field rows total)
+pr_entries _ _ _ _ _ _ _ = bad_schema
+
+abbrev pub pr_plan : (nodes columns : List Thrift) → List ℕ → ℕ → ℕ → Result (List Entry) parquet-Error
+pr_plan = pr_entries [] 4
+
+abbrev pub pr_child : Part → Entry → ℕ → List ℕ → Result Part parquet-Error
+pr_child state item rows bytes =
+  let initial : Leaf = record { left = rows; valid = []; column = lp_empty item.kind } in
+  cond (ltb item.end state.start || ltb (length bytes) item.end) bad_metadata
+    (on_thrift (pr_pages 16384 (drop state.start (take item.end bytes)) initial) (pr_accept state item.name item.end))
+
+abbrev pub pr_start : Part
+pr_start = record { start = 4; valid = []; columns = [] }
+
+abbrev pub pr_columns : Part → List Entry → ℕ → List ℕ → Result Part parquet-Error
+pr_columns state [] _ _ = Ok state
+pr_columns state (item ∷ rest) rows bytes =
+  on_thrift (pr_child state item rows bytes) (λ next. pr_columns next rest rows bytes)
+
+abbrev pub pr_fields : (nodes columns : List Thrift) → List ℕ → ℕ → List ℕ → Result Part parquet-Error
+pr_fields nodes columns field rows bytes =
+  on_thrift (pr_plan nodes columns field rows (length bytes)) (λ entries. pr_columns pr_start entries rows bytes)
+
+abbrev pr_parent : Thrift → (leaves columns : List Thrift) → List ℕ → ℕ → List ℕ → Result Part parquet-Error
+pr_parent outer leaves columns field rows bytes =
+  cond (not (lp_plain outer) || pr_has outer 1 || not (pr_small outer 3 1)
+        || not (pr_small outer 5 (length columns))) bad_schema
+    (on_thrift (member_needed (pos 4) outer) (λ key.
+      cond (lp_named key field && eqb (length leaves) (length columns))
+        (pr_fields leaves columns field rows bytes) bad_schema))
+
+abbrev pr_nodes : (nodes columns : List Thrift) → List ℕ → ℕ → List ℕ → Result Part parquet-Error
+pr_nodes (first ∷ tail) columns field rows bytes =
+  on_thrift (lp_root first 1) (λ _. elim tail [
+    [] ↦ bad_schema | outer ∷ leaves ↦ pr_parent outer leaves columns field rows bytes ])
+pr_nodes [] _ _ _ _ = bad_schema
+
+abbrev pub pr_schema : (nodes columns : List Thrift) → List ℕ → ℕ → List ℕ → ℕ → Result Part parquet-Error
+pr_schema nodes columns field rows bytes limit =
+  on_thrift (ps_budget rows (length columns) limit) (λ _. pr_nodes nodes columns field rows bytes)
+
+abbrev pr_groups : List Thrift → Thrift → List ℕ → ℕ → List ℕ → ℕ → Result Part parquet-Error
+pr_groups (group ∷ []) file field rows bytes limit =
+  let size = length bytes - 4 in
+  let invalid = ltb (length bytes) 4 || not (pr_large group 2 size) || not (pr_large group 3 rows)
+    || (pr_has group 6 && not (pr_large group 6 size)) || (pr_has group 5 && not (pr_large group 5 4)) in
+  cond invalid bad_metadata (on_thrift (pr_list file 2 12) (λ nodes.
+    on_thrift (pr_list group 1 12) (λ columns. pr_schema nodes columns field rows bytes limit)))
+pr_groups _ _ _ _ _ _ = pr_unsupported
+
+abbrev pub pr_group : Thrift → List ℕ → List ℕ → ℕ → Result Part parquet-Error
+pr_group file field bytes limit =
+  cond (pr_has file 8 || pr_has file 9 || (not (pr_small file 1 1) && not (pr_small file 1 2))) pr_unsupported
+    (on_thrift (large_at (pos 3) file) (λ rows. on_thrift (pr_list file 4 12)
+      (λ groups. pr_groups groups file field rows bytes limit)))
+
+abbrev pub pr_metadata : (metadata field bytes : List ℕ) → ℕ → Result Part parquet-Error
+pr_metadata metadata field bytes limit = on_first (object_first 4096 metadata) (λ file rest.
+  cond (eqb (length rest) 0) (pr_group file field bytes limit) bad_metadata)
+
+abbrev pub pr_file : (bytes field : List ℕ) → ℕ → Result Part parquet-Error
+pr_file bytes field limit =
+  let len = length bytes in
+  let end = len - 8 in
+  cond (eqb (length field) 0) bad_schema
+    (cond (ltb 4096 (length field)) (Err parquet-Error.Limit)
+      (cond (ltb len 12) (Err parquet-Error.Truncated)
+        (on_thrift (footer_begins len (take 4 bytes) (drop end bytes) parquet-reader-Budget.File) (λ start.
+          cond (ltb start 4) bad_metadata
+            (cond (ltb 1048576 (end - start) || ltb 134217728 (start - 4)) (Err parquet-Error.Limit)
+              (pr_metadata (drop start (take end bytes)) field (take start bytes) limit))))))
+
+-- A successful projection preserves the reconciled mask and the requested
+-- field order. Use table contents so no witness of RecordBatch is needed.
+abbrev pub RecordRead : Type 0
+RecordRead = Result (Option (Table × List Bool) × List nested-ListLevel × ℕ × ℕ) parquet-Error
+
+abbrev pub pr_view : Result nested-NestedColumn parquet-Error → RecordRead
+pr_view (Err e) = Err e
+pr_view (Ok result) = Ok (struct_view result.values, result.levels, result.rows, result.depth)
+
+abbrev pr_output : Table → List Bool → RecordRead
+pr_output fields valid = cond (eqb (height fields) (length valid))
+  (Ok (Some (fields, valid), [], height fields, 1)) pr_bad
+
+abbrev pub pr_assemble : Part → Bool → List (RefValue (List ℕ)) → RecordRead
+pr_assemble part project names = elim (checked part.columns) as (λ _. RecordRead) [
+    Err _ ↦ bad_schema
+  | Ok fields ↦ cond project
+      (elim (projection names fields) as (λ _. RecordRead) [
+        Err _ ↦ bad_schema | Ok selected ↦ pr_output selected part.valid ])
+      (pr_output fields part.valid) ]
+
+abbrev pub pr_read : (bytes name : List ℕ) → ℕ → Bool → List (RefValue (List ℕ)) → RecordRead
+pr_read bytes name limit project names =
+  on_thrift (pr_file bytes name limit) (λ part. pr_assemble part project names)
+
+abbrev pub pr_names : List (RefValue (List ℕ)) → Bool
+pr_names [] = true
+pr_names (name ∷ rest) = cond (ltb 4096 (length name.now)) false (pr_names rest)
+
+abbrev pub pr_project : (bytes name : List ℕ) → ℕ → List (RefValue (List ℕ)) → RecordRead
+pr_project bytes name limit names =
+  cond (ltb 16 (length names) || not (pr_names names)) (Err parquet-Error.Limit)
+    (pr_read bytes name limit true names)

@@ -1,0 +1,99 @@
+//! Nullable LIST of nullable LIST of nullable INT64. The repetition
+//! stream distinguishes a new parent, a new inner list and a new scalar.
+use super::{data, footer, pair, seal, Streams};
+use crate::{Column, ListLevel, NestedColumn};
+use crate::parquet::{Error, INT64, MAX_CELLS};
+use crate::parquet::Error::{InvalidPage, InvalidSchema, Limit, UnsupportedNesting, UnsupportedType};
+
+ghost { from std.Path use ◌≡◌ };
+
+// Parquet has only one marker for a missing list, so reject hidden spans.
+fn bounds(level: &ListLevel, index: usize) -> Result<(usize, usize, bool), Error>
+    ensures { result ≡ specs.l2_bounds level.now index }
+{
+    if index >= MAX_CELLS { return Err(Limit); }
+    let Some(start) = level.offsets().get(index) else { return Err(InvalidPage); };
+    let Some(end) = level.offsets().get(index + 1) else { return Err(InvalidPage); };
+    let Some(valid) = level.validity().get(index) else { return Err(InvalidPage); };
+    if *start > *end || (!*valid && *start != *end) { return Err(InvalidPage); }
+    Ok((*start, *end, *valid))
+}
+
+fn inner(s: Streams, limit: usize, values: &[Option<i64>], level: &ListLevel, index: usize, first: u8) -> Result<Streams, Error>
+    ensures { result ≡ specs.l2_inner s limit values.now level.now index first }
+{
+    let (start, end, valid) = bounds(level, index)?;
+    if start == end { return pair(s, limit, first, if valid { 3 } else { 2 }, None); }
+    scalars(s, limit, values, start, end, first)
+}
+
+fn scalars(s: Streams, limit: usize, values: &[Option<i64>], start: usize, end: usize, first: u8) -> Result<Streams, Error>
+    ensures { result ≡ specs.l2_scalars s limit values.now start end first }
+{
+    if start > end { return Err(InvalidPage); }
+    let mut state = s;
+    let mut left = end - start;
+    let mut rep = first;
+    while left > 0 {
+        let Some(value) = values.get(end - left) else { return Err(InvalidPage); };
+        state = pair(state, limit, rep, if value.is_some() { 5 } else { 4 }, *value)?;
+        rep = 2;
+        left -= 1;
+    }
+    Ok(state)
+}
+
+fn outer(s: Streams, limit: usize, values: &[Option<i64>], elements: &ListLevel, level: &ListLevel, index: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.l2_outer s limit values.now elements.now level.now index }
+{
+    let (start, end, valid) = bounds(level, index)?;
+    if start == end { return pair(s, limit, 0, if valid { 1 } else { 0 }, None); }
+    lists(s, limit, values, elements, start, end)
+}
+
+fn lists(s: Streams, limit: usize, values: &[Option<i64>], elements: &ListLevel, start: usize, end: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.l2_lists s limit values.now elements.now start end }
+{
+    if start > end { return Err(InvalidPage); }
+    let mut state = s;
+    let mut left = end - start;
+    let mut rep = 0u8;
+    while left > 0 {
+        state = inner(state, limit, values, elements, end - left, rep)?;
+        rep = 1;
+        left -= 1;
+    }
+    Ok(state)
+}
+
+fn collect(values: &[Option<i64>], elements: &ListLevel, level: &ListLevel, rows: usize, limit: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.l2_collect specs.pq_start limit values.now elements.now level.now rows rows }
+{
+    let mut state = Streams {
+        pairs: 0, nulls: 0, repetition: Vec::new(), definition: Vec::new(), values: Vec::new(),
+    };
+    let mut left = rows;
+    while left > 0 {
+        state = outer(state, limit, values, elements, level, rows - left)?;
+        left -= 1;
+    }
+    Ok(state)
+}
+
+/// Write two optional LIST levels with optional INT64 leaves in one V2 page.
+pub fn write_nested_lists(field: &str, lists: &NestedColumn, max_pairs: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.l2_write field.now lists.now max_pairs }
+{
+    if field.is_empty() { return Err(InvalidSchema); }
+    if field.len() > 4096 { return Err(Limit); }
+    let [elements, level] = lists.levels() else { return Err(UnsupportedNesting); };
+    let Some(Column::Int64(values)) = lists.flat_values() else { return Err(UnsupportedType); };
+    let rows = lists.len();
+    if rows == 0 { return Err(InvalidPage); }
+    let s = collect(values, elements, level, rows, max_pairs)?;
+    // All and only level-5 pairs carry eight bytes. Count the other
+    // pairs by subtraction, as for the single-level INT64 writer.
+    let bytes = data(&s, rows);
+    let metadata = footer(true, None, INT64, field.as_bytes(), rows, s.pairs, bytes.len());
+    Ok(seal(&bytes, &metadata))
+}

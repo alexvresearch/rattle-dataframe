@@ -930,12 +930,18 @@ can travel through [JSON Lines](docs/jsonl_list_types.md),
 The typed readers require the element type. The writers use the flat
 child column's type. See each guide for null parents with hidden items,
 limits on encoded data and restrictions on floating-point values.
-The list adapters support one list layer. Deeper lists remain in memory.
-For a nullable struct with flat children, use [JSON Lines](docs/jsonl_structs.md)
-or [Arrow IPC](docs/arrow_structs.md). A null parent and a present record
-with all its fields null are different rows. IPC preserves hidden child
-values under null parents. The JSON writer rejects those values to avoid
-silently dropping them.
+For other layouts choose the dedicated reader and writer.
+
+| Layout | JSON Lines | Arrow IPC | Parquet |
+| --- | --- | --- | --- |
+| One list of exact amounts | [Declared decimals](docs/jsonl_list_types.md#exact-decimal-lists) | [Decimal64](docs/arrow_decimal_lists.md) | [INT64 with DECIMAL, precision 10–18](docs/parquet_list_types.md#exact-decimal-lists) |
+| Two list levels | [Int64, Float64, Utf8](docs/jsonl_list_types.md#two-list-levels) | [Int64, Float64, Utf8](docs/arrow_list_layers.md) | [Nullable Int64](docs/parquet_list_types.md#two-list-levels) |
+| Nullable record with flat children | [Declared fields](docs/jsonl_structs.md) | [Ordered fields](docs/arrow_structs.md) | [Project selected children](docs/parquet_structs.md) |
+
+A missing record and a present record with all fields null are different
+rows. IPC preserves child values hidden by a null record. JSON refuses
+to discard them and Parquet omits them. See the format guides for
+the corresponding list rules and limits.
 
 Available on `main` after 0.4.0. Use `NestedColumn` alongside a batch when
 each row holds a list or a record. Start with `NestedColumn::flat(column)`

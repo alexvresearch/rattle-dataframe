@@ -1,0 +1,300 @@
+//! Optional record over optional primitive leaves. Every leaf independently
+//! describes its parent. Read and compare all masks before projecting.
+use super::{Budget, footer};
+use super::lists::{codes, empty, large, leaf_kind, named, plain, root, small};
+use super::schema::text;
+use crate::{Column, NestedColumn, RecordBatch};
+use crate::parquet::{Error, record_budget};
+use crate::parquet::Error::{InvalidMetadata, InvalidPage, InvalidSchema, Limit, UnsupportedFeature};
+use crate::parquet::compact::{Cursor, Value};
+use crate::parquet::levels::{hybrid, Levels};
+use crate::parquet::pages::{page_kind, sum_right};
+use crate::parquet::values::plain as read_plain;
+
+ghost { from std.Path use ◌≡◌ };
+ghost { from std.Bool use false, true };
+ghost { from std.List use [] };
+
+// 0 = absent parent, 1 = present with absent child, 2 = stored scalar.
+fn split(initial: Vec<bool>, levels: &[u32]) -> Result<(Vec<bool>, Vec<u32>), Error>
+    ensures { result ≡ specs.pr_split initial [] levels.now }
+{
+    let mut valid = initial;
+    let mut flags = Vec::new();
+    for level in levels {
+        if *level > 2 { return Err(InvalidPage); }
+        valid.push(*level != 0);
+        flags.push(if *level == 2 { 1 } else { 0 });
+    }
+    Ok((valid, flags))
+}
+
+#[derive(Drop)]
+struct Leaf {
+    left: usize,
+    valid: Vec<bool>,
+    column: Column,
+}
+
+fn body(state: Leaf, detail: &Value<'_>, data: &[u8]) -> Result<Leaf, Error>
+    ensures { result ≡ specs.pr_body state detail.now «data».now }
+{
+    let rows = detail.small(3)?;
+    if rows == 0 || rows > state.left || !small(detail, 1, rows) { return Err(InvalidPage); }
+    if !small(detail, 4, 0) || !small(detail, 6, 0) { return Err(InvalidPage); }
+    match detail.get(7) {
+        None | Some(Value::Num(1, _)) | Some(Value::Num(2, _)) => {}
+        Some(_) => return Err(InvalidPage),
+    }
+    let mut input = Cursor { rest: data };
+    let defs = hybrid(input.take(detail.small(5)?)?, rows, 2)?;
+    let (valid, flags) = split(state.valid, &defs)?;
+    let levels = Levels::Flags(flags);
+    if levels.len() != rows || !small(detail, 2, levels.null_count()) { return Err(InvalidPage); }
+    let mut column = state.column;
+    let mut room = input.rest.len();
+    read_plain(&mut column, input.rest, &levels, &mut room)?;
+    Ok(Leaf { left: state.left - rows, valid, column })
+}
+
+fn next(input: &mut Cursor<'_>, state: Leaf) -> Result<Leaf, Error>
+    ensures {
+        elim result [ Ok out ↦ Ok (out, input.new.rest.now) | Err e ↦ Err e ]
+          ≡ specs.pr_next input.old.rest.now state
+    }
+{
+    let header = input.object(1024)?;
+    if page_kind(&header)? != 3 { return Err(UnsupportedFeature); }
+    let size = header.small(3)?;
+    if !small(&header, 2, size) { return Err(InvalidPage); }
+    let payload = input.take(size)?;
+    if !sum_right(payload, &header) { return Err(InvalidPage); }
+    body(state, header.field(8)?, payload)
+}
+
+fn complete(state: Leaf) -> Result<Leaf, Error>
+    ensures { result ≡ specs.pr_complete state }
+{
+    if state.left != 0 { return Err(InvalidPage); }
+    Ok(state)
+}
+
+fn pages(initial: Leaf, bytes: &[u8], limit: usize) -> Result<Leaf, Error>
+    ensures { result ≡ specs.pr_pages limit bytes.now initial }
+{
+    let mut input = Cursor { rest: bytes };
+    let mut state = initial;
+    let mut left = limit;
+    while left > 0 {
+        if input.rest.is_empty() { return complete(state); }
+        state = next(&mut input, state)?;
+        left -= 1;
+    }
+    if !input.rest.is_empty() { return Err(Limit); }
+    complete(state)
+}
+
+fn path(items: &[Value<'_>], field: &[u8], name: &[u8]) -> Result<(), Error>
+    ensures { result ≡ specs.pr_path items.now field.now name.now }
+{
+    let [a, b] = items else { return Err(InvalidMetadata); };
+    if !named(a, field) || !named(b, name) { return Err(InvalidMetadata); }
+    Ok(())
+}
+
+// Contiguous chunks, no dictionary, external file, page index or encryption.
+fn chunk(column: &Value<'_>, field: &[u8], name: &[u8], rows: usize, start: usize, kind: usize)
+    -> Result<usize, Error>
+    ensures { result ≡ specs.pr_chunk column.now field.now name.now rows start kind }
+{
+    if column.get(1).is_some() || column.get(4).is_some() || column.get(5).is_some()
+        || column.get(6).is_some() || column.get(7).is_some()
+        || column.get(8).is_some() || column.get(9).is_some() { return Err(UnsupportedFeature); }
+    column.large(2)?;
+    let meta = column.field(3)?;
+    if !small(meta, 1, kind) || !small(meta, 4, 0) || meta.get(10).is_some()
+        || meta.get(11).is_some() || meta.get(14).is_some() || meta.get(15).is_some() { return Err(UnsupportedFeature); }
+    codes(meta.field(2)?.items(5)?)?;
+    path(meta.field(3)?.items(8)?, field, name)?;
+    let size = meta.large(7)?;
+    if size == 0 || !large(meta, 5, rows) || !large(meta, 6, size) || !large(meta, 9, start) {
+        return Err(InvalidMetadata);
+    }
+    Ok(size)
+}
+
+#[derive(Drop)]
+struct Part {
+    start: usize,
+    valid: Vec<bool>,
+    columns: Vec<(String, Column)>,
+}
+
+fn same(left: &[bool], right: &[bool]) -> bool
+    ensures { result ≡ specs.pr_same left.now right.now }
+{
+    let mut rest = right;
+    for flag in left {
+        let Some((other, tail)) = rest.split_first() else { return false; };
+        if (*flag && !*other) || (!*flag && *other) { return false; }
+        rest = tail;
+    }
+    rest.is_empty()
+}
+
+#[derive(Drop)]
+struct Entry {
+    name: String,
+    kind: usize,
+    end: usize,
+}
+
+fn entry(node: &Value<'_>, column: &Value<'_>, field: &[u8], rows: usize, start: usize, total: usize)
+    -> Result<Entry, Error>
+    ensures { result ≡ specs.pr_entry node.now column.now field.now rows start total }
+{
+    let kind = leaf_kind(node, 1);
+    if kind == 0 || !small(node, 3, 1) || node.get(5).is_some() { return Err(InvalidSchema); }
+    let raw = node.field(4)?.bytes()?;
+    if raw.is_empty() || raw.len() > 4096 { return Err(InvalidSchema); }
+    let name = text(raw)?;
+    let size = chunk(column, field, raw, rows, start, kind)?;
+    if start > total || size > total - start { return Err(InvalidMetadata); }
+    Ok(Entry { name: name.to_string(), kind, end: start + size })
+}
+
+// Check every path and chunk boundary before allocating any row buffers.
+fn plan(nodes: &[Value<'_>], columns: &[Value<'_>], field: &[u8], rows: usize, total: usize)
+    -> Result<Vec<Entry>, Error>
+    ensures { result ≡ specs.pr_plan nodes.now columns.now field.now rows total }
+{
+    let mut start = 4usize;
+    let mut entries = Vec::new();
+    let mut rest = nodes;
+    for column in columns {
+        let Some((node, tail)) = rest.split_first() else { return Err(InvalidSchema); };
+        let item = entry(node, column, field, rows, start, total)?;
+        start = item.end;
+        entries.push(item);
+        rest = tail;
+    }
+    if !rest.is_empty() { return Err(InvalidSchema); }
+    if start != total { return Err(InvalidMetadata); }
+    Ok(entries)
+}
+
+fn child(mut state: Part, item: &Entry, rows: usize, data: &[u8]) -> Result<Part, Error>
+    ensures { result ≡ specs.pr_child state item.now rows «data».now }
+{
+    if state.start > item.end || item.end > data.len() { return Err(InvalidMetadata); }
+    let initial = Leaf { left: rows, valid: Vec::new(), column: empty(item.kind) };
+    let result = pages(initial, &data[state.start..item.end], 16384)?;
+    if !state.columns.is_empty() && !same(&result.valid, &state.valid) {
+        return Err(InvalidPage);
+    }
+    state.columns.push((item.name.clone(), result.column));
+    Ok(Part { start: item.end, valid: result.valid, columns: state.columns })
+}
+
+fn fields(nodes: &[Value<'_>], columns: &[Value<'_>], field: &[u8], rows: usize, data: &[u8])
+    -> Result<Part, Error>
+    ensures { result ≡ specs.pr_fields nodes.now columns.now field.now rows «data».now }
+{
+    let entries = plan(nodes, columns, field, rows, data.len())?;
+    let mut state = Part { start: 4, valid: Vec::new(), columns: Vec::new() };
+    for item in &entries {
+        state = child(state, item, rows, data)?;
+    }
+    Ok(state)
+}
+
+fn schema(nodes: &[Value<'_>], columns: &[Value<'_>], field: &[u8], rows: usize, data: &[u8], limit: usize)
+    -> Result<Part, Error>
+    ensures { result ≡ specs.pr_schema nodes.now columns.now field.now rows «data».now limit }
+{
+    record_budget(rows, columns.len(), limit)?;
+    let Some((first, tail)) = nodes.split_first() else { return Err(InvalidSchema); };
+    root(first, 1)?;
+    let Some((outer, leaves)) = tail.split_first() else { return Err(InvalidSchema); };
+    if !plain(outer) || outer.get(1).is_some() || !small(outer, 3, 1) || !small(outer, 5, columns.len()) {
+        return Err(InvalidSchema);
+    }
+    if !named(outer.field(4)?, field) || leaves.len() != columns.len() { return Err(InvalidSchema); }
+    fields(leaves, columns, field, rows, data)
+}
+
+fn group(file: &Value<'_>, field: &[u8], data: &[u8], limit: usize) -> Result<Part, Error>
+    ensures { result ≡ specs.pr_group file.now field.now «data».now limit }
+{
+    if file.get(8).is_some() || file.get(9).is_some() { return Err(UnsupportedFeature); }
+    if !small(file, 1, 1) && !small(file, 1, 2) { return Err(UnsupportedFeature); }
+    let rows = file.large(3)?;
+    let [group] = file.field(4)?.items(12)? else { return Err(UnsupportedFeature); };
+    if data.len() < 4 { return Err(InvalidMetadata); }
+    let size = data.len() - 4;
+    if !large(group, 2, size) || !large(group, 3, rows) { return Err(InvalidMetadata); }
+    if group.get(6).is_some() && !large(group, 6, size) { return Err(InvalidMetadata); }
+    if group.get(5).is_some() && !large(group, 5, 4) { return Err(InvalidMetadata); }
+    let nodes = file.field(2)?.items(12)?;
+    let columns = group.field(1)?.items(12)?;
+    schema(nodes, columns, field, rows, data, limit)
+}
+
+fn metadata(bytes: &[u8], field: &[u8], data: &[u8], limit: usize) -> Result<Part, Error>
+    ensures { result ≡ specs.pr_metadata bytes.now field.now «data».now limit }
+{
+    let mut input = Cursor { rest: bytes };
+    let file = input.object(4096)?;
+    if !input.rest.is_empty() { return Err(InvalidMetadata); }
+    group(&file, field, data, limit)
+}
+
+fn read(bytes: &[u8], field: &str, limit: usize) -> Result<Part, Error>
+    ensures { result ≡ specs.pr_file bytes.now field.now limit }
+{
+    if field.is_empty() { return Err(InvalidSchema); }
+    if field.len() > 4096 { return Err(Limit); }
+    if bytes.len() < 12 { return Err(Error::Truncated); }
+    let end = bytes.len() - 8;
+    let start = footer(bytes.len(), &bytes[..4], &bytes[end..], Budget::File)?;
+    if start < 4 { return Err(InvalidMetadata); }
+    if end - start > 1048576 || start - 4 > 134217728 { return Err(Limit); }
+    metadata(&bytes[start..end], field.as_bytes(), &bytes[..start], limit)
+}
+
+fn assemble(part: Part, project: bool, names: &[&str]) -> Result<NestedColumn, Error>
+    ensures { specs.pr_view result ≡ specs.pr_assemble part project names.now }
+{
+    let fields = RecordBatch::new(part.columns).map_err(|_| InvalidSchema)?;
+    if project {
+        let selected = fields.project(names).map_err(|_| InvalidSchema)?;
+        return NestedColumn::structure(selected, part.valid).map_err(|_| InvalidPage);
+    }
+    NestedColumn::structure(fields, part.valid).map_err(|_| InvalidPage)
+}
+
+/// Read one optional record and all its nullable children in schema order.
+pub fn read_struct(bytes: &[u8], name: &str, max_cells: usize) -> Result<NestedColumn, Error>
+    ensures { specs.pr_view result ≡ specs.pr_read bytes.now name.now max_cells false [] }
+{
+    assemble(read(bytes, name, max_cells)?, false, &[])
+}
+
+// Bound names before a missing-field diagnostic could copy one.
+fn names_fit(names: &[&str]) -> bool
+    ensures { result ≡ specs.pr_names names.now }
+{
+    for name in names {
+        if name.len() > 4096 { return false; }
+    }
+    true
+}
+
+/// Project in caller order. Check every sibling's parent validity first.
+/// The cell budget applies to the entire input, including omitted columns.
+pub fn read_struct_columns(bytes: &[u8], name: &str, names: &[&str], max_cells: usize) -> Result<NestedColumn, Error>
+    ensures { specs.pr_view result ≡ specs.pr_project bytes.now name.now max_cells names.now }
+{
+    if names.len() > 16 || !names_fit(names) { return Err(Limit); }
+    assemble(read(bytes, name, max_cells)?, true, names)
+}

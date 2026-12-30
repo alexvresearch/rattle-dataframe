@@ -156,3 +156,41 @@ writer output to PyArrow for type and value checks.
 python3 tests/parquet_lists_decimal_reference.py
 ./run tests/parquet_lists_decimal.rt | python3 tests/parquet_lists_decimal_reference.py --check
 ```
+
+## Two list levels
+
+Use `read_nested_lists(bytes, field, max_pairs)` for a nullable list of
+nullable lists of nullable INT64 values. One row group may contain one or
+two columns of this shape. Both column paths and chunk spans are checked.
+Only the requested column's page bodies are read. The same V2 checksums,
+dictionary, codec and size checks apply as for typed lists.
+
+```rust
+use dataframe::{Column, NestedColumn, parquet};
+
+// The four rows are null, [], [null, [], [-2, null]], and [[1]].
+let mut rows = NestedColumn::flat(Column::Int64(vec![Some(-2), None, Some(1)]));
+rows.wrap_list(vec![0, 0, 0, 2, 3], vec![false, true, true, true]).unwrap();
+rows.wrap_list(vec![0, 0, 0, 3, 4], vec![false, true, true, true]).unwrap();
+let bytes = parquet::write_nested_lists("groups", &rows, 7).unwrap();
+let copy = parquet::read_nested_lists(&bytes, "groups", 7).unwrap();
+assert_eq!(copy.levels()[1].offsets(), &[0usize, 0, 0, 3, 4]);
+assert_eq!(copy.flat_values(), rows.flat_values());
+```
+
+A missing or empty list at either level costs one pair. Each scalar slot,
+including a null, costs one pair. Level 0 in the returned column is the
+inner list. The reader temporarily holds two additional `u32` level
+streams, each bounded by the number of pairs in the current page. The
+writer emits one uncompressed PLAIN V2 page. It rejects a null list with
+a nonempty span at either level because a null marker cannot encode the
+hidden children.
+
+The [exchange test](../tests/parquet_lists_layers.rt) projects two columns
+from PyArrow 27.0.0, one PLAIN and one dictionary encoded, then writes the
+second for PyArrow to read.
+
+```sh
+python3 tests/parquet_lists_layers_reference.py
+./run tests/parquet_lists_layers.rt | python3 tests/parquet_lists_layers_reference.py --check
+```

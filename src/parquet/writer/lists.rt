@@ -1,6 +1,8 @@
 //! One optional LIST with optional elements. Keep levels separate until the
 //! DataPageV2 header can describe both streams and the parent row count.
 
+mod layers;
+pub use layers::write_nested_lists;
 use super::{encodings, low32, page, string, Error, Message, MAX_CELLS, PLAIN};
 
 use crate::{Column, DecimalType, ListLevel, NestedColumn};
@@ -92,14 +94,10 @@ fn frame(s: &Streams, rows: usize, nulls: usize) -> Vec<u8>
     out
 }
 
-fn schema(decimal: Option<DecimalType>, kind: usize, field: &[u8]) -> Vec<u8>
-    ensures { result ≡ specs.pq_schema_declared decimal kind field.now }
+fn list_nodes(field: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_list_nodes field.now }
 {
     let mut out = Vec::new();
-    let mut root = Message::new();
-    root.text(4, b"schema");
-    root.small(5, 1);
-    root.finish(&mut out);
     let mut outer = Message::new();
     outer.small(3, 1);
     outer.text(4, field);
@@ -114,6 +112,19 @@ fn schema(decimal: Option<DecimalType>, kind: usize, field: &[u8]) -> Vec<u8>
     repeated.text(4, b"list");
     repeated.small(5, 1);
     repeated.finish(&mut out);
+    out
+}
+
+fn schema(layered: bool, decimal: Option<DecimalType>, kind: usize, field: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_schema_layers layered decimal kind field.now }
+{
+    let mut out = Vec::new();
+    let mut root = Message::new();
+    root.text(4, b"schema");
+    root.small(5, 1);
+    root.finish(&mut out);
+    out.extend_from_slice(&list_nodes(field));
+    if layered { out.extend_from_slice(&list_nodes(b"element")); }
     let mut leaf = Message::new();
     leaf.small(1, kind);
     leaf.small(3, 1);
@@ -140,18 +151,22 @@ fn schema(decimal: Option<DecimalType>, kind: usize, field: &[u8]) -> Vec<u8>
     out
 }
 
-fn chunk(kind: usize, field: &[u8], pairs: usize, size: usize) -> Vec<u8>
-    ensures { result ≡ specs.pq_chunk_for kind field.now pairs size }
+fn chunk(layered: bool, kind: usize, field: &[u8], pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_chunk_layers layered kind field.now pairs size }
 {
     let mut path = Vec::new();
     string(&mut path, field);
     string(&mut path, b"list");
     string(&mut path, b"element");
+    if layered {
+        string(&mut path, b"list");
+        string(&mut path, b"element");
+    }
     let (count, codes) = encodings(PLAIN);
     let mut metadata = Message::new();
     metadata.small(1, kind);
     metadata.list(2, 5, count, &codes);
-    metadata.list(3, 8, 3, &path);
+    metadata.list(3, 8, if layered { 5 } else { 3 }, &path);
     metadata.small(4, 0);
     metadata.large(5, pairs);
     metadata.large(6, size);
@@ -165,18 +180,18 @@ fn chunk(kind: usize, field: &[u8], pairs: usize, size: usize) -> Vec<u8>
     out
 }
 
-fn footer(decimal: Option<DecimalType>, kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
-    ensures { result ≡ specs.pq_footer_declared decimal kind field.now rows pairs size }
+fn footer(layered: bool, decimal: Option<DecimalType>, kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_footer_layers layered decimal kind field.now rows pairs size }
 {
     let mut group = Message::new();
-    group.list(1, 12, 1, &chunk(kind, field, pairs, size));
+    group.list(1, 12, 1, &chunk(layered, kind, field, pairs, size));
     group.large(2, size);
     group.large(3, rows);
     let mut groups = Vec::new();
     group.finish(&mut groups);
     let mut file = Message::new();
     file.small(1, 1);
-    file.list(2, 12, 4, &schema(decimal, kind, field));
+    file.list(2, 12, if layered { 6 } else { 4 }, &schema(layered, decimal, kind, field));
     file.large(3, rows);
     file.list(4, 12, 1, &groups);
     let mut out = Vec::new();
@@ -194,11 +209,11 @@ pub fn write_i64_lists(field: &str, rows: &[Option<Vec<Option<i64>>>], max_pairs
     if rows.is_empty() { return Err(Error::InvalidPage); }
     let streams = pack(rows, max_pairs)?;
     let bytes = data(&streams, rows.len());
-    let metadata = footer(None, INT64, field.as_bytes(), rows.len(), streams.pairs, bytes.len());
+    let metadata = footer(false, None, INT64, field.as_bytes(), rows.len(), streams.pairs, bytes.len());
     Ok(seal(&bytes, &metadata))
 }
 
-fn seal(bytes: &[u8], metadata: &[u8]) -> Vec<u8>
+pub(super) fn seal(bytes: &[u8], metadata: &[u8]) -> Vec<u8>
     ensures { result ≡ specs.pq_seal bytes.now metadata.now }
 {
     let mut out = b"PAR1".to_vec();
@@ -292,7 +307,7 @@ fn encode(decimal: Option<DecimalType>, field: &[u8], kind: usize, rows: usize, 
     ensures { result ≡ specs.pq_encoded_declared decimal field.now kind rows s.now }
 {
     let bytes = frame(s, rows, s.nulls);
-    let metadata = footer(decimal, kind, field, rows, s.pairs, bytes.len());
+    let metadata = footer(false, decimal, kind, field, rows, s.pairs, bytes.len());
     seal(&bytes, &metadata)
 }
 

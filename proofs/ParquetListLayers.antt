@@ -1,0 +1,186 @@
+-- Lowering must spend exactly the parent credits from the page header.
+-- A missing or empty outer list consumes one null credit without passing
+-- a marker to the inner assembler. No other null credit is consumed here.
+from RattleGenerated.Prelude use ThisTarget
+mod ParquetListLayers ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dataframe.crate.needs use parquet-writer-lists-schema-returns-goal
+from Rattle.dataframe.crate.needs use parquet-writer-lists-layers-bounds-returns-else-get-goal, parquet-writer-lists-layers-bounds-returns-else-get-2-goal
+from Rattle.dataframe.crate.needs use parquet-writer-lists-layers-scalars-returns-else-get-goal
+from Rattle.dataframe.crate.proofs.Places use past
+from Rattle.dataframe.specs.ParquetListLayers use l2_cells
+from Rattle.dataframe.specs.ParquetLists use pq_list_nodes, pq_element_name
+from Rattle.dataframe.specs.ParquetWriting use Written, FieldOut, thrift_now, with_thrift, told, message_end, struct_bytes, string_field, small_field, struct_field, schema_name, simple_kind
+from Rattle.dataframe.types use parquet-writer-lists-Streams as Streams
+from Rattle.dataframe_decimals.types use DecimalType
+from RattleIntegers.Integer use ℤ
+from std.Logic use inl, inr
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.dataframe.specs.ParquetListLayers use l2_step, l2_lower, l2_bounds
+from Rattle.dataframe.specs.ThriftBytes use on_thrift
+from Rattle.dataframe.types use nested-ListLevel, parquet-Error, parquet-reader-lists-layers-Lower as Lower
+from RattleGenerated.Prelude use Result, Ok, Err, Option, Some, None
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, sym, refl, ◌≡◌, ◌∙◌
+
+abbrev pub outer-rows : List ℕ → ℕ
+outer-rows [] = 0
+outer-rows (rep ∷ reps) = cond (eqb rep 0) 1 0 + outer-rows reps
+
+abbrev pub markers : List ℕ → ℕ
+markers [] = 0
+markers (level ∷ defs) = cond (ltb level 2) 1 0 + markers defs
+
+accepted : (first : Result Lower parquet-Error) (next : Lower → Result Lower parquet-Error) (out : Lower)
+  → on_thrift first next ≡ Ok out
+  → (middle : Lower) × (first ≡ Ok middle) × (next middle ≡ Ok out)
+accepted (Err _) _ _ bad = absurd (grind only bad)
+accepted (Ok middle) _ _ done = (middle, refl, done)
+
+debits : (s next : Lower) (rep level : ℕ) → l2_step s rep level ≡ Ok next
+  → (s.remaining ≡ cond (eqb rep 0) 1 0 + next.remaining)
+    × (s.nulls ≡ cond (ltb level 2) 1 0 + next.nulls)
+debits s next rep level done = grind (auto, done)
+
+pub reconciled : (s : Lower) (reps defs : List ℕ) (out : Lower)
+  → l2_lower s reps defs ≡ Ok out
+  → (length reps ≡ length defs) × (s.remaining ≡ outer-rows reps)
+    × (s.nulls ≡ markers defs + out.nulls)
+reconciled s [] [] out done = grind (auto, done)
+reconciled s [] (_ ∷ _) out bad = absurd (grind only bad)
+reconciled s (_ ∷ _) [] out bad = absurd (grind only bad)
+reconciled s (rep ∷ reps) (level ∷ defs) out done =
+  let (middle, taken, rest) = accepted (l2_step s rep level)
+        (λ next. l2_lower next reps defs) out done in
+  let (same, rows, nulls) = reconciled middle reps defs out rest in
+  let (one, marker) = debits s middle rep level taken in
+  (omega same, omega (one, rows), omega (marker, nulls))
+
+-- The same span check is used at both levels before writing markers.
+pub no-hidden-span : (level : nested-ListLevel) (i start end : ℕ)
+  → l2_bounds level i ≡ Ok (start, end, false)
+  → start ≡ end
+no-hidden-span level i start end done = grind (auto, done)
+
+-- A missing endpoint is a failed lookup at the same index in the model.
+pub parquet-writer-lists-layers-bounds-returns-else-get {𝓁} : parquet-writer-lists-layers-bounds-returns-else-get-goal {𝓁}
+parquet-writer-lists-layers-bounds-returns-else-get known =
+  let offsets = known.args.level.now.offsets in
+  let index = known.args.index in
+  let far : length offsets ≤ index =
+        grind (auto, known.get-start.ensures.value, known.in-None.is, known.offsets.ensures.value) in
+  let outside = past offsets index far in
+  grind (auto, outside, known.if-index-ge8388608.is)
+
+pub parquet-writer-lists-layers-bounds-returns-else-get-2 {𝓁} : parquet-writer-lists-layers-bounds-returns-else-get-2-goal {𝓁}
+parquet-writer-lists-layers-bounds-returns-else-get-2 known =
+  let offsets = known.args.level.now.offsets in
+  let index = known.args.index in
+  let far : length offsets ≤ (index + 1) =
+        grind (auto, known.get-end.ensures.value, known.in-None-get.is, known.offsets-2.ensures.value) in
+  let outside = past offsets (index + 1) far in
+  let start : get_elem? offsets index ≡ Some known.in-Some.field-0.now =
+        grind (auto, known.get-start.ensures.value, known.in-Some.is, known.offsets.ensures.value) in
+  grind (auto, start, outside, known.if-index-ge8388608.is)
+
+-- The failing scalar lookup occurs before the recursive writer advances.
+missing-scalar : (state : Streams) (limit : ℕ) (values : List (Option ℤ)) (end rep left : ℕ)
+  → 0 < left → get_elem? values (end - left) ≡ None
+  → l2_cells state limit values end rep left ≡ Err parquet-Error.InvalidPage
+missing-scalar _ _ _ _ _ zero positive _ = absurd (omega positive)
+missing-scalar state limit values end rep (suc left) _ outside = grind only outside
+
+pub parquet-writer-lists-layers-scalars-returns-else-get {𝓁} : parquet-writer-lists-layers-scalars-returns-else-get-goal {𝓁}
+parquet-writer-lists-layers-scalars-returns-else-get known =
+  let values = known.args.values.now in
+  let current = known.loop-left in
+  let index = known.args.end - current.left in
+  let far : length values ≤ index = grind (auto, known.get-value.ensures.value, known.in-None.is) in
+  let missing = missing-scalar current.state known.args.limit values known.args.end current.rep current.left
+        known.loop-left-test.is (past values index far) in
+  let failed = sym missing ∙ current.invariant.1 in
+  grind (auto, failed, known.if-start-end.is)
+
+-- Compose the compact Thrift records independently of the number of
+-- LIST groups. Every branch adds the same physical leaf prefix.
+added : {before w now : Written} (field : FieldOut) → now ≡ with_thrift before field → before ≡ w → now ≡ with_thrift w field
+added field is had = is ∙ ap (λ it. with_thrift it field) had
+
+nested : {before w child inner now : Written} (id : ℕ)
+  → now ≡ with_thrift before (struct_field id (message_end child))
+  → before ≡ w → child ≡ inner → now ≡ with_thrift w (struct_field id (message_end inner))
+nested id is had sub = is ∙ (λ i. with_thrift (had i) (struct_field id (message_end (sub i))))
+
+abbrev leaf-base : ℕ → List FieldOut
+leaf-base kind = [ small_field 1 kind, small_field 3 1, string_field 4 pq_element_name ]
+
+abbrev decimal-fields : ℕ → ℕ → ℕ → List FieldOut
+decimal-fields kind scale precision = leaf-base kind ++ [
+  small_field 6 5, small_field 7 scale, small_field 8 precision,
+  struct_field 10 (struct_bytes [ struct_field 5 (struct_bytes [ small_field 1 scale, small_field 2 precision ]) ]) ]
+
+abbrev leaf-fields : ℕ → Option DecimalType → List FieldOut
+leaf-fields kind decimal = elim decimal [
+    None ↦ cond (eqb kind 6) (leaf-base kind ++ [ small_field 6 0, simple_kind 1 ]) (leaf-base kind)
+  | Some dtype ↦ decimal-fields kind dtype.scale dtype.precision ]
+
+pub parquet-writer-lists-schema-returns {𝓁} : parquet-writer-lists-schema-returns-goal {𝓁}
+parquet-writer-lists-schema-returns known =
+  let root = struct_bytes [ string_field 4 schema_name, small_field 5 1 ] in
+  let root-name = added (string_field 4 schema_name) known.text.ensures.value known.new-root.ensures.value in
+  let root-record = added (small_field 5 1) known.small.ensures.value root-name in
+  let prefix : known.borrow-finish.new ≡ root =
+        known.finish.ensures.value ∙ (λ i. known.new-out.ensures.value i ++ message_end (root-record i)) in
+  let first = pq_list_nodes known.args.field.now in
+  let base = root ++ first in
+  let copied : known.borrow-extend_from_slice.new ≡ known.borrow-finish.new ++ known.list_nodes.result =
+        grind (auto, known.extend_from_slice.ensures.value, known.deref.ensures.value) in
+  let one = copied ∙ (λ i. prefix i ++ known.list_nodes.ensures.value i) in
+  let second = pq_list_nodes pq_element_name in
+  let groups : known.if-layered.out ≡ cond known.args.layered (base ++ second) base =
+        elim known.if-layered.branch [
+          inl way ↦
+            let more : way.borrow-extend_from_slice-then-layered.new ≡ known.borrow-extend_from_slice.new ++ way.list_nodes-then-layered.result =
+                  grind (auto, way.extend_from_slice-then-layered.ensures.value, way.deref-then-layered.ensures.value) in
+            way.out-is ∙ more ∙ (λ i. one i ++ way.list_nodes-then-layered.ensures.value i)
+              ∙ ap (λ b. cond b (base ++ second) base) (sym way.if-layered.is)
+        | inr way ↦ way.out-is ∙ one ∙ ap (λ b. cond b (base ++ second) base) (sym way.if-layered.is) ] in
+  let kind = known.args.kind in
+  let type-id = added (small_field 1 kind) known.small-2.ensures.value known.new-leaf.ensures.value in
+  let optional = added (small_field 3 1) known.small-3.ensures.value type-id in
+  let common : thrift_now known.borrow-text-2.new ≡ told (leaf-base kind) =
+        added (string_field 4 pq_element_name) known.text-2.ensures.value optional in
+  let leaf : thrift_now known.after-match-decimal.leaf ≡ told (leaf-fields kind known.args.decimal) =
+        elim known.after-match-decimal.branch [
+          inl way ↦
+            let scale = way.scale-2.is ∙ way.scale.ensures.value in
+            let precision = way.precision-2.is ∙ way.precision.ensures.value in
+            let converted = added (small_field 6 5) way.small-in-Some.ensures.value common in
+            let scaled = added (small_field 7 way.scale-2.result) way.small-in-Some-2.ensures.value converted in
+            let declared = added (small_field 8 way.precision-2.result) way.small-in-Some-3.ensures.value scaled in
+            let part = added (small_field 1 way.scale-2.result) way.small-in-Some-4.ensures.value way.new-detail.ensures.value in
+            let detail = added (small_field 2 way.precision-2.result) way.small-in-Some-5.ensures.value part in
+            let logical = nested 5 way.nested.ensures.value way.new-logical.ensures.value detail in
+            ap thrift_now way.leaf-is ∙ nested 10 way.nested-in-Some.ensures.value declared logical
+              ∙ (λ i. told (decimal-fields kind (scale i) (precision i)))
+              ∙ ap (λ dtype. told (leaf-fields kind dtype)) (sym way.in-Some.is)
+        | inr way ↦
+            let plain : thrift_now way.if-kind-eq6.leaf ≡ told (leaf-fields kind None) =
+                  elim way.if-kind-eq6.branch [
+                    inl encoded ↦
+                      let tag = added (small_field 6 0) encoded.small-then-kind-eq6.ensures.value common in
+                      let logical = nested 1 encoded.nested-then-kind-eq6.ensures.value encoded.new-annotation.ensures.value encoded.new.ensures.value in
+                      let marked : eqb kind 6 ≡ true = grind (auto, encoded.if-kind-eq6.is) in
+                      ap thrift_now encoded.leaf-is ∙ nested 10 encoded.nested-then-kind-eq6-2.ensures.value tag logical
+                        ∙ ap (λ b. told (cond b (leaf-base kind ++ [ small_field 6 0, simple_kind 1 ]) (leaf-base kind))) (sym marked)
+                  | inr other ↦
+                      let unmarked : eqb kind 6 ≡ false = grind (auto, other.if-kind-eq6.is) in
+                      ap thrift_now other.leaf-is ∙ common
+                        ∙ ap (λ b. told (cond b (leaf-base kind ++ [ small_field 6 0, simple_kind 1 ]) (leaf-base kind))) (sym unmarked) ] in
+            ap thrift_now way.leaf-is ∙ plain ∙ ap (λ dtype. told (leaf-fields kind dtype)) (sym way.in-None.is) ] in
+  known.finish-2.ensures.value ∙ (λ i. groups i ++ message_end (leaf i))

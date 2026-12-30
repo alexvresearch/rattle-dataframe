@@ -1,0 +1,215 @@
+//! One optional group with independent nullable scalar children.
+use super::{columns_room, encodings, logical, low32, page, physical, string, Error, Message, PLAIN};
+use super::lists::seal;
+use crate::parquet::record_budget;
+use crate::{Column, NestedColumn};
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Drop)]
+struct Body {
+    levels: Vec<u8>,
+    values: Vec<u8>,
+    missing: usize,
+}
+
+// One run per row. Both a missing parent and a missing child consume a
+// definition level but neither contributes any PLAIN payload.
+fn emit(mut body: Body, level: u8, bytes: &[u8]) -> Body
+    ensures { result ≡ specs.ps_emit body level bytes.now }
+{
+    body.levels.push(2);
+    body.levels.push(level);
+    if level < 2 { body.missing = body.missing.saturating_add(1); }
+    body.values.extend_from_slice(bytes);
+    body
+}
+
+fn cell(body: Body, column: &Column, index: usize, parent: bool) -> Result<Body, Error>
+    ensures { result ≡ specs.ps_cell body column.now index parent }
+{
+    if !parent { return Ok(emit(body, 0, &[])); }
+    match column {
+        Column::Int64(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            let Some(n) = value else { return Ok(emit(body, 1, &[])); };
+            Ok(emit(body, 2, &n.to_le_bytes()))
+        }
+        Column::Float64(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            let Some(n) = value else { return Ok(emit(body, 1, &[])); };
+            Ok(emit(body, 2, &n.to_le_bytes()))
+        }
+        Column::Utf8(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            let Some(text) = value else { return Ok(emit(body, 1, &[])); };
+            let mut next = emit(body, 2, &low32(text.len()));
+            next.values.extend_from_slice(text.as_bytes());
+            Ok(next)
+        }
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn pack(column: &Column, validity: &[bool]) -> Result<Body, Error>
+    ensures { result ≡ specs.ps_pack column.now validity.now }
+{
+    if !matches!(column, Column::Int64(_) | Column::Float64(_) | Column::Utf8(_)) {
+        return Err(Error::UnsupportedType);
+    }
+    let mut body = Body { levels: Vec::new(), values: Vec::new(), missing: 0 };
+    let mut left = validity.len();
+    while left > 0 {
+        let index = validity.len() - left;
+        body = cell(body, column, index, validity[index])?;
+        left -= 1;
+    }
+    Ok(body)
+}
+
+fn frame(body: Body, rows: usize) -> Vec<u8>
+    ensures { result ≡ specs.ps_frame body rows }
+{
+    let mut detail = Message::new();
+    detail.small(1, rows);
+    detail.small(2, body.missing);
+    detail.small(3, rows);
+    detail.small(4, PLAIN);
+    detail.small(5, body.levels.len());
+    detail.small(6, 0);
+    detail.flag(7, false);
+    let mut payload = body.levels;
+    payload.extend_from_slice(&body.values);
+    let mut out = Vec::new();
+    page(&mut out, payload.len(), &payload, true, 3, detail);
+    out
+}
+
+fn root(name: &[u8], width: usize) -> Vec<u8>
+    ensures { result ≡ specs.ps_root name.now width }
+{
+    let mut out = Vec::new();
+    let mut root = Message::new();
+    root.text(4, b"schema");
+    root.small(5, 1);
+    root.finish(&mut out);
+    let mut parent = Message::new();
+    parent.small(3, 1);
+    parent.text(4, name);
+    parent.small(5, width);
+    parent.finish(&mut out);
+    out
+}
+
+fn leaf(out: &mut Vec<u8>, name: &[u8], column: &Column)
+    ensures { out.new ≡ out.old ++ specs.leaf_bytes (name.now, column.now) }
+{
+    let mut leaf = Message::new();
+    leaf.small(1, physical(column.data_type()));
+    leaf.small(3, 1);
+    leaf.text(4, name);
+    logical(&mut leaf, column);
+    leaf.finish(out);
+}
+
+fn chunk(kind: usize, field: &[u8], name: &[u8], rows: usize, size: usize, start: usize) -> Vec<u8>
+    ensures { result ≡ specs.ps_chunk kind field.now name.now rows size start }
+{
+    let mut path = Vec::new();
+    string(&mut path, field);
+    string(&mut path, name);
+    let (count, codes) = encodings(PLAIN);
+    let mut metadata = Message::new();
+    metadata.small(1, kind);
+    metadata.list(2, 5, count, &codes);
+    metadata.list(3, 8, 2, &path);
+    metadata.small(4, 0);
+    metadata.large(5, rows);
+    metadata.large(6, size);
+    metadata.large(7, size);
+    metadata.large(9, start);
+    let mut column = Message::new();
+    column.large(2, 0);
+    column.nested(3, metadata);
+    let mut out = Vec::new();
+    column.finish(&mut out);
+    out
+}
+
+#[derive(Drop)]
+struct Group {
+    schema: Vec<u8>,
+    chunks: Vec<u8>,
+    pages: Vec<u8>,
+}
+
+fn child(mut group: Group, field: &[u8], name: &[u8], column: &Column, validity: &[bool]) -> Result<Group, Error>
+    ensures { result ≡ specs.ps_child group field.now name.now column.now validity.now }
+{
+    if name.is_empty() { return Err(Error::InvalidSchema); }
+    if name.len() > 4096 || group.pages.len() > 134217728 { return Err(Error::Limit); }
+    let bytes = frame(pack(column, validity)?, validity.len());
+    let metadata = chunk(physical(column.data_type()), field, name, validity.len(), bytes.len(), group.pages.len() + 4);
+    leaf(&mut group.schema, name, column);
+    group.chunks.extend_from_slice(&metadata);
+    group.pages.extend_from_slice(&bytes);
+    Ok(group)
+}
+
+fn group(field: &[u8], columns: &[(String, Column)], validity: &[bool]) -> Result<Group, Error>
+    ensures { result ≡ specs.ps_group field.now columns.now validity.now }
+{
+    let mut state = Group {
+        schema: root(field, columns.len()), chunks: Vec::new(), pages: Vec::new(),
+    };
+    for entry in columns {
+        state = child(state, field, entry.0.as_bytes(), &entry.1, validity)?;
+    }
+    Ok(state)
+}
+
+fn footer(group: &Group, rows: usize, width: usize) -> Vec<u8>
+    requires { width ≤ 16 }
+    ensures { result ≡ specs.ps_footer group.now rows width }
+{
+    let mut meta = Message::new();
+    meta.list(1, 12, width, &group.chunks);
+    meta.large(2, group.pages.len());
+    meta.large(3, rows);
+    let mut groups = Vec::new();
+    meta.finish(&mut groups);
+    let mut file = Message::new();
+    file.small(1, 1);
+    file.list(2, 12, width + 2, &group.schema);
+    file.large(3, rows);
+    file.list(4, 12, 1, &groups);
+    let mut out = Vec::new();
+    file.finish(&mut out);
+    out
+}
+
+fn encode(name: &str, columns: &[(String, Column)], validity: &[bool], limit: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ps_encode name.now columns.now validity.now limit }
+{
+    if name.is_empty() { return Err(Error::InvalidSchema); }
+    if name.len() > 4096 || columns.len() > 16 { return Err(Error::Limit); }
+    record_budget(validity.len(), columns.len(), limit)?;
+    columns_room(columns, 33554432)?;
+    let data = group(name.as_bytes(), columns, validity)?;
+    if data.pages.len() > 134217728 { return Err(Error::Limit); }
+    let metadata = footer(&data, validity.len(), columns.len());
+    if metadata.len() > 1048576 { return Err(Error::Limit); }
+    Ok(seal(&data.pages, &metadata))
+}
+
+/// Write one nonempty optional record group. Null parents suppress child
+/// payloads. Each row costs one cell plus one cell per child.
+pub fn write_struct(name: &str, records: &NestedColumn, max_cells: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.ps_write name.now records.now max_cells }
+{
+    if !records.levels().is_empty() { return Err(Error::UnsupportedNesting); }
+    let Some((fields, validity)) = records.struct_values() else { return Err(Error::UnsupportedType); };
+    encode(name, fields.columns(), validity, max_cells)
+}

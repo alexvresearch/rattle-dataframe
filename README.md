@@ -85,6 +85,7 @@ Oslo    8   12    10
 | Sort invoice totals by customer (main) | [ordered.rt](examples/ordered.rt) | [Ordering a report](docs/reports.md#sort-the-finished-report) |
 | Track delays by route and direction | [delays.rt](examples/delays.rt) | [JSON Lines](docs/jsonl.md#track-delays-by-route) |
 | Combine CSV and JSON Lines readings by station | [stations.rt](examples/stations.rt) | [Time windows](docs/time-windows.md#a-five-minute-mean) |
+| Read amounts without rounding | [Decimal list examples](docs/arrow_decimal_lists.md) | [Nested data by format](API.md#lists-and-structs) |
 | Convert between Arrow IPC and Parquet | [convert.rt](examples/convert.rt) | [File conversion](docs/columnar.md#convert-a-file-on-disk) |
 | Summarize NYC taxi trips by borough | [trips.rt](examples/fieldwork/trips.rt) | [Public datasets](examples/fieldwork/) |
 

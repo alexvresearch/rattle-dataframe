@@ -1,0 +1,137 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from Rattle.dataframe.specs.Nested use nested_list, nested_cells
+from Rattle.dataframe.specs.ParquetLists use PackedLists, pq_then, pq_pair, pq_start, pq_data, pq_seal, pq_footer_layers
+from Rattle.dataframe.specs.ParquetWriting use Bytes
+from Rattle.dataframe.types use parquet-writer-lists-Streams as Streams, nested-ListLevel, batch-Column
+from RattleIntegers.Integer use ℤ
+from native.List use get_elem?
+from Rattle.dataframe.specs.ThriftBytes use on_thrift
+from Rattle.dataframe.types use nested-NestedColumn, parquet-Error, parquet-reader-lists-Page as Page, parquet-reader-lists-Parents as Parents, parquet-reader-lists-layers-Lower as Lower
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, length
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+abbrev l2_invalid : {A : Type 0} → Result A parquet-Error
+l2_invalid = Err parquet-Error.InvalidPage
+
+abbrev pub l2_parents : Bool → Option Parents
+l2_parents layered = cond layered (Some (record { starts = []; valid = [] })) None
+
+abbrev pub l2_present : Option Parents → Bool
+l2_present None = false
+l2_present (Some _) = true
+
+-- Levels 0 and 1 consume a null credit without creating an inner slot.
+-- Levels 2..5 lower to 0..3. Only a repeat of 2 continues an inner list.
+abbrev pub l2_step : Lower → ℕ → ℕ → Result Lower parquet-Error
+l2_step s rep level =
+  let first = eqb rep 0 in
+  let marker = ltb level 2 in
+  let another = not marker && not (eqb rep 2) in
+  let parents : Parents = record {
+    starts = cond first (s.parents.starts ++ [ s.count ]) s.parents.starts;
+    valid = cond first (s.parents.valid ++ [ not (eqb level 0) ]) s.parents.valid } in
+  cond (ltb 2 rep || ltb 5 level || cond first (eqb s.remaining 0) (not s.active || marker)
+      || (marker && eqb s.nulls 0)) l2_invalid
+    (cond (another && not (ltb s.count 8388608)) (Err parquet-Error.Limit)
+      (Ok (record { parents = parents; remaining = cond first (s.remaining - 1) s.remaining;
+        nulls = cond marker (s.nulls - 1) s.nulls; count = cond another (s.count + 1) s.count;
+        active = not marker; reps = cond marker s.reps (s.reps ++ [ cond (eqb rep 2) 1 0 ]);
+        defs = cond marker s.defs (s.defs ++ [ level - 2 ]) })))
+
+abbrev pub l2_lower : Lower → List ℕ → List ℕ → Result Lower parquet-Error
+l2_lower state [] [] = cond (eqb state.remaining 0) (Ok state) l2_invalid
+l2_lower _ [] (_ ∷ _) = l2_invalid
+l2_lower _ (_ ∷ _) [] = l2_invalid
+l2_lower state (rep ∷ reps) (level ∷ defs) =
+  on_thrift (l2_step state rep level) (λ next. l2_lower next reps defs)
+
+abbrev pub L2Normalized : Type 0
+L2Normalized = Result (Page × List ℕ × List ℕ) parquet-Error
+
+abbrev pub l2_normalize : Page → ℕ → ℕ → List ℕ → List ℕ → L2Normalized
+l2_normalize prior rows nulls reps defs =
+  let count = length prior.starts in
+  elim prior.parents [
+    None ↦ Ok (record { parents = None; room = prior.room; rows = rows; nulls = nulls; active = false;
+      starts = prior.starts; valid = prior.valid; children = prior.children }, reps, defs)
+  | Some outer ↦ on_thrift (l2_lower (record { parents = outer; remaining = rows; nulls = nulls;
+      count = count; active = false; reps = []; defs = [] }) reps defs) (λ lowered.
+      cond (ltb lowered.count count) l2_invalid
+        (Ok (record { parents = Some lowered.parents; room = prior.room; rows = lowered.count - count;
+          nulls = lowered.nulls; active = false; starts = prior.starts; valid = prior.valid;
+          children = prior.children }, lowered.reps, lowered.defs))) ]
+
+abbrev pub l2_finish : Option Parents → nested-NestedColumn → Result nested-NestedColumn parquet-Error
+l2_finish None inner = Ok inner
+l2_finish (Some outer) inner =
+  let out = nested_list inner (outer.starts ++ [ inner.rows ]) outer.valid in
+  elim out.1 [ Ok _ ↦ Ok out.0 | Err _ ↦ l2_invalid ]
+
+-- Writer spans must not lose an inner list or scalar under a missing parent.
+abbrev pub l2_bounds : nested-ListLevel → ℕ → Result (ℕ × ℕ × Bool) parquet-Error
+l2_bounds level i =
+  cond (not (ltb i 8388608)) (Err parquet-Error.Limit)
+    (elim (get_elem? level.offsets i) [
+        None ↦ l2_invalid
+      | Some start ↦ elim (get_elem? level.offsets (i + 1)) [
+          None ↦ l2_invalid
+        | Some end ↦ elim (get_elem? level.validity i) [
+            None ↦ l2_invalid
+          | Some valid ↦ cond (ltb end start || (not valid && not (eqb start end)))
+              l2_invalid (Ok (start, end, valid)) ] ] ])
+
+abbrev pub l2_cells : Streams → ℕ → List (Option ℤ) → ℕ → ℕ → ℕ → PackedLists
+l2_cells s _ _ _ _ zero = Ok s
+l2_cells s limit values end rep (suc left) =
+  elim (get_elem? values (end - suc left)) [
+      None ↦ l2_invalid
+    | Some value ↦ pq_then (pq_pair s limit rep (elim value [ None ↦ 4 | Some _ ↦ 5 ]) value)
+        (λ next. l2_cells next limit values end 2 left) ]
+
+abbrev pub l2_scalars : Streams → ℕ → List (Option ℤ) → ℕ → ℕ → ℕ → PackedLists
+l2_scalars s limit values start end first =
+  cond (ltb end start) l2_invalid (l2_cells s limit values end first (end - start))
+
+abbrev pub l2_inner : Streams → ℕ → List (Option ℤ) → nested-ListLevel → ℕ → ℕ → PackedLists
+l2_inner s limit values level index first =
+  on_thrift (l2_bounds level index) (λ span.
+    cond (eqb span.0 span.1) (pq_pair s limit first (cond span.2 3 2) None)
+      (l2_scalars s limit values span.0 span.1 first))
+
+abbrev pub l2_children : Streams → ℕ → List (Option ℤ) → nested-ListLevel → ℕ → ℕ → ℕ → PackedLists
+l2_children s _ _ _ _ _ zero = Ok s
+l2_children s limit values elements end rep (suc left) =
+  pq_then (l2_inner s limit values elements (end - suc left) rep)
+    (λ next. l2_children next limit values elements end 1 left)
+
+abbrev pub l2_lists : Streams → ℕ → List (Option ℤ) → nested-ListLevel → ℕ → ℕ → PackedLists
+l2_lists s limit values elements start end =
+  cond (ltb end start) l2_invalid (l2_children s limit values elements end 0 (end - start))
+
+abbrev pub l2_outer : Streams → ℕ → List (Option ℤ) → nested-ListLevel → nested-ListLevel → ℕ → PackedLists
+l2_outer s limit values elements level index =
+  on_thrift (l2_bounds level index) (λ span.
+    cond (eqb span.0 span.1) (pq_pair s limit 0 (cond span.2 1 0) None)
+      (l2_lists s limit values elements span.0 span.1))
+
+abbrev pub l2_collect : Streams → ℕ → List (Option ℤ) → nested-ListLevel → nested-ListLevel → ℕ → ℕ → PackedLists
+l2_collect s _ _ _ _ _ zero = Ok s
+l2_collect s limit values elements level rows (suc left) =
+  pq_then (l2_outer s limit values elements level (rows - suc left))
+    (λ next. l2_collect next limit values elements level rows left)
+
+abbrev l2_column : List ℕ → List nested-ListLevel → Option batch-Column → ℕ → ℕ → Bytes
+l2_column field (elements ∷ level ∷ []) (Some (batch-Column.Int64 values)) rows limit =
+  cond (eqb rows 0) l2_invalid
+    (on_thrift (l2_collect pq_start limit values elements level rows rows) (λ s.
+      let page = pq_data s rows in
+      Ok (pq_seal page (pq_footer_layers true None 2 field rows s.pairs (length page)))))
+l2_column _ (_ ∷ _ ∷ []) _ _ _ = Err parquet-Error.UnsupportedType
+l2_column _ _ _ _ _ = Err parquet-Error.UnsupportedNesting
+
+abbrev pub l2_write : List ℕ → nested-NestedColumn → ℕ → Bytes
+l2_write field lists limit = cond (eqb (length field) 0) (Err parquet-Error.InvalidSchema)
+  (cond (ltb 4096 (length field)) (Err parquet-Error.Limit)
+    (l2_column field lists.levels (nested_cells lists.values) lists.rows limit))

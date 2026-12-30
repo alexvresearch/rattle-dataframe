@@ -1,0 +1,120 @@
+//! Remove only the two outer definition levels before ordinary LIST assembly.
+use super::{chunk, leaf_kind, name, root, Page, Parents, Selected};
+use crate::parquet::compact::Value;
+use crate::parquet::{Error, INT64, MAX_CELLS};
+use crate::parquet::Error::{InvalidMetadata, InvalidPage, InvalidSchema, Limit};
+
+ghost { from std.Path use ◌≡◌ };
+
+fn field<'a>(outer: &Value<'a>, group: &Value<'_>, inner: &Value<'_>, inner_group: &Value<'_>, leaf: &Value<'_>) -> Result<&'a str, Error>
+    ensures {
+        elim result [ Ok n ↦ Ok n.now | Err e ↦ Err e ]
+          ≡ specs.lp_nested_name outer.now group.now inner.now inner_group.now leaf.now
+    }
+{
+    let kind = leaf_kind(leaf, 0);
+    let inside = name(inner, inner_group, leaf, kind)?;
+    if inside != "element" { return Err(InvalidSchema); }
+    name(outer, group, leaf, kind)
+}
+
+pub(super) fn project(nodes: &[Value<'_>], columns: &[Value<'_>], wanted: &str, rows: usize, size: usize, raw: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_nested_project nodes.now columns.now wanted.now rows size raw }
+{
+    if let [node, a, b, c, d, e] = nodes {
+        root(node, 1)?;
+        let [col] = columns else { return Err(InvalidMetadata); };
+        let first = field(a, b, c, d, e)?;
+        if first != wanted { return Err(InvalidSchema); }
+        let found = chunk(true, col, first, rows, 4, INT64, INT64)?;
+        if found.size != size || found.raw != raw { return Err(InvalidMetadata); }
+        return Ok(found);
+    }
+    let [node, a, b, c, d, e, f, g, h, i, j] = nodes else { return Err(InvalidSchema); };
+    root(node, 2)?;
+    let [left, right] = columns else { return Err(InvalidMetadata); };
+    let first = field(a, b, c, d, e)?;
+    let second = field(f, g, h, i, j)?;
+    if first == second { return Err(InvalidSchema); }
+    let x = chunk(true, left, first, rows, 4, INT64, INT64)?;
+    if x.size > size || x.size > 134217728 || x.raw > raw { return Err(InvalidMetadata); }
+    let y = chunk(true, right, second, rows, 4 + x.size, INT64, INT64)?;
+    if y.size != size - x.size || y.raw != raw - x.raw { return Err(InvalidMetadata); }
+    if first == wanted { return Ok(x); }
+    if second == wanted { return Ok(y); }
+    Err(InvalidSchema)
+}
+
+#[derive(Drop)]
+struct Lower {
+    parents: Parents,
+    remaining: usize,
+    nulls: usize,
+    count: usize,
+    active: bool,
+    reps: Vec<u32>,
+    defs: Vec<u32>,
+}
+
+// A missing or empty outer list has no inner slot. Repetition 1 starts
+// another inner list. Repetition 2 must continue an existing scalar span,
+// which the single-level assembler checks after lowering.
+fn step(mut s: Lower, rep: u32, level: u32) -> Result<Lower, Error>
+    ensures { result ≡ specs.l2_step s rep level }
+{
+    if rep > 2 || level > 5 { return Err(InvalidPage); }
+    if rep == 0 {
+        if s.remaining == 0 { return Err(InvalidPage); }
+        s.remaining -= 1;
+        s.parents.starts.push(s.count);
+        s.parents.valid.push(level != 0);
+    } else if !s.active || level < 2 {
+        return Err(InvalidPage);
+    }
+    s.active = level >= 2;
+    if level < 2 {
+        if s.nulls == 0 { return Err(InvalidPage); }
+        s.nulls -= 1;
+    } else {
+        if rep != 2 {
+            if s.count >= MAX_CELLS { return Err(Limit); }
+            s.count += 1;
+        }
+        s.reps.push(if rep == 2 { 1 } else { 0 });
+        s.defs.push(level - 2);
+    }
+    Ok(s)
+}
+
+fn lower(initial: Lower, reps: &[u32], defs: &[u32]) -> Result<Lower, Error>
+    ensures { result ≡ specs.l2_lower initial reps.now defs.now }
+{
+    let mut state = initial;
+    let mut levels = defs;
+    for rep in reps {
+        let Some((level, rest)) = levels.split_first() else { return Err(InvalidPage); };
+        state = step(state, *rep, *level)?;
+        levels = rest;
+    }
+    if !levels.is_empty() || state.remaining != 0 { return Err(InvalidPage); }
+    Ok(state)
+}
+
+pub(super) fn normalize(prior: Page, rows: usize, nulls: usize, reps: Vec<u32>, defs: Vec<u32>)
+    -> Result<(Page, Vec<u32>, Vec<u32>), Error>
+    ensures { result ≡ specs.l2_normalize prior rows nulls reps defs }
+{
+    let Page { parents, room, starts, valid, children, rows: _, nulls: _, active: _ } = prior;
+    let Some(outer) = parents else {
+        let page = Page { parents: None, room, rows, nulls, active: false, starts, valid, children };
+        return Ok((page, reps, defs));
+    };
+    let count = starts.len();
+    let state = Lower { parents: outer, remaining: rows, nulls, count, active: false,
+        reps: Vec::new(), defs: Vec::new() };
+    let lowered = lower(state, &reps, &defs)?;
+    if lowered.count < count { return Err(InvalidPage); }
+    let page = Page { parents: Some(lowered.parents), room, rows: lowered.count - count,
+        nulls: lowered.nulls, active: false, starts, valid, children };
+    Ok((page, lowered.reps, lowered.defs))
+}

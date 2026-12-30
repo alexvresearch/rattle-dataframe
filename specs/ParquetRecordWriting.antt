@@ -1,0 +1,129 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ℕ, length, true, false, ⊤
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.dataframe.specs.Columns use Table, type_of
+from Rattle.dataframe.specs.Compact use capped
+from Rattle.dataframe.specs.Nested use nested_fields
+from Rattle.dataframe.specs.ParquetPages use physical_type
+from Rattle.dataframe.specs.ParquetWriting use Bytes, leaf_bytes, length_word, chunk_bytes, encodings_of, flag_field, int64_bytes, items_field, large_field, page_header, room_after_columns, schema_name, small_field, string_bytes, string_field, struct_bytes
+from Rattle.dataframe.specs.ParquetLists use pq_seal
+from Rattle.dataframe.specs.ThriftBytes use on_thrift
+from Rattle.dataframe.types use batch-RecordBatch, nested-NestedColumn, batch-Column, parquet-Error, parquet-writer-records-Body as Body, parquet-writer-records-Group as Group
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+-- A row spends one cell for the shared mask and one per physical child.
+abbrev pub ps_budget : (rows width limit : ℕ) → Result ⊤ parquet-Error
+ps_budget rows width limit =
+  cond (eqb width 0 || eqb rows 0) (Err parquet-Error.InvalidMetadata)
+    (cond (ltb 16 width || ltb (8388608 / (width + 1)) rows || ltb (limit / (width + 1)) rows)
+      (Err parquet-Error.Limit) (Ok tt))
+
+abbrev pub ps_empty : Body
+ps_empty = record { levels = []; values = []; missing = 0 }
+
+abbrev pub ps_emit : Body → ℕ → List ℕ → Body
+ps_emit body level bytes = record {
+  levels = (body.levels ++ [ 2 ]) ++ [ level ];
+  values = body.values ++ bytes;
+  missing = cond (ltb level 2) (capped (body.missing + 1)) body.missing }
+
+abbrev ps_text : Body → List ℕ → Body
+ps_text body text = let next = ps_emit body 2 (length_word (length text)) in
+  record { levels = next.levels; values = next.values ++ text; missing = next.missing }
+
+abbrev pub ps_cell : Body → batch-Column → ℕ → Bool → Result Body parquet-Error
+ps_cell s _ _ false = Ok (ps_emit s 0 [])
+ps_cell s (batch-Column.Int64 v) i true = elim (get_elem? v i) [
+    None ↦ Err parquet-Error.InvalidPage
+  | Some value ↦ elim value [ None ↦ Ok (ps_emit s 1 []) | Some n ↦ Ok (ps_emit s 2 (int64_bytes n)) ] ]
+ps_cell s (batch-Column.Float64 v) i true = elim (get_elem? v i) [
+    None ↦ Err parquet-Error.InvalidPage
+  | Some value ↦ elim value [ None ↦ Ok (ps_emit s 1 []) | Some n ↦ Ok (ps_emit s 2 (little_endian 8 (to_bits n))) ] ]
+ps_cell s (batch-Column.Utf8 v) i true = elim (get_elem? v i) [
+    None ↦ Err parquet-Error.InvalidPage
+  | Some value ↦ elim value [ None ↦ Ok (ps_emit s 1 []) | Some text ↦ Ok (ps_text s text) ] ]
+ps_cell _ _ _ true = Err parquet-Error.UnsupportedType
+
+abbrev pub ps_collect : Body → batch-Column → List Bool → ℕ → Result Body parquet-Error
+ps_collect s _ _ zero = Ok s
+ps_collect s column validity (suc left) =
+  let i = length validity - suc left in
+  on_thrift (ps_cell s column i (get_or validity i false)) (λ next. ps_collect next column validity left)
+
+abbrev pub ps_supported : batch-Column → Bool
+ps_supported (batch-Column.Int64 _) = true
+ps_supported (batch-Column.Float64 _) = true
+ps_supported (batch-Column.Utf8 _) = true
+ps_supported _ = false
+
+abbrev pub ps_pack : batch-Column → List Bool → Result Body parquet-Error
+ps_pack column validity = cond (ps_supported column)
+  (ps_collect ps_empty column validity (length validity)) (Err parquet-Error.UnsupportedType)
+
+abbrev pub ps_frame : Body → ℕ → List ℕ
+ps_frame s rows =
+  let detail = struct_bytes [ small_field 1 rows, small_field 2 s.missing,
+    small_field 3 rows, small_field 4 0, small_field 5 (length s.levels),
+    small_field 6 0, flag_field 7 false ] in
+  let body = s.levels ++ s.values in
+  page_header (length body) body true 3 detail ++ body
+
+abbrev pub ps_root : List ℕ → ℕ → List ℕ
+ps_root name width =
+  struct_bytes [ string_field 4 schema_name, small_field 5 1 ]
+    ++ struct_bytes [ small_field 3 1, string_field 4 name, small_field 5 width ]
+
+abbrev pub ps_chunk : ℕ → (field name : List ℕ) → (rows size start : ℕ) → List ℕ
+ps_chunk kind field name rows size start =
+  let codes = encodings_of 0 in
+  let path = string_bytes field ++ string_bytes name in
+  chunk_bytes [ small_field 1 kind, items_field 2 5 codes.0 codes.1, items_field 3 8 2 path,
+    small_field 4 0, large_field 5 rows, large_field 6 size, large_field 7 size, large_field 9 start ]
+
+abbrev pub ps_child : Group → (field name : List ℕ) → batch-Column → List Bool → Result Group parquet-Error
+ps_child group field name column validity =
+  cond (eqb (length name) 0) (Err parquet-Error.InvalidSchema)
+    (cond (ltb 4096 (length name) || ltb 134217728 (length group.pages)) (Err parquet-Error.Limit)
+      (on_thrift (ps_pack column validity) (λ packed.
+        let bytes = ps_frame packed (length validity) in
+        let metadata = ps_chunk (physical_type (type_of column)) field name
+          (length validity) (length bytes) (length group.pages + 4) in
+        Ok (record { schema = group.schema ++ leaf_bytes (name, column);
+             chunks = group.chunks ++ metadata; pages = group.pages ++ bytes }))))
+
+abbrev pub ps_children : Group → List ℕ → Table → List Bool → Result Group parquet-Error
+ps_children state _ [] _ = Ok state
+ps_children state field (entry ∷ rest) validity =
+  on_thrift (ps_child state field entry.0 entry.1 validity) (λ next. ps_children next field rest validity)
+
+abbrev pub ps_group : List ℕ → Table → List Bool → Result Group parquet-Error
+ps_group field columns validity =
+  ps_children (record { schema = ps_root field (length columns); chunks = []; pages = [] }) field columns validity
+
+abbrev pub ps_footer : Group → (rows width : ℕ) → List ℕ
+ps_footer group rows width =
+  let metadata = struct_bytes [ items_field 1 12 width group.chunks, large_field 2 (length group.pages), large_field 3 rows ] in
+  struct_bytes [ small_field 1 1, items_field 2 12 (width + 2) group.schema, large_field 3 rows, items_field 4 12 1 metadata ]
+
+abbrev pub ps_encode : List ℕ → Table → List Bool → ℕ → Bytes
+ps_encode name columns validity limit =
+  cond (eqb (length name) 0) (Err parquet-Error.InvalidSchema)
+    (cond (ltb 4096 (length name) || ltb 16 (length columns)) (Err parquet-Error.Limit)
+      (on_thrift (ps_budget (length validity) (length columns) limit) (λ _.
+       on_thrift (room_after_columns 33554432 columns) (λ _.
+       on_thrift (ps_group name columns validity) (λ group.
+         let footer = ps_footer group (length validity) (length columns) in
+         cond (ltb 134217728 (length group.pages) || ltb 1048576 (length footer)) (Err parquet-Error.Limit)
+           (Ok (pq_seal group.pages footer)))))))
+
+abbrev ps_fields : List ℕ → ℕ → Option (batch-RecordBatch × List Bool) → Bytes
+ps_fields name limit (Some (fields, validity)) = ps_encode name fields.columns validity limit
+ps_fields _ _ None = Err parquet-Error.UnsupportedType
+
+abbrev pub ps_write : List ℕ → nested-NestedColumn → ℕ → Bytes
+ps_write name records limit = cond (eqb (length records.levels) 0)
+  (ps_fields name limit (nested_fields records.values)) (Err parquet-Error.UnsupportedNesting)

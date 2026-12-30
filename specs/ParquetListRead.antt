@@ -4,6 +4,7 @@ from Rattle.dataframe.specs.Nested use nested_flat, nested_list, nested_decimal,
 from Rattle.dataframe_decimals.types use DecimalType, DecimalColumn
 from Rattle.dataframe_decimals.specs use append as decimal_append
 from Rattle.dataframe.specs.ParquetChunks use sum_right, page_kind, codec_in, unpacked_page, dictionary_rows
+from Rattle.dataframe.specs.ParquetListLayers use l2_parents, l2_normalize, l2_present, l2_finish
 from Rattle.dataframe.specs.ParquetLists use pq_list_name, pq_element_name
 from Rattle.dataframe.specs.ParquetPages use hybrid_values, codec_of
 from Rattle.dataframe.specs.ParquetPlans use footer_begins, is_stored
@@ -116,10 +117,13 @@ lp_prefix meta start size =
       bad_metadata)
     (cond (lp_large meta 9 start) (Ok 0) bad_metadata)
 
-abbrev pub lp_path : List Thrift → List ℕ → Result ⊤ parquet-Error
-lp_path (a ∷ b ∷ c ∷ []) field =
+abbrev pub lp_path : Bool → List Thrift → List ℕ → Result ⊤ parquet-Error
+lp_path false (a ∷ b ∷ c ∷ []) field =
   cond (lp_named a field && lp_named b pq_list_name && lp_named c pq_element_name) (Ok tt) bad_schema
-lp_path _ _ = bad_schema
+lp_path true (a ∷ b ∷ c ∷ d ∷ e ∷ []) field =
+  cond (lp_named d pq_list_name && lp_named e pq_element_name && lp_named a field
+    && lp_named b pq_list_name && lp_named c pq_element_name) (Ok tt) bad_schema
+lp_path _ _ _ = bad_schema
 
 abbrev lp_list : Thrift → ℕ → ℕ → Result (List Thrift) parquet-Error
 lp_list node id kind = on_thrift (member_needed (pos id) node) (items_of kind)
@@ -134,19 +138,19 @@ lp_span meta rows start codec =
           Ok (record { prefix = prefix; codec = codec; raw = raw; start = start;
             size = size; rows = rows; pairs = pairs }))))))
 
-abbrev lp_meta : Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_meta meta field rows start kind wanted =
+abbrev lp_meta : Bool → Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_meta layered meta field rows start kind wanted =
   cond (not (lp_small meta 1 kind) || (eqb wanted 0 && (not (lp_small meta 4 0) || lp_has meta 11)) || lp_has meta 10)
     (Err parquet-Error.UnsupportedFeature)
     (on_thrift (on_thrift (small_at (pos 4) meta) codec_of) (λ codec.
       on_thrift (on_thrift (lp_list meta 2 5) (λ tags. cond (lp_has meta 11) (lp_dictionary_codes tags) (lp_codes tags))) (λ _.
-        on_thrift (on_thrift (lp_list meta 3 8) (λ path. lp_path path field)) (λ _. lp_span meta rows start codec))))
+        on_thrift (on_thrift (lp_list meta 3 8) (λ path. lp_path layered path field)) (λ _. lp_span meta rows start codec))))
 
-abbrev pub lp_chunk : Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_chunk column field rows start kind wanted =
+abbrev pub lp_chunk : Bool → Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_chunk layered column field rows start kind wanted =
   cond (lp_has column 1 || lp_has column 8 || lp_has column 9) (Err parquet-Error.UnsupportedFeature)
     (on_thrift (large_at (pos 2) column) (λ _. on_thrift (member_needed (pos 3) column)
-      (λ meta. lp_meta meta field rows start kind wanted)))
+      (λ meta. lp_meta layered meta field rows start kind wanted)))
 
 -- One or two adjacent chunks must cover the data region exactly.
 abbrev lp_one : Option DecimalType → List Thrift → Thrift → Thrift → Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
@@ -154,15 +158,15 @@ lp_one decimal (col ∷ []) outer list leaf field rows size raw wanted =
   let kind = lp_physical decimal leaf wanted in
   on_thrift (lp_name outer list leaf kind) (λ first.
     cond ((eqb wanted 0 || eqb wanted kind) && same_name first field)
-      (on_thrift (lp_chunk col first rows 4 kind wanted) (λ found. cond (eqb found.size size && eqb found.raw raw) (Ok found) bad_metadata))
+      (on_thrift (lp_chunk false col first rows 4 kind wanted) (λ found. cond (eqb found.size size && eqb found.raw raw) (Ok found) bad_metadata))
       bad_schema)
 lp_one decimal _ _ _ _ _ _ _ _ _ = bad_metadata
 
-abbrev lp_both : Thrift → Thrift → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_both left right first second field rows size raw wanted one two =
+abbrev lp_both : Bool → Thrift → Thrift → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_both layered left right first second field rows size raw wanted one two =
   cond (same_name first second) bad_schema
-    (on_thrift (lp_chunk left first rows 4 one wanted) (λ x. cond (ltb size x.size || ltb 134217728 x.size || ltb raw x.raw) bad_metadata
-      (on_thrift (lp_chunk right second rows (4 + x.size) two wanted) (λ y. cond (eqb y.size (size - x.size) && eqb y.raw (raw - x.raw))
+    (on_thrift (lp_chunk layered left first rows 4 one wanted) (λ x. cond (ltb size x.size || ltb 134217728 x.size || ltb raw x.raw) bad_metadata
+      (on_thrift (lp_chunk layered right second rows (4 + x.size) two wanted) (λ y. cond (eqb y.size (size - x.size) && eqb y.raw (raw - x.raw))
         (cond (same_name first field && (eqb wanted 0 || eqb wanted one)) (Ok x)
           (cond (same_name second field && (eqb wanted 0 || eqb wanted two)) (Ok y) bad_schema)) bad_metadata))))
 
@@ -171,7 +175,7 @@ lp_two decimal (left ∷ right ∷ []) a b c d e f field rows size raw wanted =
   let one = lp_physical decimal c wanted in
   let two = lp_physical decimal f wanted in
   on_thrift (lp_name a b c one) (λ first. on_thrift (lp_name d e f two)
-    (λ second. lp_both left right first second field rows size raw wanted one two))
+    (λ second. lp_both false left right first second field rows size raw wanted one two))
 lp_two decimal _ _ _ _ _ _ _ _ _ _ _ _ = bad_metadata
 
 abbrev pub lp_project : Option DecimalType → List Thrift → List Thrift → List ℕ → ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
@@ -181,24 +185,52 @@ lp_project decimal (node ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) columns fie
   on_thrift (lp_root node 2) (λ _. lp_two decimal columns a b c d e f field rows size raw wanted)
 lp_project decimal _ _ _ _ _ _ _ = bad_schema
 
-abbrev lp_group_items : Option DecimalType → List Thrift → Thrift → List ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_group_items decimal (group ∷ []) file field size rows wanted =
+abbrev pub lp_nested_name : Thrift → Thrift → Thrift → Thrift → Thrift → Result (List ℕ) parquet-Error
+lp_nested_name outer group inner repeated leaf =
+  let kind = lp_kind leaf 0 in
+  on_thrift (lp_name inner repeated leaf kind) (λ inside.
+    cond (same_name inside pq_element_name) (lp_name outer group leaf kind) bad_schema)
+
+abbrev lp_nested_one : List Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → List ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_nested_one (col ∷ []) a b c d e field rows size raw =
+  on_thrift (lp_nested_name a b c d e) (λ first.
+    cond (same_name first field) (on_thrift (lp_chunk true col first rows 4 2 2) (λ found.
+      cond (eqb found.size size && eqb found.raw raw) (Ok found) bad_metadata)) bad_schema)
+lp_nested_one _ _ _ _ _ _ _ _ _ _ = bad_metadata
+
+abbrev lp_nested_two : List Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → Thrift → List ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_nested_two (left ∷ right ∷ []) a b c d e f g h i j field rows size raw =
+  on_thrift (lp_nested_name a b c d e) (λ first. on_thrift (lp_nested_name f g h i j)
+    (λ second. lp_both true left right first second field rows size raw 2 2 2))
+lp_nested_two _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ = bad_metadata
+
+abbrev pub lp_nested_project : List Thrift → List Thrift → List ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_nested_project (node ∷ a ∷ b ∷ c ∷ d ∷ e ∷ []) columns field rows size raw =
+  on_thrift (lp_root node 1) (λ _. lp_nested_one columns a b c d e field rows size raw)
+lp_nested_project (node ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ []) columns field rows size raw =
+  on_thrift (lp_root node 2) (λ _. lp_nested_two columns a b c d e f g h i j field rows size raw)
+lp_nested_project _ _ _ _ _ _ = bad_schema
+
+abbrev lp_group_items : Bool → Option DecimalType → List Thrift → Thrift → List ℕ → ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_group_items layered decimal (group ∷ []) file field size rows wanted =
   let invalid = eqb rows 0 || not (lp_large group 3 rows)
     || (lp_has group 6 && not (lp_large group 6 size)) || (lp_has group 5 && not (lp_large group 5 4)) in
   on_thrift (large_at (pos 2) group) (λ raw. cond invalid bad_metadata (on_thrift (lp_list file 2 12) (λ nodes.
-    on_thrift (lp_list group 1 12) (λ columns. lp_project decimal nodes columns field rows size raw wanted))))
-lp_group_items decimal _ _ _ _ _ _ = Err parquet-Error.UnsupportedFeature
+    on_thrift (lp_list group 1 12) (λ columns. cond layered
+      (lp_nested_project nodes columns field rows size raw)
+      (lp_project decimal nodes columns field rows size raw wanted)))))
+lp_group_items layered decimal _ _ _ _ _ _ = Err parquet-Error.UnsupportedFeature
 
-abbrev pub lp_group : Option DecimalType → Thrift → List ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_group decimal file field size wanted =
+abbrev pub lp_group : Bool → Option DecimalType → Thrift → List ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_group layered decimal file field size wanted =
   cond (lp_has file 8 || lp_has file 9 || (not (lp_small file 1 1) && not (lp_small file 1 2)))
     (Err parquet-Error.UnsupportedFeature)
     (on_thrift (large_at (pos 3) file) (λ rows. on_thrift (lp_list file 4 12)
-      (λ groups. lp_group_items decimal groups file field size rows wanted)))
+      (λ groups. lp_group_items layered decimal groups file field size rows wanted)))
 
-abbrev pub lp_metadata : Option DecimalType → List ℕ → List ℕ → ℕ → ℕ → Result Selected parquet-Error
-lp_metadata decimal bytes field size wanted = on_first (object_first 4096 bytes) (λ file rest.
-  cond (eqb (length rest) 0) (lp_group decimal file field size wanted) bad_metadata)
+abbrev pub lp_metadata : Bool → Option DecimalType → List ℕ → List ℕ → ℕ → ℕ → Result Selected parquet-Error
+lp_metadata layered decimal bytes field size wanted = on_first (object_first 4096 bytes) (λ file rest.
+  cond (eqb (length rest) 0) (lp_group layered decimal file field size wanted) bad_metadata)
 
 -- The remaining row and null credits are independent. Only a non-null
 -- child consumes a physical word, including in a continuation.
@@ -231,7 +263,7 @@ lp_entry page rep level value =
       (cond (lp_cell_ok level value)
         (cond ((missing && eqb page.nulls 0) || (first && eqb page.rows 0)) lp_wrong
           (on_thrift (cond child (lp_append page.children value) (Ok page.children)) (λ children. Ok (record {
-            room = page.room; rows = cond first (page.rows - 1) page.rows;
+            parents = page.parents; room = page.room; rows = cond first (page.rows - 1) page.rows;
             nulls = cond missing (page.nulls - 1) page.nulls;
             active = child;
             starts = cond first (page.starts ++ [ cells page.children ]) page.starts;
@@ -244,7 +276,7 @@ lp_finish page =
   let out = nested_list (nested_flat page.children)
     (page.starts ++ [ cells page.children ]) page.valid in
   cond (eqb page.rows 0 && eqb page.nulls 0)
-    (elim out.1 [ Ok _ ↦ Ok out.0 | Err _ ↦ lp_wrong ]) lp_wrong
+    (elim out.1 [ Ok _ ↦ l2_finish page.parents out.0 | Err _ ↦ lp_wrong ]) lp_wrong
 
 abbrev pub lp_word : ℕ → ℕ → List ℕ → Result (Option Cell × List ℕ) parquet-Error
 lp_word kind level «data» = cond (eqb level 3)
@@ -270,7 +302,7 @@ lp_assemble kind page (rep ∷ reps) (level ∷ defs) «data» =
 -- flag nor the previous page's row and null credits can carry over.
 abbrev pub lp_resume : Page → ℕ → ℕ → Page
 lp_resume prior rows nulls = record {
-  room = prior.room; rows = rows; nulls = nulls; active = false;
+  parents = prior.parents; room = prior.room; rows = rows; nulls = nulls; active = false;
   starts = prior.starts; valid = prior.valid; children = prior.children }
 
 -- IDs address physical dictionary entries. Text consumes the remaining
@@ -298,7 +330,7 @@ lp_fetch table ids level room = cond (eqb level 3)
   (Ok (None, (ids, room)))
 
 abbrev pub lp_room : Page → ℕ → Page
-lp_room page left = record { room = left; rows = page.rows; nulls = page.nulls;
+lp_room page left = record { parents = page.parents; room = left; rows = page.rows; nulls = page.nulls;
   active = page.active; starts = page.starts; valid = page.valid; children = page.children }
 
 abbrev pub lp_indexed : batch-Column → Page → List ℕ → List ℕ → List ℕ → LPPage
@@ -322,12 +354,14 @@ lp_payload table direct kind page reps defs values count =
 abbrev lp_levels : Option batch-Column → Bool → parquet-Compression → ℕ → ℕ → Page → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → LPPage
 lp_levels table direct codec raw kind prior repetition definition payload rows pairs nulls =
   let expected = raw - length repetition - length definition in
+  let layered = l2_present prior.parents in
   cond (ltb raw (length repetition) || ltb (raw - length repetition) (length definition)) lp_wrong
-    (on_thrift (hybrid_values pairs 1 repetition) (λ reps.
-      on_thrift (hybrid_values pairs 2 definition) (λ defs.
+    (on_thrift (hybrid_values pairs (cond layered 2 1) repetition) (λ reps.
+      on_thrift (hybrid_values pairs (cond layered 3 2) definition) (λ defs.
         on_thrift (unpacked_page codec expected payload) (λ values.
           cond (eqb (length values) expected)
-            (lp_payload table direct kind (lp_resume prior rows nulls) reps defs values (pairs - nulls)) lp_wrong))))
+            (on_thrift (l2_normalize prior rows nulls reps defs) (λ normalized.
+              lp_payload table direct kind normalized.0 normalized.1 normalized.2 values (pairs - nulls))) lp_wrong))))
 
 abbrev lp_split : Option batch-Column → Bool → parquet-Compression → ℕ → ℕ → Page → List ℕ → Thrift → ℕ → ℕ → ℕ → LPPage
 lp_split table direct codec raw kind prior «data» detail rows pairs nulls =
@@ -346,9 +380,9 @@ abbrev pub lp_empty : ℕ → batch-Column
 lp_empty kind = cond (eqb kind 6) (batch-Column.Utf8 [])
   (cond (eqb kind 5) (batch-Column.Float64 []) (batch-Column.Int64 []))
 
-abbrev pub lp_start : parquet-Compression → ℕ → ℕ → ℕ → ℕ → Run
-lp_start codec raw kind rows pairs = record { table = None; codec = codec; left = raw; kind = kind;
-  rows = rows; pairs = pairs; page = record { room = 134217728; rows = 0; nulls = 0;
+abbrev pub lp_start : Bool → parquet-Compression → ℕ → ℕ → ℕ → ℕ → Run
+lp_start layered codec raw kind rows pairs = record { table = None; codec = codec; left = raw; kind = kind;
+  rows = rows; pairs = pairs; page = record { parents = l2_parents layered; room = 134217728; rows = 0; nulls = 0;
     active = false; starts = []; valid = []; children = lp_empty kind } }
 
 abbrev pub lp_debit : Run → ℕ → ℕ → ℕ → Result Run parquet-Error
@@ -416,36 +450,36 @@ lp_load run bytes = cond (eqb (length bytes) 0) (Ok run)
     cond (eqb kind 2) (on_thrift (dictionary_rows header)
       (lp_prefix_page run (length bytes) header payload)) lp_wrong)))
 
-abbrev pub lp_decode : ℕ → Selected → List ℕ → LPRead
-lp_decode kind column bytes =
-  let run = lp_start column.codec column.raw kind column.rows column.pairs in
+abbrev pub lp_decode : Bool → ℕ → Selected → List ℕ → LPRead
+lp_decode layered kind column bytes =
+  let run = lp_start layered column.codec column.raw kind column.rows column.pairs in
   on_first (bytes_first column.prefix bytes) (λ prefix rest.
     on_thrift (lp_load run prefix) (λ initial. lp_pages 16384 rest initial))
 
-abbrev pub lp_selected : ℕ → List ℕ → Selected → ℕ → LPRead
-lp_selected kind «data» column limit =
+abbrev pub lp_selected : Bool → ℕ → List ℕ → Selected → ℕ → LPRead
+lp_selected layered kind «data» column limit =
   cond (ltb limit column.pairs || ltb 8388608 column.pairs || ltb 134217728 column.raw) (Err parquet-Error.Limit)
     (on_first (bytes_first column.start «data») (λ _ rest.
-      on_first (bytes_first column.size rest) (λ bytes _. lp_decode kind column bytes)))
+      on_first (bytes_first column.size rest) (λ bytes _. lp_decode layered kind column bytes)))
 
-abbrev pub lp_file : Option DecimalType → List ℕ → List ℕ → ℕ → ℕ → LPRead
-lp_file decimal bytes field kind limit =
+abbrev pub lp_file : Bool → Option DecimalType → List ℕ → List ℕ → ℕ → ℕ → LPRead
+lp_file layered decimal bytes field kind limit =
   let len = length bytes in
   let end = len - 8 in
   cond (ltb len 12) (Err parquet-Error.Truncated)
     (on_thrift (footer_begins len (take 4 bytes) (drop end bytes) parquet-reader-Budget.File) (λ start.
       cond (ltb start 4) bad_metadata
         (cond (ltb 1048576 (end - start) || ltb 134217728 (start - 4)) (Err parquet-Error.Limit)
-          (on_thrift (lp_metadata decimal (drop start (take end bytes)) field (start - 4) kind)
-            (λ column. lp_selected kind (take start bytes) column limit)))))
+          (on_thrift (lp_metadata layered decimal (drop start (take end bytes)) field (start - 4) kind)
+            (λ column. lp_selected layered kind (take start bytes) column limit)))))
 
 abbrev pub lp_read : List ℕ → List ℕ → ℕ → LPRead
-lp_read bytes field limit = lp_file None bytes field 0 limit
+lp_read bytes field limit = lp_file false None bytes field 0 limit
 
 abbrev pub lp_typed : List ℕ → List ℕ → batch-DataType → ℕ → LPRead
-lp_typed bytes field batch-DataType.Int64 limit = lp_file None bytes field 2 limit
-lp_typed bytes field batch-DataType.Float64 limit = lp_file None bytes field 5 limit
-lp_typed bytes field batch-DataType.Utf8 limit = lp_file None bytes field 6 limit
+lp_typed bytes field batch-DataType.Int64 limit = lp_file false None bytes field 2 limit
+lp_typed bytes field batch-DataType.Float64 limit = lp_file false None bytes field 5 limit
+lp_typed bytes field batch-DataType.Utf8 limit = lp_file false None bytes field 6 limit
 lp_typed _ _ _ _ = Err parquet-Error.UnsupportedType
 
 abbrev pub lp_units : DecimalColumn → List (Option ℤ) → Result DecimalColumn parquet-Error
@@ -469,4 +503,7 @@ lp_amounts dtype lists = lp_rewrap dtype lists.levels (nested_cells lists.values
 
 abbrev pub lp_decimal : List ℕ → List ℕ → DecimalType → ℕ → LPRead
 lp_decimal bytes field dtype limit = cond (ltb dtype.precision 10) (Err parquet-Error.UnsupportedType)
-  (on_thrift (lp_file (Some dtype) bytes field 2 limit) (lp_amounts dtype))
+  (on_thrift (lp_file false (Some dtype) bytes field 2 limit) (lp_amounts dtype))
+
+abbrev pub lp_nested_file : List ℕ → List ℕ → ℕ → LPRead
+lp_nested_file bytes field limit = lp_file true None bytes field 2 limit

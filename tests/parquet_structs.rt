@@ -1,0 +1,185 @@
+// A missing parent and a present all-null record have distinct definition levels.
+use dataframe::{Column, NestedColumn, RecordBatch};
+use dataframe::parquet::{read_struct, read_struct_columns, write_struct, Error};
+
+fn sample() -> NestedColumn {
+    let fields = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(10), Some(99), None, None, Some(i64::MIN)])),
+        ("tag".into(), Column::Utf8(vec![Some("雪".into()), Some("hidden".into()), None, Some("".into()), Some("élan".into())])),
+        ("value".into(), Column::Float64(vec![Some(-0.0), Some(-4.5), None, Some(1.25), Some(f64::from_bits(1))])),
+    ]).unwrap();
+    NestedColumn::structure(fields, vec![true, false, true, true, true]).unwrap()
+}
+
+fn check(bytes: &[u8]) {
+    let records = read_struct(bytes, "sample", 20).unwrap();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records.depth(), 1);
+    let (fields, valid) = records.struct_values().unwrap();
+    assert_eq!(valid, &[true, false, true, true, true]);
+    assert_eq!(fields.int64("id").unwrap(), &[Some(10), None, None, None, Some(i64::MIN)]);
+    assert_eq!(fields.utf8("tag").unwrap(), &[Some("雪".to_string()), None, None, Some(String::new()), Some("élan".to_string())]);
+    let f = fields.float64("value").unwrap();
+    assert_eq!(f[0].unwrap().to_bits(), (-0.0f64).to_bits());
+    assert_eq!(f[1], None);
+    assert_eq!(f[2], None);
+    assert_eq!(f[3], Some(1.25));
+    assert_eq!(f[4].unwrap().to_bits(), 1);
+    let selected = read_struct_columns(bytes, "sample", &["value", "id"], 20).unwrap();
+    let (parts, mask) = selected.struct_values().unwrap();
+    assert_eq!(mask, valid);
+    assert_eq!(parts.columns(), fields.project(&["value", "id"]).unwrap().columns());
+    assert_eq!(read_struct_columns(bytes, "sample", &["id"], 19).unwrap_err(), Error::Limit);
+    assert_eq!(read_struct_columns(bytes, "sample", &["absent"], 20).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_struct_columns(bytes, "sample", &["tag", "tag"], 20).unwrap_err(), Error::InvalidSchema);
+    assert_eq!(read_struct(bytes, "other", 20).unwrap_err(), Error::InvalidSchema);
+    assert!(read_struct(&bytes[..bytes.len()-1], "sample", 20).is_err());
+}
+
+fn main() {
+    let mut source = external();
+    check(&source);
+    // V2 raw length, value count, null count, row count, encoding,
+    // definition byte count and repetition byte count. CRC covers the
+    // payload only, so these mutations reach the header checks.
+    for pos in [7usize, 18, 20, 22, 24, 26, 28] {
+        let mut bad = source.clone();
+        bad[pos] ^= 2;
+        assert!(read_struct(&bad, "sample", 20).is_err());
+    }
+    // First definition is now 3, with the matching CRC of bytes 34..45.
+    let mut illegal = source.clone();
+    illegal[35] = 19;
+    illegal[11..16].copy_from_slice(&[227, 184, 152, 140, 10]);
+    assert_eq!(read_struct(&illegal, "sample", 20).unwrap_err(), Error::InvalidPage);
+    source[FIRST_END - 1] ^= 1;
+    assert_eq!(read_struct_columns(&source, "sample", &["tag"], 20).unwrap_err(), Error::InvalidPage);
+    assert_eq!(read_struct_columns(&inconsistent(), "sample", &["id"], 20).unwrap_err(), Error::InvalidPage);
+
+    let records = sample();
+    assert_eq!(write_struct("sample", &records, 19), Err(Error::Limit));
+    assert_eq!(write_struct("", &records, 20), Err(Error::InvalidSchema));
+    let file = write_struct("sample", &records, 20).unwrap();
+    check(&file);
+    let again = read_struct(&file, "sample", 20).unwrap();
+    assert_eq!(write_struct("sample", &again, 20).unwrap(), file);
+    assert!(!file.windows(6).any(|s| s == b"hidden"));
+    let mut broken = file.clone();
+    let pos = broken.windows(2).rposition(|s| s == b"id").unwrap();
+    broken[pos] = b'x';
+    assert_eq!(read_struct_columns(&broken, "sample", &["tag"], 20).unwrap_err(), Error::InvalidMetadata);
+    // A wrong path on the last sibling is diagnosed before any page decode.
+    let mut last = file.clone();
+    last[4] = 0;
+    let tag = last.windows(5).rposition(|s| s == b"value").unwrap();
+    last[tag] = b'x';
+    assert_eq!(read_struct(&last, "sample", 20).unwrap_err(), Error::InvalidMetadata);
+    let mut corrupt = file.clone();
+    corrupt[4] = 0;
+    assert!(read_struct(&corrupt, "sample", 20).is_err());
+    let mut single = NestedColumn::structure(RecordBatch::new(vec![
+        ("a".into(), Column::Int64(vec![None, None])),
+    ]).unwrap(), vec![false, true]).unwrap();
+    let one = write_struct("s", &single, 4).unwrap();
+    assert_eq!(read_struct(&one, "s", 4).unwrap().struct_values().unwrap().1, &[false, true]);
+    single.wrap_list(vec![0, 2], vec![true]).unwrap();
+    assert_eq!(write_struct("s", &single, 4), Err(Error::UnsupportedNesting));
+    let bad = NestedColumn::structure(RecordBatch::new(vec![
+        ("a".into(), Column::Boolean(vec![Some(true)])),
+    ]).unwrap(), vec![true]).unwrap();
+    assert_eq!(write_struct("s", &bad, 2), Err(Error::UnsupportedType));
+    let empty = NestedColumn::structure(RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![])),
+    ]).unwrap(), vec![]).unwrap();
+    assert_eq!(write_struct("s", &empty, 20), Err(Error::InvalidMetadata));
+    assert_eq!(read_struct_columns(&file, "sample", &[], 20).unwrap_err(), Error::InvalidSchema);
+    let long = "x".repeat(4097);
+    assert_eq!(read_struct_columns(&file, "sample", &[&long], 20).unwrap_err(), Error::Limit);
+    assert_eq!(write_struct(&long, &records, 20), Err(Error::Limit));
+    print!("sample");
+    for b in &file { print!(" {}", *b); }
+    println!();
+}
+
+// PyArrow 27.0.0 via tests/parquet_structs_reference.py --emit.
+fn external() -> Vec<u8> {
+    vec![
+        80, 65, 82, 49, 21, 6, 21, 22, 21, 22, 21, 224, 235, 244, 143, 8,
+        76, 21, 6, 21, 4, 21, 6, 21, 0, 21, 6, 21, 0, 18, 28, 0,
+        0, 0, 3, 18, 0, 10, 0, 0, 0, 0, 0, 0, 0, 21, 6, 21,
+        22, 21, 22, 21, 241, 131, 188, 195, 3, 76, 21, 4, 21, 2, 21, 4,
+        21, 0, 21, 6, 21, 0, 18, 28, 0, 0, 0, 3, 9, 0, 0, 0,
+        0, 0, 0, 0, 0, 128, 21, 6, 21, 20, 21, 20, 21, 209, 187, 205,
+        225, 8, 76, 21, 6, 21, 4, 21, 6, 21, 0, 21, 6, 21, 0, 18,
+        28, 0, 0, 0, 3, 18, 0, 3, 0, 0, 0, 233, 155, 170, 21, 6,
+        21, 30, 21, 30, 21, 193, 227, 247, 5, 76, 21, 4, 21, 0, 21, 4,
+        21, 0, 21, 4, 21, 0, 18, 28, 0, 0, 0, 4, 2, 0, 0, 0,
+        0, 5, 0, 0, 0, 195, 169, 108, 97, 110, 21, 6, 21, 22, 21, 22,
+        21, 176, 148, 176, 200, 7, 76, 21, 6, 21, 4, 21, 6, 21, 0, 21,
+        6, 21, 0, 18, 28, 0, 0, 0, 3, 18, 0, 0, 0, 0, 0, 0,
+        0, 0, 128, 21, 6, 21, 36, 21, 36, 21, 155, 208, 170, 191, 12, 76,
+        21, 4, 21, 0, 21, 4, 21, 0, 21, 4, 21, 0, 18, 28, 0, 0,
+        0, 4, 2, 0, 0, 0, 0, 0, 0, 244, 63, 1, 0, 0, 0, 0,
+        0, 0, 0, 21, 4, 25, 92, 53, 0, 24, 6, 115, 99, 104, 101, 109,
+        97, 21, 2, 0, 53, 2, 24, 6, 115, 97, 109, 112, 108, 101, 21, 6,
+        0, 21, 4, 37, 2, 24, 2, 105, 100, 0, 21, 12, 37, 2, 24, 3,
+        116, 97, 103, 37, 0, 76, 28, 0, 0, 0, 21, 10, 37, 2, 24, 5,
+        118, 97, 108, 117, 101, 0, 22, 10, 25, 28, 25, 60, 38, 0, 28, 21,
+        4, 25, 37, 6, 0, 25, 40, 6, 115, 97, 109, 112, 108, 101, 2, 105,
+        100, 21, 0, 22, 10, 22, 164, 1, 22, 164, 1, 38, 8, 73, 28, 21,
+        0, 21, 0, 21, 4, 0, 60, 41, 6, 25, 54, 2, 4, 4, 0, 0,
+        0, 38, 0, 28, 21, 12, 25, 37, 6, 0, 25, 40, 6, 115, 97, 109,
+        112, 108, 101, 3, 116, 97, 103, 21, 0, 22, 10, 22, 168, 1, 22, 168,
+        1, 38, 172, 1, 73, 28, 21, 0, 21, 0, 21, 4, 0, 60, 22, 16,
+        25, 6, 25, 54, 2, 2, 6, 0, 0, 0, 38, 0, 28, 21, 10, 25,
+        37, 6, 0, 25, 40, 6, 115, 97, 109, 112, 108, 101, 5, 118, 97, 108,
+        117, 101, 21, 0, 22, 10, 22, 178, 1, 22, 178, 1, 38, 212, 2, 73,
+        28, 21, 0, 21, 0, 21, 4, 0, 60, 41, 6, 25, 54, 2, 2, 6,
+        0, 0, 0, 22, 254, 3, 22, 10, 38, 8, 22, 254, 3, 0, 40, 32,
+        112, 97, 114, 113, 117, 101, 116, 45, 99, 112, 112, 45, 97, 114, 114, 111,
+        119, 32, 118, 101, 114, 115, 105, 111, 110, 32, 50, 55, 46, 48, 46, 48,
+        25, 60, 28, 0, 0, 28, 0, 0, 28, 0, 0, 0, 41, 1, 0, 0,
+        80, 65, 82, 49,
+    ]
+}
+fn inconsistent() -> Vec<u8> {
+    vec![
+        80, 65, 82, 49, 21, 6, 21, 22, 21, 22, 21, 196, 237, 221, 235, 13,
+        76, 21, 6, 21, 4, 21, 6, 21, 0, 21, 6, 21, 0, 18, 28, 0,
+        0, 0, 3, 6, 0, 10, 0, 0, 0, 0, 0, 0, 0, 21, 6, 21,
+        22, 21, 22, 21, 241, 131, 188, 195, 3, 76, 21, 4, 21, 2, 21, 4,
+        21, 0, 21, 6, 21, 0, 18, 28, 0, 0, 0, 3, 9, 0, 0, 0,
+        0, 0, 0, 0, 0, 128, 21, 6, 21, 20, 21, 20, 21, 209, 187, 205,
+        225, 8, 76, 21, 6, 21, 4, 21, 6, 21, 0, 21, 6, 21, 0, 18,
+        28, 0, 0, 0, 3, 18, 0, 3, 0, 0, 0, 233, 155, 170, 21, 6,
+        21, 30, 21, 30, 21, 193, 227, 247, 5, 76, 21, 4, 21, 0, 21, 4,
+        21, 0, 21, 4, 21, 0, 18, 28, 0, 0, 0, 4, 2, 0, 0, 0,
+        0, 5, 0, 0, 0, 195, 169, 108, 97, 110, 21, 6, 21, 22, 21, 22,
+        21, 176, 148, 176, 200, 7, 76, 21, 6, 21, 4, 21, 6, 21, 0, 21,
+        6, 21, 0, 18, 28, 0, 0, 0, 3, 18, 0, 0, 0, 0, 0, 0,
+        0, 0, 128, 21, 6, 21, 36, 21, 36, 21, 155, 208, 170, 191, 12, 76,
+        21, 4, 21, 0, 21, 4, 21, 0, 21, 4, 21, 0, 18, 28, 0, 0,
+        0, 4, 2, 0, 0, 0, 0, 0, 0, 244, 63, 1, 0, 0, 0, 0,
+        0, 0, 0, 21, 4, 25, 92, 53, 0, 24, 6, 115, 99, 104, 101, 109,
+        97, 21, 2, 0, 53, 2, 24, 6, 115, 97, 109, 112, 108, 101, 21, 6,
+        0, 21, 4, 37, 2, 24, 2, 105, 100, 0, 21, 12, 37, 2, 24, 3,
+        116, 97, 103, 37, 0, 76, 28, 0, 0, 0, 21, 10, 37, 2, 24, 5,
+        118, 97, 108, 117, 101, 0, 22, 10, 25, 28, 25, 60, 38, 0, 28, 21,
+        4, 25, 37, 6, 0, 25, 40, 6, 115, 97, 109, 112, 108, 101, 2, 105,
+        100, 21, 0, 22, 10, 22, 164, 1, 22, 164, 1, 38, 8, 73, 28, 21,
+        0, 21, 0, 21, 4, 0, 60, 41, 6, 25, 54, 2, 4, 4, 0, 0,
+        0, 38, 0, 28, 21, 12, 25, 37, 6, 0, 25, 40, 6, 115, 97, 109,
+        112, 108, 101, 3, 116, 97, 103, 21, 0, 22, 10, 22, 168, 1, 22, 168,
+        1, 38, 172, 1, 73, 28, 21, 0, 21, 0, 21, 4, 0, 60, 22, 16,
+        25, 6, 25, 54, 2, 2, 6, 0, 0, 0, 38, 0, 28, 21, 10, 25,
+        37, 6, 0, 25, 40, 6, 115, 97, 109, 112, 108, 101, 5, 118, 97, 108,
+        117, 101, 21, 0, 22, 10, 22, 178, 1, 22, 178, 1, 38, 212, 2, 73,
+        28, 21, 0, 21, 0, 21, 4, 0, 60, 41, 6, 25, 54, 2, 2, 6,
+        0, 0, 0, 22, 254, 3, 22, 10, 38, 8, 22, 254, 3, 0, 40, 32,
+        112, 97, 114, 113, 117, 101, 116, 45, 99, 112, 112, 45, 97, 114, 114, 111,
+        119, 32, 118, 101, 114, 115, 105, 111, 110, 32, 50, 55, 46, 48, 46, 48,
+        25, 60, 28, 0, 0, 28, 0, 0, 28, 0, 0, 0, 41, 1, 0, 0,
+        80, 65, 82, 49,
+    ]
+}
+const FIRST_END: usize = 86;

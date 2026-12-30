@@ -9,7 +9,7 @@ from Rattle.dataframe.specs.ParquetWriting use Bytes, simple_kind, length_word, 
 from Rattle.dataframe.types use nested-ListLevel, nested-NestedColumn, batch-Column, parquet-Error, parquet-writer-lists-Streams as Streams
 from RattleIntegers.Integer use ℤ
 from native.Bool use eqb, ltb
-from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 from std.List use ◌++◌
 
 abbrev pub PqRows : Type 0
@@ -69,35 +69,51 @@ pq_list_name = [ 108, 105, 115, 116 ]
 abbrev pub pq_element_name : List ℕ
 pq_element_name = [ 101, 108, 101, 109, 101, 110, 116 ]
 
-abbrev pub pq_schema_declared : Option DecimalType → ℕ → List ℕ → List ℕ
-pq_schema_declared decimal kind field =
-  let root = struct_bytes [ string_field 4 schema_name, small_field 5 1 ] in
+abbrev pub pq_list_nodes : List ℕ → List ℕ
+pq_list_nodes field =
   let logical = struct_bytes [ struct_field 3 (struct_bytes []) ] in
   let outer = struct_bytes [ small_field 3 1, string_field 4 field, small_field 5 1,
     small_field 6 3, struct_field 10 logical ] in
   let repeated = struct_bytes [ small_field 3 2, string_field 4 pq_list_name, small_field 5 1 ] in
+  outer ++ repeated
+
+abbrev pub pq_schema_layers : Bool → Option DecimalType → ℕ → List ℕ → List ℕ
+pq_schema_layers layered decimal kind field =
+  let root = struct_bytes [ string_field 4 schema_name, small_field 5 1 ] in
+  let base = root ++ pq_list_nodes field in
+  let groups = cond layered (base ++ pq_list_nodes pq_element_name) base in
   let fields = [ small_field 1 kind, small_field 3 1, string_field 4 pq_element_name ] in
   let leaf = struct_bytes (elim decimal [
       None ↦ cond (eqb kind 6) (fields ++ [ small_field 6 0, simple_kind 1 ]) fields
     | Some dtype ↦ fields ++ [ small_field 6 5, small_field 7 dtype.scale, small_field 8 dtype.precision,
         struct_field 10 (struct_bytes [ struct_field 5 (struct_bytes [ small_field 1 dtype.scale, small_field 2 dtype.precision ]) ]) ]
     ]) in
-  ((root ++ outer) ++ repeated) ++ leaf
+  groups ++ leaf
+
+abbrev pub pq_schema_declared : Option DecimalType → ℕ → List ℕ → List ℕ
+pq_schema_declared = pq_schema_layers false
 
 abbrev pub pq_schema_for : ℕ → List ℕ → List ℕ
 pq_schema_for = pq_schema_declared None
 
-abbrev pub pq_chunk_for : ℕ → List ℕ → ℕ → ℕ → List ℕ
-pq_chunk_for kind field pairs size =
+abbrev pub pq_chunk_layers : Bool → ℕ → List ℕ → ℕ → ℕ → List ℕ
+pq_chunk_layers layered kind field pairs size =
   let codes = encodings_of 0 in
-  let path = (string_bytes field ++ string_bytes pq_list_name) ++ string_bytes pq_element_name in
-  chunk_bytes [ small_field 1 kind, items_field 2 5 codes.0 codes.1, items_field 3 8 3 path,
+  let base = (string_bytes field ++ string_bytes pq_list_name) ++ string_bytes pq_element_name in
+  let path = cond layered ((base ++ string_bytes pq_list_name) ++ string_bytes pq_element_name) base in
+  chunk_bytes [ small_field 1 kind, items_field 2 5 codes.0 codes.1, items_field 3 8 (cond layered 5 3) path,
     small_field 4 0, large_field 5 pairs, large_field 6 size, large_field 7 size, large_field 9 4 ]
 
+abbrev pub pq_chunk_for : ℕ → List ℕ → ℕ → ℕ → List ℕ
+pq_chunk_for = pq_chunk_layers false
+
+abbrev pub pq_footer_layers : Bool → Option DecimalType → ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+pq_footer_layers layered decimal kind field rows pairs size =
+  let group = struct_bytes [ items_field 1 12 1 (pq_chunk_layers layered kind field pairs size), large_field 2 size, large_field 3 rows ] in
+  struct_bytes [ small_field 1 1, items_field 2 12 (cond layered 6 4) (pq_schema_layers layered decimal kind field), large_field 3 rows, items_field 4 12 1 group ]
+
 abbrev pub pq_footer_declared : Option DecimalType → ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
-pq_footer_declared decimal kind field rows pairs size =
-  let group = struct_bytes [ items_field 1 12 1 (pq_chunk_for kind field pairs size), large_field 2 size, large_field 3 rows ] in
-  struct_bytes [ small_field 1 1, items_field 2 12 4 (pq_schema_declared decimal kind field), large_field 3 rows, items_field 4 12 1 group ]
+pq_footer_declared = pq_footer_layers false
 
 abbrev pub pq_footer_for : ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
 pq_footer_for = pq_footer_declared None

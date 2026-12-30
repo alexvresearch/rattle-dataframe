@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Nested data](API.md#lists-and-structs) can cross JSON Lines, Arrow IPC
+  and Parquet as exact decimal lists, two-level lists and records.
+  The guide compares the supported shapes and null handling.
+
 - Exchange lists of text, floating-point numbers and integers with
   [JSON Lines](docs/jsonl_list_types.md), [Arrow IPC](docs/arrow_list_types.md)
   and [Parquet](docs/parquet_list_types.md). Null lists, empty lists and
