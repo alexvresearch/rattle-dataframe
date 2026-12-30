@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ℕ
+from Prim.Native.Nat use ◌+◌, ◌^◌
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.dataframe.types use ewm-EwmMean, ewm-EwmError
+from Rattle.dataframe_frame.specs use number, plus, minus, whole, times
+from RattleIeee.Compare use eq, lt, le
+from RattleIeee.Float use Float, binary64
+from native.Bool use eqb, ltb
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+from RattleIeee.Bits use of_bits
+
+abbrev pub ewm_blend : Float → Float → Float → Float
+ewm_blend previous value alpha =
+  let a = number alpha in
+  let r = minus (whole 1) a in
+  let x = number previous in
+  let y = number value in
+  let negative_x = lt previous (whole 0) in
+  let negative_y = lt value (whole 0) in
+  cond (eq alpha (whole 1)) value
+    (cond ((negative_x && not negative_y) || (not negative_x && negative_y))
+      (plus (times r x) (times a y))
+      (cond (lt (of_bits binary64 4602678819172646912) alpha)
+        (plus y (times r (minus x y)))
+        (plus x (times a (minus y x)))))
+
+abbrev pub ewm_new : Float → ℕ → Result ewm-EwmMean ewm-EwmError
+ewm_new alpha minimum =
+  cond (lt (whole 0) alpha && le alpha (whole 1))
+    (cond (eqb minimum 0) (Err ewm-EwmError.ZeroMinimum)
+      (Ok (record { alpha = alpha; minimum = minimum; seen = 0; level = whole 0; })))
+    (Err ewm-EwmError.InvalidAlpha)
+
+abbrev pub ewm_mean : ewm-EwmMean → Option Float
+ewm_mean state = cond (ltb state.seen state.minimum) None (Some state.level)
+
+-- Only a present cell ages the old mean. There is no implicit zero
+-- observation at the start and no restart after a run of nulls.
+abbrev pub ewm_push : ewm-EwmMean → Option Float → Result (ewm-EwmMean × Option Float) ewm-EwmError
+ewm_push state None = Ok (state, None)
+ewm_push state (Some value) =
+  let n = state.seen + 1 in
+  let level = cond (eqb state.seen 0) value (ewm_blend state.level value state.alpha) in
+  let next : ewm-EwmMean = record { alpha = state.alpha; minimum = state.minimum; seen = n; level = level; } in
+  cond (is_finite value)
+    (cond (ltb n (2 ^ 64))
+      (cond (is_finite level) (Ok (next, ewm_mean next)) (Err ewm-EwmError.Overflow))
+      (Err ewm-EwmError.CountOverflow))
+    (Err ewm-EwmError.NonFinite)
+
+abbrev pub EwmStep : Type 0
+EwmStep = ewm-EwmMean × Option Float
+
+abbrev pub EwmBatch : Type 0
+EwmBatch = Result (ewm-EwmMean × List (Option Float)) ewm-EwmError
+
+abbrev pub ewm_then : Result EwmStep ewm-EwmError → (EwmStep → EwmBatch) → EwmBatch
+ewm_then (Err e) next = Err e
+ewm_then (Ok step) next = next step
+
+abbrev pub ewm_rows : ewm-EwmMean → List (Option Float) → List (Option Float) → EwmBatch
+ewm_rows state [] output = Ok (state, output)
+ewm_rows state (cell ∷ rest) output =
+  ewm_then (ewm_push state cell) (λ it. ewm_rows it.0 rest (output ++ [ it.1 ]))

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Carry an [exponentially weighted mean](API.md#exponentially-weighted-mean)
+  over nullable Float64 columns across batches.
+
 - Report pair counts and Pearson coefficients for nullable numeric columns
   with [`RecordBatch::correlations`](API.md#correlation-matrices).
 

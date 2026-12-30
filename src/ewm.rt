@@ -1,0 +1,96 @@
+//! A recursive mean whose clock advances only on present observations.
+
+use dataframe_floats::{exact, float};
+
+ghost { from std.List use [] };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum EwmError {
+    InvalidAlpha,
+    ZeroMinimum,
+    NonFinite,
+    CountOverflow,
+    Overflow,
+}
+
+/// Copy this state to retain a checkpoint or branch a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct EwmMean {
+    alpha: f64,
+    minimum: usize,
+    seen: usize,
+    level: f64,
+}
+
+// Interpolate from the nearer endpoint. With opposite signs the difference
+// can overflow, so weight each term before adding instead.
+fn blend(previous: f64, value: f64, alpha: f64) -> f64
+    ensures { result ≡ specs.ewm_blend previous value alpha }
+{
+    if alpha == 1.0 { return value; }
+    let old = float(previous);
+    let next = float(value);
+    let weight = float(alpha);
+    let retained = float(1.0) - weight;
+    if (previous < 0.0) != (value < 0.0) {
+        return exact(retained * old + weight * next);
+    }
+    if alpha > 0.5 { return exact(next + retained * (old - next)); }
+    exact(old + weight * (next - old))
+}
+
+impl EwmMean {
+    /// Give the newest observation weight alpha, with 0 < alpha <= 1.
+    /// Publish estimates once at least minimum present values have arrived.
+    pub fn new(alpha: f64, minimum: usize) -> Result<Self, EwmError>
+        ensures { result ≡ specs.ewm_new alpha minimum }
+    {
+        if !(alpha > 0.0 && alpha <= 1.0) { return Err(EwmError::InvalidAlpha); }
+        if minimum == 0 { return Err(EwmError::ZeroMinimum); }
+        Ok(Self { alpha, minimum, seen: 0, level: 0.0 })
+    }
+
+    /// Total number of present values across all successful updates.
+    pub fn count(&self) -> usize
+        ensures { result ≡ self.now.seen }
+    {
+        self.seen
+    }
+
+    /// Latest estimate, including after a gap. Hidden during warm-up.
+    pub fn mean(&self) -> Option<f64>
+        ensures { result ≡ specs.ewm_mean self.now }
+    {
+        if self.seen < self.minimum { None } else { Some(self.level) }
+    }
+
+    /// Return the next state and the output for this row. Null emits null
+    /// without changing the state. The first observation initializes the mean.
+    pub fn push(self, cell: Option<f64>) -> Result<(Self, Option<f64>), EwmError>
+        ensures { result ≡ specs.ewm_push self cell }
+    {
+        let Some(value) = cell else { return Ok((self, None)); };
+        if !value.is_finite() { return Err(EwmError::NonFinite); }
+        let Some(seen) = self.seen.checked_add(1) else { return Err(EwmError::CountOverflow); };
+        let level = if self.seen == 0 { value } else { blend(self.level, value, self.alpha) };
+        if !level.is_finite() { return Err(EwmError::Overflow); }
+        let state = Self { alpha: self.alpha, minimum: self.minimum, seen, level };
+        Ok((state, state.mean()))
+    }
+
+    /// Run a nullable Float64 column from this checkpoint in row order.
+    /// An error leaves the caller's checkpoint intact.
+    pub fn update(self, cells: &[Option<f64>]) -> Result<(Self, Vec<Option<f64>>), EwmError>
+        ensures { result ≡ specs.ewm_rows self cells.now [] }
+    {
+        let mut state = self;
+        let mut output = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let (next, value) = state.push(*cell)?;
+            state = next;
+            output.push(value);
+        }
+        Ok((state, output))
+    }
+}

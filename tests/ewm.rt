@@ -1,0 +1,62 @@
+use dataframe::{Column, EwmError, EwmMean, RecordBatch};
+
+fn readings(values: Vec<Option<f64>>) -> RecordBatch {
+    RecordBatch::new(vec![("reading".to_string(), Column::Float64(values))]).unwrap()
+}
+
+fn main() {
+    let first = readings(vec![None, Some(20.0), None]);
+    let second = readings(vec![Some(8.0), Some(-3.0), None]);
+    let third = readings(vec![None, Some(27.0), Some(12.0), None, Some(-9.0)]);
+    let initial = EwmMean::new(0.25, 2).unwrap();
+    let (a, one) = initial.update(first.float64("reading").unwrap()).unwrap();
+    assert_eq!(one, vec![None, None, None]);
+    assert_eq!(a.count(), 1);
+    assert_eq!(a.mean(), None);
+    let (b, two) = a.update(second.float64("reading").unwrap()).unwrap();
+    assert_eq!(two, vec![Some(17.0), Some(12.0), None]);
+    assert_eq!(b.count(), 3);
+    assert_eq!(b.mean(), Some(12.0));
+    let (c, three) = b.update(third.float64("reading").unwrap()).unwrap();
+    assert_eq!(three, vec![None, Some(15.75), Some(14.8125), None, Some(8.859375)]);
+    assert_eq!(c.count(), 6);
+    assert_eq!(c.mean(), Some(8.859375));
+    let rows = [None, Some(20.0), None, Some(8.0), Some(-3.0), None, None, Some(27.0), Some(12.0), None, Some(-9.0)];
+    let (whole, expected) = initial.update(&rows).unwrap();
+    assert_eq!(whole, c);
+    for split in 0usize..12 {
+        let (prefix, before) = initial.update(&rows[0..split]).unwrap();
+        let (final_state, after) = prefix.update(&rows[split..11]).unwrap();
+        assert_eq!(final_state, whole);
+        assert_eq!(before.as_slice(), &expected[0..split]);
+        assert_eq!(after.as_slice(), &expected[split..11]);
+    }
+    // Direct geometric weights from ewm_reference.py, with a non-dyadic alpha.
+    let (_, actual) = EwmMean::new(0.3, 2).unwrap().update(&rows).unwrap();
+    let want = [None, None, None, Some(16.4), Some(10.58), None, None, Some(15.506), Some(14.4542), None, Some(7.41794)];
+    for i in 0usize..11 {
+        match want[i] {
+            None => assert_eq!(actual[i], None),
+            Some(x) => assert!((actual[i].unwrap() - x).abs() < 1e-13),
+        }
+    }
+    let (_, quick) = EwmMean::new(0.875, 2).unwrap().update(&rows).unwrap();
+    assert_eq!(quick, vec![None, None, None, Some(9.5), Some(-1.4375), None, None, Some(23.4453125), Some(13.4306640625), None, Some(-6.1961669921875)]);
+    let (carry, value) = c.push(None).unwrap();
+    assert_eq!(carry, c);
+    assert_eq!(value, None);
+    let (_, latest) = EwmMean::new(1.0, 1).unwrap().update(&[Some(1e308), None, Some(-1.0)]).unwrap();
+    assert_eq!(latest, vec![Some(1e308), None, Some(-1.0)]);
+    let (balanced, _) = EwmMean::new(0.5, 1).unwrap().update(&[Some(-1e308), Some(1e308)]).unwrap();
+    assert_eq!(balanced.mean(), Some(0.0));
+    for bad in [0.0, -0.1, 1.01, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(EwmMean::new(bad, 2), Err(EwmError::InvalidAlpha));
+    }
+    assert_eq!(EwmMean::new(0.5, 0), Err(EwmError::ZeroMinimum));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(b.update(&[Some(10.0), Some(bad)]), Err(EwmError::NonFinite));
+        assert_eq!(b.mean(), Some(12.0));
+        assert_eq!(b.count(), 3);
+    }
+    println!("ok exponential mean, nullable gaps and every batch boundary");
+}

@@ -1,0 +1,55 @@
+-- A checkpoint and the next batch give the concatenated run, even when
+-- the first error occurs on the other side of the boundary.
+mod EwmBatches where
+from Rattle.dataframe.specs.Ewm use EwmStep, EwmBatch, ewm_push, ewm_rows, ewm_then
+from Rattle.dataframe.types use ewm-EwmMean, ewm-EwmError
+from RattleGenerated.Prelude use Err, Ok, Option, Result
+from RattleIeee.Float use Float
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Path use ◌≡◌, ap, refl, sym, ◌∙◌
+
+abbrev Cells : Type 0
+Cells = List (Option Float)
+
+abbrev prepend : Cells → EwmBatch → EwmBatch
+prepend prefix (Err e) = Err e
+prepend prefix (Ok it) = Ok (it.0, prefix ++ it.1)
+
+abbrev pub resume : EwmBatch → Cells → EwmBatch
+resume (Err e) right = Err e
+resume (Ok it) right = prepend it.1 (ewm_rows it.0 right [])
+
+-- Commuting a continuation past one checked step requires a proof only
+-- for a successful update. A failure stops both executions immediately.
+through : (step : Result EwmStep ewm-EwmError) (left right : EwmStep → EwmBatch)
+  (finish : EwmBatch → EwmBatch) → ((e : ewm-EwmError) → finish (Err e) ≡ Err e)
+  → ((it : EwmStep) → left it ≡ finish (right it))
+  → ewm_then step left ≡ finish (ewm_then step right)
+through (Err e) left right finish failed each = sym (failed e)
+through (Ok it) left right finish failed each = each it
+
+prefix-run : (state : ewm-EwmMean) (rows prefix done : Cells)
+  → ewm_rows state rows (prefix ++ done) ≡ prepend prefix (ewm_rows state rows done)
+prefix-run state [] prefix done = refl
+prefix-run state (x ∷ xs) prefix done =
+  through (ewm_push state x)
+    (λ it. ewm_rows it.0 xs ((prefix ++ done) ++ [ it.1 ]))
+    (λ it. ewm_rows it.0 xs (done ++ [ it.1 ]))
+    (prepend prefix) (λ e. refl) λ it.
+      ap (ewm_rows it.0 xs) (append_assoc prefix done [ it.1 ])
+      ∙ prefix-run it.0 xs prefix (done ++ [ it.1 ])
+
+run-both : (state : ewm-EwmMean) (left right done : Cells)
+  → ewm_rows state (left ++ right) done ≡ resume (ewm_rows state left done) right
+run-both state [] right done =
+  ap (ewm_rows state right) (sym (append-nil done)) ∙ prefix-run state right done []
+run-both state (x ∷ xs) right done =
+  through (ewm_push state x)
+    (λ it. ewm_rows it.0 (xs ++ right) (done ++ [ it.1 ]))
+    (λ it. ewm_rows it.0 xs (done ++ [ it.1 ]))
+    (λ batch. resume batch right) (λ e. refl) λ it.
+      run-both it.0 xs right (done ++ [ it.1 ])
+
+pub batch-equivalence : (state : ewm-EwmMean) (left right : Cells)
+  → ewm_rows state (left ++ right) [] ≡ resume (ewm_rows state left []) right
+batch-equivalence state left right = run-both state left right []

@@ -399,6 +399,53 @@ Intervals start at multiples of `width`, include the left endpoint and exclude t
 
 The key is `()` for an ungrouped frame. A failure returns no partial table. The methods borrow the input and buffer only projected timestamp/value pairs for one group at a time.
 
+### Exponentially weighted mean
+
+On unreleased main, use `EwmMean` for one ordered stream of nullable
+`Float64` measurements. Carry the returned state into the next batch.
+Use a separate state for each independent stream.
+
+```rust
+use dataframe::EwmMean;
+
+let initial = EwmMean::new(0.25, 2).unwrap();
+let (a, first) = initial.update(&[None, Some(20.0), None]).unwrap();
+assert_eq!(first, vec![None, None, None]);
+let (b, second) = a.update(&[Some(8.0), Some(-3.0), None]).unwrap();
+assert_eq!(second, vec![Some(17.0), Some(12.0), None]);
+assert_eq!(b.count(), 3);
+assert_eq!(b.mean(), Some(12.0));
+```
+
+Pass `batch.float64("reading")?` to `update` to borrow a named column,
+or use `push(cell)` for a single row. Both return the next state and
+the output. Each present value advances the count by one. The first
+sets the mean. Each later value x gives (1 − α) × previous + α × x.
+A null emits null and leaves the entire state unchanged. Decay counts
+observations, so a long gap and a short gap have the same effect.
+
+The minimum counts present values across batches. Before reaching it,
+`mean()` and row outputs are `None` while the estimate accumulates.
+After reaching it, `mean()` retains the latest estimate even on a null
+row. An empty batch returns the same state and no rows. Both operations
+take a copy of the starting state, so a failed batch returns no partial
+output and leaves the checkpoint available for retry.
+
+| `EwmError` | Cause |
+| --- | --- |
+| `InvalidAlpha` | α outside (0, 1], including NaN or infinity |
+| `ZeroMinimum` | Requested minimum of zero |
+| `NonFinite` | A present value is NaN or infinite |
+| `CountOverflow` | The next count would exceed `usize::MAX` |
+| `Overflow` | The computed estimate is non-finite |
+
+At α = 1 each observation replaces the estimate. Otherwise the binary64
+calculation interpolates from the nearer endpoint or weights opposite signs
+separately to avoid an overflowing difference. Very small updates may round
+away. The state uses constant space. Updating n rows takes O(n) work and
+produces n nullable values. See the [batch-boundary tests](tests/ewm.rt)
+and [direct geometric weights](tests/ewm_reference.py).
+
 ## Reshaping
 
 `df.pivot(row_key, column_key, value)` returns a `Result<PivotTable<R, C, V>, DuplicateCell<R, C>>`. A repeated coordinate fails even if both values are equal. Aggregate repeated coordinates first if they should share a cell.
