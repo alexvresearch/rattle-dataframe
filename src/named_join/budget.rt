@@ -11,7 +11,7 @@ use std::path::Path;
 
 ghost { from native.List use get_or, set };
 ghost { from Prim.Native.Nat use ◌≤◌ };
-ghost { from RattleGenerated.Prelude use Some, None, Err, Ok, true, false, ⊤ };
+ghost { from RattleGenerated.Prelude use Some, None, Err, Ok, true, false, [], ⊤ };
 
 #[derive(Debug, PartialEq, Drop)]
 pub enum BudgetJoinError {
@@ -134,20 +134,15 @@ fn build(right: &[Option<i64>], disk: bool, path: &Path)
 }
 
 #[unconfined]
-fn successor(links: &mut Links, rows: usize, j: usize) -> Option<usize>
+fn successor(file: &mut File, rows: usize, j: usize) -> Option<usize>
     ensures { elim result [ Some next ↦ specs.budget_next j rows next ≡ Some next | None ↦ ⊤ ] }
+    ensures decoded { elim result [ Some next ↦ specs.DecodedLink rows j next | None ↦ ⊤ ] }
 {
     let offset = address(rows, j)?;
-    let next = match links {
-        Links::Memory(v) => index::place(v, offset / 8),
-        Links::Disk(file) => {
-            let mut word = [0u8; 8];
-            if file.seek(SeekFrom::Start(offset as u64)).ok()? != offset as u64 { return None; }
-            file.read_exact(&mut word).ok()?;
-            u64::from_le_bytes(word) as usize
-        }
-    };
-    checked_next(j, rows, next)
+    let mut word = [0u8; 8];
+    if file.seek(SeekFrom::Start(offset as u64)).ok()? != offset as u64 { return None; }
+    file.read_exact(&mut word).ok()?;
+    checked_next(j, rows, u64::from_le_bytes(word) as usize)
 }
 
 fn emit(out: &mut Pairs, options: &JoinOptions, i: usize, j: usize) -> Result<(), Stop>
@@ -162,29 +157,58 @@ fn emit(out: &mut Pairs, options: &JoinOptions, i: usize, j: usize) -> Result<()
     Ok(())
 }
 
-#[unconfined]
-fn probe(links: &mut Links, right: &[Option<i64>], options: &JoinOptions, i: usize,
-         key: Option<i64>, start: usize, out: &mut Pairs) -> Result<(), Stop>
+// Classify a single visited candidate before any successor read. None
+// means a membership decision is final. Some carries the next seen flag.
+fn candidate(options: &JoinOptions, i: usize, j: usize, found: bool, hit: bool, out: &mut Pairs)
+    -> Result<Option<bool>, Stop>
     requires { length out.old.left ≤ options.now.max_rows }
-    ensures { length out.new.left ≤ options.now.max_rows }
+    ensures { specs.FileCandidate options.now i j found hit out.old out.new result }
+    ensures bounded { length out.new.left ≤ options.now.max_rows }
+{
+    if !hit { return Ok(Some(found)); }
+    if options.kind == NamedJoin::Anti { return Ok(None); }
+    if out.left.len() != MISSING { emit(out, options, i, j)?; }
+    if options.kind == NamedJoin::Semi { return Ok(None); }
+    Ok(Some(true))
+}
+
+// Only an exhausted chain can produce an unmatched row.
+fn exhausted(options: &JoinOptions, i: usize, found: bool, mut out: Pairs) -> Result<Pairs, Stop>
+    requires { length out.left ≤ options.now.max_rows }
+    ensures { result ≡ specs.resident_take options.now out (specs.resident_pending options.now.kind i found []) }
+    ensures bounded { elim result [ Ok it ↦ length it.left ≤ options.now.max_rows | Err _ ↦ ⊤ ] }
+{
+    if !found && matches!(options.kind, NamedJoin::Left | NamedJoin::Anti | NamedJoin::Full)
+        && out.left.len() != MISSING {
+        emit(&mut out, options, i, MISSING)?;
+    }
+    Ok(out)
+}
+
+#[unconfined]
+fn probe(file: &mut File, right: &[Option<i64>], options: &JoinOptions, i: usize,
+         key: Option<i64>, start: usize, mut out: Pairs) -> Result<Pairs, Stop>
+    requires { length out.left ≤ options.now.max_rows }
+    ensures { specs.FileProbe options.now right.now i key start out result }
+    ensures disk_bound { elim result [ Ok it ↦ length it.left ≤ options.now.max_rows | Err _ ↦ ⊤ ] }
 {
     let mut j = start;
     let mut found = false;
-    while j != MISSING {
+    let mut fuel = right.len();
+    while fuel > 0 && j != MISSING {
         if j >= right.len() { return Err(Stop::Storage); }
-        if matches(options.nulls_equal, key, right[j]) {
-            found = true;
-            if options.kind == NamedJoin::Anti { return Ok(()); }
-            emit(out, options, i, j)?;
-            if options.kind == NamedJoin::Semi { return Ok(()); }
+        let hit = matches(options.nulls_equal, key, resident::key(right, j));
+        match candidate(options, i, j, found, hit, &mut out) {
+            Ok(Some(seen)) => found = seen,
+            Ok(None) => return Ok(out),
+            Err(error) => return Err(error),
         }
-        let Some(next) = successor(links, right.len(), j) else { return Err(Stop::Storage); };
+        let Some(next) = successor(file, right.len(), j) else { return Err(Stop::Storage); };
         j = next;
+        fuel -= 1;
     }
-    if !found && matches!(options.kind, NamedJoin::Left | NamedJoin::Anti) {
-        emit(out, options, i, MISSING)?;
-    }
-    Ok(())
+    if j != MISSING { return Err(Stop::Storage); }
+    exhausted(options, i, found, out)
 }
 
 #[unconfined]
@@ -192,16 +216,23 @@ fn pairs(left: &[Option<i64>], right: &[Option<i64>], options: &JoinOptions, dis
     -> Result<Pairs, Stop>
     ensures { elim result [ Ok it ↦ (length it.left ≤ options.now.max_rows) × (it.tail ≡ length it.left) | Err _ ↦ ⊤ ] }
     ensures exact { disk ≡ false → result ≡ specs.resident_pairs options.now left.now right.now }
+    ensures traced { disk ≡ true → specs.FileRun options.now left.now right.now result }
 {
-    let (heads, mut links) = build(right, disk, path)?;
-    if let Links::Memory(words) = &links {
-        return resident::run(left, right, options, &heads, words);
-    }
+    let (heads, links) = build(right, disk, path)?;
+    let mut file = match links {
+        Links::Memory(words) => return resident::run(left, right, options, &heads, &words),
+        Links::Disk(file) => file,
+    };
     let mut out = Pairs { left: Vec::new(), right: Vec::new(), tail: 0 };
-    for i in 0..left.len() {
-        let key = cell(left, i);
+    let mut i = 0usize;
+    while i < left.len() {
+        let key = resident::key(left, i);
         let start = index::place(&heads, bucket(key));
-        probe(&mut links, right, options, i, key, start, &mut out)?;
+        match probe(&mut file, right, options, i, key, start, out) {
+            Ok(next) => out = next,
+            Err(error) => return Err(error),
+        }
+        i += 1;
     }
     out.tail = out.left.len();
     Ok(out)

@@ -66,14 +66,22 @@ matching column heights and a supported kind. Errors from the ordinary
 join are wrapped in `BudgetJoinError::Join`. The probe follows at most
 one link per right row and allocates no additional index.
 
-For spilled data, [ReadBack](../proofs/BudgetReplay.antt) means that
-reading slot `k` returns the bucket head just before inserting right row
-`right.len() - 1 - k`. The replay theorem compares this sequence with
-the same ordinary join, including output limits. This is a theorem about
-replaying a complete vector of observed words, one per right row. The file API has no read trace or
-read-after-write guarantee. The executable file branch retains a bounded
-gather contract and relies on the storage and differential tests below
-to check the connection to replay.
+For a spilled join, the [file theorem](../proofs/FileTrace.antt)
+uses the same layout and size premises. It also needs each decoded link
+to agree with the word for its slot. At right row `j`, slot
+`right.len() - 1 - j` should contain the previous head of that bucket
+when `j` was inserted. This condition applies on every visit, including
+a repeated read of the same slot. Unvisited slots have no condition.
+
+The contract records those visits inside the proof. The program keeps
+no read log or second index. A collision consumes a link. A deciding
+Semi or Anti match and a rejected emission stop before the next read.
+For an output-limit error the proof includes the last partial probe.
+If every decoded link agrees and storage succeeds, the result agrees
+with `join_with`, including that error. All `Storage` outcomes fall
+outside this claim, including setup, seek, short-read and invalid-link
+failures. The file API supplies no read-after-write guarantee. A corrupt
+but forward-pointing link can pass validation and violate the premise.
 
 Run `./run tests/budget_join.rt` to compare memory and disk results.
 The [Linux short-write test](../tests/spill_fault/README.md) checks the

@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
-from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
 from Rattle.core.specs.Numbers.Int use magnitude
 from Rattle.dataframe.specs.Assembly use Keys, KeyColumns, keys_fault, layout, shared_names, assembled
 from Rattle.dataframe.specs.Columns use Table
@@ -143,6 +143,105 @@ BudgetGather limit names keys left right answer =
         × (answer ≡ budget_result pairs names keys left right)
   ]
 
+-- A read is counted only after a successful address check, complete
+-- eight-byte transfer and link validation. The witness stores the physical
+-- word index and the decoded successor, newest first, including repeated
+-- visits to the same slot. No statement about OS persistence is assumed.
+abbrev pub DecodedLink : ℕ → ℕ → ℕ → Type 0
+DecodedLink rows j next = (budget_address rows j ≡ Some ((rows - 1 - j) * 8))
+  × (budget_next j rows next ≡ Some next)
+
+abbrev pub SlotReads : Type 0
+SlotReads = List (ℕ × ℕ)
+
+abbrev pub FileLog : Type 0
+FileLog = List SlotReads
+
+-- A single candidate contributes only its own match. A collision leaves
+-- the output and the seen flag alone. Membership never reads past a hit.
+abbrev pub file_choice : named_join-NamedJoin → Bool → Bool → Option Bool
+file_choice kind seen hit = cond hit (cond (is_membership kind) None (Some true)) (Some seen)
+
+abbrev pub FileCandidate : named_join-JoinOptions → ℕ → ℕ → Bool → Bool → named_join-Pairs → named_join-Pairs
+    → Result (Option Bool) named_join-budget-Stop → Type 0
+FileCandidate o i j seen hit before after result =
+  let one = cond hit (row_matches o.kind i [ j ]) [] in
+  (resident_take o before one ≡ elim result [ Err e ↦ Err e | Ok _ ↦ Ok after ])
+  × elim result [ Err e ↦ e ≡ named_join-budget-Stop.Limit | Ok next ↦ next ≡ file_choice o.kind seen hit ]
+
+abbrev pub file_hit : named_join-JoinOptions → Values → Option ℤ → ℕ → Bool
+file_hit o r key j = integers_match o.nulls_equal key (cell_of r j)
+
+-- The open part of one probe. Its only extension consumes the next
+-- decoded link of the CURRENT candidate, never an arbitrary unused slot.
+pub data FileWalk (o : named_join-JoinOptions) (r : Values) (i : ℕ) (key : Option ℤ)
+    (start : ℕ) (initial : named_join-Pairs) : ℕ → ℕ → Bool → named_join-Pairs → SlotReads → Type 0 where
+  first_slot : FileWalk o r i key start initial (length r) start false initial []
+  follow_slot : {fuel j next : ℕ} {seen found : Bool} {before after : named_join-Pairs} {reads : SlotReads}
+    → FileWalk o r i key start initial (suc fuel) j seen before reads
+    → eqb j missing ≡ false → j < length r
+    → FileCandidate o i j seen (file_hit o r key j) before after (Ok (Some found))
+    → DecodedLink (length r) j next
+    → FileWalk o r i key start initial fuel next found after ((length r - 1 - j, next) ∷ reads)
+
+-- Exhaustion may emit an unmatched left row. Otherwise a stop is the
+-- terminal membership decision or the first rejected emission. Neither
+-- consumes a link from the stopping candidate.
+abbrev pub FileStop : named_join-JoinOptions → Values → ℕ → Option ℤ → ℕ → ℕ → Bool → named_join-Pairs → Resident → Type 0
+FileStop o r i key fuel j seen before result = cond (eqb j missing)
+  (resident_take o before (resident_pending o.kind i seen []) ≡ result)
+  ((0 < fuel) × (j < length r) × (after : named_join-Pairs) × elim result [
+    Err e ↦ FileCandidate o i j seen (file_hit o r key j) before after (Err e)
+  | Ok out ↦ FileCandidate o i j seen (file_hit o r key j) before after (Ok None) × (after ≡ out) ])
+
+abbrev pub FileRow : named_join-JoinOptions → Values → ℕ → Option ℤ → ℕ → named_join-Pairs → Resident → SlotReads → Type 0
+FileRow o r i key start initial result reads =
+  (fuel j : ℕ) × (seen : Bool) × (before : named_join-Pairs)
+  × FileWalk o r i key start initial fuel j seen before reads × FileStop o r i key fuel j seen before result
+
+abbrev pub FileProbe : named_join-JoinOptions → Values → ℕ → Option ℤ → ℕ → named_join-Pairs → Resident → Type 0
+FileProbe _ _ _ _ _ _ (Err named_join-budget-Stop.Storage) = ⊤
+FileProbe o r i key start initial result =
+  (reads : SlotReads) × FileRow o r i key start initial result reads
+
+abbrev pub file_head : Values → Option ℤ → ℕ
+file_head r key = get_or (resident_heads (cell_of r) 0 (length r)) (budget_bucket key) missing
+
+abbrev pub file_row_at : named_join-JoinOptions → Values → Values → ℕ → named_join-Pairs → Resident → SlotReads → Type 0
+file_row_at o l r i before = FileRow o r i (cell_of l i) (file_head r (cell_of l i)) before
+
+abbrev pub file_empty : named_join-Pairs
+file_empty = record { left = []; right = []; tail = 0 }
+
+abbrev pub file_tail : named_join-Pairs → named_join-Pairs
+file_tail out = record { left = out.left; right = out.right; tail = length out.left }
+
+pub data FileRows (o : named_join-JoinOptions) (l r : Values) : ℕ → named_join-Pairs → FileLog → Type 0 where
+  first_probe : FileRows o l r 0 file_empty []
+  next_probe : {i : ℕ} {before after : named_join-Pairs} {log : FileLog} {reads : SlotReads}
+    → FileRows o l r i before log → i < length l → file_row_at o l r i before (Ok after) reads
+    → FileRows o l r (i + 1) after (reads ∷ log)
+
+-- A read failure, including a short read, gives Storage. No equality
+-- follows for that outcome. A limit has a possibly partial final probe.
+abbrev pub FileRun : named_join-JoinOptions → Values → Values → Resident → Type 0
+FileRun o l r (Err named_join-budget-Stop.Storage) = ⊤
+FileRun o l r (Err named_join-budget-Stop.Limit) =
+  (i : ℕ) × (before : named_join-Pairs) × (log : FileLog) × (reads : SlotReads)
+  × FileRows o l r i before log × (i < length l)
+  × file_row_at o l r i before (Err named_join-budget-Stop.Limit) reads
+FileRun o l r (Ok pairs) =
+  (out : named_join-Pairs) × (log : FileLog) × FileRows o l r (length l) out log × (pairs ≡ file_tail out)
+
+-- Keep the bounded gather witness and the traced run indexed by the
+-- very same step, including the branch that maps Stop::Limit.
+abbrev pub FileGather : named_join-JoinOptions → Values → Values → List (Option (List ℕ)) → Keys → Table → Table → Answer → Type 0
+FileGather o l r names keys left right answer =
+  (step : Resident) × FileRun o l r step × elim step as (λ _. Type 0) [
+      Err stop ↦ answer ≡ Err (budget_failure stop o.max_rows)
+    | Ok pairs ↦ (length pairs.left ≤ o.max_rows) × (pairs.tail ≡ length pairs.left)
+        × (answer ≡ budget_result pairs names keys left right) ]
+
 abbrev pub BudgetReady : named_join-JoinOptions → Keys → Table → Table → ℕ → KeyColumns → List (Option (List ℕ)) → Answer → Type 0
 BudgetReady options keys left right bytes columns names answer =
   elim (keeps_right options.kind) as (λ _. Type 0) [
@@ -152,7 +251,7 @@ BudgetReady options keys left right bytes columns names answer =
       | Some both ↦ elim (budget_disk bytes (length both.1)) as (λ _. Type 0) [
           Err e ↦ answer ≡ Err e
         | Ok disk ↦ elim disk as (λ _. Type 0) [
-              true ↦ BudgetGather options.max_rows names keys left right answer
+              true ↦ FileGather options both.0 both.1 names keys left right answer
             | false ↦ (answer ≡ resident_answer options names keys left right both.0 both.1)
                 × BudgetGather options.max_rows names keys left right answer ] ]
     ]
