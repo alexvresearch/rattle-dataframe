@@ -918,9 +918,10 @@ To import an integer ledger, pass each entry from
 `batch.int64("cents")?` to `push_units` with the source's declared
 scale. This keeps every digit without converting through floating
 point. Keep the declaration alongside the data when exporting the
-coefficients. `DecimalColumn` is a standalone type. `RecordBatch`,
-compact columns and file schemas have no decimal variant. See the
-[ledger example](tests/decimal.rt) for a transaction above 2⁵³ minor units.
+coefficients. `RecordBatch` and `CompactBatch` have no flat decimal
+column. For a list of amounts, the [fees example](docs/columnar.md#move-exact-fees-between-formats)
+moves a value above 2⁵³ cents through JSON Lines, Arrow IPC and Parquet.
+For standalone amounts see the [ledger example](tests/decimal.rt).
 
 ### Lists and structs
 

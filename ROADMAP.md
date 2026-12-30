@@ -4,6 +4,12 @@
 
 ## On main after 0.4.0
 
+[Move exact fees between formats](docs/columnar.md#move-exact-fees-between-formats)
+as decimal lists with two fractional digits. Compare the [supported list and record
+layouts](API.md#lists-and-structs) before choosing a reader. For example,
+two list levels work with integer, floating-point or text items in JSON
+Lines and Arrow IPC. Parquet accepts Int64 items at that depth.
+
 [Smooth a nullable measurement stream](API.md#exponentially-weighted-mean)
 with one observation-based decay rate across batches.
 
@@ -80,7 +86,7 @@ unassigned priorities first within a deadline.
 ## Next
 
 1. Apply SQL filters and projections during file scans before materializing a table.
-2. Nested columns in Arrow and Parquet.
+2. Extend nested exchange beyond the [listed layouts](API.md#lists-and-structs). Records inside lists remain unsupported.
 
 ## New in 0.3
 
@@ -158,7 +164,7 @@ native x86-64 before generalizing from translated Docker measurements.
 
 1. **Sort and rank named columns.** Measure sorting and grouped ranking on long runs, random keys and duplicate-heavy partitions.
 2. **Aggregate duplicate pivot cells.** Offer explicit sum and count alongside strict duplicate rejection. Check overflow and distinguish empty groups from groups with only null values.
-3. **Compound scan filters.** Combine predicates with three-valued Boolean logic. Use Parquet statistics only when excluding a row group cannot change the result. Check output parity and bytes read on selective and unselective files.
+3. **Broader scan pruning.** Extend [paired comparisons on one integer column](docs/scans.md#inspect-a-parquet-query) to more predicates. Keep error order and check output parity and bytes read on selective and unselective files.
 
 These features are candidates for a future minor release. Each needs a documented null policy, reference results and measurements on different input distributions.
 
@@ -179,13 +185,13 @@ columns. A method with a similar name can have different ordering, type and erro
 | Statistics | Variance, correlation and [windows](https://pandas.pydata.org/docs/user_guide/window.html) | Statistical expressions and rolling aggregates | [Summaries](API.md#numeric-summaries), [dispersion and Pearson correlation](API.md#variance-and-correlation), [correlation matrices](API.md#correlation-matrices), [recursive mean](API.md#exponentially-weighted-mean) | Time-based decay and exponentially weighted variance |
 | Join and reshape | [Merge](https://pandas.pydata.org/docs/reference/api/pandas.merge.html), pivot, melt and explode | [Joins](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), pivots, unpivot and explode | [Named joins](docs/named-joins.md), [file joins](docs/file-joins.md), [typed joins](API.md#joins), row pivots, [named pivot](API.md#pivot-named-columns) and [named unpivot](API.md#unpivot-named-columns) | Named column pivots with aggregation, outer joins in scans |
 | Time series | [Datetime indexes and resampling](https://pandas.pydata.org/docs/user_guide/timeseries.html) | Temporal types and [dynamic grouping](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.group_by_dynamic.html) | [Grouped as-of joins](docs/asof.md), [local calendar grouping](docs/dates.md#group-utc-events-by-local-day), [named-zone conversion](docs/dates.md#convert-a-named-zone), [time windows and resampling](docs/time-windows.md), [local rolling windows](docs/time-windows.md#roll-by-local-day-or-month) | Calendar windows directly in file scans |
-| Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [compact fixed-width types](docs/compact.md), [bounded regular expressions](examples/regex/README.md), [fixed-scale decimals](API.md#fixed-scale-decimals), [standalone lists and structs](API.md#lists-and-structs) | Character classes, flat decimal fields, nested struct fields and file exchange |
-| File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc) and [projected Parquet reads](API.md#parquet) | Nested JSON and database adapters |
-| Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [multi-file scans](docs/files.md) with Parquet projection and integer pruning | Compound predicates, page-level skipping and spilling large right tables to disk |
+| Text and types | String, [categorical](https://pandas.pydata.org/docs/user_guide/categorical.html) and extension types | String, [categorical](https://docs.pola.rs/user-guide/expressions/categorical-data-and-enums/), decimal and nested types | [Nullable strings and categories](docs/text.md), [compact fixed-width types](docs/compact.md), [bounded regular expressions](examples/regex/README.md), [fixed-scale decimals](API.md#fixed-scale-decimals), [lists and structs by format](API.md#lists-and-structs) | Character classes, flat decimal fields and records inside lists |
+| File exchange | [CSV, Parquet, JSON, SQL and more](https://pandas.pydata.org/docs/user_guide/io.html) | [File and database readers](https://docs.pola.rs/user-guide/io/) | [CSV](API.md#csv), [JSON Lines](docs/jsonl.md), [Arrow IPC](API.md#arrow-ipc), [projected Parquet reads](API.md#parquet) and [database cursor pages](examples/database/README.md) | Arbitrary nesting and live database drivers |
+| Execution | Eager operations and chunked readers | [Lazy optimization](https://docs.pola.rs/user-guide/lazy/optimizations/) and [streaming](https://docs.pola.rs/user-guide/concepts/streaming/) | [Lazy row pipelines](API.md#lazy-execution) and [multi-file scans](docs/files.md) with [compound filters](docs/expressions.md#combine-conditions), [selective integer reads](docs/reading.md#read-integer-pairs-by-key) and [disk-backed join links](docs/budget-join.md) | General page skipping and joins where the right table exceeds memory |
 
 ## Longer term
 
 - **Query planning.** Reuse common subexpressions across projections, filters and aggregations. Track peak memory for intermediate results.
-- **Interoperability.** Add nested data with independent round-trip fixtures. Keep unsupported logical types explicit.
+- **Interoperability.** Check each additional nested layout against independent files in both directions. Include null parents, empty lists and malformed offsets.
 - **Verification.** Extend [AnTT coverage](API.md#proofs) from rolling window alignment to the integer totals themselves. Add contracts for stable top-k selection, row-aligned grouping, column expressions, named joins and file round trips.
-- **Scale.** Track peak memory and elapsed time on compact and sparse keys, wide files and large joins. Establish a single-thread baseline before evaluating parallel execution.
+- **Scale.** Track peak memory and elapsed time on compact and sparse keys, wide files and large joins. Repeat the [serial and parallel invoice comparison](examples/parallel/README.md#invoice-independent-orders) on native x86-64.

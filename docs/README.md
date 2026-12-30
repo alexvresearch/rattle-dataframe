@@ -39,6 +39,7 @@ project, check the [compatibility policy](compatibility.md) and
 | Compute group transforms, variance, correlation and rolling statistics | [Grouping and time series](statistics.md) |
 | Match keys, align timestamps or reshape a table | [Joining and reshaping tables](joins.md) |
 | Clean and combine batches, convert files and read selected Parquet columns | [Arrow and Parquet](columnar.md) |
+| Preserve cents, empty lists and missing fees across three formats (main) | [Move exact fees between formats](columnar.md#move-exact-fees-between-formats) |
 | Read a contract and run the AnTT checker | [Formal verification](verification.md) |
 
 ## Choosing a table type

@@ -113,6 +113,47 @@ assert_eq!(restored[0].len(), 168);
 
 Parquet stores this repeated label once in a dictionary and writes an index for each row. Both readers expand dictionary values into ordinary columns. For Arrow IPC files, use `arrow::read_file` and `arrow::write_file` as in the [file converter](../examples/convert.rt).
 
+## Move exact fees between formats
+
+Available on `main` only. Declare precision 18 and scale 2 when reading
+[JSON Lines](jsonl_list_types.md#exact-decimal-lists). The first fee is
+one cent above 2⁵³ cents. It stays exact throughout the round trip.
+
+```rust
+use dataframe::{arrow, jsonl, parquet, DecimalType};
+
+let cents = DecimalType::new(18, 2).unwrap();
+let input = b"{\"fees\":[90071992547409.93,null,-1.2]}\n{}\n{\"fees\":[]}\n";
+let rows = jsonl::read_decimal_lists(input, "fees", cents, 3, 3).unwrap();
+let ipc = arrow::write_decimal_list_file(&rows, "fees", "amount", 4096).unwrap();
+let fees = arrow::read_decimal_list_file(&ipc, "fees", "amount", cents).unwrap();
+
+assert_eq!(parquet::write_decimal_lists("fees", &fees, 4), Err(parquet::Error::Limit));
+let file = parquet::write_decimal_lists("fees", &fees, 5).unwrap();
+let copy = parquet::read_decimal_lists(&file, "fees", cents, 5).unwrap();
+let amounts = copy.decimal_values().unwrap();
+assert_eq!(amounts.dtype(), cents);
+assert_eq!(amounts.units(), &[Some(9007199254740993), None, Some(-120)]);
+let lists = &copy.levels()[0];
+assert_eq!(lists.range(0).unwrap(), Some((0, 3)));
+assert_eq!(lists.range(1).unwrap(), None);
+assert_eq!(lists.range(2).unwrap(), Some((3, 3)));
+
+let expected = b"{\"fees\":[90071992547409.93,null,-1.20]}\n{\"fees\":null}\n{\"fees\":[]}\n";
+let output = jsonl::write_decimal_lists("fees", &copy, expected.len()).unwrap();
+assert_eq!(output.as_slice(), &expected[..]);
+```
+
+The JSON reader counts three rows and three items, including the null
+item. Parquet needs five level pairs because the missing list and the
+empty list each add a marker. The Arrow and JSON output limits count
+bytes. The JSON writer fills in the missing field with `null` and writes
+two fractional digits.
+
+This recipe uses one uncompressed [Arrow IPC batch](arrow_decimal_lists.md)
+and one nullable list. The [Parquet decimal writer](parquet_list_types.md#exact-decimal-lists)
+requires at least one row and precision 10–18.
+
 ## Read a list field from Arrow
 
 For one nullable list of nullable 64-bit integers, give the reader the
