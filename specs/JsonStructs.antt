@@ -1,0 +1,215 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Columns use Table, same_name, type_of
+from Rattle.dataframe.specs.Nested use nested_fields, nested_struct
+from Rattle.dataframe.specs.JsonObjects use FieldsRead, Filled, marked, seen_end
+from Rattle.dataframe.specs.JsonStreams use JsonSchema, json_checked, json_columns, json_next, line_limit
+from Rattle.dataframe.specs.JsonStrings use SeenAs, WholeString, string_of
+from Rattle.dataframe.specs.JsonText use Ends, after_space, comes
+from Rattle.dataframe.specs.JsonValues use InText, ValueText, seen_value, null_text
+from Rattle.dataframe.specs.JsonWriting use LineWritten, quoted_text
+from Rattle.dataframe.specs.TypedLists use typed_count
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, batch-RecordBatch, jsonl-Error, jsonl-object-Fault, jsonl-structs-Rows, jsonl-structs-StructError, jsonl-value-Value, nested-NestedColumn
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+abbrev Failure : Type 0
+Failure = jsonl-structs-StructError
+
+abbrev empty_parent : Failure
+empty_parent = jsonl-structs-StructError.Json (jsonl-Error.Schema (batch-BatchError.EmptyName 0))
+
+abbrev unsupported_child : List ℕ → List ℕ → Failure
+unsupported_child parent name = jsonl-structs-StructError.Child parent (jsonl-Error.UnsupportedType name)
+
+abbrev pub struct_check : List ℕ → Table → Result ⊤ Failure
+struct_check _ [] = Ok tt
+struct_check parent (named ∷ rest) = elim (type_of named.1) [
+    batch-DataType.Int64 ↦ struct_check parent rest
+  | batch-DataType.Float64 ↦ struct_check parent rest
+  | batch-DataType.Utf8 ↦ struct_check parent rest
+  | _ ↦ Err (unsupported_child parent named.0) ]
+
+abbrev syntax_at : ℕ → ℕ → Failure
+syntax_at line at = jsonl-structs-StructError.Json (jsonl-Error.Syntax line (typed_count at))
+
+abbrev pub StructMark : List ℕ → ℕ → ℕ → ℕ → Result ℕ Failure → Type 0
+StructMark text pos line byte result = (answer : Result ℕ ℕ) × Ends text answer (marked byte (drop pos text))
+  × (result ≡ elim answer [ Ok next ↦ Ok next | Err at ↦ Err (syntax_at line at) ])
+
+abbrev pub StructKey : List ℕ → ℕ → ℕ → List ℕ → Bool → Result ℕ Failure → Type 0
+StructKey text pos line parent seen result = (name : _) × SeenAs string_of text name (WholeString (drop pos text))
+  × elim name [
+      Err at ↦ result ≡ Err (syntax_at line at)
+    | Ok pair ↦ let field = string_of pair.0 in
+        cond (same_name field parent)
+          (cond seen (result ≡ Err (jsonl-structs-StructError.Json (jsonl-Error.DuplicateField line field)))
+            (StructMark text pair.1 line 58 result))
+          (result ≡ Err (jsonl-structs-StructError.Json (jsonl-Error.UnknownField line field))) ]
+
+abbrev pub struct_fault : List ℕ → ℕ → jsonl-object-Fault → Failure
+struct_fault parent line fault = jsonl-structs-StructError.Child parent (elim fault [
+    jsonl-object-Fault.Wrong at ↦ jsonl-Error.Syntax line (typed_count at)
+  | jsonl-object-Fault.Unknown name ↦ jsonl-Error.UnknownField line name
+  | jsonl-object-Fault.Duplicate name ↦ jsonl-Error.DuplicateField line name
+  | jsonl-object-Fault.Conversion name ↦ jsonl-Error.Conversion line name ])
+
+abbrev StructSpace : List ℕ → ℕ → ℕ → Type 0
+StructSpace text start pos = (start ≤ pos) × (pos ≤ length text) × (drop pos text ≡ after_space (drop start text))
+
+abbrev pub StructChildren : List ℕ → ℕ → ℕ → List ℕ → ℕ → Table → Result ℕ Failure → Table → Type 0
+StructChildren text pos line parent row before result after =
+  (opening : _) × StructMark text pos line 123 opening × elim opening [
+      Err error ↦ result ≡ Err error
+    | Ok start ↦ cond (comes 125 (drop start text))
+        ((after ≡ before) × StructMark text start line 125 result)
+        ((found : _) × FieldsRead row before (drop start text) (seen_end text found) after × elim found [
+            Err fault ↦ result ≡ Err (struct_fault parent line fault)
+          | Ok end ↦ (tail : ℕ) × StructSpace text end tail × (result ≡ Ok tail) ]) ]
+
+abbrev StructScalar : List ℕ → ℕ → ℕ → List ℕ → Result (Bool × ℕ) Failure → Type 0
+StructScalar text start line parent result =
+  (token : _) × ValueText (drop start text) (seen_value text token) × InText text token × elim token [
+      Err at ↦ result ≡ Err (syntax_at line at)
+    | Ok pair ↦ elim pair.0 [
+        jsonl-value-Value.Null ↦ (tail : ℕ) × StructSpace text pair.1 tail × (result ≡ Ok (false, tail))
+      | _ ↦ result ≡ Err (jsonl-structs-StructError.Json (jsonl-Error.Conversion line parent)) ] ]
+
+-- Missing and explicit null leave every child untouched until the null fill.
+-- The empty object takes the present branch even when no member was seen.
+abbrev pub StructBody : List ℕ → ℕ → ℕ → List ℕ → ℕ → Table → Result (Bool × ℕ) Failure → Table → Type 0
+StructBody text pos line parent row before result after = cond (comes 125 (drop pos text))
+  ((after ≡ before) × (result ≡ Ok (false, pos)))
+  ((name : _) × StructKey text pos line parent false name × elim name [
+      Err error ↦ result ≡ Err error
+    | Ok start ↦ cond (comes 123 (drop start text))
+        ((found : _) × StructChildren text start line parent row before found after ×
+          (result ≡ elim found [ Ok tail ↦ Ok (true, tail) | Err error ↦ Err error ]))
+        ((after ≡ before) × StructScalar text start line parent result) ])
+
+abbrev pub StructEnd : List ℕ → ℕ → ℕ → List ℕ → Result ⊤ Failure → Type 0
+StructEnd text pos line parent result = (name : Result ℕ Failure) ×
+  cond (comes 44 (drop pos text))
+    ((comma : _) × StructMark text pos line 44 comma × elim comma [
+        Err error ↦ name ≡ Err error | Ok next ↦ StructKey text next line parent true name ])
+    (name ≡ Ok pos) × elim name [
+      Err error ↦ result ≡ Err error
+    | Ok at ↦ (tail : _) × StructMark text at line 125 tail × elim tail [
+        Err error ↦ result ≡ Err error
+      | Ok n ↦ result ≡ cond (eqb n (length text)) (Ok tt) (Err (syntax_at line n)) ] ]
+
+abbrev pub StructRow : List ℕ → List ℕ → jsonl-structs-Rows → ℕ → Result ⊤ Failure → jsonl-structs-Rows → Type 0
+StructRow text parent rows limit result after =
+  let row = length rows.flags in
+  let line = typed_count row in
+  cond (leb limit row) (result ≡ Err (jsonl-structs-StructError.Rows line))
+    ((opening : _) × StructMark text 0 line 123 opening × elim opening [
+        Err error ↦ result ≡ Err error
+      | Ok pos ↦ (body : _) × (middle : Table) × StructBody text pos line parent row rows.columns body middle × elim body [
+          Err error ↦ result ≡ Err error
+        | Ok pair ↦ (closing : _) × StructEnd text pair.1 line parent closing × elim closing [
+            Err error ↦ result ≡ Err error
+          | Ok _ ↦ (filled : _) × Filled row middle filled after.columns × elim filled [
+              Err field ↦ result ≡ Err (unsupported_child parent field)
+            | Ok _ ↦ (result ≡ Ok tt) × (after.flags ≡ rows.flags ++ [ pair.0 ]) ] ] ] ])
+
+abbrev pub StructFinish : List ℕ → jsonl-structs-Rows → Result nested-NestedColumn Failure → Type 0
+StructFinish parent rows result = elim (json_checked rows.columns) [
+    Err cause ↦ result ≡ Err (jsonl-structs-StructError.Child parent cause)
+  | Ok columns ↦ (batch : batch-RecordBatch) × (batch.columns ≡ columns) ×
+      (result ≡ elim (nested_struct batch rows.flags) [
+         Ok column ↦ Ok column | Err error ↦ Err (jsonl-structs-StructError.Layout error) ]) ]
+
+pub data StructPrefix (input parent : List ℕ) (columns : Table) (limit : ℕ) : List ℕ → jsonl-structs-Rows → Type 0 where
+  no_struct_rows : {here : List ℕ} {rows : jsonl-structs-Rows}
+    → here ≡ input → rows.flags ≡ [] → rows.columns ≡ columns
+    → StructPrefix input parent columns limit here rows
+  next_struct_row : {here text rest : List ℕ} {before after : jsonl-structs-Rows}
+    → StructPrefix input parent columns limit here before → 0 < length here
+    → json_next (typed_count (length before.flags)) here ≡ Ok (text, rest)
+    → StructRow text parent before limit (Ok tt) after
+    → StructPrefix input parent columns limit rest after
+
+abbrev pub StructDecoded : List ℕ → List ℕ → Table → ℕ → Result nested-NestedColumn Failure → Type 0
+StructDecoded input parent columns limit result =
+  (here : List ℕ) × (rows : jsonl-structs-Rows) × StructPrefix input parent columns limit here rows ×
+  cond (eqb (length here) 0) (StructFinish parent rows result)
+    (elim (json_next (typed_count (length rows.flags)) here) [
+      Err e ↦ result ≡ Err (jsonl-structs-StructError.Json e)
+    | Ok pair ↦ (error : _) × (after : _) × StructRow pair.0 parent rows limit (Err error) after × (result ≡ Err error) ])
+
+abbrev pub StructsRead : List ℕ → List ℕ → JsonSchema → ℕ → Result nested-NestedColumn Failure → Type 0
+StructsRead input parent schema limit result = cond (eqb (length parent) 0) (result ≡ Err empty_parent)
+  (elim (json_checked (json_columns schema)) [
+      Err cause ↦ result ≡ Err (jsonl-structs-StructError.Child parent cause)
+    | Ok columns ↦ elim (struct_check parent columns) [
+        Err error ↦ result ≡ Err error
+      | Ok _ ↦ StructDecoded input parent columns limit result ] ])
+
+-- A null parent is representable exactly when no physical value is hidden.
+abbrev has_slot : {A : Type 0} → Option (Option A) → Bool
+has_slot (Some (Some _)) = true
+has_slot _ = false
+
+abbrev pub struct_present : batch-Column → ℕ → Bool
+struct_present (batch-Column.Int64 v) row = has_slot (get_elem? v row)
+struct_present (batch-Column.Float64 v) row = has_slot (get_elem? v row)
+struct_present (batch-Column.Utf8 v) row = has_slot (get_elem? v row)
+struct_present _ _ = true
+
+abbrev pub struct_masked : Table → ℕ → Option (List ℕ)
+struct_masked [] _ = None
+struct_masked (named ∷ rest) row = cond (struct_present named.1 row) (Some named.0) (struct_masked rest row)
+
+abbrev pub StructPayload : List ℕ → Table → ℕ → Bool → List ℕ → Result ⊤ Failure → List ℕ → Type 0
+StructPayload parent columns row valid before result after = cond valid
+  ((child : _) × LineWritten row columns child × elim child [
+      Err cause ↦ result ≡ Err (jsonl-structs-StructError.Child parent cause)
+    | Ok bytes ↦ (result ≡ Ok tt) × (after ≡ before ++ take (length bytes - 1) bytes) ])
+  (elim (struct_masked columns row) [
+      Some name ↦ result ≡ Err (jsonl-structs-StructError.Masked (row + 1) parent name)
+    | None ↦ (result ≡ Ok tt) × (after ≡ before ++ null_text) ])
+
+abbrev wide_struct : ℕ → Failure
+wide_struct line = jsonl-structs-StructError.Json (jsonl-Error.LineTooLarge line)
+
+abbrev StructComplete : ℕ → List ℕ → List ℕ → ℕ → Result ⊤ Failure → List ℕ → Type 0
+StructComplete line bytes prior budget result after =
+  let closed = bytes ++ [ 125 ] in
+  let full = closed ++ [ 10 ] in
+  cond (ltb line_limit (length closed)) (result ≡ Err (wide_struct line))
+    (cond (ltb (budget - length prior) (length full)) (result ≡ Err (jsonl-structs-StructError.Bytes line))
+      ((result ≡ Ok tt) × (after ≡ prior ++ full)))
+
+abbrev pub StructLine : List ℕ → Table → ℕ → Bool → List ℕ → ℕ → Result ⊤ Failure → List ℕ → Type 0
+StructLine parent columns row valid prior budget result after =
+  let line = row + 1 in
+  (fits : Bool) × cond fits
+    ((value : List ℕ) × (answer : _) × StructPayload parent columns row valid (([ 123 ] ++ quoted_text parent) ++ [ 58 ]) answer value
+      × elim answer [ Err error ↦ result ≡ Err error | Ok _ ↦ StructComplete line value prior budget result after ])
+    ((line_limit ≤ length (quoted_text parent)) × (result ≡ Err (wide_struct line)))
+
+pub data StructOutput (parent : List ℕ) (columns : Table) (flags : List Bool) (budget : ℕ)
+    : ℕ → List ℕ → Type 0 where
+  no_struct_bytes : {bytes : List ℕ} → bytes ≡ [] → StructOutput parent columns flags budget 0 bytes
+  add_struct_bytes : {row next : ℕ} {before after : List ℕ} {valid : Bool}
+    → StructOutput parent columns flags budget row before
+    → get_elem? flags row ≡ Some valid → StructLine parent columns row valid before budget (Ok tt) after
+    → next ≡ row + 1 → StructOutput parent columns flags budget next after
+
+abbrev pub StructEncoded : List ℕ → Table → List Bool → ℕ → Result (List ℕ) Failure → Type 0
+StructEncoded parent columns flags budget result = elim result [
+    Ok bytes ↦ StructOutput parent columns flags budget (length flags) bytes
+  | Err error ↦ (row : ℕ) × (prior after : List ℕ) × (valid : Bool) × StructOutput parent columns flags budget row prior
+      × (get_elem? flags row ≡ Some valid) × StructLine parent columns row valid prior budget (Err error) after ]
+
+abbrev pub StructsWritten : List ℕ → nested-NestedColumn → ℕ → Result (List ℕ) Failure → Type 0
+StructsWritten parent column budget result = cond (eqb (length parent) 0) (result ≡ Err empty_parent)
+  (let unsupported = result ≡ Err (jsonl-structs-StructError.Json (jsonl-Error.UnsupportedType parent)) in
+   cond (eqb (length column.levels) 0) (elim (nested_fields column.values) [
+      None ↦ unsupported
+    | Some pair ↦ elim (struct_check parent pair.0.columns) [
+        Err error ↦ result ≡ Err error
+      | Ok _ ↦ StructEncoded parent pair.0.columns pair.1 budget result ] ]) unsupported)

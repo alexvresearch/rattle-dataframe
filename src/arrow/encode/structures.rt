@@ -1,0 +1,169 @@
+//! Encode one nullable struct without filtering children at null parent rows.
+use super::{bits, blocks, emit, message, names_long, nodes, of_strings, record, spans};
+use super::build::{fields, link, places, set, table, vector};
+use super::lists::{append, flags, float_values, text_values, values};
+use crate::arrow::{BATCH, Block, Budget, Compression, Error, MAX_SCHEMA_NAMES, SCHEMA, VERSION};
+use crate::batch::count_nulls;
+use crate::{Column, NestedColumn};
+
+fn schema(bytes: &mut Vec<u8>, name: &str, columns: &[(String, Column)])
+    requires room { 28 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.struct_declaration name.now columns.now bytes.old }
+    ensures schema_grows { length bytes.old ≤ length bytes.new }
+{
+    let root = table(bytes, &[0, 4], 8);
+    link(bytes, 24, root);
+    vector(bytes, root + 4, 1);
+    let slot = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    // Field.children is slot five. Slot four (dictionary) stays absent.
+    let parent = table(bytes, &[4, 8, 9, 12, 0, 16], 20);
+    link(bytes, slot, parent);
+    set(bytes, parent + 8, &[1, 13]);
+    vector(bytes, parent + 4, name.len());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let detail = table(bytes, &[], 4);
+    link(bytes, parent + 12, detail);
+    let count = columns.len();
+    vector(bytes, parent + 16, count);
+    let child = bytes.len();
+    places(bytes, count);
+    fields(bytes, child, columns);
+}
+
+fn bitmap<T: Drop>(rows: &[Option<T>]) -> Vec<u8>
+    ensures { result ≡ specs.bitmap (specs.bitmap_len (length rows.now)) rows.now }
+{
+    let mut out = Vec::new();
+    bits(&mut out, rows);
+    out
+}
+
+fn child(state: (Vec<u8>, Vec<(usize, usize)>), column: &Column) -> Result<(Vec<u8>, Vec<(usize, usize)>), Error>
+    ensures { result ≡ specs.struct_add state column.now }
+{
+    let (mut data, mut buffers) = state;
+    match column {
+        Column::Int64(items) => {
+            append(&mut data, &mut buffers, &bitmap(items));
+            append(&mut data, &mut buffers, &values(items));
+        }
+        Column::Float64(items) => {
+            append(&mut data, &mut buffers, &bitmap(items));
+            append(&mut data, &mut buffers, &float_values(items));
+        }
+        Column::Utf8(items) => {
+            let (ends, bytes) = text_values(&of_strings(items))?;
+            append(&mut data, &mut buffers, &bitmap(items));
+            append(&mut data, &mut buffers, &ends);
+            append(&mut data, &mut buffers, &bytes);
+        }
+        _ => return Err(Error::UnsupportedType),
+    }
+    Ok((data, buffers))
+}
+
+fn body(parents: &[Option<bool>], columns: &[(String, Column)]) -> Result<(Vec<u8>, Vec<(usize, usize)>), Error>
+    ensures { result ≡ specs.struct_body parents.now columns.now }
+{
+    let mut data = Vec::new();
+    let mut buffers = Vec::new();
+    append(&mut data, &mut buffers, &bitmap(parents));
+    let mut state = (data, buffers);
+    let mut rest = columns;
+    while !rest.is_empty() {
+        state = child(state, &rest[0].1)?;
+        rest = &rest[1..];
+    }
+    Ok(state)
+}
+
+fn describe(rows: usize, absent: usize, columns: &[(String, Column)], count: usize, size: usize, buffers: &[(usize, usize)]) -> Vec<u8>
+    ensures { result ≡ specs.struct_metadata rows absent columns.now count size buffers.now }
+{
+    let mut bytes = message(BATCH, size);
+    let start = record(&mut bytes, Compression::None);
+    link(&mut bytes, 24, start);
+    set(&mut bytes, start + 8, &(rows as u64).to_le_bytes());
+    vector(&mut bytes, start + 16, count);
+    bytes.extend_from_slice(&(rows as u64).to_le_bytes());
+    bytes.extend_from_slice(&(absent as u64).to_le_bytes());
+    nodes(&mut bytes, rows, columns);
+    vector(&mut bytes, start + 20, buffers.len());
+    spans(&mut bytes, buffers);
+    bytes
+}
+
+fn finish(mut out: Vec<u8>, name: &str, columns: &[(String, Column)], block: Block) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_footer name.now columns.now block out }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[16, 0, 0, 0, 12, 0, 16, 0, 4, 0, 8, 0, 0, 0, 12, 0, 12, 0, 0, 0, VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    schema(&mut bytes, name, columns);
+    vector(&mut bytes, 28, 1);
+    blocks(&mut bytes, &[block]);
+    if bytes.len() > i32::MAX as usize { return Err(Error::LimitExceeded); }
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"ARROW1");
+    Ok(out)
+}
+
+fn frame(file: bool, name: &str, columns: &[(String, Column)], metadata: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_frame file name.now columns.now metadata «data» }
+{
+    let mut out = Vec::new();
+    if file { out.extend_from_slice(b"ARROW1\0\0"); }
+    let mut header = message(SCHEMA, 0);
+    schema(&mut header, name, columns);
+    emit(&mut out, header)?;
+    let offset = out.len();
+    emit(&mut out, metadata)?;
+    let long = out.len().saturating_sub(offset);
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+    if !file { return Ok(out); }
+    finish(out, name, columns, Block { offset, metadata: long, body: data.len() })
+}
+
+fn encode(file: bool, name: &str, columns: &[(String, Column)], validity: &[bool], limit: usize)
+    -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_encode file name.now columns.now validity.now limit }
+{
+    if columns.is_empty() { return Err(Error::InvalidMetadata); }
+    if columns.len() > 65535 { return Err(Error::LimitExceeded); }
+    let Some(total) = names_long(columns) else { return Err(Error::LimitExceeded); };
+    if name.len() > MAX_SCHEMA_NAMES - total { return Err(Error::LimitExceeded); }
+    let count = columns.len() + 1;
+    let mut budget = Budget::new();
+    budget.take(validity.len(), count, 0)?;
+    let parents = flags(validity);
+    let (data, buffers) = body(&parents, columns)?;
+    let meta = describe(validity.len(), count_nulls(&parents), columns, count, data.len(), &buffers);
+    let bytes = frame(file, name, columns, meta, data)?;
+    if bytes.len() > limit { return Err(Error::LimitExceeded); }
+    Ok(bytes)
+}
+
+fn write(file: bool, column: &NestedColumn, name: &str, limit: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_write file column.now name.now limit }
+{
+    if !column.levels().is_empty() { return Err(Error::UnsupportedType); }
+    let Some((batch, validity)) = column.struct_values() else { return Err(Error::UnsupportedType); };
+    encode(file, name, batch.columns(), validity, limit)
+}
+
+/// Encode a nullable struct of nullable Int64, Utf8 and Float64 fields.
+pub fn write_struct_stream(column: &NestedColumn, name: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_write false column.now name.now max_bytes }
+{
+    write(false, column, name, max_bytes)
+}
+
+/// Encode one struct batch including its complete IPC file footer.
+pub fn write_struct_file(column: &NestedColumn, name: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.struct_write true column.now name.now max_bytes }
+{
+    write(true, column, name, max_bytes)
+}

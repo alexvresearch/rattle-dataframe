@@ -1,0 +1,188 @@
+//! A single declared struct. Parse child fields against the original line
+//! so syntax positions include the envelope, even with escaped names.
+use super::{Error, JsonType, batch_of, empty_batch};
+use super::lines::Lines;
+use super::object::{Fault, fields, fill, mark};
+use super::text::{comes, space, string};
+use super::value::{Value, value};
+use crate::{BatchError, Column, DataType, NestedColumn, NestedError};
+use crate::batch::same_name;
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum StructError {
+    Json(Error),
+    Child { parent: String, cause: Error },
+    Rows { line: usize },
+    Bytes { line: usize },
+    Masked { line: usize, parent: String, field: String },
+    Layout(NestedError),
+}
+
+#[derive(Drop)]
+struct Rows {
+    columns: Vec<(String, Column)>,
+    flags: Vec<bool>,
+}
+
+pub(super) fn check(parent: &str, columns: &[(String, Column)]) -> Result<(), StructError>
+    ensures { result ≡ specs.struct_check parent.now columns.now }
+{
+    let mut rest = columns;
+    while !rest.is_empty() {
+        match rest[0].1.data_type() {
+            DataType::Int64 | DataType::Float64 | DataType::Utf8 => {}
+            _ => return Err(StructError::Child { parent: parent.to_string(), cause: Error::UnsupportedType { field: rest[0].0.clone() } }),
+        }
+        rest = &rest[1..];
+    }
+    Ok(())
+}
+
+fn punctuation(text: &str, pos: usize, line: usize, byte: u8) -> Result<usize, StructError>
+    requires { pos ≤ length text.now }
+    ensures { specs.StructMark text.now pos line byte result }
+    ensures struct_cursor { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    match mark(text.as_bytes(), pos, byte) {
+        Ok(next) => Ok(next),
+        Err(at) => Err(StructError::Json(Error::Syntax { line, column: at.saturating_add(1) })),
+    }
+}
+
+fn key(text: &str, pos: usize, line: usize, parent: &str, seen: bool) -> Result<usize, StructError>
+    requires { pos ≤ length text.now }
+    ensures { specs.StructKey text.now pos line parent.now seen result }
+    ensures inside { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let (name, next) = match string(text, pos) {
+        Ok(pair) => pair,
+        Err(at) => return Err(StructError::Json(Error::Syntax { line, column: at.saturating_add(1) })),
+    };
+    if !same_name(name.as_str(), parent) {
+        return Err(StructError::Json(Error::UnknownField { line, field: name.into_string() }));
+    }
+    if seen { return Err(StructError::Json(Error::DuplicateField { line, field: name.into_string() })); }
+    punctuation(text, next, line, b':')
+}
+
+fn child_error(parent: &str, line: usize, fault: Fault) -> StructError
+    ensures { result ≡ specs.struct_fault parent.now line fault }
+{
+    let cause = match fault {
+        Fault::Wrong(at) => Error::Syntax { line, column: at.saturating_add(1) },
+        Fault::Unknown(field) => Error::UnknownField { line, field },
+        Fault::Duplicate(field) => Error::DuplicateField { line, field },
+        Fault::Conversion(field) => Error::Conversion { line, field },
+    };
+    StructError::Child { parent: parent.to_string(), cause }
+}
+
+fn children(text: &str, pos: usize, line: usize, parent: &str, row: usize, columns: &mut Vec<(String, Column)>)
+    -> Result<usize, StructError>
+    requires { pos ≤ length text.now }
+    ensures { specs.StructChildren text.now pos line parent.now row columns.old result columns.new }
+    ensures inside { elim result [ Ok next ↦ next ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let start = punctuation(text, pos, line, b'{')?;
+    if comes(text.as_bytes(), start, b'}') { return punctuation(text, start, line, b'}'); }
+    match fields(text, start, row, columns) {
+        Ok(end) => Ok(space(text.as_bytes(), end)),
+        Err(fault) => Err(child_error(parent, line, fault)),
+    }
+}
+
+fn body(text: &str, pos: usize, line: usize, parent: &str, row: usize, columns: &mut Vec<(String, Column)>)
+    -> Result<(bool, usize), StructError>
+    requires { pos ≤ length text.now }
+    ensures { specs.StructBody text.now pos line parent.now row columns.old result columns.new }
+    ensures struct_body_cursor { elim result [ Ok pair ↦ pair.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if comes(text.as_bytes(), pos, b'}') { return Ok((false, pos)); }
+    let start = key(text, pos, line, parent, false)?;
+    if comes(text.as_bytes(), start, b'{') {
+        return Ok((true, children(text, start, line, parent, row, columns)?));
+    }
+    match value(text, start) {
+        Ok((Value::Null, next)) => Ok((false, space(text.as_bytes(), next))),
+        Ok(_) => Err(StructError::Json(Error::Conversion { line, field: parent.to_string() })),
+        Err(at) => Err(StructError::Json(Error::Syntax { line, column: at.saturating_add(1) })),
+    }
+}
+
+fn end(text: &str, pos: usize, line: usize, parent: &str) -> Result<(), StructError>
+    requires { pos ≤ length text.now }
+    ensures { specs.StructEnd text.now pos line parent.now result }
+{
+    let mut at = pos;
+    if comes(text.as_bytes(), pos, b',') {
+        let next = punctuation(text, pos, line, b',')?;
+        at = key(text, next, line, parent, true)?;
+    }
+    let tail = punctuation(text, at, line, b'}')?;
+    if tail != text.len() { return Err(StructError::Json(Error::Syntax { line, column: tail.saturating_add(1) })); }
+    Ok(())
+}
+
+fn record(text: &str, parent: &str, rows: &mut Rows, limit: usize) -> Result<(), StructError>
+    ensures { specs.StructRow text.now parent.now rows.old limit result rows.new }
+    ensures bounded { elim result [ Ok _ ↦ length rows.new.flags ≤ limit | Err _ ↦ ⊤ ] }
+{
+    let row = rows.flags.len();
+    let line = row.saturating_add(1);
+    if row >= limit { return Err(StructError::Rows { line }); }
+    let start = punctuation(text, 0, line, b'{')?;
+    let (present, next) = body(text, start, line, parent, row, &mut rows.columns)?;
+    end(text, next, line, parent)?;
+    if let Err(field) = fill(&mut rows.columns, row) {
+        return Err(StructError::Child { parent: parent.to_string(), cause: Error::UnsupportedType { field } });
+    }
+    rows.flags.push(present);
+    Ok(())
+}
+
+fn finish(parent: &str, rows: Rows) -> Result<NestedColumn, StructError>
+    ensures { specs.StructFinish parent.now rows result }
+    ensures counted { elim result [ Ok column ↦ column.rows ≡ length rows.flags | Err _ ↦ ⊤ ] }
+{
+    let batch = match batch_of(rows.columns) {
+        Ok(batch) => batch,
+        Err(cause) => return Err(StructError::Child { parent: parent.to_string(), cause }),
+    };
+    match NestedColumn::structure(batch, rows.flags) {
+        Ok(column) => Ok(column),
+        Err(error) => Err(StructError::Layout(error)),
+    }
+}
+
+fn decode(input: &[u8], parent: &str, columns: Vec<(String, Column)>, limit: usize) -> Result<NestedColumn, StructError>
+    ensures { specs.StructDecoded input.now parent.now columns limit result }
+    ensures bounded { elim result [ Ok column ↦ column.rows ≤ limit | Err _ ↦ ⊤ ] }
+{
+    let mut rows = Rows { columns, flags: Vec::new() };
+    let mut source = input;
+    let mut lines = Lines::new();
+    loop {
+        let line = rows.flags.len().saturating_add(1);
+        match lines.next(&mut source, line) {
+            Ok(Some(text)) => record(text, parent, &mut rows, limit)?,
+            Ok(None) => return finish(parent, rows),
+            Err(error) => return Err(StructError::Json(error)),
+        }
+    }
+}
+
+/// Decode a nullable struct of nullable Int64, Float64 and Utf8 fields.
+/// Missing parents become null. An empty object is a present struct.
+pub fn read_structs(input: &[u8], parent: &str, schema: &[(&str, JsonType)], max_rows: usize)
+    -> Result<NestedColumn, StructError>
+    ensures { specs.StructsRead input.now parent.now schema.now max_rows result }
+    ensures bounded { elim result [ Ok column ↦ column.rows ≤ max_rows | Err _ ↦ ⊤ ] }
+{
+    if parent.is_empty() { return Err(StructError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    let batch = match empty_batch(schema) {
+        Ok(batch) => batch,
+        Err(cause) => return Err(StructError::Child { parent: parent.to_string(), cause }),
+    };
+    check(parent, batch.columns())?;
+    decode(input, parent, batch.into_columns(), max_rows)
+}

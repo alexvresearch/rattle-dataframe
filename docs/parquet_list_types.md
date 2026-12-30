@@ -30,10 +30,17 @@ Parquet. The writer rejects it with `InvalidPage`.
 The reader accepts one nonempty row group of one or two adjacent LIST
 columns with the standard three-level names `list` and `element`.
 It checks both schemas, paths and chunk spans, then decodes only the
-selected column. Use PLAIN uncompressed DataPageV2 with no dictionary.
+selected column. Use PLAIN DataPageV2 without a dictionary. The typed
+reader accepts uncompressed pages or the flat reader's Snappy, Gzip,
+Zstd and LZ4_RAW codecs. Compression applies only to the value bytes.
+A page can opt out even in a compressed chunk. The reader checks the
+stored page CRC, when present, before decompression.
 Each page starts a new list. Counts and optional CRCs are checked per
 page. A selected chunk can contain up to 16,384 pages. The data region
-is limited to 128 MiB and the footer to 1 MiB.
+is limited to 128 MiB and the footer to 1 MiB. The selected chunk's
+declared uncompressed size, including page headers and both level streams,
+is independently limited to 128 MiB. Each page spends part of that
+allowance before decoding. No unused bytes may remain at the end.
 
 Both LIST annotations must be present. INT64 and DOUBLE leaves use
 unannotated physical types. UTF-8 uses BYTE_ARRAY with both UTF8 and
@@ -41,12 +48,12 @@ STRING annotations. Each present string carries a four-byte little-endian
 byte count. Invalid text returns `InvalidUtf8`.
 
 The writer takes the element type from the flat column and emits one
-column, one group and one page. UTF-8 payloads including length prefixes
+column, one group and one uncompressed page. UTF-8 payloads including length prefixes
 are limited to 95 MiB to leave room for levels and framing. Use a nonempty
 field name of at most 4,096 UTF-8 bytes. Struct elements, deeper lists,
 and zero-row inputs are outside this format.
 
-The original `read_i64_lists` still requires all leaves to be INT64.
+The original `read_i64_lists` still requires uncompressed INT64 leaves.
 The original `write_i64_lists` still accepts optional vectors directly.
 
 ## Check exchange with PyArrow 27.0.0
@@ -64,3 +71,21 @@ PyArrow output. Each column contains two checksummed pages. The Rattle
 test checks offsets, validity, values, limits and corrupt inputs. It
 prints the two complete single-column files as decimal bytes. The last
 command reads each file independently and checks the schema and rows.
+
+## Project compressed labels
+
+The [example](../examples/parquet_list_projection.rt) reads a Parquet file
+from standard input, selects `labels` and counts missing and empty lists
+separately. The PyArrow 27 fixture uses Snappy with two checksummed pages
+per column. The second column has integer children.
+
+```sh
+python3 tests/parquet_lists_snappy_reference.py
+./run tests/parquet_lists_snappy.rt
+python3 tests/parquet_lists_snappy_reference.py --file | ./run examples/parquet_list_projection.rt
+```
+
+Expect `8 rows, 2 missing lists, 2 empty lists`. To create a similar
+file with PyArrow, set `data_page_version="2.0"`, `use_dictionary=False`
+and `compression="snappy"`. Dictionary indices and V1 pages remain
+unsupported for LIST columns.

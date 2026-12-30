@@ -1,0 +1,127 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, length, ℕ, ⊤, true, false
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌*◌
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, list_at, list_field, flat_at, target_at, on_ok, short_field, nothing_in, child_of
+from Rattle.dataframe.specs.ArrowLists use sole_table, list_named, list_item
+from Rattle.dataframe.specs.ArrowColumns use Left, BufferRead, Layout, layout_from, nulls_at, next_validity, next_column
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow
+from Rattle.dataframe.specs.ArrowMessages use MessageNow, message_at, definitions_in, entries_after, footer_in
+from Rattle.dataframe.specs.Columns use Table, checked, height
+from Rattle.dataframe.specs.Schemas use Fields
+from Rattle.dataframe.specs.Compact use present
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, nested-Values, nested-NestedColumn, nested-ListLevel
+from native.Bool use eqb, ltb
+from native.List use take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use ◌++◌
+
+abbrev pub struct_child : FlatTable → (count index : ℕ) → Result FlatTable arrow-Error
+struct_child parent count index = on_ok (list_at parent 5 4) (λ span.
+  cond (eqb span.1 (4 * count))
+    (on_ok (target_at parent.0 (span.0 + 4 * index)) (λ at.
+      cond (ltb at (span.0 + span.1)) (Err arrow-Error.InvalidMetadata) (flat_at parent.0 at)))
+    (Err arrow-Error.SchemaMismatch))
+
+abbrev pub struct_checks : FlatTable → (count index room : ℕ) → Fields → Result ⊤ arrow-Error
+struct_checks _ _ _ _ [] = Ok tt
+struct_checks parent count index room (field ∷ rest) =
+  cond (ltb room (length field.0)) (Err arrow-Error.LimitExceeded)
+    (on_ok (struct_child parent count index) (λ child. on_ok (list_item field.1 child field.0) (λ _.
+      struct_checks parent count (index + 1) (room - length field.0) rest)))
+
+abbrev pub struct_children : FlatTable → Fields → ℕ → Result ⊤ arrow-Error
+struct_children parent fields room = cond (eqb (length fields) 0) (Err arrow-Error.SchemaMismatch)
+  (cond (ltb 65535 (length fields)) (Err arrow-Error.LimitExceeded)
+    (struct_checks parent (length fields) 0 room fields))
+
+abbrev pub struct_schema : FlatTable → List ℕ → Fields → Result ⊤ arrow-Error
+struct_schema table name fields = cond (ltb 1048576 (length name)) (Err arrow-Error.LimitExceeded)
+  (on_ok (short_field table 0 0) (λ order. cond (eqb order 0)
+    (on_ok (nothing_in table 2) (λ _. on_ok (nothing_in table 3) (λ _.
+      on_ok (sole_table table 1) (λ parent. on_ok (list_named parent name 13) (λ _.
+        on_ok (child_of parent 3) (λ _. struct_children parent fields (1048576 - length name)))))))
+    (Err arrow-Error.UnsupportedEncoding)))
+
+abbrev pub struct_flags : (left index : ℕ) → List ℕ → List Bool → List Bool
+struct_flags zero _ _ out = out
+struct_flags (suc left) index mask out =
+  struct_flags left (index + 1) mask (out ++ [ present mask index ])
+
+abbrev pub struct_columns : Fields → List ℕ → (index rows : ℕ) → Table → Left → BudgetNow → BufferRead Table
+struct_columns [] _ _ _ out left budget = Ok (out, (left, budget))
+struct_columns (field ∷ rest) nodes index rows out left budget =
+  on_ok (nulls_at nodes index rows) (λ absent. on_ok (next_column field.1 rows absent left budget) (λ child.
+    struct_columns rest nodes (index + 1) rows (out ++ [ (field.0, child.0) ]) child.1.0 child.1.1))
+
+-- Project all observable structure, including the physical rows hidden by null parents.
+abbrev pub StructRead : Type 0
+StructRead = Result (Option (Table × List Bool) × List nested-ListLevel × ℕ × ℕ) arrow-Error
+
+abbrev pub struct_view : nested-Values → Option (Table × List Bool)
+struct_view (nested-Values.Struct fields mask) = Some (fields.columns, mask)
+struct_view (nested-Values.Flat _) = None
+
+abbrev pub struct_read : Result nested-NestedColumn arrow-Error → StructRead
+struct_read (Err e) = Err e
+struct_read (Ok result) = Ok (struct_view result.values, result.levels, result.rows, result.depth)
+
+abbrev pub struct_assemble : Table → List Bool → StructRead
+struct_assemble columns validity = elim (checked columns) as (λ _. StructRead) [
+    Err _ ↦ Err arrow-Error.InvalidMetadata
+  | Ok fields ↦ cond (eqb (height fields) (length validity))
+      (Ok (Some (fields, validity), [], height fields, 1)) (Err arrow-Error.InvalidBuffer)
+  ]
+
+abbrev pub struct_layout : List ℕ → Fields → Layout → BudgetNow → StructRead
+struct_layout body fields (rows, (nodes, (descriptors, arrow-Compression.None))) budget =
+  let left : Left = (arrow-Compression.None, (descriptors, (body, 0))) in
+  on_ok (nulls_at nodes 0 rows) (λ absent.
+  on_ok (next_validity rows absent left budget) (λ mask.
+  on_ok (struct_columns fields nodes 1 rows [] mask.1.0 mask.1.1) (λ result.
+    cond (eqb (length result.1.0.1.0) 0)
+      (struct_assemble result.0 (struct_flags rows 0 mask.0 [])) (Err arrow-Error.InvalidBuffer))))
+struct_layout _ _ _ _ = Err arrow-Error.UnsupportedEncoding
+
+abbrev pub struct_batch : FlatTable → List ℕ → Fields → StructRead
+struct_batch meta body fields = cond (ltb 65535 (length fields)) (Err arrow-Error.LimitExceeded)
+  (on_ok (layout_from meta (length fields + 1) 0 (16777216, (67108864, 268435456)))
+    (λ it. struct_layout body fields it.0 it.1))
+
+abbrev pub struct_eos : List ℕ → Fields → MessageNow → (Option MessageNow × ℕ) → StructRead
+struct_eos bytes fields msg (None, tail) = cond (eqb tail (length bytes))
+  (struct_batch msg.1.0 msg.1.1.0 fields) (Err arrow-Error.InvalidMetadata)
+struct_eos _ _ _ _ = Err arrow-Error.InvalidMetadata
+
+abbrev pub struct_record : List ℕ → Fields → Bool → List ℕ → (Option MessageNow × ℕ) → StructRead
+struct_record bytes fields file records (Some msg, at) =
+  let finish = on_ok (message_at bytes at) (struct_eos bytes fields msg) in
+  cond (eqb msg.0 3)
+    (cond file (on_ok (entries_after records msg.1.1.1) (λ rest.
+      cond (eqb (length rest) 0) finish (Err arrow-Error.InvalidMetadata))) finish)
+    (Err arrow-Error.UnsupportedEncoding)
+struct_record _ _ _ _ _ = Err arrow-Error.InvalidMetadata
+
+abbrev pub struct_first : (bytes name : List ℕ) → Fields → Bool → List ℕ → (Option MessageNow × ℕ) → StructRead
+struct_first bytes name fields file records (Some first, next) =
+  cond (eqb first.0 1 && eqb (length first.1.1.0) 0)
+    (on_ok (struct_schema first.1.0 name fields) (λ _.
+      on_ok (message_at bytes next) (struct_record bytes fields file records)))
+    (Err arrow-Error.MissingSchema)
+struct_first _ _ _ _ _ _ = Err arrow-Error.MissingSchema
+
+abbrev pub struct_messages : (bytes name : List ℕ) → Fields → Bool → List ℕ → StructRead
+struct_messages bytes name fields file records =
+  on_ok (message_at bytes (cond file 8 0)) (struct_first bytes name fields file records)
+
+abbrev pub struct_indexed : (bytes name : List ℕ) → Fields → FlatTable → StructRead
+struct_indexed bytes name fields root =
+  on_ok (child_of root 1) (λ declared. on_ok (struct_schema declared name fields) (λ _.
+    on_ok (definitions_in root) (λ dictionaries.
+      cond (eqb (length dictionaries) 0)
+        (on_ok (list_field root 3 24) (λ records.
+          cond (eqb (length records) 24) (struct_messages bytes name fields true records)
+            (Err arrow-Error.InvalidMetadata)))
+        (Err arrow-Error.UnsupportedEncoding))))
+
+abbrev pub struct_file : (bytes name : List ℕ) → Fields → StructRead
+struct_file bytes name fields =
+  on_ok (footer_in bytes) (λ it. struct_indexed (take it.0 bytes) name fields it.1)

@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use List, Option, Some, None, Result, Ok, Err, [], ◌∷◌, length, ℕ, true, false
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.dataframe.specs.ArrowBuilding use Tabled, field_name, last_table, referring, schema_fields, with_at, with_table, with_vector
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.ArrowWriting use after_taking, blocks_of, end_mark, file_start, footer_from, footer_start, message_start, names_long, nodes_of, spans_of, with_message, with_record
+from Rattle.dataframe.specs.ArrowListWriting use ListBuffers, IpcBytes, ipc_append, ipc_values, ipc_floats, ipc_flags, ipc_text
+from Rattle.dataframe.specs.Columns use Table, nulls
+from Rattle.dataframe.specs.Compact use bitmap_len
+from Rattle.dataframe.specs.Nested use nested_fields
+from Rattle.dataframe.specs.Packing use bitmap
+from Rattle.dataframe.types use arrow-Block, arrow-Compression, arrow-Error, batch-Column, batch-RecordBatch, nested-NestedColumn
+from native.Bool use eqb, ltb
+from native.List use replicate
+from std.Bool use Bool, cond
+from std.List use ◌++◌
+
+abbrev pub struct_declaration : List ℕ → Table → List ℕ → List ℕ
+struct_declaration name columns bytes =
+  let root = with_table (0 ∷ 4 ∷ []) 8 bytes in
+  let start = last_table 8 root in
+  let fields = with_vector (start + 4) 1 (referring 24 start root) in
+  let parent = with_table (4 ∷ 8 ∷ 9 ∷ 12 ∷ 0 ∷ 16 ∷ []) 20 (fields ++ replicate 4 0) in
+  let at = last_table 20 parent in
+  let named = field_name at name (with_at (at + 8) (1 ∷ 13 ∷ []) (referring (length fields) at parent)) in
+  let detail = with_table [] 4 named in
+  schema_fields columns (with_vector (at + 16) (length columns) (referring (at + 12) (last_table 4 detail) detail))
+
+abbrev pub struct_mark : {A : Type 0} → ListBuffers → List (Option A) → ListBuffers
+struct_mark state rows = ipc_append state (bitmap (bitmap_len (length rows)) rows)
+
+abbrev pub struct_add : ListBuffers → batch-Column → Result ListBuffers arrow-Error
+struct_add state (batch-Column.Int64 rows) = Ok (ipc_append (struct_mark state rows) (ipc_values [] rows))
+struct_add state (batch-Column.Float64 rows) = Ok (ipc_append (struct_mark state rows) (ipc_floats [] rows))
+struct_add state (batch-Column.Utf8 rows) = on_ok (ipc_text rows) (λ pair.
+  Ok (ipc_append (ipc_append (struct_mark state rows) pair.0) pair.1))
+struct_add _ _ = Err arrow-Error.UnsupportedType
+
+abbrev pub struct_buffers : ListBuffers → Table → Result ListBuffers arrow-Error
+struct_buffers state [] = Ok state
+struct_buffers state (field ∷ rest) = on_ok (struct_add state field.1) (λ next. struct_buffers next rest)
+
+abbrev pub struct_body : List (Option Bool) → Table → Result ListBuffers arrow-Error
+struct_body parents columns = struct_buffers (struct_mark ([], []) parents) columns
+
+abbrev pub struct_nodes : (rows absent : ℕ) → Table → ℕ → List (ℕ × ℕ) → Tabled → List ℕ
+struct_nodes rows absent columns count buffers (bytes, at) =
+  let root = with_at (at + 8) (little_endian 8 rows) (referring 24 at bytes) in
+  let nodes = with_vector (at + 16) count root in
+  let parent = (nodes ++ little_endian 8 rows) ++ little_endian 8 absent in
+  with_vector (at + 20) (length buffers) (parent ++ nodes_of rows columns) ++ spans_of buffers
+
+abbrev pub struct_metadata : (rows absent : ℕ) → Table → (count size : ℕ) → List (ℕ × ℕ) → List ℕ
+struct_metadata rows absent columns count size buffers =
+  struct_nodes rows absent columns count buffers (with_record arrow-Compression.None (message_start 3 size))
+
+abbrev pub struct_footer : List ℕ → Table → arrow-Block → List ℕ → IpcBytes
+struct_footer name columns block out =
+  footer_from (with_vector 28 1 (struct_declaration name columns footer_start) ++ blocks_of [ block ]) out
+
+abbrev pub struct_frame : Bool → List ℕ → Table → (metadata payload : List ℕ) → IpcBytes
+struct_frame file name columns metadata payload =
+  on_ok (with_message (file_start file) (struct_declaration name columns (message_start 1 0))) (λ head.
+  on_ok (with_message head metadata) (λ prefix.
+    let out = (prefix ++ payload) ++ end_mark in
+    cond file (struct_footer name columns
+      (record { offset = length head; metadata = length prefix - length head; body = length payload }) out) (Ok out)))
+
+abbrev pub struct_encode : Bool → List ℕ → Table → List Bool → ℕ → IpcBytes
+struct_encode file name columns validity limit =
+  let count = length columns + 1 in
+  let rows = length validity in
+  let parents = ipc_flags [] validity in
+  let total = names_long columns in
+  let big : IpcBytes = Err arrow-Error.LimitExceeded in
+  cond (eqb (length columns) 0) (Err arrow-Error.InvalidMetadata)
+    (cond (ltb 65535 (length columns)) big
+      (cond (ltb 1048576 total) big
+        (cond (ltb (1048576 - total) (length name)) big
+          (on_ok (after_taking (16777216, (67108864, 268435456)) rows count 0) (λ _.
+            on_ok (struct_body parents columns) (λ body.
+              let meta = struct_metadata rows (nulls parents) columns count (length body.0) body.1 in
+              on_ok (struct_frame file name columns meta body.0) (λ bytes.
+                cond (ltb limit (length bytes)) big (Ok bytes))))))))
+
+abbrev pub struct_fields_out : Bool → List ℕ → ℕ → Option (batch-RecordBatch × List Bool) → IpcBytes
+struct_fields_out file name limit (Some (batch, validity)) = struct_encode file name batch.columns validity limit
+struct_fields_out _ _ _ None = Err arrow-Error.UnsupportedType
+
+abbrev pub struct_write : Bool → nested-NestedColumn → List ℕ → ℕ → IpcBytes
+struct_write file column name limit = cond (eqb (length column.levels) 0)
+  (struct_fields_out file name limit (nested_fields column.values)) (Err arrow-Error.UnsupportedType)

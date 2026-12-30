@@ -1,0 +1,104 @@
+//! Preserve the scalar encoder's quoting, numeric spelling and field order.
+use super::{null, write_line};
+use super::string::quote;
+use crate::{BatchError, Column, NestedColumn};
+use crate::jsonl::{Error, MAX_LINE_BYTES, StructError};
+use crate::jsonl::structs::check;
+
+fn present(column: &Column, row: usize) -> bool
+    ensures { result ≡ specs.struct_present column.now row }
+{
+    match column {
+        Column::Int64(v) => matches!(v.get(row), Some(Some(_))),
+        Column::Float64(v) => matches!(v.get(row), Some(Some(_))),
+        Column::Utf8(v) => matches!(v.get(row), Some(Some(_))),
+        _ => true,
+    }
+}
+
+fn masked(columns: &[(String, Column)], row: usize) -> Option<&String>
+    ensures { specs.text_in result ≡ specs.struct_masked columns.now row }
+{
+    let mut rest = columns;
+    while !rest.is_empty() {
+        if present(&rest[0].1, row) { return Some(&rest[0].0); }
+        rest = &rest[1..];
+    }
+    None
+}
+
+fn payload(parent: &str, columns: &[(String, Column)], row: usize, valid: bool,
+           scratch: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), StructError>
+    requires { row < 2 ^ usize_bits - 1 }
+    ensures { specs.StructPayload parent.now columns.now row valid out.old result out.new }
+{
+    if !valid {
+        if let Some(name) = masked(columns, row) {
+            return Err(StructError::Masked { line: row + 1, parent: parent.to_string(), field: name.clone() });
+        }
+        null(out);
+        return Ok(());
+    }
+    scratch.clear();
+    if let Err(cause) = write_line(scratch, columns, row) {
+        return Err(StructError::Child { parent: parent.to_string(), cause });
+    }
+    // The scalar writer includes an LF. Only the enclosing object needs it.
+    out.extend_from_slice(&scratch[..scratch.len().saturating_sub(1)]);
+    Ok(())
+}
+
+fn line_bytes(parent: &str, columns: &[(String, Column)], row: usize, valid: bool,
+              scratch: &mut Vec<u8>, out: &mut Vec<u8>, bytes: &mut Vec<u8>, budget: usize)
+    -> Result<(), StructError>
+    requires counted { row < 2 ^ usize_bits - 1 }
+    requires fits { length bytes.old ≤ budget }
+    ensures { specs.StructLine parent.now columns.now row valid bytes.old budget result bytes.new }
+    ensures bounded { elim result [ Ok _ ↦ length bytes.new ≤ budget | Err _ ↦ ⊤ ] }
+{
+    let line = row + 1;
+    out.clear();
+    out.push(b'{');
+    if !quote(out, parent) { return Err(StructError::Json(Error::LineTooLarge { line })); }
+    out.push(b':');
+    payload(parent, columns, row, valid, scratch, out)?;
+    out.push(b'}');
+    if out.len() > MAX_LINE_BYTES { return Err(StructError::Json(Error::LineTooLarge { line })); }
+    out.push(b'\n');
+    if out.len() > budget.saturating_sub(bytes.len()) { return Err(StructError::Bytes { line }); }
+    bytes.extend_from_slice(out);
+    Ok(())
+}
+
+fn encode(parent: &str, columns: &[(String, Column)], flags: &[bool], budget: usize)
+    -> Result<Vec<u8>, StructError>
+    ensures { specs.StructEncoded parent.now columns.now flags.now budget result }
+    ensures bounded { elim result [ Ok bytes ↦ length bytes ≤ budget | Err _ ↦ ⊤ ] }
+{
+    let mut bytes = Vec::new();
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    let mut row = 0usize;
+    while row < flags.len() {
+        line_bytes(parent, columns, row, flags[row], &mut scratch, &mut out, &mut bytes, budget)?;
+        row += 1;
+    }
+    Ok(bytes)
+}
+
+/// Write a single struct field per line. Reject non-null children hidden
+/// behind a null parent. The cumulative byte limit includes each LF.
+pub fn write_structs(parent: &str, records: &NestedColumn, max_bytes: usize) -> Result<Vec<u8>, StructError>
+    ensures { specs.StructsWritten parent.now records.now max_bytes result }
+    ensures bounded { elim result [ Ok bytes ↦ length bytes ≤ max_bytes | Err _ ↦ ⊤ ] }
+{
+    if parent.is_empty() { return Err(StructError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    if !records.levels().is_empty() {
+        return Err(StructError::Json(Error::UnsupportedType { field: parent.to_string() }));
+    }
+    let Some((batch, flags)) = records.struct_values() else {
+        return Err(StructError::Json(Error::UnsupportedType { field: parent.to_string() }));
+    };
+    check(parent, batch.columns())?;
+    encode(parent, batch.columns(), flags, max_bytes)
+}

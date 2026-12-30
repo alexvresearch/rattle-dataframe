@@ -1,0 +1,85 @@
+use dataframe::{BatchError, Column, NestedColumn, RecordBatch};
+use dataframe::jsonl::{Error, JsonType, StructError, MAX_LINE_BYTES, read_structs, write_structs};
+
+fn main() {
+    let schema = [("id", JsonType::Int64), ("tag", JsonType::Utf8), ("x", JsonType::Float64)];
+    let input = b"{}\r\n{\"r\":null}\n{\"r\":{}}\n{\"r\":{\"id\":null}}\n { \"\\u0072\" : { \"x\":1.25, \"tag\":\"\\u03bb\\n\", \"id\":-2 } }";
+    let records = read_structs(input, "r", &schema, 5).unwrap();
+    let (batch, flags) = records.struct_values().unwrap();
+    assert_eq!(flags, &[false, false, true, true, true]);
+    assert_eq!(batch.columns(), &[
+        ("id".into(), Column::Int64(vec![None, None, None, None, Some(-2)])),
+        ("tag".into(), Column::Utf8(vec![None, None, None, None, Some("λ\n".into())])),
+        ("x".into(), Column::Float64(vec![None, None, None, None, Some(1.25)])),
+    ]);
+    let expected = "{\"r\":null}\n{\"r\":null}\n{\"r\":{\"id\":null,\"tag\":null,\"x\":null}}\n{\"r\":{\"id\":null,\"tag\":null,\"x\":null}}\n{\"r\":{\"id\":-2,\"tag\":\"λ\\n\",\"x\":1.25}}\n";
+    let bytes = write_structs("r", &records, expected.len()).unwrap();
+    assert_eq!(bytes.as_slice(), expected.as_bytes());
+    let again = read_structs(&bytes, "r", &schema, 5).unwrap();
+    assert_eq!(again.struct_values(), records.struct_values());
+    assert_eq!(read_structs(input, "r", &schema, 4).unwrap_err(), StructError::Rows { line: 5 });
+    assert_eq!(write_structs("r", &records, bytes.len() - 1), Err(StructError::Bytes { line: 5 }));
+    let empty = read_structs(b"", "r", &schema, 0).unwrap();
+    assert!(write_structs("r", &empty, 0).unwrap().is_empty());
+
+    for (name, token) in [("id", "1.2"), ("x", "1e9999"), ("tag", "true")] {
+        let bad = format!("{{}}\n{{\"r\":{{\"{}\":{}}}}}", name, token);
+        assert_eq!(read_structs(bad.as_bytes(), "r", &schema, 2).unwrap_err(),
+            StructError::Child { parent: "r".into(), cause: Error::Conversion { line: 2, field: name.into() } });
+    }
+    for (bad, cause) in [
+        ("{\"r\":{\"unknown\":1}}", Error::UnknownField { line: 1, field: "unknown".into() }),
+        ("{\"r\":{\"id\":1,\"\\u0069d\":2}}", Error::DuplicateField { line: 1, field: "id".into() }),
+        ("{\"r\":{\"id\":}}", Error::Syntax { line: 1, column: 12 }),
+    ] {
+        assert_eq!(read_structs(bad.as_bytes(), "r", &schema, 1).unwrap_err(),
+            StructError::Child { parent: "r".into(), cause });
+    }
+    for (bad, cause) in [
+        ("{\"s\":{}}", Error::UnknownField { line: 1, field: "s".into() }),
+        ("{\"r\":{},\"r\":null}", Error::DuplicateField { line: 1, field: "r".into() }),
+        ("{\"r\":{},\"s\":3}", Error::UnknownField { line: 1, field: "s".into() }),
+        ("{\"r\":false}", Error::Conversion { line: 1, field: "r".into() }),
+        ("{\"r\":{}}!", Error::Syntax { line: 1, column: 9 }),
+    ] {
+        assert_eq!(read_structs(bad.as_bytes(), "r", &schema, 1).unwrap_err(), StructError::Json(cause));
+    }
+    for bad in ["", "[]", "{\"r\":[]}", "{\"r\":{\"tag\":{}}}", "{\"r\":{},}", "{\"r\":{\"x\":1,}}"] {
+        let text = format!("{}\n", bad);
+        assert!(read_structs(text.as_bytes(), "r", &schema, 1).is_err());
+    }
+    assert_eq!(read_structs(b"", "", &schema, 0).unwrap_err(), StructError::Json(Error::Schema(BatchError::EmptyName(0))));
+    assert_eq!(read_structs(b"", "r", &[], 0).unwrap_err(), StructError::Child { parent: "r".into(), cause: Error::Schema(BatchError::NoColumns) });
+    assert_eq!(read_structs(b"", "r", &[schema[0], schema[0]], 0).unwrap_err(),
+        StructError::Child { parent: "r".into(), cause: Error::Schema(BatchError::DuplicateName("id".into())) });
+    let unsupported = StructError::Child { parent: "r".into(), cause: Error::UnsupportedType { field: "b".into() } };
+    assert_eq!(read_structs(b"", "r", &[("b", JsonType::Boolean)], 0).unwrap_err(), unsupported);
+    let bools = RecordBatch::new(vec![("b".into(), Column::Boolean(vec![]))]).unwrap();
+    assert_eq!(write_structs("r", &NestedColumn::structure(bools, vec![]).unwrap(), 0).unwrap_err(), unsupported);
+    let bad = NestedColumn::flat(Column::Int64(vec![]));
+    assert!(write_structs("r", &bad, 0).is_err());
+    for column in [Column::Int64(vec![None, Some(0)]), Column::Utf8(vec![None, Some(String::new())]), Column::Float64(vec![None, Some(f64::NAN)])] {
+        let batch = RecordBatch::new(vec![("v".into(), column)]).unwrap();
+        let masked = NestedColumn::structure(batch, vec![false, false]).unwrap();
+        assert_eq!(write_structs("r", &masked, 200), Err(StructError::Masked { line: 2, parent: "r".into(), field: "v".into() }));
+    }
+    let batch = RecordBatch::new(vec![("x".into(), Column::Float64(vec![Some(f64::INFINITY)]))]).unwrap();
+    let invalid = NestedColumn::structure(batch, vec![true]).unwrap();
+    assert_eq!(write_structs("r", &invalid, 200), Err(StructError::Child { parent: "r".into(), cause: Error::Conversion { line: 1, field: "x".into() } }));
+    let escaped = b"{\"a\\\"b\":{\"k\\nt\":-9223372036854775808}}\n";
+    let mut quoted = read_structs(escaped, "a\"b", &[("k\nt", JsonType::Int64)], 1).unwrap();
+    assert_eq!(write_structs("a\"b", &quoted, escaped.len()).unwrap().as_slice(), escaped);
+    quoted.wrap_list(vec![0, 1], vec![true]).unwrap();
+    assert_eq!(write_structs("a\"b", &quoted, escaped.len()).unwrap_err(),
+        StructError::Json(Error::UnsupportedType { field: "a\"b".into() }));
+    assert_eq!(read_structs(b"{}\n!", "r", &schema, 1).unwrap_err(), StructError::Rows { line: 2 });
+    assert_eq!(read_structs(b"{}\n\xff", "r", &schema, 1).unwrap_err(), StructError::Json(Error::InvalidUtf8 { line: 2 }));
+    let mut wide = String::from("{\"r\":{\"tag\":\"\"}}");
+    let extra = MAX_LINE_BYTES - wide.len();
+    wide = format!("{{\"r\":{{\"tag\":\"{}\"}}}}", "x".repeat(extra));
+    let huge = read_structs(wide.as_bytes(), "r", &[schema[1]], 1).unwrap();
+    assert_eq!(write_structs("r", &huge, wide.len() + 1).unwrap().len(), MAX_LINE_BYTES + 1);
+    assert_eq!(write_structs("rr", &huge, usize::MAX), Err(StructError::Json(Error::LineTooLarge { line: 1 })));
+    wide.push(' ');
+    assert_eq!(read_structs(wide.as_bytes(), "r", &schema, 1).unwrap_err(), StructError::Json(Error::LineTooLarge { line: 1 }));
+}

@@ -4,10 +4,10 @@
 use super::{footer, Budget};
 use super::schema::{is_unit, only, text};
 use crate::{Column, DataType, NestedColumn};
-use crate::parquet::{Error, MAX_CELLS, INT64, DOUBLE, BYTE_ARRAY};
+use crate::parquet::{Compression, Error, MAX_CELLS, INT64, DOUBLE, BYTE_ARRAY};
 use crate::parquet::compact::{Cursor, Value};
 use crate::parquet::levels::hybrid;
-use crate::parquet::pages::{page_kind, sum_right};
+use crate::parquet::pages::{page_kind, sum_right, unpacked};
 use crate::parquet::Error::{InvalidMetadata, InvalidPage, InvalidSchema, Limit, Truncated, UnsupportedFeature};
 
 ghost { from std.Path use ◌≡◌ };
@@ -110,35 +110,42 @@ fn path(items: &[Value<'_>], field: &[u8]) -> Result<(), Error>
 
 #[derive(Drop)]
 struct Selected {
+    codec: Compression,
+    raw: usize,
     start: usize,
     size: usize,
     rows: usize,
     pairs: usize,
 }
 
-fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize, kind: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_chunk column.now field.now rows start kind }
+fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize, kind: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_chunk column.now field.now rows start kind wanted }
 {
     if column.get(1).is_some() || column.get(8).is_some() || column.get(9).is_some() {
         return Err(UnsupportedFeature);
     }
     column.large(2)?;
     let meta = column.field(3)?;
-    if !small(meta, 1, kind) || !small(meta, 4, 0) || meta.get(11).is_some() || meta.get(10).is_some() {
+    if !small(meta, 1, kind) || (wanted == 0 && !small(meta, 4, 0)) || meta.get(11).is_some() || meta.get(10).is_some() {
         return Err(UnsupportedFeature);
     }
+    let codec = Compression::from_id(meta.small(4)?)?;
     codes(meta.field(2)?.items(5)?)?;
     path(meta.field(3)?.items(8)?, field.as_bytes())?;
     let pairs = meta.large(5)?;
     let size = meta.large(7)?;
-    if pairs < rows || size == 0 || !large(meta, 6, size) || !large(meta, 9, start) {
+    let raw = meta.large(6)?;
+    if pairs < rows || size == 0 || raw == 0 || !large(meta, 9, start) {
         return Err(InvalidMetadata);
     }
-    Ok(Selected { start, size, rows, pairs })
+    if matches!(codec, Compression::Uncompressed) && raw != size {
+        return Err(InvalidMetadata);
+    }
+    Ok(Selected { codec, raw, start, size, rows, pairs })
 }
 
-fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, wanted: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size wanted }
+fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, raw: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size raw wanted }
 {
     if let [node, outer, list, leaf] = nodes {
         root(node, 1)?;
@@ -147,8 +154,8 @@ fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize,
         let first = name(outer, list, leaf, kind)?;
         if wanted != 0 && wanted != kind { return Err(InvalidSchema); }
         if first != field { return Err(InvalidSchema); }
-        let found = chunk(col, first, rows, 4, kind)?;
-        if found.size != size { return Err(InvalidMetadata); }
+        let found = chunk(col, first, rows, 4, kind, wanted)?;
+        if found.size != size || found.raw != raw { return Err(InvalidMetadata); }
         return Ok(found);
     }
     let [node, a, b, c, d, e, f] = nodes else { return Err(InvalidSchema); };
@@ -159,10 +166,10 @@ fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize,
     let first = name(a, b, c, one)?;
     let second = name(d, e, f, two)?;
     if first == second { return Err(InvalidSchema); }
-    let x = chunk(left, first, rows, 4, one)?;
-    if x.size > size || x.size > 134217728 { return Err(InvalidMetadata); }
-    let y = chunk(right, second, rows, 4 + x.size, two)?;
-    if y.size != size - x.size { return Err(InvalidMetadata); }
+    let x = chunk(left, first, rows, 4, one, wanted)?;
+    if x.size > size || x.size > 134217728 || x.raw > raw { return Err(InvalidMetadata); }
+    let y = chunk(right, second, rows, 4 + x.size, two, wanted)?;
+    if y.size != size - x.size || y.raw != raw - x.raw { return Err(InvalidMetadata); }
     if first == field && (wanted == 0 || wanted == one) { return Ok(x); }
     if second == field && (wanted == 0 || wanted == two) { return Ok(y); }
     Err(InvalidSchema)
@@ -175,12 +182,13 @@ fn group(file: &Value<'_>, field: &str, size: usize, wanted: usize) -> Result<Se
     if !small(file, 1, 1) && !small(file, 1, 2) { return Err(UnsupportedFeature); }
     let rows = file.large(3)?;
     let [group] = file.field(4)?.items(12)? else { return Err(UnsupportedFeature); };
-    if rows == 0 || !large(group, 2, size) || !large(group, 3, rows) { return Err(InvalidMetadata); }
+    let raw = group.large(2)?;
+    if rows == 0 || !large(group, 3, rows) { return Err(InvalidMetadata); }
     if group.get(6).is_some() && !large(group, 6, size) { return Err(InvalidMetadata); }
     if group.get(5).is_some() && !large(group, 5, 4) { return Err(InvalidMetadata); }
     let nodes = file.field(2)?.items(12)?;
     let columns = group.field(1)?.items(12)?;
-    project(nodes, columns, field, rows, size, wanted)
+    project(nodes, columns, field, rows, size, raw, wanted)
 }
 
 fn metadata(bytes: &[u8], field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
@@ -295,38 +303,58 @@ fn assemble(kind: usize, initial: Page, reps: &[u32], defs: &[u32], data: &[u8])
 
 // A V2 page starts a new row. Retain offsets, flags and children but
 // close the previous list, even when its final element was present.
-fn body(kind: usize, prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
-    ensures { result ≡ specs.lp_body kind prior data.now detail.now rows pairs }
+fn body(codec: Compression, raw: usize, kind: usize, prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_body codec raw kind prior data.now detail.now rows pairs }
 {
     if !small(detail, 4, 0) {
         return Err(InvalidPage);
     }
-    match detail.get(7) {
-        None | Some(Value::Num(1, _)) | Some(Value::Num(2, _)) => {}
+    let page_codec = match detail.get(7) {
+        None | Some(Value::Num(1, _)) => codec,
+        Some(Value::Num(2, _)) => Compression::Uncompressed,
         Some(_) => return Err(InvalidPage),
-    }
+    };
     let nulls = detail.small(2)?;
     if nulls > pairs { return Err(InvalidPage); }
     let mut input = Cursor { rest: data };
     let repetition = input.take(detail.small(6)?)?;
     let definition = input.take(detail.small(5)?)?;
+    // Both level streams are stored verbatim. Only the suffix can expand.
+    if repetition.len() > raw || definition.len() > raw - repetition.len() { return Err(InvalidPage); }
+    let expected = raw - repetition.len() - definition.len();
     let reps = hybrid(repetition, pairs, 1)?;
     let defs = hybrid(definition, pairs, 2)?;
+    let payload = unpacked(input.rest, expected, page_codec)?;
+    let values = payload.bytes();
+    if values.len() != expected { return Err(InvalidPage); }
     let Page { starts, valid, children, rows: _, nulls: _, active: _ } = prior;
     let page = Page { rows, nulls, active: false, starts, valid, children };
-    assemble(kind, page, &reps, &defs, input.rest)
+    assemble(kind, page, &reps, &defs, values)
 }
 
 #[derive(Drop)]
 struct Run {
+    codec: Compression,
+    left: usize,
     kind: usize,
     page: Page,
     rows: usize,
     pairs: usize,
 }
 
-fn advance(run: Run, detail: &Value<'_>, data: &[u8]) -> Result<Run, Error>
-    ensures { result ≡ specs.lp_advance run detail.now data.now }
+// ColumnMetaData.total_uncompressed_size includes each compact header.
+fn debit(mut run: Run, before: usize, after: usize, raw: usize) -> Result<Run, Error>
+    ensures { result ≡ specs.lp_debit run before after raw }
+{
+    if after >= before { return Err(InvalidPage); }
+    let header = before - after;
+    if header > run.left || raw > run.left - header { return Err(InvalidPage); }
+    run.left = run.left - header - raw;
+    Ok(run)
+}
+
+fn advance(run: Run, raw: usize, detail: &Value<'_>, data: &[u8]) -> Result<Run, Error>
+    ensures { result ≡ specs.lp_advance run raw detail.now data.now }
 {
     let rows = detail.small(3)?;
     let pairs = detail.small(1)?;
@@ -335,8 +363,8 @@ fn advance(run: Run, detail: &Value<'_>, data: &[u8]) -> Result<Run, Error>
     }
     let left_rows = run.rows - rows;
     let left_pairs = run.pairs - pairs;
-    let page = body(run.kind, run.page, data, detail, rows, pairs)?;
-    Ok(Run { kind: run.kind, page, rows: left_rows, pairs: left_pairs })
+    let page = body(run.codec, raw, run.kind, run.page, data, detail, rows, pairs)?;
+    Ok(Run { codec: run.codec, left: run.left, kind: run.kind, page, rows: left_rows, pairs: left_pairs })
 }
 
 fn next(input: &mut Cursor<'_>, run: Run) -> Result<Run, Error>
@@ -345,24 +373,26 @@ fn next(input: &mut Cursor<'_>, run: Run) -> Result<Run, Error>
           ≡ specs.lp_next input.old.rest.now run
     }
 {
+    let before = input.rest.len();
     let header = input.object(1024)?;
     if page_kind(&header)? != 3 { return Err(UnsupportedFeature); }
     let size = header.small(3)?;
-    if !small(&header, 2, size) { return Err(InvalidPage); }
+    let raw = header.small(2)?;
+    let charged = debit(run, before, input.rest.len(), raw)?;
     let data = input.take(size)?;
     if !sum_right(data, &header) { return Err(InvalidPage); }
-    advance(run, header.field(8)?, data)
+    advance(charged, raw, header.field(8)?, data)
 }
 
 fn complete(run: Run) -> Result<NestedColumn, Error>
     ensures { result ≡ specs.lp_complete run }
 {
-    if run.rows != 0 || run.pairs != 0 { return Err(InvalidPage); }
+    if run.rows != 0 || run.pairs != 0 || run.left != 0 { return Err(InvalidPage); }
     finish(run.page)
 }
 
-fn decode(kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
-    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start kind rows pairs) }
+fn decode(codec: Compression, raw: usize, kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start codec raw kind rows pairs) }
 {
     let mut input = Cursor { rest: bytes };
     let children = if kind == BYTE_ARRAY { Column::Utf8(Vec::new()) }
@@ -371,7 +401,7 @@ fn decode(kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) ->
     let page = Page {
         rows: 0, nulls: 0, active: false, starts: Vec::new(), valid: Vec::new(), children,
     };
-    let mut run = Run { kind, page, rows, pairs };
+    let mut run = Run { codec, left: raw, kind, page, rows, pairs };
     let mut left = pages;
     while left > 0 {
         if input.rest.is_empty() { return complete(run); }
@@ -385,10 +415,10 @@ fn decode(kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) ->
 fn selected(kind: usize, data: &[u8], column: Selected, limit: usize) -> Result<NestedColumn, Error>
     ensures { result ≡ specs.lp_selected kind data.now column limit }
 {
-    if column.pairs > limit || column.pairs > MAX_CELLS { return Err(Limit); }
+    if column.pairs > limit || column.pairs > MAX_CELLS || column.raw > 134217728 { return Err(Limit); }
     let mut input = Cursor { rest: data };
     input.take(column.start)?;
-    decode(kind, input.take(column.size)?, column.rows, column.pairs, 16384)
+    decode(column.codec, column.raw, kind, input.take(column.size)?, column.rows, column.pairs, 16384)
 }
 
 /// Project one named optional LIST of optional INT64 values. The limit

@@ -1,0 +1,133 @@
+//! One nullable struct of ordered nullable primitive fields.
+use super::buffers::{layout, null_count, Buffers};
+use super::lists::{check_item, named};
+use super::message::{definitions, footer, message, verify};
+use crate::arrow::flat::Table;
+use crate::arrow::{Budget, Error, Compression, BATCH, SCHEMA, MAX_SCHEMA_NAMES};
+use crate::compact::is_present;
+use crate::{Column, DataType, NestedColumn, RecordBatch, Schema};
+
+fn children(parent: &Table<'_>, fields: &[(String, DataType)], room: usize) -> Result<(), Error>
+    ensures { result ≡ specs.struct_children (specs.flat_of parent.now) fields.now room }
+{
+    let count = fields.len();
+    if count == 0 { return Err(Error::SchemaMismatch); }
+    if count > 65535 { return Err(Error::LimitExceeded); }
+    let mut left = room;
+    let mut rest = fields;
+    let mut index = 0usize;
+    while !rest.is_empty() {
+        let (name, element) = &rest[0];
+        if name.len() > left { return Err(Error::LimitExceeded); }
+        left -= name.len();
+        check_item(&parent.struct_child(count, index)?, name, *element)?;
+        index += 1;
+        rest = &rest[1..];
+    }
+    Ok(())
+}
+
+fn schema(root: &Table<'_>, name: &str, fields: &[(String, DataType)]) -> Result<(), Error>
+    ensures { result ≡ specs.struct_schema (specs.flat_of root.now) name.now fields.now }
+{
+    if name.len() > MAX_SCHEMA_NAMES { return Err(Error::LimitExceeded); }
+    if root.short(0)? != 0 { return Err(Error::UnsupportedEncoding); }
+    root.require_empty(2)?;
+    root.require_empty(3)?;
+    let parent = root.sole(1)?;
+    named(&parent, name, 13)?;
+    parent.child(3)?;
+    children(&parent, fields, MAX_SCHEMA_NAMES - name.len())
+}
+
+fn flags(rows: usize, bitmap: &[u8]) -> Vec<bool>
+    ensures { result ≡ specs.struct_flags rows 0 bitmap.now [] }
+{
+    let mut out = Vec::with_capacity(rows);
+    let mut i = 0usize;
+    while i < rows {
+        out.push(is_present(bitmap, i));
+        i += 1;
+    }
+    out
+}
+
+fn columns(fields: &[(String, DataType)], nodes: &[u8], rows: usize,
+           buffers: &mut Buffers<'_>, budget: &mut Budget) -> Result<Vec<(String, Column)>, Error>
+    requires aligned { length nodes.now / 16 ≡ length fields.now + 1 }
+    ensures {
+        elim result [ Ok it ↦ Ok (it, (specs.left_now buffers.new, specs.budget_now budget.new)) | Err error ↦ Err error ]
+          ≡ specs.struct_columns fields.now nodes.now 1 rows [] (specs.left_now buffers.old) (specs.budget_now budget.old)
+    }
+{
+    let mut out = Vec::new();
+    let mut rest = fields;
+    let mut index = 1usize;
+    while !rest.is_empty() {
+        let (name, element) = &rest[0];
+        let nulls = null_count(nodes, index, rows)?;
+        let values = buffers.column(*element, rows, nulls, budget)?;
+        out.push((String::from(name.as_str()), values));
+        rest = &rest[1..];
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn assemble(columns: Vec<(String, Column)>, validity: Vec<bool>) -> Result<NestedColumn, Error>
+    ensures { specs.struct_read result ≡ specs.struct_assemble columns validity }
+{
+    let batch = RecordBatch::new(columns).map_err(|_| Error::InvalidMetadata)?;
+    NestedColumn::structure(batch, validity).map_err(|_| Error::InvalidBuffer)
+}
+
+fn batch(meta: &Table<'_>, body: &[u8], fields: &[(String, DataType)]) -> Result<NestedColumn, Error>
+    ensures { specs.struct_read result ≡ specs.struct_batch (specs.flat_of meta.now) body.now fields.now }
+{
+    if fields.len() > 65535 { return Err(Error::LimitExceeded); }
+    let mut budget = Budget::new();
+    let (rows, nodes, descriptors, codec) = layout(meta, fields.len() + 1, 0, &mut budget)?;
+    if !matches!(codec, Compression::None) { return Err(Error::UnsupportedEncoding); }
+    let mut buffers = Buffers { codec, descriptors, body, end: 0 };
+    let nulls = null_count(nodes, 0, rows)?;
+    let bitmap = buffers.validity(rows, nulls, &mut budget)?;
+    let values = columns(fields, nodes, rows, &mut buffers, &mut budget)?;
+    if !buffers.descriptors.is_empty() { return Err(Error::InvalidBuffer); }
+    assemble(values, flags(rows, bitmap.bytes()))
+}
+
+fn messages(bytes: &[u8], name: &str, fields: &[(String, DataType)], file: bool, records: &[u8])
+    -> Result<NestedColumn, Error>
+    ensures { specs.struct_read result ≡ specs.struct_messages bytes.now name.now fields.now file records.now }
+{
+    let start = if file { 8 } else { 0 };
+    let (Some(first), next) = message(bytes, start)? else { return Err(Error::MissingSchema); };
+    if first.tag != SCHEMA || !first.body.is_empty() { return Err(Error::MissingSchema); }
+    schema(&first.header, name, fields)?;
+    let (Some(record), at) = message(bytes, next)? else { return Err(Error::InvalidMetadata); };
+    if record.tag != BATCH { return Err(Error::UnsupportedEncoding); }
+    if file && !verify(records, record.block)?.is_empty() { return Err(Error::InvalidMetadata); }
+    let (end, tail) = message(bytes, at)?;
+    if end.is_some() || tail != bytes.len() { return Err(Error::InvalidMetadata); }
+    batch(&record.header, record.body, fields)
+}
+
+/// Check the declared child names, order and types before reading the batch.
+pub fn read_struct_stream(bytes: &[u8], name: &str, children: &Schema) -> Result<NestedColumn, Error>
+    ensures { specs.struct_read result ≡ specs.struct_messages bytes.now name.now children.now.fields false [] }
+{
+    messages(bytes, name, children.fields(), false, &[])
+}
+
+/// Require the same declaration in the footer and opening schema.
+pub fn read_struct_file(bytes: &[u8], name: &str, children: &Schema) -> Result<NestedColumn, Error>
+    ensures { specs.struct_read result ≡ specs.struct_file bytes.now name.now children.now.fields }
+{
+    let (end, root) = footer(bytes)?;
+    let fields = children.fields();
+    schema(&root.child(1)?, name, fields)?;
+    if !definitions(&root)?.is_empty() { return Err(Error::UnsupportedEncoding); }
+    let records = root.vector(3, 24)?;
+    if records.len() != 24 { return Err(Error::InvalidMetadata); }
+    messages(&bytes[..end], name, fields, true, records)
+}

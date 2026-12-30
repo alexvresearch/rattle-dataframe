@@ -1,0 +1,191 @@
+// A null sample still has physical sensor readings. A present sample can have none.
+use dataframe::{Column, DataType, NestedColumn, RecordBatch, Schema};
+use dataframe::arrow::{Error, read_struct_stream, read_struct_file, write_struct_stream, write_struct_file};
+
+fn schema() -> Schema {
+    Schema::new(&[("id", DataType::Int64), ("tag", DataType::Utf8), ("value", DataType::Float64)]).unwrap()
+}
+
+fn example() -> NestedColumn {
+    let batch = RecordBatch::new(vec![
+        ("id".into(), Column::Int64(vec![Some(10), Some(99), None, None, Some(i64::MIN)])),
+        ("tag".into(), Column::Utf8(vec![Some("雪".into()), Some("hidden".into()), None, Some("".into()), Some("élan".into())])),
+        ("value".into(), Column::Float64(vec![Some(-0.0), Some(-4.5), None, Some(1.25), Some(f64::from_bits(1))])),
+    ]).unwrap();
+    NestedColumn::structure(batch, vec![true, false, true, true, true]).unwrap()
+}
+
+fn check(got: &NestedColumn) {
+    let want = example();
+    let (fields, mask) = got.struct_values().unwrap();
+    assert_eq!(got.depth(), 1);
+    assert_eq!(got.len(), 5);
+    assert!(got.levels().is_empty());
+    assert_eq!(mask, &[true, false, true, true, true]);
+    assert_eq!(fields.columns(), want.struct_values().unwrap().0.columns());
+    assert_eq!(fields.float64("value").unwrap()[0].unwrap().to_bits(), (-0.0f64).to_bits());
+}
+
+fn word(bytes: &[u8], i: usize) -> usize {
+    u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize
+}
+
+fn read(bytes: &[u8], file: bool) -> Result<NestedColumn, Error> {
+    if file { read_struct_file(bytes, "sample", &schema()) }
+    else { read_struct_stream(bytes, "sample", &schema()) }
+}
+
+fn reject(bytes: &[u8], file: bool) {
+    let start = if file { 8 } else { 0 };
+    let record = start + 8 + word(bytes, start + 4);
+    let body = record + 8 + word(bytes, record + 4);
+    let spans = body - 8 * 16;
+    let mut corrupt = bytes.to_vec();
+    corrupt[body] ^= 2; // The bitmap no longer agrees with the parent node.
+    assert_eq!(read(&corrupt, file).unwrap_err(), Error::InvalidBuffer);
+    let mut child_mask = bytes.to_vec();
+    child_mask[body + word(bytes, spans + 16)] ^= 1;
+    assert_eq!(read(&child_mask, file).unwrap_err(), Error::InvalidBuffer);
+    let mut overlap = bytes.to_vec();
+    overlap[spans + 16] = 0;
+    assert_eq!(read(&overlap, file).unwrap_err(), Error::InvalidBuffer);
+    let mut short = bytes.to_vec();
+    short[body - 8] -= 1;
+    assert_eq!(read(&short, file).unwrap_err(), Error::InvalidBuffer);
+    let mut invalid = bytes.to_vec();
+    invalid[body + word(bytes, spans + 5 * 16)] = 255;
+    assert_eq!(read(&invalid, file).unwrap_err(), Error::InvalidUtf8);
+    // Hidden physical strings still need valid UTF-8 after the visible snow character.
+    let mut masked = bytes.to_vec();
+    let hidden = body + word(bytes, spans + 5 * 16) + "雪".len();
+    assert_eq!(masked[hidden], b'h');
+    masked[hidden] = 255;
+    assert_eq!(read(&masked, file).unwrap_err(), Error::InvalidUtf8);
+    let mut wrong_rows = bytes.to_vec();
+    wrong_rows[spans - 8 - 16] = 4;
+    assert_eq!(read(&wrong_rows, file).unwrap_err(), Error::InvalidMetadata);
+    assert!(read(&bytes[..bytes.len() - 1], file).is_err());
+    if file {
+        let footer = bytes.len() - 10 - word(bytes, bytes.len() - 10);
+        let mut changed = bytes.to_vec();
+        let mut i = footer;
+        while i + 3 < bytes.len() && &bytes[i..i + 3] != &b"tag"[..] { i += 1; }
+        assert!(i + 3 < bytes.len());
+        changed[i] = b'x';
+        assert_eq!(read(&changed, file).unwrap_err(), Error::SchemaMismatch);
+        let mut block = bytes.to_vec();
+        block[bytes.len() - 34] ^= 8;
+        assert_eq!(read(&block, file).unwrap_err(), Error::InvalidMetadata);
+    }
+}
+
+fn main() {
+    check(&read(STRUCT_STREAM, false).unwrap());
+    check(&read(STRUCT_FILE, true).unwrap());
+    let sample = example();
+    let stream = write_struct_stream(&sample, "sample", usize::MAX).unwrap();
+    let file = write_struct_file(&sample, "sample", usize::MAX).unwrap();
+    check(&read(&stream, false).unwrap());
+    check(&read(&file, true).unwrap());
+    reject(&stream, false);
+    reject(&file, true);
+    assert_eq!(write_struct_stream(&sample, "sample", stream.len()).unwrap(), stream);
+    assert_eq!(write_struct_file(&sample, "sample", file.len()).unwrap(), file);
+    assert_eq!(write_struct_stream(&sample, "sample", stream.len() - 1), Err(Error::LimitExceeded));
+    assert_eq!(write_struct_file(&sample, "sample", file.len() - 1), Err(Error::LimitExceeded));
+    let wrong = Schema::new(&[("tag", DataType::Utf8), ("id", DataType::Int64), ("value", DataType::Float64)]).unwrap();
+    assert_eq!(read_struct_stream(&stream, "sample", &wrong).unwrap_err(), Error::SchemaMismatch);
+    assert_eq!(read_struct_file(&file, "other", &schema()).unwrap_err(), Error::SchemaMismatch);
+    let too_long = "p".repeat(1024 * 1024);
+    assert_eq!(write_struct_file(&sample, &too_long, usize::MAX), Err(Error::LimitExceeded));
+    let mut trailing = stream.clone();
+    trailing.extend_from_slice(&stream[stream.len() - 8..]);
+    assert_eq!(read(&trailing, false).unwrap_err(), Error::InvalidMetadata);
+    let bad = RecordBatch::new(vec![("binary".into(), Column::Binary(vec![None]))]).unwrap();
+    let unsupported = NestedColumn::structure(bad, vec![true]).unwrap();
+    assert_eq!(write_struct_stream(&unsupported, "sample", usize::MAX), Err(Error::UnsupportedType));
+    for count in [0usize, 9] {
+        let empty = RecordBatch::new(vec![("remark".into(), Column::Utf8(vec![None; count]))]).unwrap();
+        let mut rows = NestedColumn::structure(empty, vec![true; count]).unwrap();
+        let data = write_struct_file(&rows, "rows", 4096).unwrap();
+        let expected = Schema::new(&[("remark", DataType::Utf8)]).unwrap();
+        let restored = read_struct_file(&data, "rows", &expected).unwrap();
+        assert_eq!(restored.struct_values().unwrap().1, rows.struct_values().unwrap().1);
+        assert_eq!(restored.len(), count);
+        rows.wrap_list(vec![0, count], vec![true]).unwrap();
+        assert_eq!(write_struct_file(&rows, "rows", 4096), Err(Error::UnsupportedType));
+    }
+    println!("struct_stream {:?}", stream);
+    println!("struct_file {:?}", file);
+    println!("ok struct IPC");
+}
+
+// Generated by python3 tests/struct_ipc_reference.py --emit using PyArrow 27.0.0.
+const STRUCT_STREAM: &[u8] = &[
+    255, 255, 255, 255, 8, 1, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0, 12, 0, 6, 0, 5, 0, 8, 0, 10, 0,
+    0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+    4, 0, 0, 0, 116, 255, 255, 255, 0, 0, 1, 13, 28, 0, 0, 0, 36, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0,
+    0, 132, 0, 0, 0, 72, 0, 0, 0, 20, 0, 0, 0, 6, 0, 0, 0, 115, 97, 109, 112, 108, 101, 0, 0,
+    172, 255, 255, 255, 168, 255, 255, 255, 0, 0, 1, 3, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0,
+    0, 0, 0, 0, 5, 0, 0, 0, 118, 97, 108, 117, 101, 0, 6, 0, 8, 0, 6, 0, 6, 0, 0, 0, 0, 0, 2,
+    0, 216, 255, 255, 255, 0, 0, 1, 5, 16, 0, 0, 0, 24, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 3, 0,
+    0, 0, 116, 97, 103, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0,
+    16, 0, 16, 0, 0, 0, 0, 0, 1, 2, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+    0, 105, 100, 0, 0, 8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 1, 64, 0, 0, 0, 0, 0, 0,
+    0, 255, 255, 255, 255, 24, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 12, 0, 22, 0, 6, 0, 5, 0, 8,
+    0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0, 0, 0, 152, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 24,
+    0, 12, 0, 4, 0, 8, 0, 10, 0, 0, 0, 156, 0, 0, 0, 16, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 56, 0, 0, 0, 0,
+    0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 88, 0,
+    0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+    0, 112, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 5, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    29, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 27, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 9, 0, 0, 0, 9, 0, 0, 0, 14, 0, 0, 0,
+    233, 155, 170, 104, 105, 100, 100, 101, 110, 195, 169, 108, 97, 110, 0, 0, 27, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 18, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 244, 63, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+];
+const STRUCT_FILE: &[u8] = &[
+    65, 82, 82, 79, 87, 49, 0, 0, 255, 255, 255, 255, 8, 1, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0, 12,
+    0, 6, 0, 5, 0, 8, 0, 10, 0, 0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0,
+    0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 116, 255, 255, 255, 0, 0, 1, 13, 28, 0, 0, 0, 36, 0,
+    0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 132, 0, 0, 0, 72, 0, 0, 0, 20, 0, 0, 0, 6, 0, 0, 0, 115, 97,
+    109, 112, 108, 101, 0, 0, 172, 255, 255, 255, 168, 255, 255, 255, 0, 0, 1, 3, 16, 0, 0, 0,
+    28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 118, 97, 108, 117, 101, 0, 6, 0, 8, 0, 6,
+    0, 6, 0, 0, 0, 0, 0, 2, 0, 216, 255, 255, 255, 0, 0, 1, 5, 16, 0, 0, 0, 24, 0, 0, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 116, 97, 103, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0, 8, 0,
+    6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 1, 2, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 2, 0, 0, 0, 105, 100, 0, 0, 8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 1,
+    64, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 24, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 12, 0,
+    22, 0, 6, 0, 5, 0, 8, 0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0, 0, 0, 152, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 10, 0, 24, 0, 12, 0, 4, 0, 8, 0, 10, 0, 0, 0, 156, 0, 0, 0, 16, 0, 0, 0, 5, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0,
+    0, 0, 56, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0,
+    0, 0, 0, 0, 0, 88, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+    0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 29, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0,
+    0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 128, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 9, 0, 0, 0, 9,
+    0, 0, 0, 14, 0, 0, 0, 233, 155, 170, 104, 105, 100, 100, 101, 110, 195, 169, 108, 97, 110,
+    0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 18, 192, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 244, 63, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0,
+    0, 0, 0, 16, 0, 0, 0, 12, 0, 20, 0, 6, 0, 8, 0, 12, 0, 16, 0, 12, 0, 0, 0, 0, 0, 4, 0, 56,
+    0, 0, 0, 40, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 24, 1, 0, 0, 0, 0, 0, 0, 32, 1, 0, 0, 0, 0,
+    0, 0, 152, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0,
+    4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 116, 255, 255, 255, 0, 0, 1, 13, 28, 0, 0, 0, 36, 0, 0,
+    0, 4, 0, 0, 0, 3, 0, 0, 0, 132, 0, 0, 0, 72, 0, 0, 0, 20, 0, 0, 0, 6, 0, 0, 0, 115, 97,
+    109, 112, 108, 101, 0, 0, 172, 255, 255, 255, 168, 255, 255, 255, 0, 0, 1, 3, 16, 0, 0, 0,
+    28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 118, 97, 108, 117, 101, 0, 6, 0, 8, 0, 6,
+    0, 6, 0, 0, 0, 0, 0, 2, 0, 216, 255, 255, 255, 0, 0, 1, 5, 16, 0, 0, 0, 24, 0, 0, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 116, 97, 103, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0, 8, 0,
+    6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 1, 2, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 2, 0, 0, 0, 105, 100, 0, 0, 8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 1,
+    64, 0, 0, 0, 48, 1, 0, 0, 65, 82, 82, 79, 87, 49,
+];

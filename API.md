@@ -930,8 +930,12 @@ can travel through [JSON Lines](docs/jsonl_list_types.md),
 The typed readers require the element type. The writers use the flat
 child column's type. See each guide for null parents with hidden items,
 limits on encoded data and restrictions on floating-point values.
-The exchange functions support one list layer. Structs and deeper lists
-are available in memory.
+The list adapters support one list layer. Deeper lists remain in memory.
+For a nullable struct with flat children, use [JSON Lines](docs/jsonl_structs.md)
+or [Arrow IPC](docs/arrow_structs.md). A null parent and a present record
+with all its fields null are different rows. IPC preserves hidden child
+values under null parents. The JSON writer rejects those values to avoid
+silently dropping them.
 
 Available on `main` after 0.4.0. Use `NestedColumn` alongside a batch when
 each row holds a list or a record. Start with `NestedColumn::flat(column)`
