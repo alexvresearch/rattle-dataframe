@@ -1,0 +1,83 @@
+mod fixture;
+mod pages;
+
+use compression_pages::{Error, HeaderError, NestedError, ReadError};
+use dataframe::Column;
+use list_pages::{Lists, ListError};
+use pages::{plain_i64_lists, Limits, Failure};
+
+fn main() {
+    let mut headers = Vec::new();
+    let mut bytes = Vec::new();
+    for (header, body) in fixture::pages() {
+        headers.push(header);
+        bytes.extend_from_slice(&body);
+    }
+    let exact = Limits { page_bytes: 29, total_bytes: 50, levels: 11, rows: 8, pages: 2 };
+    let Ok(out) = plain_i64_lists(&headers, &bytes, None, 8, exact) else { panic!("valid pages"); };
+    assert_eq!(out.len(), 8);
+    let level = &out.levels()[0];
+    assert_eq!(level.offsets(), &[0, 3, 3, 3, 4, 5, 7, 7, 7]);
+    assert_eq!(level.validity(), &[true, false, true, true, true, true, true, false]);
+    assert_eq!(level.range(1), Ok(None));
+    assert_eq!(level.range(2), Ok(Some((3, 3))));
+    assert_eq!(level.range(4), Ok(Some((4, 5))));
+    let Some(Column::Int64(values)) = out.flat_values() else { panic!("expected Int64"); };
+    assert_eq!(values.as_slice(), &[Some(1), None, Some(-3), Some(4), None, Some(4398046511104), Some(-8)]);
+    let Ok(empty) = plain_i64_lists(&[], &[], None, 0, exact) else { panic!("empty column"); };
+    assert_eq!(empty.levels()[0].offsets(), &[0]);
+    println!("ok eight ordered rows, null parents, empty lists and nullable Int64");
+
+    let read = |limits| plain_i64_lists(&headers, &bytes, None, 8, limits);
+    assert!(matches!(read(Limits { levels: 10, ..exact }), Err(Failure::Levels(1))));
+    assert!(matches!(read(Limits { rows: 7, ..exact }), Err(Failure::Rows)));
+    assert!(matches!(read(Limits { pages: 1, ..exact }), Err(Failure::Pages)));
+    assert!(matches!(read(Limits { page_bytes: 28, ..exact }),
+        Err(Failure::Read(ReadError::Decode(Error::PageLimit(0))))));
+    assert!(matches!(read(Limits { total_bytes: 49, ..exact }),
+        Err(Failure::Read(ReadError::Decode(Error::TotalLimit(1))))));
+    assert!(matches!(plain_i64_lists(&headers, &bytes, None, 7, exact), Err(Failure::Rows)));
+    assert!(matches!(plain_i64_lists(&headers[..1], &bytes, None, 4, exact),
+        Err(Failure::Read(ReadError::TrailingBytes(21)))));
+    assert!(matches!(plain_i64_lists(&headers, &bytes[..49], None, 8, exact),
+        Err(Failure::Read(ReadError::Truncated(1)))));
+    let mut bad = headers.clone();
+    bad[1].num_values = -1;
+    assert!(matches!(plain_i64_lists(&bad, &bytes, None, 8, exact),
+        Err(Failure::Header(1, HeaderError::Negative))));
+    bad[1] = headers[1];
+    bad[1].num_nulls -= 1;
+    assert!(matches!(plain_i64_lists(&bad, &bytes, None, 8, exact),
+        Err(Failure::Nested(1, NestedError::InvalidLevels))));
+    let mut damaged = bytes.clone();
+    damaged[30] |= 1;
+    assert!(matches!(plain_i64_lists(&headers, &damaged, None, 8, exact),
+        Err(Failure::Nested(1, NestedError::InvalidLevels))));
+    println!("ok cumulative budgets, exact consumption, bad headers and levels");
+
+    // Repartition the same rows at every legal boundary, including empty pages.
+    let reps = [0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0];
+    let defs = [3, 2, 3, 0, 1, 3, 2, 3, 3, 1, 0];
+    let cells = [Some(1), None, Some(-3), None, None, Some(4), None, Some(4398046511104), Some(-8), None, None];
+    for (rows, split) in [0, 3, 4, 5, 6, 7, 9, 10, 11].into_iter().enumerate() {
+        let first = Lists::new(11).page(rows, &reps[..split], &defs[..split], &cells[..split]).unwrap();
+        assert_eq!(first.remaining(), 11 - split);
+        let both = first.page(8 - rows, &reps[split..], &defs[split..], &cells[split..]).unwrap();
+        assert_eq!(both.remaining(), 0);
+        let all = both.finish().unwrap();
+        assert_eq!(all.levels()[0].offsets(), level.offsets());
+        assert_eq!(all.levels()[0].validity(), level.validity());
+        assert_eq!(all.flat_values(), out.flat_values());
+    }
+    let first = Lists::new(2).page(1, &[0], &[3], &[Some(7)]).unwrap();
+    assert!(matches!(first.page(0, &[1], &[3], &[Some(8)]), Err(ListError::Continuation)));
+    assert!(matches!(Lists::new(1).page(1, &[0], &[], &[None]), Err(ListError::Lengths)));
+    assert!(matches!(Lists::new(2).page(1, &[0, 1], &[1, 2], &[None, None]), Err(ListError::Continuation)));
+    assert!(matches!(Lists::new(1).page(1, &[0], &[3], &[None]), Err(ListError::Value)));
+    assert!(matches!(Lists::new(1).page(1, &[0], &[2], &[Some(3)]), Err(ListError::Value)));
+    assert!(matches!(Lists::new(1).page(1, &[0], &[4], &[None]), Err(ListError::Level)));
+    assert!(matches!(Lists::new(1).page(1, &[2], &[2], &[None]), Err(ListError::Level)));
+    assert!(matches!(Lists::new(1).page(2, &[0], &[1], &[None]), Err(ListError::Rows)));
+    assert!(matches!(Lists::new(0).page(1, &[0], &[1], &[None]), Err(ListError::Limit)));
+    println!("ok direct assembly rejects invalid level and value combinations");
+}

@@ -1,0 +1,50 @@
+// The file reader supplies one column's ordered, PLAIN DataPageV2 headers
+// and concatenated bodies, with schema, encoding and CRCs already checked.
+use compression_pages::{Format, HeaderError, NestedError, Reader, ReadError, V2Header};
+use dataframe::NestedColumn;
+use list_pages::{ListError, Lists};
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub page_bytes: usize,
+    pub total_bytes: usize,
+    pub levels: usize,
+    pub rows: usize,
+    pub pages: usize,
+}
+
+#[derive(Drop)]
+pub enum Failure {
+    Pages,
+    Rows,
+    Levels(usize),
+    Header(usize, HeaderError),
+    Read(ReadError),
+    Nested(usize, NestedError),
+    Assembly(usize, ListError),
+    Layout(dataframe::NestedError),
+}
+
+pub fn plain_i64_lists(
+    headers: &[V2Header], bodies: &[u8], codec: Option<Format>, expected_rows: usize, limits: Limits,
+) -> Result<NestedColumn, Failure> {
+    if headers.len() > limits.pages { return Err(Failure::Pages); }
+    if expected_rows > limits.rows { return Err(Failure::Rows); }
+    let mut rows = expected_rows;
+    let mut lists = Lists::new(limits.levels);
+    let mut reader = Reader::new(bodies, limits.page_bytes, limits.total_bytes);
+    for (i, header) in headers.iter().enumerate() {
+        let page = header.check(codec).map_err(|e| Failure::Header(i, e))?;
+        if page.num_rows > rows { return Err(Failure::Rows); }
+        if page.num_values > lists.remaining() { return Err(Failure::Levels(i)); }
+        let body = reader.read_v2(page.descriptor).map_err(Failure::Read)?;
+        let decoded = body.nested_i64(page.nested(&[2], 3), lists.remaining())
+            .map_err(|e| Failure::Nested(i, e))?;
+        lists = lists.page(page.num_rows, &decoded.levels.repetition, &decoded.levels.definition, &decoded.values)
+            .map_err(|e| Failure::Assembly(i, e))?;
+        rows -= page.num_rows;
+    }
+    reader.finish().map_err(Failure::Read)?;
+    if rows != 0 { return Err(Failure::Rows); }
+    lists.finish().map_err(Failure::Layout)
+}

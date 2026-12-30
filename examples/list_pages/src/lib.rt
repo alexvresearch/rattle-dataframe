@@ -1,0 +1,114 @@
+//! Assemble row-aligned Parquet LIST pages into a nullable list of nullable Int64.
+#![targets("x86_64-linux")]
+
+use dataframe::{Column, NestedColumn, NestedError};
+
+ghost { from Prim.Native.Nat use ◌+◌ };
+ghost { from native.List use length };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum ListError {
+    Limit,
+    Lengths,
+    Level,
+    Continuation,
+    Value,
+    Rows,
+}
+
+/// In-progress column. Each row has its starting offset. The end of the
+/// last list is the current number of children, even across empty pages.
+#[derive(Drop)]
+pub struct Lists {
+    starts: Vec<usize>,
+    valid: Vec<bool>,
+    children: Vec<Option<i64>>,
+    remaining: usize,
+}
+
+#[derive(Drop)]
+struct Page {
+    lists: Lists,
+    rows: usize,
+    active: bool,
+}
+
+// Only entries at level 2 or 3 can be continued by a repetition of 1.
+#[total]
+fn entry(mut page: Page, rep: u32, def: u32, value: Option<i64>) -> Result<Page, ListError>
+    ensures { result ≡ specs.entry page rep def value }
+    ensures credit { elim result [ Ok next ↦ next.lists.remaining ≡ page.lists.remaining | Err _ ↦ ⊤ ] }
+{
+    if rep > 1 || def > 3 { return Err(ListError::Level); }
+    if rep == 1 && (!page.active || def < 2) { return Err(ListError::Continuation); }
+    if value.is_some() != (def == 3) { return Err(ListError::Value); }
+    if rep == 0 {
+        if page.rows == 0 { return Err(ListError::Rows); }
+        page.rows -= 1;
+        page.lists.starts.push(page.lists.children.len());
+        page.lists.valid.push(def != 0);
+    }
+    page.active = def >= 2;
+    if page.active { page.lists.children.push(value); }
+    Ok(page)
+}
+
+#[total]
+fn assemble(initial: Page, reps: &[u32], defs: &[u32], values: &[Option<i64>]) -> Result<Lists, ListError>
+    ensures { result ≡ specs.assemble initial reps.now defs.now values.now }
+    ensures credit { elim result [ Ok out ↦ out.remaining ≡ initial.lists.remaining | Err _ ↦ ⊤ ] }
+{
+    let mut page = initial;
+    let mut levels = defs;
+    let mut cells = values;
+    for rep in reps {
+        let Some((def, tail)) = levels.split_first() else { return Err(ListError::Lengths); };
+        let Some((value, rest)) = cells.split_first() else { return Err(ListError::Lengths); };
+        page = entry(page, *rep, *def, *value)?;
+        levels = tail;
+        cells = rest;
+    }
+    if !levels.is_empty() || !cells.is_empty() { return Err(ListError::Lengths); }
+    if page.rows != 0 { return Err(ListError::Rows); }
+    Ok(page.lists)
+}
+
+impl Lists {
+    /// The pair budget includes markers for empty and null lists.
+    #[total]
+    pub fn new(limit: usize) -> Self
+        ensures { result ≡ specs.start limit }
+    {
+        Self { starts: Vec::new(), valid: Vec::new(), children: Vec::new(), remaining: limit }
+    }
+
+    #[total]
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ self.now.remaining }
+    { self.remaining }
+
+    /// Append one complete page. Supply one optional value per level
+    /// pair, including None at every null or empty marker.
+    #[total]
+    pub fn page(
+        mut self, rows: usize, reps: &[u32], defs: &[u32], values: &[Option<i64>],
+    ) -> Result<Self, ListError>
+        ensures { result ≡ specs.add_page self rows reps.now defs.now values.now }
+        ensures credit { elim result [ Ok out ↦ out.remaining + length reps.now ≡ self.remaining | Err _ ↦ ⊤ ] }
+    {
+        if reps.len() > self.remaining { return Err(ListError::Limit); }
+        self.remaining -= reps.len();
+        assemble(Page { lists: self, rows, active: false }, reps, defs, values)
+    }
+
+    pub fn finish(self) -> Result<NestedColumn, NestedError>
+        ensures { result ≡ specs.finish self }
+    {
+        let Self { starts, valid, children, remaining: _ } = self;
+        let mut starts = starts;
+        starts.push(children.len());
+        let mut out = NestedColumn::flat(Column::Int64(children));
+        out.wrap_list(starts, valid)?;
+        Ok(out)
+    }
+}

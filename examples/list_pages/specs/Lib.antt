@@ -1,0 +1,61 @@
+from RattleGenerated.Prelude use Option, Some, None, List, Result, Ok, Err, [], ◌∷◌, ℕ, ℤ, true, false, length
+from Rattle.dataframe.types use batch-Column, nested-NestedColumn, nested-NestedError
+from Rattle.dataframe.specs.Nested use nested_flat, nested_list
+from Rattle.list_pages.types use Page, Lists, ListError
+from Prim.Native.Nat use ◌-◌
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub start : ℕ → Lists
+start limit = record { starts = []; valid = []; children = []; remaining = limit }
+
+-- Definition levels 0 and 1 create only a parent. A null entry at
+-- level 2 occupies a child slot. Only level 3 has a physical value.
+abbrev pub value_ok : ℕ → Option ℤ → Bool
+value_ok def None = not (eqb def 3)
+value_ok def (Some _) = eqb def 3
+
+abbrev pub entry : Page → ℕ → ℕ → Option ℤ → Result Page ListError
+entry page rep def value =
+  let old = page.lists in
+  let first = eqb rep 0 in
+  let child = leb 2 def in
+  cond (ltb 1 rep || ltb 3 def) (Err ListError.Level)
+    (cond (eqb rep 1 && (not page.active || ltb def 2)) (Err ListError.Continuation)
+      (cond (value_ok def value)
+        (cond (first && eqb page.rows 0) (Err ListError.Rows)
+          (Ok (record {
+            lists = record {
+              starts = cond first (old.starts ++ [ length old.children ]) old.starts;
+              valid = cond first (old.valid ++ [ not (eqb def 0) ]) old.valid;
+              children = cond child (old.children ++ [ value ]) old.children;
+              remaining = old.remaining };
+            rows = cond first (page.rows - 1) page.rows;
+            active = child })))
+        (Err ListError.Value)))
+
+-- Left fold over the three streams in lockstep. A new page starts
+-- closed, even when the preceding page ended in a nonempty list.
+abbrev pub assemble : Page → List ℕ → List ℕ → List (Option ℤ) → Result Lists ListError
+assemble page [] [] [] = cond (eqb page.rows 0) (Ok page.lists) (Err ListError.Rows)
+assemble _ [] _ _ = Err ListError.Lengths
+assemble _ (_ ∷ _) [] _ = Err ListError.Lengths
+assemble _ (_ ∷ _) (_ ∷ _) [] = Err ListError.Lengths
+assemble page (rep ∷ reps) (def ∷ defs) (value ∷ values) = elim (entry page rep def value) [
+    Err error ↦ Err error
+  | Ok next ↦ assemble next reps defs values
+  ]
+
+abbrev pub add_page : Lists → ℕ → List ℕ → List ℕ → List (Option ℤ) → Result Lists ListError
+add_page old rows reps defs values = cond (ltb old.remaining (length reps)) (Err ListError.Limit)
+  (assemble (record {
+    lists = record { starts = old.starts; valid = old.valid; children = old.children; remaining = old.remaining - length reps };
+    rows = rows; active = false }) reps defs values)
+
+-- The end of the final row closes the offsets, including for no rows.
+abbrev pub finish : Lists → Result nested-NestedColumn nested-NestedError
+finish lists =
+  let out = nested_list (nested_flat (batch-Column.Int64 lists.children))
+    (lists.starts ++ [ length lists.children ]) lists.valid in
+  elim out.1 [ Err error ↦ Err error | Ok _ ↦ Ok out.0 ]
