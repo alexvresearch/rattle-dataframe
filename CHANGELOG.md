@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Filter text with a bounded regular expression](examples/regex/README.md).
+  The optional source crate supports ASCII literals, a Unicode scalar
+  wildcard, repetition and absolute anchors.
+
 - [Standalone lists and structs](API.md#lists-and-structs) preserve nullable
   items, empty lists and physical child rows beneath null parents.
 

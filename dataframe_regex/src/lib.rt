@@ -1,0 +1,141 @@
+//! Bounded regular expressions for nullable text filters.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Prim.Native.Nat use ◌≤◌ };
+ghost { from native.List use length };
+ghost { from RattleGenerated.Prelude use Ok, Err, Some, None, [], ⊤ };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum Error { TooLong, TooManyStates, Syntax }
+
+// Atom, repetition flag, and whether this prefix accepts the empty string.
+type State = (u8, bool, bool);
+
+#[derive(Debug, Drop)]
+pub struct Regex {
+    start: bool,
+    end: bool,
+    nullable: bool,
+    states: Vec<State>,
+}
+
+impl Regex {
+    /// ASCII atoms and dot, optionally followed by '*'. Only the outer
+    /// boundaries can carry '^' or '$'. Reject a pattern over 128 bytes.
+    pub fn compile(pattern: &str) -> Result<Self, Error>
+        ensures grammar { result ≡ specs.compile pattern.now }
+        ensures budget { elim result [ Err _ ↦ ⊤ | Ok re ↦ length re.states ≤ 64 ] }
+    {
+        if pattern.len() > 128 { return Err(Error::TooLong); }
+        let mut re = Self { start: false, end: false, nullable: true, states: Vec::new() };
+        let mut pending = None;
+        for byte in pattern.as_bytes() {
+            let pair = read(re, pending, *byte)?;
+            re = pair.0;
+            pending = pair.1;
+        }
+        commit(re, pending, false)
+    }
+
+    /// Search from each scalar boundary unless anchored. Dot includes newline.
+    pub fn is_match(&self, text: &str) -> bool
+        ensures { result ≡ specs.matches self.now text.now }
+    {
+        let mut states = self.states.to_vec();
+        let mut scratch = Vec::with_capacity(states.len());
+        let mut prefix = true;
+        let mut hit = self.nullable;
+        for byte in text.as_bytes() {
+            if hit && !self.end { return true; }
+            // Continuation bytes do not introduce a scalar boundary.
+            if *byte >= 128 && *byte < 192 { continue; }
+            hit = advance(&states, &mut scratch, *byte, prefix, !self.start);
+            let old = states;
+            states = scratch;
+            scratch = old;
+            prefix = !self.start;
+        }
+        hit
+    }
+
+    /// One answer per cell. Missing text remains missing even for an empty match.
+    pub fn mask(&self, cells: &[Option<String>]) -> Vec<Option<bool>>
+        ensures values { result ≡ specs.mask self.now cells.now [] }
+        ensures rows { length result ≡ length cells.now }
+    {
+        let mut out = Vec::with_capacity(cells.len());
+        for cell in cells {
+            match cell {
+                Some(text) => out.push(Some(self.is_match(text.as_str()))),
+                None => out.push(None),
+            }
+        }
+        out
+    }
+}
+
+// Hold back one atom until its optional star is known.
+fn commit(mut re: Regex, pending: Option<u8>, star: bool) -> Result<Regex, Error>
+    requires { length re.states ≤ 64 }
+    ensures grammar { result ≡ specs.commit re pending star }
+    ensures budget { elim result [ Err _ ↦ ⊤ | Ok made ↦ length made.states ≤ 64 ] }
+{
+    let Some(atom) = pending else {
+        if star { return Err(Error::Syntax); }
+        return Ok(re);
+    };
+    if re.states.len() >= 64 { return Err(Error::TooManyStates); }
+    re.nullable = re.nullable && star;
+    re.states.push((atom, star, re.nullable));
+    Ok(re)
+}
+
+fn read(mut re: Regex, pending: Option<u8>, byte: u8) -> Result<(Regex, Option<u8>), Error>
+    requires { length re.states ≤ 64 }
+    ensures grammar { result ≡ specs.read re pending byte }
+    ensures budget { elim result [ Err _ ↦ ⊤ | Ok pair ↦ length pair.0.states ≤ 64 ] }
+{
+    if re.end { return Err(Error::Syntax); }
+    if byte == b'^' {
+        if re.start || !re.states.is_empty() || pending.is_some() { return Err(Error::Syntax); }
+        re.start = true;
+        return Ok((re, None));
+    }
+    if byte == b'*' { return Ok((commit(re, pending, true)?, None)); }
+    let mut re = commit(re, pending, false)?;
+    if byte == b'$' {
+        re.end = true;
+        return Ok((re, None));
+    }
+    if !atom_byte(byte) { return Err(Error::Syntax); }
+    Ok((re, Some(byte)))
+}
+
+fn atom_byte(byte: u8) -> bool
+    ensures { result ≡ specs.atom_byte byte }
+{
+    byte >= 32 && byte <= 126 && byte != b'(' && byte != b')' && byte != b'+'
+        && byte != b'?' && byte != b'[' && byte != b'\\' && byte != b']'
+        && byte != b'{' && byte != b'|' && byte != b'}'
+}
+
+// The old diagonal consumes the first occurrence. A star can also consume
+// from the same old position or skip the atom from the new left position.
+fn advance(states: &[State], scratch: &mut Vec<State>, byte: u8, prior: bool, restart: bool) -> bool
+    ensures step { (scratch.new, result) ≡ specs.advance byte states.now prior restart [] }
+    ensures count { length scratch.new ≡ length states.now }
+{
+    scratch.clear();
+    let mut diagonal = prior;
+    let mut left = restart;
+    for state in states {
+        let accepts = state.0 == b'.' || state.0 == byte;
+        left = (accepts && diagonal) || (state.1 && (left || (accepts && state.2)));
+        diagonal = state.2;
+        scratch.push((state.0, state.1, left));
+    }
+    left
+}

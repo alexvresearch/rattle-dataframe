@@ -1,0 +1,79 @@
+from Prim.Native.Nat use ℕ
+from Rattle.dataframe_regex.types use Regex, Error
+from RattleGenerated.Prelude use Result, Ok, Err, Option, Some, None
+from native.Bool use eqb, ltb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+abbrev pub States : Type 0
+States = List (ℕ × Bool × Bool)
+
+-- A state is an atom, whether it repeats, and the truth of the prefix
+-- ending at that atom. The empty pattern has no atom states.
+abbrev pub program : Bool → Bool → Bool → States → Regex
+program start end nullable states = record { start = start; end = end; nullable = nullable; states = states }
+
+-- The scanner handles ^, $ and * separately. Other regexp punctuation
+-- is invalid, except for dot.
+abbrev pub atom_byte : ℕ → Bool
+atom_byte b = leb 32 b && leb b 126 && not (eqb b 40) && not (eqb b 41) && not (eqb b 43)
+  && not (eqb b 63) && not (eqb b 91) && not (eqb b 92) && not (eqb b 93)
+  && not (eqb b 123) && not (eqb b 124) && not (eqb b 125)
+
+abbrev pub commit : Regex → Option ℕ → Bool → Result Regex Error
+commit re None star = cond star (Err Error.Syntax) (Ok re)
+commit re (Some atom) star =
+  let empty = re.nullable && star in
+  cond (leb 64 (length re.states)) (Err Error.TooManyStates)
+    (Ok (program re.start re.end empty (re.states ++ [ (atom, star, empty) ])))
+
+abbrev pub read : Regex → Option ℕ → ℕ → Result (Regex × Option ℕ) Error
+read re pending b =
+  cond re.end (Err Error.Syntax)
+    (cond (eqb b 94)
+      (cond (re.start || not (eqb (length re.states) 0) || elim pending [ None ↦ false | Some _ ↦ true ])
+        (Err Error.Syntax) (Ok (program true re.end re.nullable re.states, None)))
+      (elim (commit re pending (eqb b 42)) [
+          Err error ↦ Err error
+        | Ok made ↦ cond (eqb b 42) (Ok (made, None))
+            (cond (eqb b 36) (Ok (program made.start true made.nullable made.states, None))
+              (cond (atom_byte b) (Ok (made, Some b)) (Err Error.Syntax))) ]))
+
+abbrev pub parse : List ℕ → Regex → Option ℕ → Result Regex Error
+parse [] re pending = commit re pending false
+parse (b ∷ rest) re pending = elim (read re pending b) [
+    Err error ↦ Err error
+  | Ok pair ↦ parse rest pair.0 pair.1 ]
+
+abbrev pub compile : List ℕ → Result Regex Error
+compile bytes = cond (ltb 128 (length bytes)) (Err Error.TooLong)
+  (parse bytes (program false false true []) None)
+
+-- Prefix-language interpreter at one scalar boundary. For a non-repeating
+-- atom the shorter prefix must have ended before the scalar. A star may
+-- match zero copies (left) or extend a previous match (state.2).
+abbrev pub advance : ℕ → States → Bool → Bool → States → States × Bool
+advance _ [] _ left out = (out, left)
+advance b (state ∷ rest) diagonal left out =
+  let accepts = eqb state.0 46 || eqb state.0 b in
+  let hit = (accepts && diagonal) || (state.1 && (left || (accepts && state.2))) in
+  advance b rest state.2 hit (out ++ [ (state.0, state.1, hit) ])
+
+-- Each scalar contributes only its leading byte. A literal is ASCII, so
+-- its byte can never match any part of a non-ASCII scalar.
+abbrev pub search : Regex → List ℕ → States → Bool → Bool → Bool
+search re [] _ _ hit = hit
+search re (b ∷ rest) states prefix hit =
+  cond (hit && not re.end) true
+    (cond (leb 128 b && ltb b 192) (search re rest states prefix hit)
+      (let step = advance b states prefix (not re.start) [] in
+       search re rest step.0 (not re.start) step.1))
+
+abbrev pub matches : Regex → List ℕ → Bool
+matches re bytes = search re bytes re.states true re.nullable
+
+abbrev pub mask : Regex → List (Option (List ℕ)) → List (Option Bool) → List (Option Bool)
+mask _ [] out = out
+mask re (None ∷ rest) out = mask re rest (out ++ [ None ])
+mask re (Some text ∷ rest) out = mask re rest (out ++ [ Some (matches re text) ])

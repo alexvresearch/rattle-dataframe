@@ -1,0 +1,105 @@
+//! Compile once and reuse the pattern for each batch.
+use dataframe::{RecordBatch, Column, col};
+use dataframe_regex::{Regex, Error};
+
+fn stations() {
+    let input = RecordBatch::new(vec![
+        ("station".into(), Column::Utf8(vec![
+            Some("North Pier".into()), None, Some("North 海 Pier".into()),
+            Some("Pier".into()), Some("North Pier 2".into()), Some("North.*Pier".into()),
+        ])),
+        ("id".into(), Column::Int64(vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)])),
+    ]).unwrap();
+    let route = Regex::compile("^North.*Pier$").unwrap();
+    let mask = route.mask(input.utf8("station").unwrap());
+    assert_eq!(mask, vec![Some(true), None, Some(true), Some(false), Some(false), Some(true)]);
+    let result = input.filter(&mask).unwrap();
+    assert_eq!(result.int64("id").unwrap(), &[Some(1), Some(3), Some(6)]);
+    let literal = input.filter_expr(&col("station").contains(".*")).unwrap();
+    assert_eq!(literal.int64("id").unwrap(), &[Some(6)]);
+    assert_eq!(Regex::compile("").unwrap().mask(&[None, Some("".into())]), vec![None, Some(true)]);
+}
+
+fn edges() {
+    for (pattern, text, yes) in [
+        ("", "z", true), ("^$", "", true), ("^$", "z", false), ("$", "z", true),
+        ("^", "", true), ("^a*$", "", true), ("a*b", "aa", false), ("a*ab$", "aab", true),
+        ("a$", "a\n", false), ("^.$", "\n", true), ("^.$", "海", true), ("^.$", "🙂", true),
+        ("^..$", "🙂", false), ("^..$", "é", true), ("^.$", "é", false),
+        ("b.*a$", "界b🙂a", true), ("a.b", "a🙂b", true), ("a.b", "a🙂🙂b", false),
+    ] { assert_eq!(Regex::compile(pattern).unwrap().is_match(text), yes, "{pattern} {text}"); }
+    for bad in ["*a", "a**", "a^", "$x", "$$", "^^", "^*", "a$*", "é", "[x]", "(ab)", "x|y", "a+", "a?", "a{2}", "\\d"] {
+        assert_eq!(Regex::compile(bad).unwrap_err(), Error::Syntax, "{bad}");
+    }
+    let mut full = String::new();
+    let mut stars = String::new();
+    for _ in 0..64 { full.push_str("a"); stars.push_str("a*"); }
+    let exact = Regex::compile(&full).unwrap();
+    assert!(exact.is_match(&full));
+    assert!(Regex::compile(&stars).unwrap().is_match(""));
+    full.push_str("a");
+    assert_eq!(Regex::compile(&full).unwrap_err(), Error::TooManyStates);
+    stars.push_str("[");
+    assert_eq!(Regex::compile(&stars).unwrap_err(), Error::TooLong);
+    let mut long = String::new();
+    for _ in 0..8192 { long.push_str("a"); }
+    assert!(!Regex::compile("^a*a*a*a*a*a*a*a*b$").unwrap().is_match(&long));
+}
+
+// Independent oracle for three atoms. Enumerate all scalar boundaries
+// and ask whether each piece fits its atom, without a state machine.
+fn fits(atom: &str, part: &[char]) -> bool {
+    if atom.is_empty() { return part.is_empty(); }
+    if atom.len() == 1 && part.len() != 1 { return false; }
+    let first = atom.as_bytes()[0];
+    if first == b'.' { return true; }
+    for c in part {
+        if (first == b'a' && *c != 'a') || (first == b'b' && *c != 'b') { return false; }
+    }
+    true
+}
+
+fn reference(a: &str, b: &str, c: &str, left: bool, right: bool, text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    for start in 0..=n {
+        if left && start != 0 { continue; }
+        for i in start..=n {
+            if !fits(a, &chars[start..i]) { continue; }
+            for j in i..=n {
+                if !fits(b, &chars[i..j]) { continue; }
+                for end in j..=n {
+                    if right && end != n { continue; }
+                    if fits(c, &chars[j..end]) { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn main() {
+    stations();
+    edges();
+    let atoms = ["", "a", "b", ".", "a*", "b*", ".*"];
+    let mut cases = 0usize;
+    for a in atoms {
+        for b in atoms {
+            for c in atoms {
+                for left in ["", "^"] {
+                    for right in ["", "$"] {
+                        let pattern = format!("{left}{a}{b}{c}{right}");
+                        let compiled = Regex::compile(&pattern).unwrap();
+                        for text in ["", "a", "b", "aa", "ba", "ab", "abb", "baa", "aaab", "海", "a海b", "🙂a", "a\nb", "é"] {
+                            let expected = reference(a, b, c, left == "^", right == "$", text);
+                            assert_eq!(compiled.is_match(text), expected, "{pattern} {text}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 19208);
+    println!("ok {cases} regex comparisons, UTF-8 boundaries, budgets and nullable filters");
+}

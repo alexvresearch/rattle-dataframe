@@ -27,6 +27,11 @@ Filters preserve the original text. To store the cleaned values, use
 `with_expr`. A null string gives a null predicate and the filter drops
 that row. An empty string is a present value. It matches an empty pattern.
 
+For patterns such as `^North.*Pier$`, use the optional
+[bounded regular expression filter](../examples/regex/README.md) on main.
+Compile once and pass the nullable mask to `RecordBatch::filter`.
+The expression methods above keep their literal behavior.
+
 ## Reuse repeated labels
 
 For a column with many rows and few unique labels, `categorize` stores
