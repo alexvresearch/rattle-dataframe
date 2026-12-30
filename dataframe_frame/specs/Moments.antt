@@ -1,5 +1,6 @@
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, pos, ◌∷◌, ◌≡◌, ℕ
-from Prim.Native.Nat use bit_and, ◌+◌, ◌-◌
+from Prim.Native.Nat use bit_and, ◌+◌, ◌-◌, ◌^◌
+from RattleIntegers.Integer use negsuc
 from Rattle.core.specs.Numbers.F64 use from_bits, sqrt, to_bits
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from Rattle.dataframe_frame.specs.Reductions use minus, number, over, plus, whole
@@ -9,8 +10,8 @@ from RattleIeee.Compare use eq, lt
 from RattleIeee.Convert use of_int
 from RattleIeee.Float use Float, binary64
 from RattleOwnership.References use RefValue
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
 
 -- Variance, covariance and correlation by Welford's updates, in a power-of-two unit
 -- that grows with the values. These are the exact rounded steps.
@@ -144,3 +145,38 @@ mod _ {T : Type 0} where
   RelationOf x y finish rows result =
     (end : Result (group-moments-Pair × ℕ) group-numeric-FloatError) × Paired x y rows (empty_pair, 0) end
       × (result ≡ elim end [ Err error ↦ Err error | Ok it ↦ finish it.0 it.1 ])
+
+-- The rank of a retained pair is one plus the number of earlier complete
+-- pairs. A row with either cell missing leaves every accumulator unchanged.
+abbrev PairedState : Type 0
+PairedState = group-moments-Pair × ℕ
+
+abbrev pub complete_step : PairedState → Option Float → Option Float → Result PairedState group-numeric-FloatError
+complete_step state None y = Ok state
+complete_step state (Some x) None = Ok state
+complete_step state (Some x) (Some y) =
+  let n = state.1 + 1 in
+  cond (is_finite (number x) && is_finite (number y))
+    (cond (ltb n (2 ^ 64)) (Ok (pair_plus state.0 x y n, n)) (Err group-numeric-FloatError.Overflow))
+    (Err group-numeric-FloatError.NonFinite)
+
+abbrev pub complete_result : PairedState → Result (ℕ × Option Float) group-numeric-FloatError
+complete_result state =
+  let n = state.1 in
+  let low = of_int binary64 (negsuc 0) in
+  cond (ltb n 2) (Ok (n, None))
+    (elim (correlation state.0) [
+        Err e ↦ Err e
+      | Ok r ↦ elim r [
+          None ↦ Ok (n, None)
+        | Some v ↦ Ok (n, Some (cond (lt v low) low (cond (lt one v) one v)))
+        ]
+    ])
+
+abbrev pub complete_pairs : List (Option Float) → List (Option Float) → PairedState → Result (ℕ × Option Float) group-numeric-FloatError
+complete_pairs [] ys state = complete_result state
+complete_pairs (x ∷ xs) [] state = complete_result state
+complete_pairs (x ∷ xs) (y ∷ ys) state = elim (complete_step state x y) [
+    Err e ↦ Err e
+  | Ok next ↦ complete_pairs xs ys next
+  ]

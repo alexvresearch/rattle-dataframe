@@ -745,6 +745,60 @@ This standalone representation has no nested `Column` variant, compact
 layout or file conversion. Supply only flat fields to existing file
 readers and writers.
 
+### Correlation matrices
+
+On unreleased main, use `RecordBatch::correlations(names)` to compare
+nullable numeric columns. The matrix follows the requested order. Repeating
+a name repeats its position. Each entry uses only rows in which **both**
+coordinates are present, so two entries can have different sample sizes.
+
+```rust
+use dataframe::{Column, RecordBatch};
+
+let batch = RecordBatch::new(vec![
+    ("x".to_string(), Column::Int32(vec![Some(1), Some(2), None, Some(4)])),
+    ("y".to_string(), Column::Float64(vec![Some(6.0), None, Some(2.0), Some(0.0)])),
+]).unwrap();
+let matrix = batch.correlations(&["x", "y"]).unwrap();
+let xy = matrix.get(0, 1).unwrap();
+assert_eq!(xy.count, 2);
+assert_eq!(xy.coefficient, Some(-1.0));
+assert_eq!(matrix.get(0, 0).unwrap().count, 3);
+```
+
+`CorrelationMatrix::dimension()` gives the selection length. Zero-based
+`get(i, j)` returns `None` for an invalid index. Both index orders read
+the same stored `Correlation`. With fewer than two complete pairs or a
+constant coordinate among the retained pairs, `coefficient` is `None`
+and `count` still reports the sample size. A zero-row batch is valid.
+Pairwise deletion can produce a matrix that is not positive semidefinite.
+
+Selection and integer checks run in name order before any reductions.
+`Int32`, `Int64`, `Float32` and `Float64` are supported. Integers outside
+the inclusive interval [−2⁵³, 2⁵³] are rejected even if an individual
+value happens to be representable. This avoids silently merging adjacent
+integers during conversion. A floating column may already have lost
+precision before it reached the batch.
+
+| `CorrelationError` | Cause |
+| --- | --- |
+| `EmptySelection` | No names supplied |
+| `UnknownColumn(name)` | Name missing from the batch |
+| `NonNumeric(name)` | Unsupported type, including dates or timestamps |
+| `IntegerPrecision(name)` | Integer outside the consecutive exact range |
+| `Float(FloatError::NonFinite)` | A selected column contains NaN or infinity, including a row whose other coordinates are null |
+| `Float(FloatError::Overflow)` | The count or coefficient cannot be represented |
+
+The computation uses the same centered, independently rescaled Welford
+updates as `corr_f64`, visiting retained pairs in row order. Finite results
+are clipped to [−1, 1] to correct rounding near the endpoints. The missing
+and constant cases follow the Pearson definition in Statistics. Floating
+results can differ with reduction order. For n rows and p selected names,
+the reductions take O(np²) time. Converted columns and the packed upper
+triangle require O(np + p²) storage. See the
+[90-digit reference](tests/correlations_reference.py) and
+[mixed-column tests](tests/correlations.rt).
+
 ### Sorting a batch
 
 On `main` after 0.4.0, use `batch.sort_by("customer")` for ascending

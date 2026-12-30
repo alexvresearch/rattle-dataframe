@@ -1,0 +1,97 @@
+use dataframe::{Column, Correlation, CorrelationError, FloatError, RecordBatch};
+
+fn main() {
+    let batch = RecordBatch::new(vec![
+        ("x".to_string(), Column::Int32(vec![Some(1), Some(2), None, Some(4)])),
+        ("y".to_string(), Column::Float64(vec![Some(6.0), None, Some(2.0), Some(0.0)])),
+    ]).unwrap();
+    let matrix = batch.correlations(&["x", "y"]).unwrap();
+    assert_eq!(matrix.dimension(), 2);
+    assert_eq!(matrix.get(0, 1), Some(Correlation { count: 2, coefficient: Some(-1.0) }));
+    assert_eq!(matrix.get(1, 0), matrix.get(0, 1));
+    assert_eq!(matrix.get(0, 0).unwrap().count, 3);
+    assert_eq!(matrix.get(1, 1).unwrap().count, 3);
+    assert_eq!(matrix.get(2, 0), None);
+    assert_eq!(matrix.get(2, 2), None);
+    mixed_precision();
+    missing_and_constant();
+    errors();
+}
+
+fn mixed_precision() {
+    // Two adjacent integers at the exact conversion boundary and Float64
+    // observations separated by only one representable step.
+    let base = 9007199254740992i64;
+    let batch = RecordBatch::new(vec![
+        ("real".to_string(), Column::Float64(vec![Some(1e16), Some(1e16+2.0), Some(1e16+4.0), Some(1e16+6.0), None, Some(1e16+10.0)])),
+        ("small".to_string(), Column::Int32(vec![Some(9), None, Some(2), Some(11), Some(-6), Some(0)])),
+        ("large".to_string(), Column::Int64(vec![Some(base), Some(base-1), None, Some(base-4), Some(base-9), Some(base-7)])),
+        ("single".to_string(), Column::Float32(vec![Some(-1.5), Some(0.25), Some(1.0), None, Some(3.5), Some(-2.0)])),
+    ]).unwrap();
+    let matrix = batch.correlations(&["large", "real", "single", "small"]).unwrap();
+    // Two-pass Decimal results from correlations_reference.py.
+    let expected = [
+        [1.0, -0.9983036459372095, -0.505535863739624, 0.8579859361170492],
+        [-0.9983036459372095, 1.0, -0.3532269632403297, -0.5414911538365682],
+        [-0.505535863739624, -0.3532269632403297, 1.0, -0.7180952651135202],
+        [0.8579859361170492, -0.5414911538365682, -0.7180952651135202, 1.0],
+    ];
+    assert_eq!(matrix.dimension(), 4);
+    for i in 0usize..4 {
+        for j in 0usize..4 {
+            let cell = matrix.get(i, j).unwrap();
+            assert_eq!(cell.count, if i == j { 5 } else { 4 });
+            assert_eq!(matrix.get(j, i), Some(cell));
+            assert!((cell.coefficient.unwrap() - expected[i][j]).abs() < 1e-13);
+        }
+    }
+    let extremes = RecordBatch::new(vec![
+        ("hot".to_string(), Column::Float64(vec![Some(-1e250), Some(0.0), Some(1e250)])),
+        ("cold".to_string(), Column::Float64(vec![Some(1e-250), Some(0.0), Some(-1e-250)])),
+    ]).unwrap();
+    let r = extremes.correlations(&["hot", "cold"]).unwrap().get(0, 1).unwrap();
+    assert!((r.coefficient.unwrap() + 1.0).abs() < 1e-13);
+}
+
+fn missing_and_constant() {
+    let batch = RecordBatch::new(vec![
+        ("a".to_string(), Column::Int64(vec![Some(-9007199254740992), Some(-9007199254740991), None])),
+        ("b".to_string(), Column::Int64(vec![None, Some(2), Some(4)])),
+        ("c".to_string(), Column::Float64(vec![None, None, None])),
+        ("d".to_string(), Column::Float32(vec![Some(1.0), Some(1.0), Some(1.0)])),
+    ]).unwrap();
+    let matrix = batch.correlations(&["a", "b", "c", "d", "a"]).unwrap();
+    assert_eq!(matrix.get(0, 1), Some(Correlation { count: 1, coefficient: None }));
+    assert_eq!(matrix.get(0, 2), Some(Correlation { count: 0, coefficient: None }));
+    assert_eq!(matrix.get(1, 3), Some(Correlation { count: 2, coefficient: None }));
+    assert_eq!(matrix.get(3, 3), Some(Correlation { count: 3, coefficient: None }));
+    assert_eq!(matrix.get(0, 4), Some(Correlation { count: 2, coefficient: Some(1.0) }));
+    let empty = RecordBatch::new(vec![("x".to_string(), Column::Int64(vec![]))]).unwrap();
+    assert_eq!(empty.correlations(&["x"]).unwrap().get(0, 0), Some(Correlation { count: 0, coefficient: None }));
+}
+
+fn errors() {
+    let batch = RecordBatch::new(vec![
+        ("flag".to_string(), Column::Boolean(vec![Some(true)])),
+        ("date".to_string(), Column::Date32(vec![Some(1)])),
+        ("high".to_string(), Column::Int64(vec![Some(9007199254740993)])),
+        ("low".to_string(), Column::Int64(vec![Some(-9007199254740993)])),
+    ]).unwrap();
+    assert_eq!(batch.correlations(&[]).unwrap_err(), CorrelationError::EmptySelection);
+    assert_eq!(batch.correlations(&["missing"]).unwrap_err(), CorrelationError::UnknownColumn("missing".to_string()));
+    for name in ["flag", "date"] {
+        assert_eq!(batch.correlations(&[name]).unwrap_err(), CorrelationError::NonNumeric(name.to_string()));
+    }
+    for name in ["high", "low"] {
+        assert_eq!(batch.correlations(&[name]).unwrap_err(), CorrelationError::IntegerPrecision(name.to_string()));
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let data = RecordBatch::new(vec![
+            ("good".to_string(), Column::Int32(vec![None, Some(1)])),
+            ("bad".to_string(), Column::Float64(vec![Some(bad), Some(2.0)])),
+        ]).unwrap();
+        assert_eq!(data.correlations(&["good", "bad"]).unwrap_err(), CorrelationError::Float(FloatError::NonFinite));
+        assert_eq!(data.correlations(&["good"]).unwrap().dimension(), 1);
+        assert_eq!(data.correlations(&["bad", "missing"]).unwrap_err(), CorrelationError::UnknownColumn("missing".to_string()));
+    }
+}

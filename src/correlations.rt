@@ -1,0 +1,143 @@
+//! Pairwise-complete Pearson correlations for named numeric columns.
+
+use crate::{FloatError, RecordBatch};
+use crate::grouped_window::{longs, plains, reals};
+use dataframe_floats::double;
+use dataframe_frame::complete_correlation;
+
+ghost { from native.List use length };
+ghost { from std.List use [] };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum CorrelationError {
+    EmptySelection,
+    UnknownColumn(String),
+    NonNumeric(String),
+    /// An integer lies outside the consecutive exact range of binary64.
+    IntegerPrecision(String),
+    Float(FloatError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct Correlation {
+    pub count: usize,
+    pub coefficient: Option<f64>,
+}
+
+/// The upper triangle in selection order, including diagonal entries.
+#[derive(Debug, Drop)]
+pub struct CorrelationMatrix {
+    upper: Vec<Vec<Correlation>>,
+}
+
+type Values = Vec<Option<f64>>;
+
+fn convert(name: &str, value: Option<i64>) -> Result<Option<f64>, CorrelationError>
+    ensures { result ≡ specs.corr_convert name.now value }
+{
+    let Some(n) = value else { return Ok(None); };
+    if n < -9007199254740992 || n > 9007199254740992 {
+        return Err(CorrelationError::IntegerPrecision(name.to_string()));
+    }
+    Ok(Some(double(n)))
+}
+
+fn integers(name: &str, cells: &[Option<i64>]) -> Result<Values, CorrelationError>
+    ensures { result ≡ specs.corr_integers name.now cells.now [] }
+{
+    let mut values = Vec::with_capacity(cells.len());
+    for cell in cells {
+        values.push(convert(name, *cell)?);
+    }
+    Ok(values)
+}
+
+fn numeric(batch: &RecordBatch, name: &str) -> Result<Values, CorrelationError>
+    ensures { result ≡ specs.corr_column batch.now.columns name.now }
+{
+    let Some(column) = batch.column(name) else {
+        return Err(CorrelationError::UnknownColumn(name.to_string()));
+    };
+    if let Some(cells) = longs(column) { return integers(name, &cells); }
+    if let Some(cells) = reals(column) { return Ok(plains(&cells)); }
+    Err(CorrelationError::NonNumeric(name.to_string()))
+}
+
+fn select(batch: &RecordBatch, names: &[&str]) -> Result<Vec<Values>, CorrelationError>
+    ensures { result ≡ specs.corr_select batch.now.columns names.now [] }
+{
+    let mut columns = Vec::with_capacity(names.len());
+    for name in names {
+        columns.push(numeric(batch, *name)?);
+    }
+    Ok(columns)
+}
+
+fn paired(left: &[Option<f64>], right: &[Option<f64>]) -> Result<Correlation, CorrelationError>
+    ensures { result ≡ specs.corr_pair left.now right.now }
+{
+    match complete_correlation(left, right) {
+        Ok((count, coefficient)) => Ok(Correlation { count, coefficient }),
+        Err(e) => Err(CorrelationError::Float(e)),
+    }
+}
+
+fn row(left: &[Option<f64>], suffix: &[Values]) -> Result<Vec<Correlation>, CorrelationError>
+    ensures { result ≡ specs.corr_row left.now suffix.now [] }
+{
+    let mut done = Vec::with_capacity(suffix.len());
+    for right in suffix {
+        done.push(paired(left, right)?);
+    }
+    Ok(done)
+}
+
+fn triangle(columns: &[Values]) -> Result<CorrelationMatrix, CorrelationError>
+    ensures { result ≡ specs.corr_triangle columns.now [] }
+{
+    let mut rest = columns;
+    let mut upper = Vec::with_capacity(columns.len());
+    while let Some((first, tail)) = rest.split_first() {
+        upper.push(row(first, rest)?);
+        rest = tail;
+    }
+    Ok(CorrelationMatrix { upper })
+}
+
+impl RecordBatch {
+    /// Compute Pearson coefficients on rows with both values present.
+    /// Names are positional and may repeat. Every diagonal is included.
+    pub fn correlations(&self, names: &[&str]) -> Result<CorrelationMatrix, CorrelationError>
+        ensures { result ≡ specs.correlations self.now.columns names.now }
+    {
+        if names.is_empty() { return Err(CorrelationError::EmptySelection); }
+        let columns = select(self, names)?;
+        triangle(&columns)
+    }
+}
+
+impl CorrelationMatrix {
+    pub fn dimension(&self) -> usize
+        ensures { result ≡ length self.now.upper }
+    {
+        self.upper.len()
+    }
+
+    fn entry(&self, i: usize, offset: usize) -> Option<Correlation>
+        ensures { result ≡ specs.corr_entry self.now.upper i offset }
+    {
+        if i >= self.upper.len() { return None; }
+        let line = &self.upper[i];
+        if offset >= line.len() { return None; }
+        Some(line[offset])
+    }
+
+    /// Zero-based indices. None denotes an invalid index, while a valid
+    /// entry always retains its count, even if its coefficient is undefined.
+    pub fn get(&self, i: usize, j: usize) -> Option<Correlation>
+        ensures { result ≡ specs.corr_get self.now i j }
+    {
+        if j < i { self.entry(j, i - j) } else { self.entry(i, j - i) }
+    }
+}

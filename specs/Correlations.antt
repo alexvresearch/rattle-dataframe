@@ -1,0 +1,93 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, length, ℕ
+from Prim.Native.Nat use ◌-◌
+from Rattle.dataframe.specs.Columns use Table, column_of
+from Rattle.dataframe.specs.Windows use wholes, reals
+from Rattle.dataframe.types use correlations-CorrelationError, correlations-Correlation, correlations-CorrelationMatrix
+from Rattle.dataframe_frame.specs use complete_pairs, empty_pair
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use ℤ, leb_ℤ, negsuc, pos
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use cond, ◌&&◌
+from std.List use ◌++◌
+
+abbrev Values : Type 0
+Values = List (Option Float)
+
+abbrev Error : Type 0
+Error = correlations-CorrelationError
+
+abbrev Line : Type 0
+Line = List correlations-Correlation
+
+-- Restrict conversion to consecutive representable integers.
+abbrev pub corr_convert : List ℕ → Option ℤ → Result (Option Float) Error
+corr_convert name None = Ok None
+corr_convert name (Some n) =
+  cond (leb_ℤ (negsuc 9007199254740991) n && leb_ℤ n (pos 9007199254740992))
+    (Ok (Some (of_int binary64 n))) (Err (correlations-CorrelationError.IntegerPrecision name))
+
+abbrev pub corr_integers : List ℕ → List (Option ℤ) → Values → Result Values Error
+corr_integers name [] values = Ok values
+corr_integers name (cell ∷ rest) values = elim (corr_convert name cell) [
+    Err e ↦ Err e
+  | Ok x ↦ corr_integers name rest (values ++ [ x ])
+  ]
+
+abbrev pub corr_column : Table → List ℕ → Result Values Error
+corr_column table name = elim (column_of name table) [
+    None ↦ Err (correlations-CorrelationError.UnknownColumn name)
+  | Some column ↦ elim (wholes column) [
+      Some cells ↦ corr_integers name cells []
+    | None ↦ elim (reals column) [
+        Some cells ↦ Ok cells
+      | None ↦ Err (correlations-CorrelationError.NonNumeric name)
+      ]
+    ]
+  ]
+
+abbrev pub corr_select : Table → List (RefValue (List ℕ)) → List Values → Result (List Values) Error
+corr_select table [] columns = Ok columns
+corr_select table (name ∷ rest) columns = elim (corr_column table name.now) [
+    Err e ↦ Err e
+  | Ok column ↦ corr_select table rest (columns ++ [ column ])
+  ]
+
+abbrev pub corr_pair : Values → Values → Result correlations-Correlation Error
+corr_pair left right = elim (complete_pairs left right (empty_pair, 0)) [
+    Err e ↦ Err (correlations-CorrelationError.Float e)
+  | Ok pair ↦ Ok (record { count = pair.0; coefficient = pair.1; })
+  ]
+
+-- Include the diagonal. Every selected present number therefore participates
+-- in a finite-value check even when it has no matches in other columns.
+abbrev pub corr_row : Values → List Values → Line → Result Line Error
+corr_row left [] done = Ok done
+corr_row left (right ∷ rest) done = elim (corr_pair left right) [
+    Err e ↦ Err e
+  | Ok entry ↦ corr_row left rest (done ++ [ entry ])
+  ]
+
+abbrev pub corr_triangle : List Values → List Line → Result correlations-CorrelationMatrix Error
+corr_triangle [] upper = Ok (record { upper = upper; })
+corr_triangle (first ∷ tail) upper = elim (corr_row first (first ∷ tail) []) [
+    Err e ↦ Err e
+  | Ok line ↦ corr_triangle tail (upper ++ [ line ])
+  ]
+
+abbrev pub correlations : Table → List (RefValue (List ℕ)) → Result correlations-CorrelationMatrix Error
+correlations table names =
+  cond (eqb (length names) 0) (Err correlations-CorrelationError.EmptySelection)
+    (elim (corr_select table names []) [ Err e ↦ Err e | Ok columns ↦ corr_triangle columns [] ])
+
+abbrev pub corr_entry : List Line → ℕ → ℕ → Option correlations-Correlation
+corr_entry rows i offset =
+  let line : Line = elim (get_elem? rows i) [ Some xs ↦ xs | None ↦ [] ] in
+  cond (leb (length rows) i) None
+    (cond (leb (length line) offset) None (get_elem? line offset))
+
+abbrev pub corr_get : correlations-CorrelationMatrix → ℕ → ℕ → Option correlations-Correlation
+corr_get matrix i j =
+  cond (ltb j i) (corr_entry matrix.upper j (i - j)) (corr_entry matrix.upper i (j - i))

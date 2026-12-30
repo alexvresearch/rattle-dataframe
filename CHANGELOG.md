@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Report pair counts and Pearson coefficients for nullable numeric columns
+  with [`RecordBatch::correlations`](API.md#correlation-matrices).
+
 - [Filter text with a bounded regular expression](examples/regex/README.md).
   The optional source crate supports ASCII literals, a Unicode scalar
   wildcard, repetition and absolute anchors.
