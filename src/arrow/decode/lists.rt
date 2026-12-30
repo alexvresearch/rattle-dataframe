@@ -1,10 +1,10 @@
-//! One declared nullable List<nullable Int64> in a complete IPC stream or file.
+//! One declared nullable list of nullable Int64, Float64 or Utf8 in a complete IPC stream or file.
 use super::buffers::{Buffers, layout, null_count};
 use super::message::{definitions, footer, message, verify};
-use super::schema::integer;
+use super::schema::kind;
 use crate::arrow::flat::{Table, size, wide, word};
-use crate::arrow::{BATCH, Budget, Compression, Error, INT, MAX_SCHEMA_NAMES, SCHEMA};
-use crate::batch::same_name;
+use crate::arrow::{BATCH, Budget, Compression, Error, FLOAT, INT, TEXT, MAX_SCHEMA_NAMES, SCHEMA};
+use crate::batch::{same_name, same_type};
 use crate::compact::is_present;
 use crate::{DataType, NestedColumn, NestedError};
 
@@ -26,8 +26,30 @@ fn named(field: &Table<'_>, name: &str, tag: u8) -> Result<(), Error>
     field.require_empty(6)
 }
 
-fn schema(root: &Table<'_>, name: &str, item: &str) -> Result<(), Error>
-    ensures { result ≡ specs.list_schema (specs.flat_of root.now) name.now item.now }
+fn item_tag(element: DataType) -> Result<u8, Error>
+    ensures { result ≡ specs.list_tag element }
+{
+    match element {
+        DataType::Int64 => Ok(INT),
+        DataType::Float64 => Ok(FLOAT),
+        DataType::Utf8 => Ok(TEXT),
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn check_item(child: &Table<'_>, item: &str, element: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.list_item element (specs.flat_of child.now) item.now }
+{
+    let tag = item_tag(element)?;
+    named(child, item, tag)?;
+    child.require_empty(5)?;
+    let found = kind(tag, &child.child(3)?)?;
+    if !same_type(found, element) { return Err(Error::SchemaMismatch); }
+    Ok(())
+}
+
+fn schema(root: &Table<'_>, name: &str, item: &str, element: DataType) -> Result<(), Error>
+    ensures { result ≡ specs.list_schema element (specs.flat_of root.now) name.now item.now }
 {
     if root.short(0)? != 0 { return Err(Error::UnsupportedEncoding); }
     root.require_empty(2)?;
@@ -36,12 +58,7 @@ fn schema(root: &Table<'_>, name: &str, item: &str) -> Result<(), Error>
     named(&parent, name, 12)?;
     parent.child(3)?;
     let child = parent.sole(5)?;
-    named(&child, item, INT)?;
-    child.require_empty(5)?;
-    match integer(&child.child(3)?)? {
-        DataType::Int64 => Ok(()),
-        _ => Err(Error::SchemaMismatch),
-    }
+    check_item(&child, item, element)
 }
 
 // Keep all physical offsets, including spans hidden by a null parent.
@@ -62,14 +79,25 @@ fn parents(rows: usize, bitmap: &[u8], raw: &[u8]) -> Result<(Vec<usize>, Vec<bo
     Ok((offsets, flags))
 }
 
-fn batch(meta: &Table<'_>, body: &[u8]) -> Result<NestedColumn, ListIpcError>
-    ensures { result ≡ specs.list_batch (specs.flat_of meta.now) body.now }
+// Four 16-byte descriptors, plus the UTF-8 data span after its offsets.
+fn span_bytes(element: DataType) -> usize
+    ensures { result ≡ specs.list_span_bytes element }
+{
+    match element {
+        DataType::Utf8 => 80,
+        _ => 64,
+    }
+}
+
+fn batch(meta: &Table<'_>, body: &[u8], element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_batch element (specs.flat_of meta.now) body.now }
 {
     let mut budget = Budget::new();
     let (rows, nodes, descriptors, codec) = layout(meta, 2, 0, &mut budget)
         .map_err(|e| ListIpcError::Framing(e))?;
     if !matches!(codec, Compression::None) { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
-    if descriptors.len() != 64 { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
+    let expected = span_bytes(element);
+    if descriptors.len() != expected { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
     let parent_nulls = null_count(nodes, 0, rows).map_err(|e| ListIpcError::Parent(e))?;
     let count = wide(nodes, 16).map_err(|e| ListIpcError::Items(e))?;
     let children = size(count).map_err(|e| ListIpcError::Items(e))?;
@@ -79,7 +107,7 @@ fn batch(meta: &Table<'_>, body: &[u8]) -> Result<NestedColumn, ListIpcError>
     let bitmap = buffers.validity(rows, parent_nulls, &mut budget).map_err(|e| ListIpcError::Parent(e))?;
     let raw = buffers.take(&mut budget).map_err(|e| ListIpcError::Parent(e))?;
     let (offsets, flags) = parents(rows, bitmap.bytes(), raw.bytes()).map_err(|e| ListIpcError::Parent(e))?;
-    let column = buffers.column(DataType::Int64, children, child_nulls, &mut budget)
+    let column = buffers.column(element, children, child_nulls, &mut budget)
         .map_err(|e| ListIpcError::Items(e))?;
     let mut result = NestedColumn::flat(column);
     result.wrap_list(offsets, flags).map_err(|e| ListIpcError::Layout(e))?;
@@ -88,14 +116,14 @@ fn batch(meta: &Table<'_>, body: &[u8]) -> Result<NestedColumn, ListIpcError>
 
 // Keep file offsets absolute so the footer can be checked against the
 // message encountered in sequence, before allocating the nested column.
-fn messages(bytes: &[u8], name: &str, item: &str, file: bool, records: &[u8]) -> Result<NestedColumn, ListIpcError>
-    ensures { result ≡ specs.list_messages bytes.now name.now item.now file records.now }
+fn messages(bytes: &[u8], name: &str, item: &str, element: DataType, file: bool, records: &[u8]) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_messages element bytes.now name.now item.now file records.now }
 {
     let start = if file { 8 } else { 0 };
     let (Some(first), next) = message(bytes, start).map_err(|e| ListIpcError::Framing(e))?
         else { return Err(ListIpcError::Schema(Error::MissingSchema)); };
     if first.tag != SCHEMA || !first.body.is_empty() { return Err(ListIpcError::Schema(Error::MissingSchema)); }
-    schema(&first.header, name, item).map_err(|e| ListIpcError::Schema(e))?;
+    schema(&first.header, name, item, element).map_err(|e| ListIpcError::Schema(e))?;
     let (Some(record), at) = message(bytes, next).map_err(|e| ListIpcError::Framing(e))?
         else { return Err(ListIpcError::Framing(Error::InvalidMetadata)); };
     if record.tag != BATCH { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
@@ -105,31 +133,45 @@ fn messages(bytes: &[u8], name: &str, item: &str, file: bool, records: &[u8]) ->
     }
     let (end, tail) = message(bytes, at).map_err(|e| ListIpcError::Framing(e))?;
     if end.is_some() || tail != bytes.len() { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
-    batch(&record.header, record.body)
+    batch(&record.header, record.body, element)
 }
 
 /// Decode exactly one uncompressed IPC V5 record batch and end marker.
-/// The named parent and its named Int64 item field must both be nullable.
-pub fn read_list_i64_stream(bytes: &[u8], name: &str, item: &str) -> Result<NestedColumn, ListIpcError>
-    ensures { result ≡ specs.list_stream bytes.now name.now item.now }
+/// The named parent and its named item field must both be nullable.
+pub fn read_list_stream(bytes: &[u8], name: &str, item: &str, element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_typed_stream element bytes.now name.now item.now }
 {
-    messages(bytes, name, item, false, &[])
+    messages(bytes, name, item, element, false, &[])
 }
 
 /// Decode one uncompressed IPC V5 batch. Both schema copies must match
 /// the declared nullable fields and the footer must index this exact batch.
-pub fn read_list_i64_file(bytes: &[u8], name: &str, item: &str) -> Result<NestedColumn, ListIpcError>
-    ensures { result ≡ specs.list_file bytes.now name.now item.now }
+pub fn read_list_file(bytes: &[u8], name: &str, item: &str, element: DataType) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_typed_file element bytes.now name.now item.now }
 {
     if name.len() > MAX_SCHEMA_NAMES || item.len() > MAX_SCHEMA_NAMES - name.len() {
         return Err(ListIpcError::Schema(Error::LimitExceeded));
     }
     let (end, root) = footer(bytes).map_err(|e| ListIpcError::Framing(e))?;
     let declared = root.child(1).map_err(|e| ListIpcError::Schema(e))?;
-    schema(&declared, name, item).map_err(|e| ListIpcError::Schema(e))?;
+    schema(&declared, name, item, element).map_err(|e| ListIpcError::Schema(e))?;
     let dictionaries = definitions(&root).map_err(|e| ListIpcError::Framing(e))?;
     if !dictionaries.is_empty() { return Err(ListIpcError::Framing(Error::UnsupportedEncoding)); }
     let records = root.vector(3, 24).map_err(|e| ListIpcError::Framing(e))?;
     if records.len() != 24 { return Err(ListIpcError::Framing(Error::InvalidMetadata)); }
-    messages(&bytes[..end], name, item, true, records)
+    messages(&bytes[..end], name, item, element, true, records)
+}
+
+/// Read a single nullable List<Int64> stream.
+pub fn read_list_i64_stream(bytes: &[u8], name: &str, item: &str) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_stream bytes.now name.now item.now }
+{
+    read_list_stream(bytes, name, item, DataType::Int64)
+}
+
+/// Read a single nullable List<Int64> file.
+pub fn read_list_i64_file(bytes: &[u8], name: &str, item: &str) -> Result<NestedColumn, ListIpcError>
+    ensures { result ≡ specs.list_file bytes.now name.now item.now }
+{
+    read_list_file(bytes, name, item, DataType::Int64)
 }

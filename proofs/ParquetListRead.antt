@@ -12,7 +12,8 @@ from Rattle.dataframe.specs.ParquetListRead use LPPage, lp_word, lp_entry, lp_as
 from Rattle.dataframe.specs.ThriftBytes use on_first, on_thrift, thrift_bytes
 from Rattle.dataframe.types use parquet-Error, parquet-reader-lists-Run as Run, parquet-reader-lists-Page as Page
 from RattleGenerated.Prelude use Result, Ok, Err, List, [], ◌∷◌, Option
-from RattleIntegers.Integer use ℤ
+from Rattle.dataframe.types use parquet-reader-lists-Cell as Cell
+from Rattle.dataframe.specs.Columns use cells
 from native.Bool use eqb, ltb
 from native.List use length, length-drop
 from std.Bool use Bool, cond, false, not
@@ -43,10 +44,10 @@ abbrev pub physical : List ℕ → ℕ
 physical [] = 0
 physical (level ∷ defs) = cond (eqb level 3) 8 0 + physical defs
 
-word-ok : (word : Result (Option ℤ × List ℕ) parquet-Error)
-  (next : Option ℤ → List ℕ → LPPage) (out : Page)
+word-ok : (word : Result (Option Cell × List ℕ) parquet-Error)
+  (next : Option Cell → List ℕ → LPPage) (out : Page)
   → on_first word next ≡ Ok out
-  → (cell : Option ℤ) × (rest : List ℕ) × (word ≡ Ok (cell, rest)) × (next cell rest ≡ Ok out)
+  → (cell : Option Cell) × (rest : List ℕ) × (word ≡ Ok (cell, rest)) × (next cell rest ≡ Ok out)
 word-ok (Err _) _ _ bad = absurd (grind only bad)
 word-ok (Ok (cell, rest)) _ _ done = (cell, rest, refl, done)
 
@@ -56,45 +57,56 @@ entry-ok : (entry : Result Page parquet-Error) (next : Page → LPPage) (out : P
 entry-ok (Err _) _ _ bad = absurd (grind only bad)
 entry-ok (Ok page) _ _ done = (page, refl, done)
 
-consumed : (level : ℕ) («data» rest : List ℕ) (cell : Option ℤ)
-  → lp_word level «data» ≡ Ok (cell, rest)
+consumed : (kind level : ℕ) («data» rest : List ℕ) (cell : Option Cell)
+  → eqb kind 6 ≡ false → lp_word kind level «data» ≡ Ok (cell, rest)
   → length «data» ≡ cond (eqb level 3) 8 0 + length rest
-consumed level «data» rest cell done = grind (auto, done, length-drop 8 «data»)
+consumed kind level «data» rest cell fixed done = grind (auto, fixed, done, length-drop 8 «data»)
 
-credits : (page next : Page) (rep level : ℕ) (cell : Option ℤ)
+credits : (page next : Page) (rep level : ℕ) (cell : Option Cell)
   → lp_entry page rep level cell ≡ Ok next
   → (page.rows ≡ cond (eqb rep 0) 1 0 + next.rows)
     × (page.nulls ≡ cond (ltb level 3) 1 0 + next.nulls)
 credits page next rep level cell done = grind (auto, done)
 
+-- All accepted pages pay for exactly the declared rows and missing
+-- values. Fixed-width leaves additionally consume eight bytes per value.
+pub reconciled-kind : (kind : ℕ) (page : Page) (reps defs «data» : List ℕ) (out : Page)
+  → lp_assemble kind page reps defs «data» ≡ Ok out
+  → (length reps ≡ length defs) × (page.rows ≡ parents reps)
+    × (page.nulls ≡ absent defs) × (eqb kind 6 ≡ false → length «data» ≡ physical defs)
+reconciled-kind kind page [] [] «data» out done = grind (auto, done)
+reconciled-kind kind page [] (_ ∷ _) «data» out bad = absurd (grind only bad)
+reconciled-kind kind page (_ ∷ _) [] «data» out bad = absurd (grind only bad)
+reconciled-kind kind page (rep ∷ reps) (level ∷ defs) «data» out done =
+  let (cell, rest, took, step) = word-ok (lp_word kind level «data»)
+        (λ value tail. on_thrift (lp_entry page rep level value)
+          (λ next. lp_assemble kind next reps defs tail)) out done in
+  let (next, added, tail) = entry-ok (lp_entry page rep level cell)
+        (λ it. lp_assemble kind it reps defs rest) out step in
+  let (size, rows, nulls, bytes) = reconciled-kind kind next reps defs rest out tail in
+  let (one, missing) = credits page next rep level cell added in
+  (omega size, omega (one, rows), omega (missing, nulls), λ fixed.
+    let used = consumed kind level «data» rest cell fixed took in
+    let tail-size = bytes fixed in omega (used, tail-size))
+
 pub reconciled : (page : Page) (reps defs «data» : List ℕ) (out : Page)
-  → lp_assemble page reps defs «data» ≡ Ok out
+  → lp_assemble 2 page reps defs «data» ≡ Ok out
   → (length reps ≡ length defs) × (page.rows ≡ parents reps)
     × (page.nulls ≡ absent defs) × (length «data» ≡ physical defs)
-reconciled page [] [] «data» out done = grind (auto, done)
-reconciled page [] (_ ∷ _) «data» out bad = absurd (grind only bad)
-reconciled page (_ ∷ _) [] «data» out bad = absurd (grind only bad)
-reconciled page (rep ∷ reps) (level ∷ defs) «data» out done =
-  let (cell, rest, took, step) = word-ok (lp_word level «data»)
-        (λ value tail. on_thrift (lp_entry page rep level value)
-          (λ next. lp_assemble next reps defs tail)) out done in
-  let (next, added, tail) = entry-ok (lp_entry page rep level cell)
-        (λ it. lp_assemble it reps defs rest) out step in
-  let (size, rows, nulls, bytes) = reconciled next reps defs rest out tail in
-  let (one, missing) = credits page next rep level cell added in
-  let used = consumed level «data» rest cell took in
-  (omega size, omega (one, rows), omega (missing, nulls), omega (used, bytes))
+reconciled page reps defs «data» out done =
+  let (size, rows, nulls, bytes) = reconciled-kind 2 page reps defs «data» out done in
+  (size, rows, nulls, bytes refl)
 
 -- These hold for every prior page, including one ending inside a list.
-pub no-continuation : (prior : Page) (rows nulls level : ℕ) (cell : Option ℤ)
+pub no-continuation : (prior : Page) (rows nulls level : ℕ) (cell : Option Cell)
   → lp_entry (lp_resume prior rows nulls) 1 level cell ≡ Err parquet-Error.InvalidPage
 no-continuation prior rows nulls level cell = grind auto
 
 -- The first new offset is absolute, even after null children. Existing
 -- offsets and validity bits remain the prefix of the assembled column.
-pub page-start : (prior next : Page) (rows nulls level : ℕ) (cell : Option ℤ)
+pub page-start : (prior next : Page) (rows nulls level : ℕ) (cell : Option Cell)
   → lp_entry (lp_resume prior rows nulls) 0 level cell ≡ Ok next
-  → (next.starts ≡ prior.starts ++ [ length prior.children ])
+  → (next.starts ≡ prior.starts ++ [ cells prior.children ])
     × (next.valid ≡ prior.valid ++ [ not (eqb level 0) ])
 page-start prior next rows nulls level cell done = grind (auto, done)
 

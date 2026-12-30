@@ -1,0 +1,66 @@
+# Typed Parquet lists (main, unreleased)
+
+Use `parquet::read_lists(bytes, field, element, max_pairs)` for a named
+column containing nullable lists of nullable `DataType::Int64`,
+`DataType::Float64` or `DataType::Utf8` elements. The file must declare
+the requested element type. The reader returns a `NestedColumn` with
+one list level and the corresponding flat `Column`.
+
+```rust
+use dataframe::{Column, DataType, NestedColumn, parquet};
+
+let mut rows = NestedColumn::flat(Column::Utf8(vec![
+    Some(String::from("α")), None, Some(String::new()),
+]));
+rows.wrap_list(vec![0, 0, 0, 3], vec![false, true, true]).unwrap();
+let bytes = parquet::write_lists("labels", &rows, 5).unwrap();
+let copy = parquet::read_lists(&bytes, "labels", DataType::Utf8, 5).unwrap();
+assert_eq!(copy.flat_values(), rows.flat_values());
+```
+
+These rows are a missing list, an empty list and a list of three elements.
+A missing or empty list consumes one repetition/definition pair. Every child
+of a nonempty list consumes one pair, including a null child. Both calls
+enforce the caller's pair limit and an upper bound of 8,388,608 pairs.
+A null parent with a nonempty child range cannot retain that range in
+Parquet. The writer rejects it with `InvalidPage`.
+
+## Supported files
+
+The reader accepts one nonempty row group of one or two adjacent LIST
+columns with the standard three-level names `list` and `element`.
+It checks both schemas, paths and chunk spans, then decodes only the
+selected column. Use PLAIN uncompressed DataPageV2 with no dictionary.
+Each page starts a new list. Counts and optional CRCs are checked per
+page. A selected chunk can contain up to 16,384 pages. The data region
+is limited to 128 MiB and the footer to 1 MiB.
+
+Both LIST annotations must be present. INT64 and DOUBLE leaves use
+unannotated physical types. UTF-8 uses BYTE_ARRAY with both UTF8 and
+STRING annotations. Each present string carries a four-byte little-endian
+byte count. Invalid text returns `InvalidUtf8`.
+
+The writer takes the element type from the flat column and emits one
+column, one group and one page. UTF-8 payloads including length prefixes
+are limited to 95 MiB to leave room for levels and framing. Use a nonempty
+field name of at most 4,096 UTF-8 bytes. Struct elements, deeper lists,
+and zero-row inputs are outside this format.
+
+The original `read_i64_lists` still requires all leaves to be INT64.
+The original `write_i64_lists` still accepts optional vectors directly.
+
+## Check exchange with PyArrow 27.0.0
+
+Run from the repository root with that version in the Python environment.
+
+```sh
+python3 tests/parquet_lists_typed_reference.py
+./run tests/parquet_lists_typed.rt > /tmp/typed-lists.txt
+python3 tests/parquet_lists_typed_reference.py --check < /tmp/typed-lists.txt
+```
+
+The first command compares the embedded two-column fixture with fresh
+PyArrow output. Each column contains two checksummed pages. The Rattle
+test checks offsets, validity, values, limits and corrupt inputs. It
+prints the two complete single-column files as decimal bytes. The last
+command reads each file independently and checks the schema and rows.

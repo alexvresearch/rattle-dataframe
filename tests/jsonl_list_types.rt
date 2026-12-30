@@ -1,0 +1,91 @@
+use dataframe::{Column, DataType, NestedColumn, RecordBatch};
+use dataframe::jsonl::{self, Error, ListError, MAX_LINE_BYTES, read_lists, write_lists};
+
+fn round_trip(column: Column) {
+    let kind = column.data_type();
+    let n = column.len();
+    let mut scalar = Vec::new();
+    let batch = RecordBatch::new(vec![("x".into(), column.clone())]).unwrap();
+    jsonl::write_batch(&mut scalar, &batch).unwrap();
+    // The scalar encoder is the independent reference for every child token.
+    let mut expected = String::from("{\"x\":null}\n{\"x\":[]}\n{\"x\":[");
+    let mut start = 0usize;
+    for i in 0..scalar.len() {
+        if scalar[i] == b'\n' {
+            if start != 0 { expected.push(','); }
+            expected.push_str(std::str::from_utf8(&scalar[start + 5..i - 1]).unwrap());
+            start = i + 1;
+        }
+    }
+    expected.push_str("]}\n");
+    let mut original = NestedColumn::flat(column);
+    original.wrap_list(vec![0, 0, 0, n], vec![false, true, true]).unwrap();
+    let bytes = write_lists("x", &original, expected.len()).unwrap();
+    assert_eq!(bytes.as_slice(), expected.as_bytes());
+    assert_eq!(write_lists("x", &original, expected.len() - 1), Err(ListError::Bytes { line: 3 }));
+    let result = read_lists(&bytes, "x", kind, 3, n).unwrap();
+    assert_eq!(result.flat_values(), original.flat_values());
+    assert_eq!(result.levels()[0].offsets(), &[0, 0, 0, n]);
+    assert_eq!(result.levels()[0].validity(), &[false, true, true]);
+    assert_eq!(read_lists(&bytes, "x", kind, 3, n - 1).unwrap_err(), ListError::Items { line: 3, index: n - 1 });
+    assert_eq!(read_lists(&bytes, "x", kind, 2, n).unwrap_err(), ListError::Rows { line: 3 });
+    if kind == DataType::Int64 {
+        let old = jsonl::read_i64_lists(&bytes, "x", 3, n).unwrap();
+        assert_eq!(jsonl::write_i64_lists("x", &old, bytes.len()).unwrap(), bytes);
+    }
+}
+
+fn main() {
+    round_trip(Column::Int64(vec![Some(i64::MIN), None, Some(i64::MAX)]));
+    round_trip(Column::Utf8(vec![Some(String::new()), None, Some("λ\n\r\t\0\\\"𝄞".into())]));
+    round_trip(Column::Float64(vec![Some(f64::MAX), Some(f64::MIN_POSITIVE), None, Some(-0.0), Some(1.25)]));
+    let mixed = b"{}\r\n{\"x\":null}\n{\"x\":[]}\n{\"x\":[null,\"\\uD834\\uDD1E\"]}";
+    let text = read_lists(mixed, "x", DataType::Utf8, 4, 2).unwrap();
+    assert_eq!(text.levels()[0].validity(), &[false, false, true, true]);
+    assert_eq!(text.flat_values(), Some(&Column::Utf8(vec![None, Some("𝄞".into())])));
+    let floats = read_lists(b"{\"x\":[-2,1e2,null]}", "x", DataType::Float64, 1, 3).unwrap();
+    assert_eq!(floats.flat_values(), Some(&Column::Float64(vec![Some(-2.0), Some(100.0), None])));
+    for bad in ["1e9999", "\"1\"", "false"] {
+        let input = format!("{{}}\n{{\"x\":[null,{}]}}", bad);
+        assert_eq!(read_lists(input.as_bytes(), "x", DataType::Float64, 2, 2).unwrap_err(),
+            ListError::Element { line: 2, field: "x".into(), index: 1 });
+    }
+    assert_eq!(read_lists(b"{\"x\":[null,2]}", "x", DataType::Utf8, 1, 2).unwrap_err(),
+        ListError::Element { line: 1, field: "x".into(), index: 1 });
+    for bad in ["\"\\uD800\"", "\"\\q\"", "\"a\tb\"", "null,", "[1]"] {
+        let input = format!("{{\"x\":[{}]}}", bad);
+        match read_lists(input.as_bytes(), "x", DataType::Utf8, 1, 2) {
+            Err(ListError::Json(Error::Syntax { line: 1, column })) => assert!(column >= 7),
+            _ => panic!("malformed array accepted"),
+        }
+    }
+    assert_eq!(read_lists(b"{\"x\":[01]}", "x", DataType::Float64, 1, 1).unwrap_err(),
+        ListError::Json(Error::Syntax { line: 1, column: 8 }));
+    assert_eq!(read_lists(b"{\"x\":[],\"\\u0078\":[]}", "x", DataType::Utf8, 1, 0).unwrap_err(),
+        ListError::Json(Error::DuplicateField { line: 1, field: "x".into() }));
+    assert_eq!(read_lists(b"{\"y\":[]}", "x", DataType::Float64, 1, 0).unwrap_err(),
+        ListError::Json(Error::UnknownField { line: 1, field: "y".into() }));
+    assert_eq!(read_lists(b"{\"x\":true}", "x", DataType::Utf8, 1, 0).unwrap_err(),
+        ListError::Json(Error::Conversion { line: 1, field: "x".into() }));
+    for kind in [DataType::Float64, DataType::Utf8] {
+        let empty = read_lists(b"", "x", kind, 0, 0).unwrap();
+        assert!(write_lists("x", &empty, 0).unwrap().is_empty());
+        assert_eq!(empty.flat_values().unwrap().data_type(), kind);
+    }
+    assert_eq!(read_lists(b"{}\n\xff", "x", DataType::Utf8, 2, 2).unwrap_err(),
+        ListError::Json(Error::InvalidUtf8 { line: 2 }));
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad = NestedColumn::flat(Column::Float64(vec![Some(1.0), None, Some(n)]));
+        bad.wrap_list(vec![0, 1, 3], vec![true, true]).unwrap();
+        assert_eq!(write_lists("x", &bad, 256), Err(ListError::Element { line: 2, field: "x".into(), index: 1 }));
+    }
+    let mut masked = NestedColumn::flat(Column::Utf8(vec![None]));
+    masked.wrap_list(vec![0, 1], vec![false]).unwrap();
+    assert_eq!(write_lists("x", &masked, 128), Err(ListError::Masked { line: 1 }));
+    let mut big = NestedColumn::flat(Column::Utf8(vec![Some("x".repeat(MAX_LINE_BYTES))]));
+    big.wrap_list(vec![0, 1], vec![true]).unwrap();
+    assert_eq!(write_lists("x", &big, usize::MAX), Err(ListError::Json(Error::LineTooLarge { line: 1 })));
+    assert_eq!(read_lists(b"", "x", DataType::Boolean, 0, 0).unwrap_err(),
+        ListError::Json(Error::UnsupportedType { field: "x".into() }));
+    println!("ok typed JSON lists, scalar parity, layout, budgets and diagnostics");
+}

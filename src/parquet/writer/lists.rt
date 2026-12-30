@@ -1,13 +1,17 @@
-//! One optional LIST of optional INT64. Keep levels separate until the
+//! One optional LIST with optional elements. Keep levels separate until the
 //! DataPageV2 header can describe both streams and the parent row count.
 
 use super::{encodings, low32, page, string, Error, Message, MAX_CELLS, PLAIN};
+
+use crate::{Column, ListLevel, NestedColumn};
+use crate::parquet::{INT64, DOUBLE, BYTE_ARRAY};
 
 ghost { from std.Path use ◌≡◌ };
 
 #[derive(Drop)]
 struct Streams {
     pairs: usize,
+    nulls: usize,
     repetition: Vec<u8>,
     definition: Vec<u8>,
     values: Vec<u8>,
@@ -20,6 +24,7 @@ fn pair(mut s: Streams, limit: usize, rep: u8, level: u8, value: Option<i64>) ->
 {
     if s.pairs >= limit || s.pairs >= MAX_CELLS { return Err(Error::Limit); }
     s.pairs += 1;
+    if level < 3 && s.nulls < MAX_CELLS { s.nulls += 1; }
     s.repetition.push(2);
     s.repetition.push(rep);
     s.definition.push(2);
@@ -53,7 +58,7 @@ fn pack(rows: &[Option<Vec<Option<i64>>>], limit: usize) -> Result<Streams, Erro
     ensures { result ≡ specs.pq_parents specs.pq_start limit rows.now }
 {
     let mut state = Streams {
-        pairs: 0, repetition: Vec::new(), definition: Vec::new(), values: Vec::new(),
+        pairs: 0, nulls: 0, repetition: Vec::new(), definition: Vec::new(), values: Vec::new(),
     };
     for row in rows {
         state = parent(state, limit, row)?;
@@ -64,9 +69,15 @@ fn pack(rows: &[Option<Vec<Option<i64>>>], limit: usize) -> Result<Streams, Erro
 fn data(s: &Streams, rows: usize) -> Vec<u8>
     ensures { result ≡ specs.pq_data s.now rows }
 {
+    frame(s, rows, s.pairs.saturating_sub(s.values.len() / 8))
+}
+
+fn frame(s: &Streams, rows: usize, nulls: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_frame s.now rows nulls }
+{
     let mut detail = Message::new();
     detail.small(1, s.pairs);
-    detail.small(2, s.pairs.saturating_sub(s.values.len() / 8));
+    detail.small(2, nulls);
     detail.small(3, rows);
     detail.small(4, PLAIN);
     detail.small(5, s.definition.len());
@@ -81,8 +92,8 @@ fn data(s: &Streams, rows: usize) -> Vec<u8>
     out
 }
 
-fn schema(field: &[u8]) -> Vec<u8>
-    ensures { result ≡ specs.pq_schema field.now }
+fn schema(kind: usize, field: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_schema_for kind field.now }
 {
     let mut out = Vec::new();
     let mut root = Message::new();
@@ -104,15 +115,21 @@ fn schema(field: &[u8]) -> Vec<u8>
     repeated.small(5, 1);
     repeated.finish(&mut out);
     let mut leaf = Message::new();
-    leaf.small(1, 2);
+    leaf.small(1, kind);
     leaf.small(3, 1);
     leaf.text(4, b"element");
+    if kind == BYTE_ARRAY {
+        leaf.small(6, 0); // ConvertedType.UTF8
+        let mut annotation = Message::new();
+        annotation.nested(1, Message::new()); // LogicalType.STRING
+        leaf.nested(10, annotation);
+    }
     leaf.finish(&mut out);
     out
 }
 
-fn chunk(field: &[u8], pairs: usize, size: usize) -> Vec<u8>
-    ensures { result ≡ specs.pq_chunk field.now pairs size }
+fn chunk(kind: usize, field: &[u8], pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_chunk_for kind field.now pairs size }
 {
     let mut path = Vec::new();
     string(&mut path, field);
@@ -120,7 +137,7 @@ fn chunk(field: &[u8], pairs: usize, size: usize) -> Vec<u8>
     string(&mut path, b"element");
     let (count, codes) = encodings(PLAIN);
     let mut metadata = Message::new();
-    metadata.small(1, 2);
+    metadata.small(1, kind);
     metadata.list(2, 5, count, &codes);
     metadata.list(3, 8, 3, &path);
     metadata.small(4, 0);
@@ -136,18 +153,18 @@ fn chunk(field: &[u8], pairs: usize, size: usize) -> Vec<u8>
     out
 }
 
-fn footer(field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
-    ensures { result ≡ specs.pq_footer field.now rows pairs size }
+fn footer(kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_footer_for kind field.now rows pairs size }
 {
     let mut group = Message::new();
-    group.list(1, 12, 1, &chunk(field, pairs, size));
+    group.list(1, 12, 1, &chunk(kind, field, pairs, size));
     group.large(2, size);
     group.large(3, rows);
     let mut groups = Vec::new();
     group.finish(&mut groups);
     let mut file = Message::new();
     file.small(1, 1);
-    file.list(2, 12, 4, &schema(field));
+    file.list(2, 12, 4, &schema(kind, field));
     file.large(3, rows);
     file.list(4, 12, 1, &groups);
     let mut out = Vec::new();
@@ -165,11 +182,125 @@ pub fn write_i64_lists(field: &str, rows: &[Option<Vec<Option<i64>>>], max_pairs
     if rows.is_empty() { return Err(Error::InvalidPage); }
     let streams = pack(rows, max_pairs)?;
     let bytes = data(&streams, rows.len());
-    let metadata = footer(field.as_bytes(), rows.len(), streams.pairs, bytes.len());
+    let metadata = footer(INT64, field.as_bytes(), rows.len(), streams.pairs, bytes.len());
+    Ok(seal(&bytes, &metadata))
+}
+
+fn seal(bytes: &[u8], metadata: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_seal bytes.now metadata.now }
+{
     let mut out = b"PAR1".to_vec();
-    out.extend_from_slice(&bytes);
-    out.extend_from_slice(&metadata);
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(metadata);
     out.extend_from_slice(&low32(metadata.len()));
     out.extend_from_slice(b"PAR1");
-    Ok(out)
+    out
+}
+
+// Reserve 32 MiB for levels and 1 MiB for framing. Each string needs
+// four bytes for its length in the remaining 95 MiB of payload.
+const TEXT_ROOM: usize = 95 * 1024 * 1024 - 4;
+
+fn cell(s: Streams, limit: usize, rep: u8, values: &Column, index: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_cell s limit rep values.now index }
+{
+    match values {
+        Column::Int64(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            if value.is_none() { return pair(s, limit, rep, 2, None); }
+            pair(s, limit, rep, 3, *value)
+        }
+        Column::Float64(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            let Some(n) = value else { return pair(s, limit, rep, 2, None); };
+            let mut next = pair(s, limit, rep, 3, None)?;
+            next.values.extend_from_slice(&n.to_le_bytes());
+            Ok(next)
+        }
+        Column::Utf8(v) => {
+            let Some(value) = v.get(index) else { return Err(Error::InvalidPage); };
+            let Some(text) = value else { return pair(s, limit, rep, 2, None); };
+            let mut next = pair(s, limit, rep, 3, None)?;
+            if next.values.len() > TEXT_ROOM || text.len() > TEXT_ROOM - next.values.len() {
+                return Err(Error::Limit);
+            }
+            next.values.extend_from_slice(&low32(text.len()));
+            next.values.extend_from_slice(text.as_bytes());
+            Ok(next)
+        }
+        _ => Err(Error::UnsupportedType),
+    }
+}
+
+fn span(s: Streams, limit: usize, values: &Column, start: usize, end: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_span s limit values.now start end }
+{
+    if start > end { return Err(Error::InvalidPage); }
+    if start == end { return pair(s, limit, 0, 1, None); }
+    let mut state = s;
+    let mut left = end - start;
+    let mut rep = 0u8;
+    while left > 0 {
+        state = cell(state, limit, rep, values, end - left)?;
+        rep = 1;
+        left -= 1;
+    }
+    Ok(state)
+}
+
+fn row(s: Streams, limit: usize, values: &Column, level: &ListLevel, index: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_row s limit values.now level.now index }
+{
+    let Some(start) = level.offsets().get(index) else { return Err(Error::InvalidPage); };
+    if index >= MAX_CELLS { return Err(Error::Limit); }
+    let Some(end) = level.offsets().get(index + 1) else { return Err(Error::InvalidPage); };
+    let Some(valid) = level.validity().get(index) else { return Err(Error::InvalidPage); };
+    if !*valid {
+        if *start != *end { return Err(Error::InvalidPage); }
+        return pair(s, limit, 0, 0, None);
+    }
+    span(s, limit, values, *start, *end)
+}
+
+fn collect(values: &Column, level: &ListLevel, rows: usize, limit: usize) -> Result<Streams, Error>
+    ensures { result ≡ specs.pq_collect specs.pq_start limit values.now level.now rows rows }
+{
+    let mut state = Streams {
+        pairs: 0, nulls: 0, repetition: Vec::new(), definition: Vec::new(), values: Vec::new(),
+    };
+    let mut left = rows;
+    while left > 0 {
+        state = row(state, limit, values, level, rows - left)?;
+        left -= 1;
+    }
+    Ok(state)
+}
+
+fn encode(field: &[u8], kind: usize, rows: usize, s: &Streams) -> Vec<u8>
+    ensures { result ≡ specs.pq_encoded field.now kind rows s.now }
+{
+    let bytes = frame(s, rows, s.nulls);
+    let metadata = footer(kind, field, rows, s.pairs, bytes.len());
+    seal(&bytes, &metadata)
+}
+
+/// Write one nullable list level. Null parents with hidden elements
+/// cannot be preserved by Parquet levels and are rejected.
+pub fn write_lists(field: &str, lists: &NestedColumn, max_pairs: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.pq_write_lists field.now lists.now max_pairs }
+{
+    if field.is_empty() { return Err(Error::InvalidSchema); }
+    if field.len() > 4096 { return Err(Error::Limit); }
+    let [level] = lists.levels() else { return Err(Error::UnsupportedNesting); };
+    let Some(values) = lists.flat_values() else { return Err(Error::UnsupportedNesting); };
+    let kind = match values {
+        Column::Int64(_) => INT64,
+        Column::Float64(_) => DOUBLE,
+        Column::Utf8(_) => BYTE_ARRAY,
+        _ => return Err(Error::UnsupportedType),
+    };
+    let rows = lists.len();
+    if rows == 0 { return Err(Error::InvalidPage); }
+    let streams = collect(values, level, rows, max_pairs)?;
+    Ok(encode(field.as_bytes(), kind, rows, &streams))
 }

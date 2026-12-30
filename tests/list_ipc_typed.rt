@@ -1,0 +1,214 @@
+use dataframe::{Column, DataType, NestedColumn};
+use dataframe::arrow::{Error, ListIpcError, read_list_stream, read_list_file,
+    write_list_stream, write_list_file, read_list_i64_file, read_list_i64_stream,
+    write_list_i64_file, write_list_i64_stream};
+
+fn check(column: &NestedColumn, expected: &NestedColumn) {
+    assert_eq!(column.len(), expected.len());
+    assert_eq!(column.levels()[0].offsets(), expected.levels()[0].offsets());
+    assert_eq!(column.levels()[0].validity(), expected.levels()[0].validity());
+    let actual = column.flat_values().unwrap();
+    let wanted = expected.flat_values().unwrap();
+    if let Column::Float64(xs) = wanted {
+        let Column::Float64(ys) = actual else { panic!("wrong child type"); };
+        assert_eq!(xs.len(), ys.len());
+        for i in 0..xs.len() {
+            assert_eq!(xs[i].map(|x| x.to_bits()), ys[i].map(|x| x.to_bits()));
+        }
+    } else {
+        assert_eq!(actual, wanted);
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+}
+
+fn read(bytes: &[u8], element: DataType, file: bool) -> Result<NestedColumn, ListIpcError> {
+    if file { read_list_file(bytes, "samples", "item", element) }
+    else { read_list_stream(bytes, "samples", "item", element) }
+}
+
+// In this writer the final message metadata ends with the buffer spans.
+// Shorten the declared value buffer without disturbing the outer framing.
+fn malformed(bytes: &[u8], element: DataType, file: bool) {
+    let schema = if file { 8 } else { 0 };
+    let record = schema + 8 + word(bytes, schema + 4);
+    let body = record + 8 + word(bytes, record + 4);
+    assert!(read(&bytes[..bytes.len() - 1], element, file).is_err());
+    let mut short = bytes.to_vec();
+    let last = body - 8;
+    assert!(word(bytes, last) > 0);
+    short[last] -= 1;
+    assert_eq!(read(&short, element, file).unwrap_err(), ListIpcError::Items(Error::InvalidBuffer));
+    if matches!(element, DataType::Utf8) {
+        let mut missing_end = bytes.to_vec();
+        assert_eq!(word(bytes, last - 16), 36);
+        missing_end[last - 16] = 32;
+        assert_eq!(read(&missing_end, element, file).unwrap_err(), ListIpcError::Items(Error::InvalidBuffer));
+        let mut invalid = bytes.to_vec();
+        let start = body + word(bytes, body - 16);
+        invalid[start] = 255;
+        assert_eq!(read(&invalid, element, file).unwrap_err(), ListIpcError::Items(Error::InvalidUtf8));
+        let mut reversed = bytes.to_vec();
+        let offsets = body + word(bytes, body - 32);
+        reversed[offsets + 8] = 1;
+        assert_eq!(read(&reversed, element, file).unwrap_err(), ListIpcError::Items(Error::InvalidBuffer));
+    }
+}
+
+fn exchange(children: Column, external_stream: &[u8], external_file: &[u8], label: &str) {
+    let element = children.data_type();
+    let mut lists = NestedColumn::flat(children);
+    lists.wrap_list(vec![0, 3, 4, 4, 8], vec![true, false, true, true]).unwrap();
+    check(&read(external_stream, element, false).unwrap(), &lists);
+    check(&read(external_file, element, true).unwrap(), &lists);
+    let stream = write_list_stream(&lists, "samples", "item", usize::MAX).unwrap();
+    let file = write_list_file(&lists, "samples", "item", usize::MAX).unwrap();
+    assert_eq!(write_list_stream(&lists, "samples", "item", stream.len() - 1), Err(Error::LimitExceeded));
+    assert_eq!(write_list_file(&lists, "samples", "item", file.len() - 1), Err(Error::LimitExceeded));
+    assert_eq!(write_list_stream(&lists, "samples", "item", stream.len()).unwrap(), stream);
+    assert_eq!(write_list_file(&lists, "samples", "item", file.len()).unwrap(), file);
+    check(&read(&stream, element, false).unwrap(), &lists);
+    check(&read(&file, element, true).unwrap(), &lists);
+    malformed(&stream, element, false);
+    malformed(&file, element, true);
+    assert_eq!(write_list_i64_file(&lists, "samples", "item", usize::MAX), Err(Error::UnsupportedType));
+    assert_eq!(write_list_i64_stream(&lists, "samples", "item", usize::MAX), Err(Error::UnsupportedType));
+    assert_eq!(read_list_i64_stream(&stream, "samples", "item").unwrap_err(), ListIpcError::Schema(Error::SchemaMismatch));
+    assert_eq!(read_list_i64_file(&file, "samples", "item").unwrap_err(), ListIpcError::Schema(Error::SchemaMismatch));
+    println!("{}_stream {:?}", label, stream);
+    println!("{}_file {:?}", label, file);
+}
+
+fn main() {
+    exchange(Column::Utf8(vec![Some("naïve".into()), None, Some("".into()), Some("hidden".into()),
+        Some("雪".into()), Some("\0".into()), Some("🌊".into()), Some("é".into())]), TEXT_STREAM, TEXT_FILE, "text");
+    exchange(Column::Float64(vec![Some(-0.0), None, Some(1.25), Some(-3.5), Some(f64::from_bits(1)),
+        Some(f64::MAX), Some(f64::INFINITY), Some(f64::from_bits(0x7ff8000000000042))]), REAL_STREAM, REAL_FILE, "real");
+    assert_eq!(read(TEXT_FILE, DataType::Float64, true).unwrap_err(), ListIpcError::Schema(Error::SchemaMismatch));
+    assert_eq!(read(REAL_STREAM, DataType::Float32, false).unwrap_err(), ListIpcError::Schema(Error::UnsupportedType));
+    assert_eq!(read_list_file(REAL_FILE, "samples", "sample", DataType::Float64).unwrap_err(),
+        ListIpcError::Schema(Error::SchemaMismatch));
+    let mut unsupported = NestedColumn::flat(Column::Binary(vec![None]));
+    unsupported.wrap_list(vec![0, 1], vec![true]).unwrap();
+    assert_eq!(write_list_file(&unsupported, "samples", "item", 0), Err(Error::UnsupportedType));
+    let mut old = NestedColumn::flat(Column::Int64(vec![None, Some(i64::MIN)]));
+    old.wrap_list(vec![0, 2], vec![true]).unwrap();
+    let file = write_list_file(&old, "samples", "item", usize::MAX).unwrap();
+    let stream = write_list_stream(&old, "samples", "item", usize::MAX).unwrap();
+    assert_eq!(write_list_i64_file(&old, "samples", "item", usize::MAX).unwrap(), file);
+    assert_eq!(write_list_i64_stream(&old, "samples", "item", usize::MAX).unwrap(), stream);
+    check(&read(&stream, DataType::Int64, false).unwrap(), &old);
+    check(&read(&file, DataType::Int64, true).unwrap(), &old);
+    for values in [Column::Float64(vec![]), Column::Utf8(vec![])] {
+        let element = values.data_type();
+        let mut lists = NestedColumn::flat(values);
+        lists.wrap_list(vec![0], vec![]).unwrap();
+        let file = write_list_file(&lists, "samples", "item", usize::MAX).unwrap();
+        let stream = write_list_stream(&lists, "samples", "item", usize::MAX).unwrap();
+        check(&read(&file, element, true).unwrap(), &lists);
+        check(&read(&stream, element, false).unwrap(), &lists);
+        lists.wrap_list(vec![0], vec![]).unwrap();
+        assert_eq!(write_list_stream(&lists, "samples", "item", usize::MAX), Err(Error::UnsupportedType));
+    }
+    println!("ok typed IPC lists");
+}
+
+// Generated with python3 tests/list_ipc_typed_reference.py --emit (PyArrow 27).
+const TEXT_STREAM: &[u8] = &[
+    255, 255, 255, 255, 160, 0, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0, 12, 0, 6, 0, 5, 0, 8, 0, 10, 0,
+    0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+    4, 0, 0, 0, 212, 255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0,
+    0, 36, 0, 0, 0, 7, 0, 0, 0, 115, 97, 109, 112, 108, 101, 115, 0, 200, 255, 255, 255, 16, 0,
+    20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 1, 5, 16, 0, 0, 0, 28, 0,
+    0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101, 109, 0, 0, 0, 0, 4, 0, 4, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 200, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 12, 0, 22, 0,
+    6, 0, 5, 0, 8, 0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 10, 0, 24, 0, 12, 0, 4, 0, 8, 0, 10, 0, 0, 0, 108, 0, 0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0,
+    0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    40, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4,
+    0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0,
+    0, 6, 0, 0, 0, 6, 0, 0, 0, 12, 0, 0, 0, 15, 0, 0, 0, 16, 0, 0, 0, 20, 0, 0, 0, 22, 0, 0, 0,
+    0, 0, 0, 0, 110, 97, 195, 175, 118, 101, 104, 105, 100, 100, 101, 110, 233, 155, 170, 0,
+    240, 159, 140, 138, 195, 169, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+];
+const TEXT_FILE: &[u8] = &[
+    65, 82, 82, 79, 87, 49, 0, 0, 255, 255, 255, 255, 160, 0, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0,
+    12, 0, 6, 0, 5, 0, 8, 0, 10, 0, 0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8,
+    0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 212, 255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0,
+    28, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 36, 0, 0, 0, 7, 0, 0, 0, 115, 97, 109, 112, 108, 101,
+    115, 0, 200, 255, 255, 255, 16, 0, 20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0,
+    0, 0, 0, 1, 5, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101,
+    109, 0, 0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 200, 0, 0, 0, 20,
+    0, 0, 0, 0, 0, 0, 0, 12, 0, 22, 0, 6, 0, 5, 0, 8, 0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0,
+    0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 24, 0, 12, 0, 4, 0, 8, 0, 10, 0, 0, 0, 108, 0,
+    0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0,
+    0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 253, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0, 0, 6, 0, 0, 0, 12, 0, 0, 0, 15, 0, 0, 0, 16, 0,
+    0, 0, 20, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 110, 97, 195, 175, 118, 101, 104, 105, 100,
+    100, 101, 110, 233, 155, 170, 0, 240, 159, 140, 138, 195, 169, 0, 0, 255, 255, 255, 255, 0,
+    0, 0, 0, 16, 0, 0, 0, 12, 0, 20, 0, 6, 0, 8, 0, 12, 0, 16, 0, 12, 0, 0, 0, 0, 0, 4, 0, 56,
+    0, 0, 0, 40, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 176, 0, 0, 0, 0, 0, 0, 0, 208, 0, 0, 0, 0, 0,
+    0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0,
+    4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 212, 255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0, 28, 0, 0,
+    0, 4, 0, 0, 0, 1, 0, 0, 0, 36, 0, 0, 0, 7, 0, 0, 0, 115, 97, 109, 112, 108, 101, 115, 0,
+    200, 255, 255, 255, 16, 0, 20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0,
+    1, 5, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101, 109, 0,
+    0, 0, 0, 4, 0, 4, 0, 4, 0, 0, 0, 200, 0, 0, 0, 65, 82, 82, 79, 87, 49,
+];
+const REAL_STREAM: &[u8] = &[
+    255, 255, 255, 255, 168, 0, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0, 12, 0, 6, 0, 5, 0, 8, 0, 10, 0,
+    0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+    4, 0, 0, 0, 208, 255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0, 32, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0,
+    0, 40, 0, 0, 0, 7, 0, 0, 0, 115, 97, 109, 112, 108, 101, 115, 0, 4, 0, 4, 0, 4, 0, 0, 0,
+    16, 0, 20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 1, 3, 16, 0, 0, 0,
+    28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101, 109, 0, 0, 6, 0, 8, 0, 6,
+    0, 6, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 255, 255, 255, 255, 184, 0, 0, 0, 20, 0, 0, 0, 0, 0,
+    0, 0, 12, 0, 22, 0, 6, 0, 5, 0, 8, 0, 12, 0, 12, 0, 0, 0, 0, 3, 4, 0, 24, 0, 0, 0, 104, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 24, 0, 12, 0, 4, 0, 8, 0, 10, 0, 0, 0, 92, 0, 0, 0, 16, 0,
+    0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0,
+    0, 0, 0, 0, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 244, 63, 0, 0, 0, 0, 0, 0, 12, 192, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255,
+    255, 255, 255, 239, 127, 0, 0, 0, 0, 0, 0, 240, 127, 66, 0, 0, 0, 0, 0, 248, 127, 255, 255,
+    255, 255, 0, 0, 0, 0,
+];
+const REAL_FILE: &[u8] = &[
+    65, 82, 82, 79, 87, 49, 0, 0, 255, 255, 255, 255, 168, 0, 0, 0, 16, 0, 0, 0, 0, 0, 10, 0,
+    12, 0, 6, 0, 5, 0, 8, 0, 10, 0, 0, 0, 0, 1, 4, 0, 12, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8,
+    0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 208, 255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0,
+    32, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 40, 0, 0, 0, 7, 0, 0, 0, 115, 97, 109, 112, 108, 101,
+    115, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0, 8, 0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0,
+    0, 0, 0, 0, 1, 3, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116,
+    101, 109, 0, 0, 6, 0, 8, 0, 6, 0, 6, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+    184, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 12, 0, 22, 0, 6, 0, 5, 0, 8, 0, 12, 0, 12, 0, 0, 0,
+    0, 3, 4, 0, 24, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 24, 0, 12, 0, 4, 0, 8, 0,
+    10, 0, 0, 0, 92, 0, 0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0,
+    0, 32, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0,
+    4, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 244, 63, 0, 0, 0, 0, 0, 0, 12, 192, 1, 0,
+    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 239, 127, 0, 0, 0, 0, 0, 0, 240, 127, 66,
+    0, 0, 0, 0, 0, 248, 127, 255, 255, 255, 255, 0, 0, 0, 0, 16, 0, 0, 0, 12, 0, 20, 0, 6, 0,
+    8, 0, 12, 0, 16, 0, 12, 0, 0, 0, 0, 0, 4, 0, 56, 0, 0, 0, 40, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0,
+    0, 184, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 4, 0, 8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 208,
+    255, 255, 255, 0, 0, 1, 12, 20, 0, 0, 0, 32, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 40, 0, 0, 0,
+    7, 0, 0, 0, 115, 97, 109, 112, 108, 101, 115, 0, 4, 0, 4, 0, 4, 0, 0, 0, 16, 0, 20, 0, 8,
+    0, 6, 0, 7, 0, 12, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 1, 3, 16, 0, 0, 0, 28, 0, 0, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 105, 116, 101, 109, 0, 0, 6, 0, 8, 0, 6, 0, 6, 0, 0, 0, 0, 0,
+    2, 0, 208, 0, 0, 0, 65, 82, 82, 79, 87, 49,
+];

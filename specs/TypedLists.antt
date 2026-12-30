@@ -1,0 +1,229 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use min, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Columns use cells, type_of
+from Rattle.dataframe.specs.Schemas use blank
+from Rattle.dataframe.specs.Nested use list_range, nested_cells, nested_flat, nested_list
+from Rattle.dataframe.specs.JsonLists use ListKey, ListsRead, ListsWritten, list_syntax, list_unsupported
+from Rattle.dataframe.specs.JsonObjects use marked
+from Rattle.dataframe.specs.JsonStreams use json_next, line_limit
+from Rattle.dataframe.specs.JsonText use Ends, after_space, comes
+from Rattle.dataframe.specs.JsonValues use JsonCell, JsonValue, ValueText, null_text
+from Rattle.dataframe.specs.JsonWriting use WritesCell, quoted_text
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-DataType, jsonl-Error, jsonl-encode-Cell, jsonl-lists-ListError, jsonl-typed-Rows, nested-ListLevel, nested-NestedColumn
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub typed_count : ℕ → ℕ
+typed_count n = min (n + 1) 18446744073709551615
+
+abbrev empty_name : jsonl-lists-ListError
+empty_name = jsonl-lists-ListError.Json (jsonl-Error.Schema (batch-BatchError.EmptyName 0))
+
+abbrev too_wide : ℕ → jsonl-lists-ListError
+too_wide line = jsonl-lists-ListError.Json (jsonl-Error.LineTooLarge line)
+
+-- Each punctuation mark includes the spaces on both sides. Error positions
+-- count bytes from the start of the physical line.
+abbrev pub TypedMark : List ℕ → ℕ → ℕ → ℕ → Result ℕ jsonl-lists-ListError → Type 0
+TypedMark text pos line byte result = (answer : Result ℕ ℕ) × Ends text answer (marked byte (drop pos text))
+  × (result ≡ elim answer [ Ok next ↦ Ok next | Err at ↦ Err (list_syntax line at) ])
+
+abbrev TokenAt : List ℕ → ℕ → Result (JsonValue × ℕ) ℕ → Type 0
+TokenAt text start token = elim token [
+    Err at ↦ (at ≤ length text) × ValueText (drop start text) (Err (drop at text))
+  | Ok pair ↦ (pair.1 ≤ length text) × ValueText (drop start text) (Ok (pair.0, drop pair.1 text)) ]
+
+abbrev Spaced : List ℕ → ℕ → ℕ → Type 0
+Spaced text start pos = (start ≤ pos) × (pos ≤ length text) × (drop pos text ≡ after_space (drop start text))
+
+-- A comma precedes every child after the first. Parse first, then charge
+-- the cumulative item budget, then use the scalar conversion relation.
+abbrev pub TypedItem : List ℕ → ℕ → ℕ → List ℕ → ℕ → batch-Column → ℕ → Result ℕ jsonl-lists-ListError → batch-Column → Type 0
+TypedItem text pos line field index items limit result after =
+  (begin : Result ℕ jsonl-lists-ListError) ×
+  cond (eqb index 0) (begin ≡ Ok pos) (TypedMark text pos line 44 begin) × elim begin [
+    Err error ↦ result ≡ Err error
+  | Ok start ↦ (token : _) × TokenAt text start token × elim token [
+      Err at ↦ result ≡ Err (list_syntax line at)
+    | Ok pair ↦ cond (leb limit (cells items)) (result ≡ Err (jsonl-lists-ListError.Items line index))
+        ((added : Bool) × JsonCell items pair.0 added after × cond added
+          ((next : ℕ) × Spaced text pair.1 next × (result ≡ Ok next))
+          (result ≡ Err (jsonl-lists-ListError.Element line field index))) ] ]
+
+pub data ParsedItems (text : List ℕ) (start line : ℕ) (field : List ℕ) (first : batch-Column) (limit : ℕ)
+    : ℕ → ℕ → batch-Column → Type 0 where
+  no_typed_items : ParsedItems text start line field first limit start 0 first
+  next_typed_item : {pos index next count : ℕ} {before after : batch-Column}
+    → ParsedItems text start line field first limit pos index before
+    → comes 93 (drop pos text) ≡ false
+    → TypedItem text pos line field index before limit (Ok next) after
+    → count ≡ typed_count index
+    → ParsedItems text start line field first limit next count after
+
+abbrev pub TypedArray : List ℕ → ℕ → ℕ → List ℕ → batch-Column → ℕ → Result ℕ jsonl-lists-ListError → batch-Column → Type 0
+TypedArray text start line field first limit result after =
+  (pos index : ℕ) × (before : batch-Column) × ParsedItems text start line field first limit pos index before
+  × cond (comes 93 (drop pos text))
+    ((after ≡ before) × TypedMark text pos line 93 result)
+    ((error : _) × (result ≡ Err error) × TypedItem text pos line field index before limit (Err error) after)
+
+abbrev NullBody : List ℕ → ℕ → ℕ → List ℕ → Result (Bool × ℕ) jsonl-lists-ListError → Type 0
+NullBody text at line field result = (token : _) × TokenAt text at token × elim token [
+    Err bad ↦ result ≡ Err (list_syntax line bad)
+  | Ok pair ↦ elim pair.0 [
+      JsonValue.json_null ↦ (next : ℕ) × Spaced text pair.1 next × (result ≡ Ok (false, next))
+    | _ ↦ result ≡ Err (jsonl-lists-ListError.Json (jsonl-Error.Conversion line field)) ] ]
+
+abbrev pub TypedBody : List ℕ → ℕ → ℕ → List ℕ → batch-Column → ℕ → Result (Bool × ℕ) jsonl-lists-ListError → batch-Column → Type 0
+TypedBody text pos line field first limit result after = cond (comes 125 (drop pos text))
+  ((result ≡ Ok (false, pos)) × (after ≡ first))
+  ((key : _) × ListKey text pos field line false key × elim key [
+    Err error ↦ result ≡ Err error
+  | Ok at ↦ cond (comes 91 (drop at text))
+      ((open_ : _) × TypedMark text at line 91 open_ × elim open_ [
+        Err error ↦ result ≡ Err error
+      | Ok start ↦ (tail : _) × TypedArray text start line field first limit tail after
+        × (result ≡ elim tail [ Ok next ↦ Ok (true, next) | Err error ↦ Err error ]) ])
+      ((after ≡ first) × NullBody text at line field result) ])
+
+abbrev pub TypedEnd : List ℕ → ℕ → ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → Type 0
+TypedEnd text pos line field result = (key : Result ℕ jsonl-lists-ListError) ×
+  cond (comes 44 (drop pos text))
+    ((comma : _) × TypedMark text pos line 44 comma × elim comma [
+        Err error ↦ key ≡ Err error | Ok next ↦ ListKey text next field line true key ])
+    (key ≡ Ok pos) × elim key [
+      Err error ↦ result ≡ Err error
+    | Ok at ↦ (tail : _) × TypedMark text at line 125 tail × elim tail [
+        Err error ↦ result ≡ Err error
+      | Ok n ↦ result ≡ cond (eqb n (length text)) (Ok tt) (Err (list_syntax line n)) ] ]
+
+abbrev pub TypedRow : List ℕ → List ℕ → jsonl-typed-Rows → ℕ → ℕ → Result ⊤ jsonl-lists-ListError → jsonl-typed-Rows → Type 0
+TypedRow text field rows count limit result after =
+  let line = typed_count (length rows.flags) in
+  cond (leb count (length rows.flags)) (result ≡ Err (jsonl-lists-ListError.Rows line))
+    ((open_ : _) × TypedMark text 0 line 123 open_ × elim open_ [
+      Err error ↦ result ≡ Err error
+    | Ok pos ↦ (body : _) × TypedBody text pos line field rows.items limit body after.items × elim body [
+        Err error ↦ result ≡ Err error
+      | Ok pair ↦ TypedEnd text pair.1 line field result × elim result [
+          Err _ ↦ ⊤
+        | Ok _ ↦ (after.flags ≡ rows.flags ++ [ pair.0 ]) × (after.offsets ≡ rows.offsets ++ [ cells after.items ]) ] ] ])
+
+abbrev pub typed_finish : jsonl-typed-Rows → Result nested-NestedColumn jsonl-lists-ListError
+typed_finish rows = let wrapped = nested_list (nested_flat rows.items) rows.offsets rows.flags in
+  elim wrapped.1 [ Ok _ ↦ Ok wrapped.0 | Err e ↦ Err (jsonl-lists-ListError.Layout e) ]
+
+pub data ParsedRows (input field : List ℕ) (kind : batch-DataType) (count limit : ℕ) : List ℕ → jsonl-typed-Rows → Type 0 where
+  no_typed_rows : {here : List ℕ} {rows : jsonl-typed-Rows}
+    → here ≡ input → rows.flags ≡ [] → rows.offsets ≡ [ 0 ] → rows.items ≡ blank kind 0
+    → ParsedRows input field kind count limit here rows
+  next_typed_row : {here text rest : List ℕ} {before after : jsonl-typed-Rows}
+    → ParsedRows input field kind count limit here before → 0 < length here
+    → json_next (typed_count (length before.flags)) here ≡ Ok (text, rest)
+    → TypedRow text field before count limit (Ok tt) after
+    → ParsedRows input field kind count limit rest after
+
+abbrev pub TypedDecoded : List ℕ → List ℕ → batch-DataType → ℕ → ℕ → Result nested-NestedColumn jsonl-lists-ListError → Type 0
+TypedDecoded input field kind count limit result =
+  (here : List ℕ) × (rows : jsonl-typed-Rows) × ParsedRows input field kind count limit here rows ×
+  cond (eqb (length here) 0) (result ≡ typed_finish rows)
+    (elim (json_next (typed_count (length rows.flags)) here) [
+      Err e ↦ result ≡ Err (jsonl-lists-ListError.Json e)
+    | Ok pair ↦ (error : _) × (after : _) × TypedRow pair.0 field rows count limit (Err error) after × (result ≡ Err error) ])
+
+abbrev pub TypedListsRead : List ℕ → List ℕ → batch-DataType → ℕ → ℕ → Result nested-NestedColumn jsonl-lists-ListError → Type 0
+TypedListsRead input field kind count limit result = cond (eqb (length field) 0) (result ≡ Err empty_name)
+  (elim kind [
+      batch-DataType.Int64 ↦ ListsRead input field count limit result
+    | batch-DataType.Utf8 ↦ TypedDecoded input field batch-DataType.Utf8 count limit result
+    | batch-DataType.Float64 ↦ TypedDecoded input field batch-DataType.Float64 count limit result
+    | _ ↦ result ≡ Err (list_unsupported field) ])
+
+-- Both output loops take one index at a time. There is no successful
+-- prefix step at or beyond the endpoint, nor a way to skip a refused cell.
+abbrev pub ByteStep : Type 1
+ByteStep = ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+
+pub data BytePrefix (step : ByteStep) (start end : ℕ) (initial : List ℕ) : ℕ → List ℕ → Type 0 where
+  no_bytes_yet : {bytes : List ℕ} → bytes ≡ initial → BytePrefix step start end initial start bytes
+  add_bytes : {i next : ℕ} {before after : List ℕ}
+    → BytePrefix step start end initial i before → i < end → step i before (Ok tt) after
+    → next ≡ i + 1 → BytePrefix step start end initial next after
+
+abbrev pub TypedChild : List ℕ → batch-Column → ℕ → ℕ → ByteStep
+TypedChild field items line start i before result after =
+  let prefix = cond (eqb i start) before (before ++ [ 44 ]) in
+  (outcome : _) × WritesCell items i prefix outcome after × elim outcome [
+      jsonl-encode-Cell.Invalid ↦ result ≡ Err (jsonl-lists-ListError.Element line field (i - start))
+    | jsonl-encode-Cell.Long ↦ result ≡ Err (too_wide line)
+    | jsonl-encode-Cell.Written ↦ result ≡ cond (leb line_limit (length after)) (Err (too_wide line)) (Ok tt) ]
+
+abbrev pub TypedChildren : List ℕ → batch-Column → ℕ → ℕ → ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+TypedChildren field items line start end initial result after =
+  let step = TypedChild field items line start in
+  elim result [
+      Ok _ ↦ BytePrefix step start end initial end after
+    | Err error ↦ (i : ℕ) × (before : List ℕ) × BytePrefix step start end initial i before
+        × (i < end) × step i before (Err error) after ]
+
+abbrev NullPayload : List ℕ → nested-ListLevel → ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+NullPayload field level row before result after = elim (get_elem? level.offsets row) [
+    None ↦ result ≡ Err (list_unsupported field)
+  | Some a ↦ elim (get_elem? level.offsets (typed_count row)) [
+      None ↦ result ≡ Err (list_unsupported field)
+    | Some b ↦ cond (eqb a b) ((result ≡ Ok tt) × (after ≡ before ++ null_text))
+        (result ≡ Err (jsonl-lists-ListError.Masked (typed_count row))) ] ]
+
+abbrev pub TypedPayload : List ℕ → batch-Column → nested-ListLevel → ByteStep
+TypedPayload field items level row before result after = elim (list_range level row) [
+    Err error ↦ result ≡ Err (jsonl-lists-ListError.Layout error)
+  | Ok range ↦ elim range [
+      None ↦ NullPayload field level row before result after
+    | Some span ↦ cond (ltb span.1 span.0 || ltb (cells items) span.1)
+        (result ≡ Err (list_unsupported field))
+        ((bytes : List ℕ) × TypedChildren field items (typed_count row) span.0 span.1 (before ++ [ 91 ]) result bytes
+          × elim result [ Err _ ↦ ⊤ | Ok _ ↦ after ≡ bytes ++ [ 93 ] ]) ] ]
+
+abbrev TypedComplete : ℕ → List ℕ → List ℕ → ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+TypedComplete line bytes prior budget result after =
+  let closed = bytes ++ [ 125 ] in
+  let full = closed ++ [ 10 ] in
+  cond (ltb line_limit (length closed)) (result ≡ Err (too_wide line))
+    (cond (ltb (budget - length prior) (length full)) (result ≡ Err (jsonl-lists-ListError.Bytes line))
+      ((result ≡ Ok tt) × (after ≡ prior ++ full)))
+
+abbrev pub TypedLine : List ℕ → batch-Column → nested-ListLevel → ℕ → List ℕ → ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+TypedLine field items level row prior budget result after =
+  let line = typed_count row in
+  (fits : Bool) × cond fits
+    ((value : List ℕ) × (answer : _) × TypedPayload field items level row (([ 123 ] ++ quoted_text field) ++ [ 58 ]) answer value
+      × elim answer [ Err error ↦ result ≡ Err error | Ok _ ↦ TypedComplete line value prior budget result after ])
+    ((line_limit ≤ length (quoted_text field)) × (result ≡ Err (too_wide line)))
+
+abbrev pub typed_line_step : List ℕ → batch-Column → nested-ListLevel → ℕ → ByteStep
+typed_line_step field items level budget row before = TypedLine field items level row before budget
+
+abbrev pub TypedEncoded : List ℕ → batch-Column → nested-ListLevel → ℕ → Result (List ℕ) jsonl-lists-ListError → Type 0
+TypedEncoded field items level budget result =
+  let step = typed_line_step field items level budget in
+  let count = length level.validity in
+  elim result [
+      Ok bytes ↦ BytePrefix step 0 count [] count bytes
+    | Err error ↦ (row : ℕ) × (prior after : List ℕ) × BytePrefix step 0 count [] row prior
+        × (row < count) × step row prior (Err error) after ]
+
+abbrev pub TypedListsWritten : List ℕ → nested-NestedColumn → ℕ → Result (List ℕ) jsonl-lists-ListError → Type 0
+TypedListsWritten field column budget result = cond (eqb (length field) 0) (result ≡ Err empty_name)
+  (cond (eqb column.depth 1)
+    (cond (eqb (length column.levels) 1) (elim (get_elem? column.levels 0) [
+      Some level ↦ elim (nested_cells column.values) [
+          Some items ↦ elim (type_of items) [
+              batch-DataType.Int64 ↦ ListsWritten field column budget result
+            | batch-DataType.Utf8 ↦ TypedEncoded field items level budget result
+            | batch-DataType.Float64 ↦ TypedEncoded field items level budget result
+            | _ ↦ result ≡ Err (list_unsupported field) ]
+        | None ↦ result ≡ Err (list_unsupported field) ]
+    | None ↦ result ≡ Err (list_unsupported field) ]) (result ≡ Err (list_unsupported field)))
+    (result ≡ Err (list_unsupported field)))

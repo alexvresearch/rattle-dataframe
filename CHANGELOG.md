@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- Exchange lists of text, floating-point numbers and integers with
+  [JSON Lines](docs/jsonl_list_types.md), [Arrow IPC](docs/arrow_list_types.md)
+  and [Parquet](docs/parquet_list_types.md). Null lists, empty lists and
+  null elements remain distinct.
+
 - Carry an [exponentially weighted mean](API.md#exponentially-weighted-mean)
   over nullable Float64 columns across batches.
 

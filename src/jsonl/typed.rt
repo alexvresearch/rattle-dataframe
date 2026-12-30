@@ -1,0 +1,143 @@
+//! Typed one-field records. All children share one column and one item budget.
+use super::{Error, ListError, read_i64_lists};
+use super::lines::Lines;
+use super::lists::{field_name, syntax};
+use super::object::mark;
+use super::text::{comes, space};
+use super::value::{Value, append, value};
+use crate::{BatchError, Column, DataType, NestedColumn};
+
+#[derive(Drop)]
+struct Rows {
+    items: Column,
+    offsets: Vec<usize>,
+    flags: Vec<bool>,
+}
+
+fn punctuation(text: &str, pos: usize, line: usize, byte: u8) -> Result<usize, ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.TypedMark text.now pos line byte result }
+    ensures inside { elim result [ Ok end ↦ end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    match mark(text.as_bytes(), pos, byte) {
+        Ok(next) => Ok(next),
+        Err(at) => Err(syntax(line, at)),
+    }
+}
+
+fn item(text: &str, pos: usize, line: usize, field: &str, index: usize,
+        items: &mut Column, limit: usize) -> Result<usize, ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.TypedItem text.now pos line field.now index items.old limit result items.new }
+    ensures inside { elim result [ Ok end ↦ end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let start = if index == 0 { pos } else { punctuation(text, pos, line, b',')? };
+    let (cell, next) = match value(text, start) {
+        Ok(found) => found,
+        Err(at) => return Err(syntax(line, at)),
+    };
+    if items.len() >= limit { return Err(ListError::Items { line, index }); }
+    if !append(items, cell) { return Err(ListError::Element { line, field: field.to_string(), index }); }
+    Ok(space(text.as_bytes(), next))
+}
+
+fn array(text: &str, start: usize, line: usize, field: &str,
+         items: &mut Column, limit: usize) -> Result<usize, ListError>
+    requires { start ≤ length text.now }
+    ensures { specs.TypedArray text.now start line field.now items.old limit result items.new }
+    ensures inside { elim result [ Ok end ↦ end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let mut pos = start;
+    let mut index = 0usize;
+    while !comes(text.as_bytes(), pos, b']') {
+        pos = item(text, pos, line, field, index, items, limit)?;
+        index = index.saturating_add(1);
+    }
+    punctuation(text, pos, line, b']')
+}
+
+fn body(text: &str, pos: usize, line: usize, field: &str,
+        items: &mut Column, limit: usize) -> Result<(bool, usize), ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.TypedBody text.now pos line field.now items.old limit result items.new }
+    ensures inside { elim result [ Ok pair ↦ pair.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if comes(text.as_bytes(), pos, b'}') { return Ok((false, pos)); }
+    let at = field_name(text, pos, field, line, false)?;
+    if comes(text.as_bytes(), at, b'[') {
+        let start = punctuation(text, at, line, b'[')?;
+        return Ok((true, array(text, start, line, field, items, limit)?));
+    }
+    match value(text, at) {
+        Ok((Value::Null, next)) => Ok((false, space(text.as_bytes(), next))),
+        Ok(_) => Err(ListError::Json(Error::Conversion { line, field: field.to_string() })),
+        Err(bad) => Err(syntax(line, bad)),
+    }
+}
+
+fn end(text: &str, pos: usize, line: usize, field: &str) -> Result<(), ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.TypedEnd text.now pos line field.now result }
+{
+    let mut at = pos;
+    if comes(text.as_bytes(), pos, b',') {
+        let next = punctuation(text, pos, line, b',')?;
+        at = field_name(text, next, field, line, true)?;
+    }
+    let tail = punctuation(text, at, line, b'}')?;
+    if tail != text.len() { return Err(syntax(line, tail)); }
+    Ok(())
+}
+
+fn record(text: &str, field: &str, rows: &mut Rows, count: usize, limit: usize) -> Result<(), ListError>
+    ensures { specs.TypedRow text.now field.now rows.old count limit result rows.new }
+{
+    let line = rows.flags.len().saturating_add(1);
+    if rows.flags.len() >= count { return Err(ListError::Rows { line }); }
+    let pos = punctuation(text, 0, line, b'{')?;
+    let (present, after) = body(text, pos, line, field, &mut rows.items, limit)?;
+    end(text, after, line, field)?;
+    rows.flags.push(present);
+    rows.offsets.push(rows.items.len());
+    Ok(())
+}
+
+fn finish(rows: Rows) -> Result<NestedColumn, ListError>
+    ensures { result ≡ specs.typed_finish rows }
+{
+    let mut column = NestedColumn::flat(rows.items);
+    match column.wrap_list(rows.offsets, rows.flags) {
+        Ok(()) => Ok(column),
+        Err(error) => Err(ListError::Layout(error)),
+    }
+}
+
+fn decode(input: &[u8], field: &str, element: DataType, count: usize, limit: usize) -> Result<NestedColumn, ListError>
+    ensures { specs.TypedDecoded input.now field.now element count limit result }
+{
+    let mut rows = Rows { items: element.empty(), offsets: vec![0usize], flags: Vec::new() };
+    let mut source = input;
+    let mut lines = Lines::new();
+    loop {
+        let line = rows.flags.len().saturating_add(1);
+        match lines.next(&mut source, line) {
+            Ok(Some(text)) => record(text, field, &mut rows, count, limit)?,
+            Ok(None) => return finish(rows),
+            Err(error) => return Err(ListError::Json(error)),
+        }
+    }
+}
+
+/// Read one nullable list field. An absent field becomes a null parent.
+/// Null children count toward the cumulative item budget.
+pub fn read_lists(input: &[u8], field: &str, element: DataType, max_rows: usize, max_items: usize)
+    -> Result<NestedColumn, ListError>
+    ensures { specs.TypedListsRead input.now field.now element max_rows max_items result }
+{
+    if field.is_empty() { return Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    match element {
+        DataType::Int64 => read_i64_lists(input, field, max_rows, max_items),
+        DataType::Utf8 | DataType::Float64 => decode(input, field, element, max_rows, max_items),
+        _ => Err(ListError::Json(Error::UnsupportedType { field: field.to_string() })),
+    }
+}

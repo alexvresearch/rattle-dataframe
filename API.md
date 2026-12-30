@@ -924,6 +924,15 @@ compact columns and file schemas have no decimal variant. See the
 
 ### Lists and structs
 
+For exchange on `main`, a list with nullable Int64, Float64 or Utf8 items
+can travel through [JSON Lines](docs/jsonl_list_types.md),
+[Arrow IPC](docs/arrow_list_types.md) or [Parquet](docs/parquet_list_types.md).
+The typed readers require the element type. The writers use the flat
+child column's type. See each guide for null parents with hidden items,
+limits on encoded data and restrictions on floating-point values.
+The exchange functions support one list layer. Structs and deeper lists
+are available in memory.
+
 Available on `main` after 0.4.0. Use `NestedColumn` alongside a batch when
 each row holds a list or a record. Start with `NestedColumn::flat(column)`
 for one expanded `Column`, or `NestedColumn::structure(fields, validity)`
@@ -1662,6 +1671,8 @@ the runtime, allocations, metadata and any data the caller retains.
 ## Arrow IPC
 
 ### Reading a list column
+
+For text and floating-point elements, see [typed IPC lists](docs/arrow_list_types.md).
 
 Call `arrow::read_list_i64_stream(bytes, "items", "item")` for a stream
 or `arrow::read_list_i64_file(bytes, "items", "item")` for a file.

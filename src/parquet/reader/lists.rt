@@ -3,8 +3,8 @@
 
 use super::{footer, Budget};
 use super::schema::{is_unit, only, text};
-use crate::{Column, NestedColumn};
-use crate::parquet::{Error, MAX_CELLS};
+use crate::{Column, DataType, NestedColumn};
+use crate::parquet::{Error, MAX_CELLS, INT64, DOUBLE, BYTE_ARRAY};
 use crate::parquet::compact::{Cursor, Value};
 use crate::parquet::levels::hybrid;
 use crate::parquet::pages::{page_kind, sum_right};
@@ -55,8 +55,23 @@ fn root(node: &Value<'_>, width: usize) -> Result<(), Error>
     Ok(())
 }
 
-fn name<'a>(outer: &Value<'a>, group: &Value<'_>, leaf: &Value<'_>) -> Result<&'a str, Error>
-    ensures { elim result [ Ok n ↦ Ok n.now | Err e ↦ Err e ] ≡ specs.lp_name outer.now group.now leaf.now }
+// The original API restricts both columns to INT64. A typed request can
+// project across supported leaf types, each with its own physical tag.
+fn leaf_kind(leaf: &Value<'_>, wanted: usize) -> usize
+    ensures { result ≡ specs.lp_kind leaf.now wanted }
+{
+    if plain(leaf) && small(leaf, 1, INT64) { return INT64; }
+    if wanted == 0 { return 0; }
+    if plain(leaf) && small(leaf, 1, DOUBLE) { return DOUBLE; }
+    if !small(leaf, 1, BYTE_ARRAY) || !small(leaf, 6, 0)
+        || leaf.get(2).is_some() || leaf.get(7).is_some() || leaf.get(8).is_some() { return 0; }
+    let Some(logical) = leaf.get(10) else { return 0; };
+    let Some((id, unit)) = only(logical) else { return 0; };
+    if id == 1 && is_unit(unit) { BYTE_ARRAY } else { 0 }
+}
+
+fn name<'a>(outer: &Value<'a>, group: &Value<'_>, leaf: &Value<'_>, kind: usize) -> Result<&'a str, Error>
+    ensures { elim result [ Ok n ↦ Ok n.now | Err e ↦ Err e ] ≡ specs.lp_name outer.now group.now leaf.now kind }
 {
     if outer.get(1).is_some() || outer.get(2).is_some() || outer.get(7).is_some() || outer.get(8).is_some()
         || !small(outer, 3, 1) || !small(outer, 5, 1) || !small(outer, 6, 3) || !list_type(outer) {
@@ -65,7 +80,7 @@ fn name<'a>(outer: &Value<'a>, group: &Value<'_>, leaf: &Value<'_>) -> Result<&'
     if !plain(group) || group.get(1).is_some() || !small(group, 3, 2) || !small(group, 5, 1) {
         return Err(InvalidSchema);
     }
-    if !plain(leaf) || !small(leaf, 1, 2) || !small(leaf, 3, 1) || leaf.get(5).is_some() {
+    if kind == 0 || !small(leaf, 3, 1) || leaf.get(5).is_some() {
         return Err(InvalidSchema);
     }
     if !named(group.field(4)?, b"list") { return Err(InvalidSchema); }
@@ -101,15 +116,15 @@ struct Selected {
     pairs: usize,
 }
 
-fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_chunk column.now field.now rows start }
+fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize, kind: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_chunk column.now field.now rows start kind }
 {
     if column.get(1).is_some() || column.get(8).is_some() || column.get(9).is_some() {
         return Err(UnsupportedFeature);
     }
     column.large(2)?;
     let meta = column.field(3)?;
-    if !small(meta, 1, 2) || !small(meta, 4, 0) || meta.get(11).is_some() || meta.get(10).is_some() {
+    if !small(meta, 1, kind) || !small(meta, 4, 0) || meta.get(11).is_some() || meta.get(10).is_some() {
         return Err(UnsupportedFeature);
     }
     codes(meta.field(2)?.items(5)?)?;
@@ -122,35 +137,39 @@ fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize) -> Result<S
     Ok(Selected { start, size, rows, pairs })
 }
 
-fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size }
+fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size wanted }
 {
     if let [node, outer, list, leaf] = nodes {
         root(node, 1)?;
         let [col] = columns else { return Err(InvalidMetadata); };
-        let first = name(outer, list, leaf)?;
+        let kind = leaf_kind(leaf, wanted);
+        let first = name(outer, list, leaf, kind)?;
+        if wanted != 0 && wanted != kind { return Err(InvalidSchema); }
         if first != field { return Err(InvalidSchema); }
-        let found = chunk(col, first, rows, 4)?;
+        let found = chunk(col, first, rows, 4, kind)?;
         if found.size != size { return Err(InvalidMetadata); }
         return Ok(found);
     }
     let [node, a, b, c, d, e, f] = nodes else { return Err(InvalidSchema); };
     root(node, 2)?;
     let [left, right] = columns else { return Err(InvalidMetadata); };
-    let first = name(a, b, c)?;
-    let second = name(d, e, f)?;
+    let one = leaf_kind(c, wanted);
+    let two = leaf_kind(f, wanted);
+    let first = name(a, b, c, one)?;
+    let second = name(d, e, f, two)?;
     if first == second { return Err(InvalidSchema); }
-    let x = chunk(left, first, rows, 4)?;
+    let x = chunk(left, first, rows, 4, one)?;
     if x.size > size || x.size > 134217728 { return Err(InvalidMetadata); }
-    let y = chunk(right, second, rows, 4 + x.size)?;
+    let y = chunk(right, second, rows, 4 + x.size, two)?;
     if y.size != size - x.size { return Err(InvalidMetadata); }
-    if first == field { return Ok(x); }
-    if second == field { return Ok(y); }
+    if first == field && (wanted == 0 || wanted == one) { return Ok(x); }
+    if second == field && (wanted == 0 || wanted == two) { return Ok(y); }
     Err(InvalidSchema)
 }
 
-fn group(file: &Value<'_>, field: &str, size: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_group file.now field.now size }
+fn group(file: &Value<'_>, field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_group file.now field.now size wanted }
 {
     if file.get(8).is_some() || file.get(9).is_some() { return Err(UnsupportedFeature); }
     if !small(file, 1, 1) && !small(file, 1, 2) { return Err(UnsupportedFeature); }
@@ -161,16 +180,16 @@ fn group(file: &Value<'_>, field: &str, size: usize) -> Result<Selected, Error>
     if group.get(5).is_some() && !large(group, 5, 4) { return Err(InvalidMetadata); }
     let nodes = file.field(2)?.items(12)?;
     let columns = group.field(1)?.items(12)?;
-    project(nodes, columns, field, rows, size)
+    project(nodes, columns, field, rows, size, wanted)
 }
 
-fn metadata(bytes: &[u8], field: &str, size: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_metadata bytes.now field.now size }
+fn metadata(bytes: &[u8], field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_metadata bytes.now field.now size wanted }
 {
     let mut input = Cursor { rest: bytes };
     let file = input.object(4096)?;
     if !input.rest.is_empty() { return Err(InvalidMetadata); }
-    group(&file, field, size)
+    group(&file, field, size, wanted)
 }
 
 #[derive(Drop)]
@@ -180,12 +199,49 @@ struct Page {
     active: bool,
     starts: Vec<usize>,
     valid: Vec<bool>,
-    children: Vec<Option<i64>>,
+    children: Column,
+}
+
+#[derive(Drop)]
+enum Cell {
+    Integer(i64),
+    Number(f64),
+    Text(String),
+}
+
+fn word(input: &mut Cursor<'_>, kind: usize, level: u32) -> Result<Option<Cell>, Error>
+    ensures {
+        elim result [ Ok value ↦ Ok (value, input.new.rest.now) | Err e ↦ Err e ]
+          ≡ specs.lp_word kind level input.old.rest.now
+    }
+{
+    if level != 3 { return Ok(None); }
+    if kind == BYTE_ARRAY {
+        let len = input.length()?;
+        return Ok(Some(Cell::Text(crate::parquet::values::text(input.take(len)?)?)));
+    }
+    if kind == DOUBLE { return Ok(Some(Cell::Number(f64::from_le_bytes(input.word()?)))); }
+    Ok(Some(Cell::Integer(i64::from_le_bytes(input.word()?))))
+}
+
+fn append(children: &mut Column, value: Option<Cell>) -> Result<(), Error>
+    ensures { elim result [ Ok _ ↦ Ok children.new | Err e ↦ Err e ] ≡ specs.lp_append children.old value }
+{
+    match (children, value) {
+        (Column::Int64(v), Some(Cell::Integer(n))) => v.push(Some(n)),
+        (Column::Float64(v), Some(Cell::Number(n))) => v.push(Some(n)),
+        (Column::Utf8(v), Some(Cell::Text(n))) => v.push(Some(n)),
+        (Column::Int64(v), None) => v.push(None),
+        (Column::Float64(v), None) => v.push(None),
+        (Column::Utf8(v), None) => v.push(None),
+        _ => return Err(InvalidPage),
+    }
+    Ok(())
 }
 
 // Rows and nulls are remaining credits from the page header. Only a
 // nonempty list can accept another element via a repeated pair.
-fn entry(mut page: Page, rep: u32, level: u32, value: Option<i64>) -> Result<Page, Error>
+fn entry(mut page: Page, rep: u32, level: u32, value: Option<Cell>) -> Result<Page, Error>
     ensures { result ≡ specs.lp_entry page rep level value }
 {
     if rep > 1 || level > 3 { return Err(InvalidPage); }
@@ -202,7 +258,7 @@ fn entry(mut page: Page, rep: u32, level: u32, value: Option<i64>) -> Result<Pag
         page.valid.push(level != 0);
     }
     page.active = level >= 2;
-    if page.active { page.children.push(value); }
+    if page.active { append(&mut page.children, value)?; }
     Ok(page)
 }
 
@@ -213,22 +269,22 @@ fn finish(page: Page) -> Result<NestedColumn, Error>
     if rows != 0 || nulls != 0 { return Err(InvalidPage); }
     let mut starts = starts;
     starts.push(children.len());
-    let mut out = NestedColumn::flat(Column::Int64(children));
+    let mut out = NestedColumn::flat(children);
     match out.wrap_list(starts, valid) {
         Ok(()) => Ok(out),
         Err(_) => Err(InvalidPage),
     }
 }
 
-fn assemble(initial: Page, reps: &[u32], defs: &[u32], data: &[u8]) -> Result<Page, Error>
-    ensures { result ≡ specs.lp_assemble initial reps.now defs.now data.now }
+fn assemble(kind: usize, initial: Page, reps: &[u32], defs: &[u32], data: &[u8]) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_assemble kind initial reps.now defs.now data.now }
 {
     let mut page = initial;
     let mut levels = defs;
     let mut input = Cursor { rest: data };
     for rep in reps {
         let Some((level, tail)) = levels.split_first() else { return Err(InvalidPage); };
-        let value = if *level == 3 { Some(i64::from_le_bytes(input.word()?)) } else { None };
+        let value = word(&mut input, kind, *level)?;
         page = entry(page, *rep, *level, value)?;
         levels = tail;
     }
@@ -239,8 +295,8 @@ fn assemble(initial: Page, reps: &[u32], defs: &[u32], data: &[u8]) -> Result<Pa
 
 // A V2 page starts a new row. Retain offsets, flags and children but
 // close the previous list, even when its final element was present.
-fn body(prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
-    ensures { result ≡ specs.lp_body prior data.now detail.now rows pairs }
+fn body(kind: usize, prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize) -> Result<Page, Error>
+    ensures { result ≡ specs.lp_body kind prior data.now detail.now rows pairs }
 {
     if !small(detail, 4, 0) {
         return Err(InvalidPage);
@@ -258,11 +314,12 @@ fn body(prior: Page, data: &[u8], detail: &Value<'_>, rows: usize, pairs: usize)
     let defs = hybrid(definition, pairs, 2)?;
     let Page { starts, valid, children, rows: _, nulls: _, active: _ } = prior;
     let page = Page { rows, nulls, active: false, starts, valid, children };
-    assemble(page, &reps, &defs, input.rest)
+    assemble(kind, page, &reps, &defs, input.rest)
 }
 
 #[derive(Drop)]
 struct Run {
+    kind: usize,
     page: Page,
     rows: usize,
     pairs: usize,
@@ -278,8 +335,8 @@ fn advance(run: Run, detail: &Value<'_>, data: &[u8]) -> Result<Run, Error>
     }
     let left_rows = run.rows - rows;
     let left_pairs = run.pairs - pairs;
-    let page = body(run.page, data, detail, rows, pairs)?;
-    Ok(Run { page, rows: left_rows, pairs: left_pairs })
+    let page = body(run.kind, run.page, data, detail, rows, pairs)?;
+    Ok(Run { kind: run.kind, page, rows: left_rows, pairs: left_pairs })
 }
 
 fn next(input: &mut Cursor<'_>, run: Run) -> Result<Run, Error>
@@ -304,14 +361,17 @@ fn complete(run: Run) -> Result<NestedColumn, Error>
     finish(run.page)
 }
 
-fn decode(bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
-    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start rows pairs) }
+fn decode(kind: usize, bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_pages pages bytes.now (specs.lp_start kind rows pairs) }
 {
     let mut input = Cursor { rest: bytes };
+    let children = if kind == BYTE_ARRAY { Column::Utf8(Vec::new()) }
+        else if kind == DOUBLE { Column::Float64(Vec::new()) }
+        else { Column::Int64(Vec::new()) };
     let page = Page {
-        rows: 0, nulls: 0, active: false, starts: Vec::new(), valid: Vec::new(), children: Vec::new(),
+        rows: 0, nulls: 0, active: false, starts: Vec::new(), valid: Vec::new(), children,
     };
-    let mut run = Run { page, rows, pairs };
+    let mut run = Run { kind, page, rows, pairs };
     let mut left = pages;
     while left > 0 {
         if input.rest.is_empty() { return complete(run); }
@@ -322,13 +382,13 @@ fn decode(bytes: &[u8], rows: usize, pairs: usize, pages: usize) -> Result<Neste
     complete(run)
 }
 
-fn selected(data: &[u8], column: Selected, limit: usize) -> Result<NestedColumn, Error>
-    ensures { result ≡ specs.lp_selected data.now column limit }
+fn selected(kind: usize, data: &[u8], column: Selected, limit: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_selected kind data.now column limit }
 {
     if column.pairs > limit || column.pairs > MAX_CELLS { return Err(Limit); }
     let mut input = Cursor { rest: data };
     input.take(column.start)?;
-    decode(input.take(column.size)?, column.rows, column.pairs, 16384)
+    decode(kind, input.take(column.size)?, column.rows, column.pairs, 16384)
 }
 
 /// Project one named optional LIST of optional INT64 values. The limit
@@ -336,12 +396,32 @@ fn selected(data: &[u8], column: Selected, limit: usize) -> Result<NestedColumn,
 pub fn read_i64_lists(bytes: &[u8], field: &str, max_pairs: usize) -> Result<NestedColumn, Error>
     ensures { result ≡ specs.lp_read bytes.now field.now max_pairs }
 {
+    read(bytes, field, 0, max_pairs)
+}
+
+/// Project a nullable list of nullable Int64, Float64 or Utf8 elements.
+/// The requested type must agree with the file. Other leaves are not decoded.
+pub fn read_lists(bytes: &[u8], field: &str, element: DataType, max_pairs: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_typed bytes.now field.now element max_pairs }
+{
+    let kind = match element {
+        DataType::Int64 => INT64,
+        DataType::Float64 => DOUBLE,
+        DataType::Utf8 => BYTE_ARRAY,
+        _ => return Err(Error::UnsupportedType),
+    };
+    read(bytes, field, kind, max_pairs)
+}
+
+fn read(bytes: &[u8], field: &str, wanted: usize, max_pairs: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_file bytes.now field.now wanted max_pairs }
+{
     let len = bytes.len();
     if len < 12 { return Err(Truncated); }
     let end = len - 8;
     let start = footer(len, &bytes[..4], &bytes[end..], Budget::File)?;
     if start < 4 { return Err(InvalidMetadata); }
     if end - start > 1048576 || start - 4 > 134217728 { return Err(Limit); }
-    let column = metadata(&bytes[start..end], field, start - 4)?;
-    selected(&bytes[..start], column, max_pairs)
+    let column = metadata(&bytes[start..end], field, start - 4, wanted)?;
+    selected(wanted, &bytes[..start], column, max_pairs)
 }
