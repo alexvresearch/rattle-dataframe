@@ -1,0 +1,107 @@
+use dataframe_frame::DataFrame;
+use parallel::Pool;
+use parcel_projection::{price, project};
+use std::time::Instant;
+
+fn check(pool: &Pool, rows: Vec<(usize, u32)>, limit: usize) {
+    let manifest = DataFrame::new(rows);
+    let actual = project(pool, &manifest, limit);
+    if manifest.len() > limit {
+        assert!(actual.is_none());
+        return;
+    }
+    let next = std::cell::Cell::new(0usize);
+    let expected = manifest.try_select(|row| {
+        let index = next.get();
+        next.set(index + 1);
+        match price(row) {
+            Ok(line) => Ok(line),
+            Err(id) => Err((index, id)),
+        }
+    });
+    match expected {
+        Ok(table) => {
+            let sheet = DataFrame::new(actual.unwrap().unwrap());
+            assert_eq!(sheet.rows(), table.rows());
+        },
+        Err(failure) => {
+            let error = actual.unwrap().unwrap_err();
+            assert_eq!((error.index, error.error), failure);
+        },
+    }
+}
+
+fn parcels(n: usize) -> Vec<(usize, u32)> {
+    (0..n).map(|i| (n - i, (i % 30000 + 1) as u32)).collect()
+}
+
+fn parity(pool: &Pool) {
+    assert_eq!(price(&(9, 0)), Ok((9, 300)));
+    assert_eq!(price(&(7, 30000)), Ok((7, 60300)));
+    assert_eq!(price(&(4, 30001)), Err(4));
+    check(pool, vec![], 0);
+    check(pool, vec![(42, 1)], 0);
+    check(pool, vec![(8, 30000), (8, 0), (2, 41)], 3);
+    check(pool, vec![(9, u32::MAX), (2, 30001)], 1);
+    check(pool, vec![(80, 100), (42, 30001), (1, 40000)], 3);
+    check(pool, vec![(80, 100), (42, 30001), (1, 40000)], 2);
+    for n in [1usize, 2, 31, 32, 33, 4097] {
+        check(pool, parcels(n), n);
+        check(pool, parcels(n), n - 1);
+        for first in [0usize, n / 2, n - 1] {
+            let mut rows = parcels(n);
+            rows[first].1 = 30001;
+            rows[n - 1].1 = u32::MAX;
+            check(pool, rows, n);
+        }
+    }
+}
+
+// Independent callers share this pool. They never wait on each other.
+fn callers(pool: &Pool, count: usize) {
+    if count == 1 {
+        parity(pool);
+        return;
+    }
+    pool.join(|| callers(pool, count / 2), || callers(pool, count - count / 2));
+}
+
+// Input and reference construction, comparisons and printing are outside timing.
+fn measure(pool: &Pool, requested: usize, n: usize) {
+    let manifest = DataFrame::new(parcels(n));
+    let reference = manifest.try_select(|row| price(row)).unwrap();
+    for round in 0usize..9 {
+        for position in 0usize..2 {
+            let parallel = (round + position) % 2 == 1;
+            let start = Instant::now();
+            let sheet = if parallel {
+                DataFrame::new(project(pool, &manifest, n).unwrap().unwrap())
+            } else {
+                manifest.try_select(|row| price(row)).unwrap()
+            };
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(sheet.rows(), reference.rows());
+            if round > 0 {
+                let mode = if parallel { "parallel" } else { "serial" };
+                println!("{},{},{},{},{},{},{}", requested, pool.threads(), n, round, position, mode, ns);
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let bench = args[1] == "bench";
+    if bench { println!("requested,workers,rows,round,position,method,ns"); }
+    for workers in [1usize, 2, 4] {
+        let pool = Pool::with_min_len(workers, 16);
+        callers(&pool, workers);
+        if bench {
+            for n in [1024usize, 16384, 262144] {
+                measure(&pool, workers, n);
+            }
+        } else {
+            println!("projection parity for {} callers, {} workers", workers, pool.threads());
+        }
+    }
+}

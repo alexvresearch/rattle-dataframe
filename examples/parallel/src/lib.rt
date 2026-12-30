@@ -1,0 +1,50 @@
+//! Price independent parcels within a caller-supplied row budget.
+#![targets("x86_64-linux")]
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from Rattle.mapping.specs use Tries };
+ghost { from native.List use length };
+ghost { from std.List use [] };
+ghost { from std.Logic use Lift };
+ghost { from std.Path use ◌≡◌ };
+
+use dataframe_frame::DataFrame;
+use parallel::{IndexedError, Pool};
+
+/// Input is (parcel ID, grams). Return (ID, cents) or the overweight ID.
+#[total]
+#[never_panics]
+pub fn price(row: &(usize, u32)) -> Result<(usize, u64), usize>
+    ensures { result ≡ specs.price row.now }
+{
+    if row.1 <= 30000 {
+        Ok((row.0, 300 + 2 * (row.1 as u64)))
+    } else {
+        Err(row.0)
+    }
+}
+
+/// Refuse oversized tables before projection. Preserve the lowest failing row.
+#[partial]
+pub fn project(
+    pool: &Pool, manifest: &DataFrame<(usize, u32)>, max_rows: usize,
+) -> Option<Result<Vec<(usize, u64)>, IndexedError<usize>>>
+    ensures refused { result ≡ None → max_rows < length manifest.now.rows }
+    ensures accepted {
+        (response : _) → result ≡ Some response →
+          (length manifest.now.rows ≤ max_rows)
+          × ((answer : _) × Tries (λ row value. Lift (value ≡ specs.price row.now))
+                0 manifest.now.rows [] answer
+            × ((values : _) → response ≡ Ok values → answer ≡ Ok values)
+            × ((failure : _) → response ≡ Err failure → answer ≡ Err (failure.index, failure.error)))
+    }
+{
+    if manifest.len() > max_rows {
+        return None;
+    }
+    Some(pool.try_map(manifest.rows(), |row|
+        requires { ⊤ }
+        ensures { result ≡ specs.price row.now }
+        panics_only_if { ⊥ }
+    { price(row) }))
+}

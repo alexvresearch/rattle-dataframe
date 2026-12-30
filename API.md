@@ -30,6 +30,11 @@ Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of r
 | `df.unique_by(key)` | Consume the table and keep only the first row for each key, in input order. |
 | `df.concat(other)` | Consume two tables of the same row type. Append the second table after the first. |
 
+The [optional parcel example](examples/parallel/README.md) on main
+compares `try_select` with independent projections on a Parallel pool.
+It checks a row budget before dispatch and reports the earliest invalid
+row. The library keeps serial execution by default.
+
 Use `filter_select` when you need all the matches. It tests each row once and calls the projection only for matches. Both callbacks accept borrowed rows and can update their own state. Predicates can run ahead of projections within a batch. For row-by-row evaluation or an early limit, use a [lazy query](#lazy-execution).
 
 ```rust
