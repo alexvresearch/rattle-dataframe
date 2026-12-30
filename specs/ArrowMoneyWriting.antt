@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use List, Option, Some, None, Result, Ok, Err, [], ◌∷◌, length, ℕ
+from Prim.Native.Nat use ◌+◌, ◌-◌
+from Rattle.dataframe.specs.ArrowBuilding use field_name, last_table, referring, with_at, with_table, with_vector
+from Rattle.dataframe.specs.ArrowFlat use on_ok
+from Rattle.dataframe.specs.ArrowWriting use after_taking, blocks_of, end_mark, file_start, footer_from, footer_start, message_start, with_message
+from Rattle.dataframe.specs.ArrowLayerWriting use layer_parent
+from Rattle.dataframe.specs.ArrowListWriting use IpcBytes, ipc_flags, ipc_offsets, ipc_prefix, ipc_values, ipc_metadata, ipc_append
+from Rattle.dataframe.specs.Columns use nulls
+from Rattle.dataframe.specs.Nested use nested_decimals
+from Rattle.dataframe.types use arrow-Block, arrow-Error, nested-ListLevel, nested-NestedColumn
+from Rattle.dataframe_decimals.types use DecimalColumn, DecimalType
+from native.Bool use eqb, ltb
+from native.List use get_elem?, replicate
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+abbrev pub money_detail : DecimalType → List ℕ
+money_detail element = element.precision ∷ 0 ∷ 0 ∷ 0 ∷ element.scale ∷ 0 ∷ 0 ∷ 0 ∷ 64 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub money_field : ℕ → List ℕ → DecimalType → List ℕ → List ℕ
+money_field slot name element bytes =
+  let field = with_table (4 ∷ 8 ∷ 9 ∷ 12 ∷ []) 16 bytes in
+  let at = last_table 16 field in
+  let named = field_name at name (with_at (at + 8) (1 ∷ 7 ∷ []) (referring slot at field)) in
+  let detail = with_table (4 ∷ 8 ∷ 12 ∷ []) 16 named in
+  let dest = last_table 16 detail in
+  referring (at + 12) dest (with_at (dest + 4) (money_detail element) detail)
+
+abbrev pub money_declaration : DecimalType → (name item bytes : List ℕ) → List ℕ
+money_declaration element name item bytes =
+  let root = with_table (0 ∷ 4 ∷ []) 8 bytes in
+  let start = last_table 8 root in
+  let fields = with_vector (start + 4) 1 (referring 24 start root) in
+  let outer = layer_parent (length fields) name (fields ++ replicate 4 0) in
+  money_field (length outer - 4) item element outer
+
+abbrev pub money_footer : DecimalType → (name item : List ℕ) → arrow-Block → List ℕ → IpcBytes
+money_footer element name item block out =
+  footer_from (with_vector 28 1 (money_declaration element name item footer_start) ++ blocks_of [ block ]) out
+
+abbrev pub money_frame : DecimalType → Bool → (name item metadata «data» : List ℕ) → IpcBytes
+money_frame element file name item metadata «data» =
+  on_ok (with_message (file_start file) (money_declaration element name item (message_start 1 0))) (λ head.
+  on_ok (with_message head metadata) (λ prefix.
+    let out = (prefix ++ «data») ++ end_mark in
+    cond file (money_footer element name item
+      (record { offset = length head; metadata = length prefix - length head; body = length «data» }) out) (Ok out)))
+
+abbrev pub money_encode : Bool → (name item : List ℕ) → List Bool → List ℕ → DecimalColumn → IpcBytes
+money_encode file name item validity ends column =
+  let units = column.units in
+  on_ok (after_taking (16777216, (67108864, 268435456)) (length validity) 2 0) (λ budget.
+  on_ok (after_taking budget (length units) 1 0) (λ _.
+  on_ok (ipc_offsets [] ends) (λ offsets.
+    let parents = ipc_flags [] validity in
+    let body = ipc_append (ipc_prefix parents offsets units) (ipc_values [] units) in
+    let meta = ipc_metadata (length validity) (nulls parents) (length units) (nulls units) (length body.0) body.1 in
+    money_frame column.dtype file name item meta body.0)))
+
+abbrev pub money_column : Bool → (name item : List ℕ) → ℕ → Option nested-ListLevel → Option DecimalColumn → IpcBytes
+money_column file name item limit (Some level) (Some column) =
+  on_ok (money_encode file name item level.validity level.offsets column) (λ bytes.
+    cond (ltb limit (length bytes)) (Err arrow-Error.LimitExceeded) (Ok bytes))
+money_column _ _ _ _ _ _ = Err arrow-Error.UnsupportedType
+
+abbrev pub money_write : Bool → nested-NestedColumn → (name item : List ℕ) → ℕ → IpcBytes
+money_write file lists name item limit =
+  cond (ltb 1048576 (length name) || ltb (1048576 - length name) (length item))
+    (Err arrow-Error.LimitExceeded)
+    (cond (eqb (length lists.levels) 1)
+      (money_column file name item limit (get_elem? lists.levels 0) (nested_decimals lists.values))
+      (Err arrow-Error.UnsupportedType))

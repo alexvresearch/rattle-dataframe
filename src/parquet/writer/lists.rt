@@ -3,7 +3,7 @@
 
 use super::{encodings, low32, page, string, Error, Message, MAX_CELLS, PLAIN};
 
-use crate::{Column, ListLevel, NestedColumn};
+use crate::{Column, DecimalType, ListLevel, NestedColumn};
 use crate::parquet::{INT64, DOUBLE, BYTE_ARRAY};
 
 ghost { from std.Path use ◌≡◌ };
@@ -92,8 +92,8 @@ fn frame(s: &Streams, rows: usize, nulls: usize) -> Vec<u8>
     out
 }
 
-fn schema(kind: usize, field: &[u8]) -> Vec<u8>
-    ensures { result ≡ specs.pq_schema_for kind field.now }
+fn schema(decimal: Option<DecimalType>, kind: usize, field: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pq_schema_declared decimal kind field.now }
 {
     let mut out = Vec::new();
     let mut root = Message::new();
@@ -118,7 +118,19 @@ fn schema(kind: usize, field: &[u8]) -> Vec<u8>
     leaf.small(1, kind);
     leaf.small(3, 1);
     leaf.text(4, b"element");
-    if kind == BYTE_ARRAY {
+    if let Some(dtype) = decimal {
+        let scale = dtype.scale() as usize;
+        let precision = dtype.precision() as usize;
+        leaf.small(6, 5); // ConvertedType.DECIMAL
+        leaf.small(7, scale);
+        leaf.small(8, precision);
+        let mut detail = Message::new();
+        detail.small(1, scale);
+        detail.small(2, precision);
+        let mut logical = Message::new();
+        logical.nested(5, detail); // LogicalType.DECIMAL
+        leaf.nested(10, logical);
+    } else if kind == BYTE_ARRAY {
         leaf.small(6, 0); // ConvertedType.UTF8
         let mut annotation = Message::new();
         annotation.nested(1, Message::new()); // LogicalType.STRING
@@ -153,8 +165,8 @@ fn chunk(kind: usize, field: &[u8], pairs: usize, size: usize) -> Vec<u8>
     out
 }
 
-fn footer(kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
-    ensures { result ≡ specs.pq_footer_for kind field.now rows pairs size }
+fn footer(decimal: Option<DecimalType>, kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.pq_footer_declared decimal kind field.now rows pairs size }
 {
     let mut group = Message::new();
     group.list(1, 12, 1, &chunk(kind, field, pairs, size));
@@ -164,7 +176,7 @@ fn footer(kind: usize, field: &[u8], rows: usize, pairs: usize, size: usize) -> 
     group.finish(&mut groups);
     let mut file = Message::new();
     file.small(1, 1);
-    file.list(2, 12, 4, &schema(kind, field));
+    file.list(2, 12, 4, &schema(decimal, kind, field));
     file.large(3, rows);
     file.list(4, 12, 1, &groups);
     let mut out = Vec::new();
@@ -182,7 +194,7 @@ pub fn write_i64_lists(field: &str, rows: &[Option<Vec<Option<i64>>>], max_pairs
     if rows.is_empty() { return Err(Error::InvalidPage); }
     let streams = pack(rows, max_pairs)?;
     let bytes = data(&streams, rows.len());
-    let metadata = footer(INT64, field.as_bytes(), rows.len(), streams.pairs, bytes.len());
+    let metadata = footer(None, INT64, field.as_bytes(), rows.len(), streams.pairs, bytes.len());
     Ok(seal(&bytes, &metadata))
 }
 
@@ -276,11 +288,11 @@ fn collect(values: &Column, level: &ListLevel, rows: usize, limit: usize) -> Res
     Ok(state)
 }
 
-fn encode(field: &[u8], kind: usize, rows: usize, s: &Streams) -> Vec<u8>
-    ensures { result ≡ specs.pq_encoded field.now kind rows s.now }
+fn encode(decimal: Option<DecimalType>, field: &[u8], kind: usize, rows: usize, s: &Streams) -> Vec<u8>
+    ensures { result ≡ specs.pq_encoded_declared decimal field.now kind rows s.now }
 {
     let bytes = frame(s, rows, s.nulls);
-    let metadata = footer(kind, field, rows, s.pairs, bytes.len());
+    let metadata = footer(decimal, kind, field, rows, s.pairs, bytes.len());
     seal(&bytes, &metadata)
 }
 
@@ -302,5 +314,25 @@ pub fn write_lists(field: &str, lists: &NestedColumn, max_pairs: usize) -> Resul
     let rows = lists.len();
     if rows == 0 { return Err(Error::InvalidPage); }
     let streams = collect(values, level, rows, max_pairs)?;
-    Ok(encode(field.as_bytes(), kind, rows, &streams))
+    Ok(encode(None, field.as_bytes(), kind, rows, &streams))
+}
+
+/// Write a nullable INT64-backed DECIMAL list, retaining precision and scale.
+pub fn write_decimal_lists(field: &str, lists: &NestedColumn, max_pairs: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.pq_write_decimal field.now lists.now max_pairs }
+{
+    if field.is_empty() { return Err(Error::InvalidSchema); }
+    if field.len() > 4096 { return Err(Error::Limit); }
+    let [level] = lists.levels() else { return Err(Error::UnsupportedNesting); };
+    let Some(amounts) = lists.decimal_values() else { return Err(Error::UnsupportedType); };
+    let dtype = amounts.dtype();
+    if dtype.precision() < 10 { return Err(Error::UnsupportedType); }
+    let rows = lists.len();
+    if rows == 0 { return Err(Error::InvalidPage); }
+    // Each coefficient costs at least one pair. Bound the temporary copy first.
+    let units = amounts.units();
+    if units.len() > max_pairs || units.len() > MAX_CELLS { return Err(Error::Limit); }
+    let values = Column::Int64(units.to_vec());
+    let streams = collect(&values, level, rows, max_pairs)?;
+    Ok(encode(Some(dtype), field.as_bytes(), INT64, rows, &streams))
 }

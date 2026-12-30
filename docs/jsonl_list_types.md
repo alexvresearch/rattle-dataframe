@@ -69,3 +69,31 @@ accepts exactly two list levels. Its budget includes every LF. The same
 so an element error at line 2, list 1, item 3 locates `x[1][3]` on
 the second line. `LayerError::Outer` covers object, row and total
 output errors. Run `./run tests/jsonl_layers.rt` for the full example set.
+
+## Exact decimal lists
+
+Use a declared precision and scale for one nullable list of nullable
+amounts. Keep this declaration with the data. JSON does not carry it.
+
+```rust
+use dataframe::DecimalType;
+use dataframe::jsonl::{read_decimal_lists, write_decimal_lists};
+
+let cents = DecimalType::new(18, 2).unwrap();
+let input = b"{\"fees\":[90071992547409.93,null,-2.5]}\n";
+let fees = read_decimal_lists(input, "fees", cents, 1, 3).unwrap();
+let amounts = fees.decimal_values().unwrap();
+assert_eq!(amounts.units(), &[Some(9007199254740993), None, Some(-250)]);
+let bytes = write_decimal_lists("fees", &fees, 64).unwrap();
+assert_eq!(bytes.as_slice(), &b"{\"fees\":[90071992547409.93,null,-2.50]}\n"[..]);
+```
+
+The reader takes unquoted numbers directly from the JSON text. A quoted
+number, exponent, excess fractional digit or precision overflow gives
+`ListError::Element` with the line, field and array index. Missing places
+are padded with zeros. Negative zero becomes zero. Empty and all-null
+inputs retain their declaration.
+
+The same row, item, line and output limits apply as above. Missing fields
+become null lists. Writing a null list with physical children returns
+`ListError::Masked`. See [decimal list tests](../tests/jsonl_decimal_lists.rt).

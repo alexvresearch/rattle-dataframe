@@ -1,0 +1,175 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌≡◌, length, ℕ, ⊤
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe.specs.Nested use list_range, nested_decimal, nested_decimals, nested_list
+from Rattle.dataframe.specs.JsonLists use ListKey, list_syntax, list_unsupported
+from Rattle.dataframe.specs.JsonStreams use json_next, line_limit
+from Rattle.dataframe.specs.JsonText use comes
+from Rattle.dataframe.specs.JsonValues use JsonValue, null_text
+from Rattle.dataframe.specs.JsonWriting use quoted_text
+from Rattle.dataframe.specs.TypedLists use typed_count, TypedMark, TypedEnd, ByteStep, BytePrefix, TokenAt, Spaced, NullBody, NullPayload, TypedComplete, empty_name, too_wide
+from Rattle.dataframe.types use jsonl-Error, jsonl-lists-ListError, jsonl-decimal-Rows, nested-ListLevel, nested-NestedColumn
+from Rattle.dataframe_decimals.types use DecimalColumn, DecimalType
+from Rattle.dataframe_decimals.specs use append_text, amount, decimal_ascii
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, ◌||◌
+from std.List use ◌++◌
+
+-- Conversion acts on the exact number token. A null is an actual slot.
+abbrev converted : DecimalColumn → Option (List ℕ) → Bool → DecimalColumn → Type 0
+converted items text accepted after =
+  let pushed = append_text items text in
+  (after ≡ pushed.0) × (accepted ≡ elim pushed.1 [ Ok _ ↦ true | Err _ ↦ false ])
+
+abbrev pub DecimalCell : DecimalColumn → JsonValue → Bool → DecimalColumn → Type 0
+DecimalCell items JsonValue.json_null accepted after = converted items None accepted after
+DecimalCell items (JsonValue.json_number text) accepted after = converted items (Some text) accepted after
+DecimalCell items (JsonValue.json_bool _) accepted after = (accepted ≡ false) × (after ≡ items)
+DecimalCell items (JsonValue.json_text _) accepted after = (accepted ≡ false) × (after ≡ items)
+
+-- A comma precedes every child after the first. Parse first, then charge
+-- the cumulative item budget, then use the scalar conversion relation.
+abbrev pub DecimalItem : List ℕ → ℕ → ℕ → List ℕ → ℕ → DecimalColumn → ℕ → Result ℕ jsonl-lists-ListError → DecimalColumn → Type 0
+DecimalItem text pos line field index items limit result after =
+  (begin : Result ℕ jsonl-lists-ListError) ×
+  cond (eqb index 0) (begin ≡ Ok pos) (TypedMark text pos line 44 begin) × elim begin [
+    Err error ↦ result ≡ Err error
+  | Ok start ↦ (token : _) × TokenAt text start token × elim token [
+      Err at ↦ result ≡ Err (list_syntax line at)
+    | Ok pair ↦ cond (leb limit (length items.units)) (result ≡ Err (jsonl-lists-ListError.Items line index))
+        ((added : Bool) × DecimalCell items pair.0 added after × cond added
+          ((next : ℕ) × Spaced text pair.1 next × (result ≡ Ok next))
+          (result ≡ Err (jsonl-lists-ListError.Element line field index))) ] ]
+
+pub data ParsedDecimalItems (text : List ℕ) (start line : ℕ) (field : List ℕ) (first : DecimalColumn) (limit : ℕ)
+    : ℕ → ℕ → DecimalColumn → Type 0 where
+  no_decimal_items : ParsedDecimalItems text start line field first limit start 0 first
+  next_decimal_item : {pos index next count : ℕ} {before after : DecimalColumn}
+    → ParsedDecimalItems text start line field first limit pos index before
+    → comes 93 (drop pos text) ≡ false
+    → DecimalItem text pos line field index before limit (Ok next) after
+    → count ≡ typed_count index
+    → ParsedDecimalItems text start line field first limit next count after
+
+abbrev pub DecimalArray : List ℕ → ℕ → ℕ → List ℕ → DecimalColumn → ℕ → Result ℕ jsonl-lists-ListError → DecimalColumn → Type 0
+DecimalArray text start line field first limit result after =
+  (pos index : ℕ) × (before : DecimalColumn) × ParsedDecimalItems text start line field first limit pos index before
+  × cond (comes 93 (drop pos text))
+    ((after ≡ before) × TypedMark text pos line 93 result)
+    ((error : _) × (result ≡ Err error) × DecimalItem text pos line field index before limit (Err error) after)
+
+abbrev pub DecimalBody : List ℕ → ℕ → ℕ → List ℕ → DecimalColumn → ℕ → Result (Bool × ℕ) jsonl-lists-ListError → DecimalColumn → Type 0
+DecimalBody text pos line field first limit result after = cond (comes 125 (drop pos text))
+  ((result ≡ Ok (false, pos)) × (after ≡ first))
+  ((key : _) × ListKey text pos field line false key × elim key [
+    Err error ↦ result ≡ Err error
+  | Ok at ↦ cond (comes 91 (drop at text))
+      ((open_ : _) × TypedMark text at line 91 open_ × elim open_ [
+        Err error ↦ result ≡ Err error
+      | Ok start ↦ (tail : _) × DecimalArray text start line field first limit tail after
+        × (result ≡ elim tail [ Ok next ↦ Ok (true, next) | Err error ↦ Err error ]) ])
+      ((after ≡ first) × NullBody text at line field result) ])
+
+abbrev pub DecimalRow : List ℕ → List ℕ → jsonl-decimal-Rows → ℕ → ℕ → Result ⊤ jsonl-lists-ListError → jsonl-decimal-Rows → Type 0
+DecimalRow text field rows count limit result after =
+  let line = typed_count (length rows.flags) in
+  cond (leb count (length rows.flags)) (result ≡ Err (jsonl-lists-ListError.Rows line))
+    ((open_ : _) × TypedMark text 0 line 123 open_ × elim open_ [
+      Err error ↦ result ≡ Err error
+    | Ok pos ↦ (body : _) × DecimalBody text pos line field rows.items limit body after.items × elim body [
+        Err error ↦ result ≡ Err error
+      | Ok pair ↦ TypedEnd text pair.1 line field result × elim result [
+          Err _ ↦ ⊤
+        | Ok _ ↦ (after.flags ≡ rows.flags ++ [ pair.0 ]) × (after.offsets ≡ rows.offsets ++ [ length after.items.units ]) ] ] ])
+
+abbrev pub decimal_finish : jsonl-decimal-Rows → Result nested-NestedColumn jsonl-lists-ListError
+decimal_finish rows = let wrapped = nested_list (nested_decimal rows.items) rows.offsets rows.flags in
+  elim wrapped.1 [ Ok _ ↦ Ok wrapped.0 | Err e ↦ Err (jsonl-lists-ListError.Layout e) ]
+
+pub data ParsedDecimalRows (input field : List ℕ) (kind : DecimalType) (count limit : ℕ) : List ℕ → jsonl-decimal-Rows → Type 0 where
+  no_decimal_rows : {here : List ℕ} {rows : jsonl-decimal-Rows}
+    → here ≡ input → rows.flags ≡ [] → rows.offsets ≡ [ 0 ] → rows.items ≡ record { dtype = kind; units = []; }
+    → ParsedDecimalRows input field kind count limit here rows
+  next_decimal_row : {here text rest : List ℕ} {before after : jsonl-decimal-Rows}
+    → ParsedDecimalRows input field kind count limit here before → 0 < length here
+    → json_next (typed_count (length before.flags)) here ≡ Ok (text, rest)
+    → DecimalRow text field before count limit (Ok tt) after
+    → ParsedDecimalRows input field kind count limit rest after
+
+abbrev pub DecimalDecoded : List ℕ → List ℕ → DecimalType → ℕ → ℕ → Result nested-NestedColumn jsonl-lists-ListError → Type 0
+DecimalDecoded input field kind count limit result =
+  (here : List ℕ) × (rows : jsonl-decimal-Rows) × ParsedDecimalRows input field kind count limit here rows ×
+  cond (eqb (length here) 0) (result ≡ decimal_finish rows)
+    (elim (json_next (typed_count (length rows.flags)) here) [
+      Err e ↦ result ≡ Err (jsonl-lists-ListError.Json e)
+    | Ok pair ↦ (error : _) × (after : _) × DecimalRow pair.0 field rows count limit (Err error) after × (result ≡ Err error) ])
+
+abbrev pub DecimalListsRead : List ℕ → List ℕ → DecimalType → ℕ → ℕ → Result nested-NestedColumn jsonl-lists-ListError → Type 0
+DecimalListsRead input field kind count limit result = cond (eqb (length field) 0) (result ≡ Err empty_name)
+  (DecimalDecoded input field kind count limit result)
+
+-- The digit bytes are exactly the fixed-scale decimal rendering, without quotes.
+abbrev pub decimal_emit : DecimalColumn → ℕ → List ℕ → Bool × List ℕ
+decimal_emit items i before = elim (get_elem? items.units i) [
+    None ↦ (false, before)
+  | Some slot ↦ elim slot [
+      None ↦ (true, before ++ null_text)
+    | Some units ↦ elim (amount items.dtype units) [
+        Err _ ↦ (false, before)
+      | Ok value ↦ (true, before ++ decimal_ascii value) ] ] ]
+
+abbrev pub DecimalChild : List ℕ → DecimalColumn → ℕ → ℕ → ByteStep
+DecimalChild field items line start i before result after =
+  let prefix = cond (eqb i start) before (before ++ [ 44 ]) in
+  let written = decimal_emit items i prefix in
+  (after ≡ written.1) × (result ≡ cond written.0
+    (cond (leb line_limit (length after)) (Err (too_wide line)) (Ok tt))
+    (Err (jsonl-lists-ListError.Element line field (i - start))))
+
+abbrev pub DecimalChildren : List ℕ → DecimalColumn → ℕ → ℕ → ℕ → List ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+DecimalChildren field items line start end initial result after =
+  let step = DecimalChild field items line start in
+  elim result [
+      Ok _ ↦ BytePrefix step start end initial end after
+    | Err error ↦ (i : ℕ) × (before : List ℕ) × BytePrefix step start end initial i before
+        × (i < end) × step i before (Err error) after ]
+
+abbrev pub DecimalPayload : List ℕ → DecimalColumn → nested-ListLevel → ByteStep
+DecimalPayload field items level row before result after = elim (list_range level row) [
+    Err error ↦ result ≡ Err (jsonl-lists-ListError.Layout error)
+  | Ok range ↦ elim range [
+      None ↦ NullPayload field level row before result after
+    | Some span ↦ cond (ltb span.1 span.0 || ltb (length items.units) span.1)
+        (result ≡ Err (list_unsupported field))
+        ((bytes : List ℕ) × DecimalChildren field items (typed_count row) span.0 span.1 (before ++ [ 91 ]) result bytes
+          × elim result [ Err _ ↦ ⊤ | Ok _ ↦ after ≡ bytes ++ [ 93 ] ]) ] ]
+
+abbrev pub DecimalLine : List ℕ → DecimalColumn → nested-ListLevel → ℕ → List ℕ → ℕ → Result ⊤ jsonl-lists-ListError → List ℕ → Type 0
+DecimalLine field items level row prior budget result after =
+  let line = typed_count row in
+  (fits : Bool) × cond fits
+    ((value : List ℕ) × (answer : _) × DecimalPayload field items level row (([ 123 ] ++ quoted_text field) ++ [ 58 ]) answer value
+      × elim answer [ Err error ↦ result ≡ Err error | Ok _ ↦ TypedComplete line value prior budget result after ])
+    ((line_limit ≤ length (quoted_text field)) × (result ≡ Err (too_wide line)))
+
+abbrev pub decimal_line_step : List ℕ → DecimalColumn → nested-ListLevel → ℕ → ByteStep
+decimal_line_step field items level budget row before = DecimalLine field items level row before budget
+
+abbrev pub DecimalEncoded : List ℕ → DecimalColumn → nested-ListLevel → ℕ → Result (List ℕ) jsonl-lists-ListError → Type 0
+DecimalEncoded field items level budget result =
+  let step = decimal_line_step field items level budget in
+  let count = length level.validity in
+  elim result [
+      Ok bytes ↦ BytePrefix step 0 count [] count bytes
+    | Err error ↦ (row : ℕ) × (prior after : List ℕ) × BytePrefix step 0 count [] row prior
+        × (row < count) × step row prior (Err error) after ]
+
+abbrev pub DecimalListsWritten : List ℕ → nested-NestedColumn → ℕ → Result (List ℕ) jsonl-lists-ListError → Type 0
+DecimalListsWritten field column budget result = cond (eqb (length field) 0) (result ≡ Err empty_name)
+  (cond (eqb column.depth 1)
+    (cond (eqb (length column.levels) 1) (elim (get_elem? column.levels 0) [
+      Some level ↦ elim (nested_decimals column.values) [
+          Some items ↦ DecimalEncoded field items level budget result
+        | None ↦ result ≡ Err (list_unsupported field) ]
+    | None ↦ result ≡ Err (list_unsupported field) ]) (result ≡ Err (list_unsupported field)))
+    (result ≡ Err (list_unsupported field)))

@@ -1,0 +1,135 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ⊤, length, ℕ
+from Prim.Native.Nat use ◌-◌, ◌*◌
+from Rattle.dataframe.specs.ArrowFlat use FlatTable, list_field, on_ok, nothing_in, int_field, short_field, child_of, wide_at, size_of
+from Rattle.dataframe.specs.ArrowColumns use Layout, Left, layout_from, nulls_at, next_validity, next_buffer, next_column
+from Rattle.dataframe.specs.ArrowMessages use MessageNow, message_at, definitions_in, entries_after, footer_in
+from Rattle.dataframe.specs.ArrowWriting use BudgetNow, after_taking
+from Rattle.dataframe.specs.ArrowLists use IpcListRead, list_part, list_named, sole_table, list_parents
+from Rattle.dataframe.specs.ArrowLayers use layer_mask, layer_sizes
+from Rattle.dataframe.specs.Nested use nested_decimal, nested_list
+from Rattle.dataframe.types use arrow-Compression, arrow-Error, arrow-decode-lists-ListIpcError as ListFault, batch-Column, batch-DataType
+from Rattle.dataframe_decimals.types use DecimalType, DecimalColumn
+from Rattle.dataframe_decimals.specs use append as append_units
+from RattleIntegers.Integer use ℤ, pos, eqb_ℤ
+from native.Bool use eqb, ltb
+from native.List use take
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+
+abbrev pub money_item : DecimalType → FlatTable → List ℕ → Result ⊤ arrow-Error
+money_item element field item =
+  on_ok (list_named field item 7) (λ _. on_ok (nothing_in field 5) (λ _.
+  on_ok (child_of field 3) (λ detail.
+  on_ok (int_field detail 0) (λ precision. cond (eqb_ℤ precision (pos element.precision))
+    (on_ok (int_field detail 1) (λ scale. cond (eqb_ℤ scale (pos element.scale))
+      (on_ok (int_field detail 2) (λ width. cond (eqb_ℤ width (pos 64)) (Ok tt) (Err arrow-Error.SchemaMismatch)))
+      (Err arrow-Error.SchemaMismatch)))
+    (Err arrow-Error.SchemaMismatch)))))
+
+abbrev pub money_schema : DecimalType → FlatTable → (name item : List ℕ) → Result ⊤ arrow-Error
+money_schema element table name item =
+  on_ok (short_field table 0 0) (λ order. cond (eqb order 0)
+    (on_ok (nothing_in table 2) (λ _. on_ok (nothing_in table 3) (λ _.
+      on_ok (sole_table table 1) (λ parent. on_ok (list_named parent name 12) (λ _.
+        on_ok (child_of parent 3) (λ _. on_ok (sole_table parent 5) (λ child. money_item element child item)))))))
+    (Err arrow-Error.UnsupportedEncoding))
+
+-- Fold over every physical coefficient before applying the parent mask.
+abbrev pub money_from : DecimalColumn → List (Option ℤ) → Result DecimalColumn arrow-Error
+money_from out [] = Ok out
+money_from out (x ∷ xs) = let next = append_units out x in
+  elim next.1 [ Err _ ↦ Err arrow-Error.InvalidBuffer | Ok _ ↦ money_from next.0 xs ]
+
+abbrev pub money_checked : DecimalType → List (Option ℤ) → Result DecimalColumn arrow-Error
+money_checked element units = money_from (record { dtype = element; units = [] }) units
+
+abbrev pub money_amounts : DecimalType → batch-Column → Result DecimalColumn arrow-Error
+money_amounts element (batch-Column.Int64 units) = money_checked element units
+money_amounts _ _ = Err arrow-Error.UnsupportedType
+
+abbrev pub money_sizes : List ℕ → ℕ → Result ⊤ arrow-Error
+money_sizes descriptors children = cond (ltb 16777216 children) (Err arrow-Error.LimitExceeded)
+  (on_ok (layer_mask descriptors 40 children) (λ _.
+    on_ok (on_ok (wide_at descriptors 56) size_of) (λ len.
+      cond (eqb len (children * 8)) (Ok tt) (Err arrow-Error.InvalidBuffer))))
+
+abbrev pub money_wrap : DecimalColumn → (List ℕ × List Bool) → IpcListRead
+money_wrap values parents = let out = nested_list (nested_decimal values) parents.0 parents.1 in
+  elim out.1 [ Err error ↦ Err (ListFault.Layout error) | Ok _ ↦ Ok out.0 ]
+
+abbrev pub money_buffers : DecimalType → (body nodes descriptors : List ℕ) → (rows : ℕ) → BudgetNow → IpcListRead
+money_buffers element body nodes descriptors rows budget =
+  let left : Left = (arrow-Compression.None, (descriptors, (body, 0))) in
+  list_part ListFault.Parent (nulls_at nodes 0 rows) (λ parent_nulls.
+  list_part ListFault.Items (on_ok (wide_at nodes 16) size_of) (λ count.
+  list_part ListFault.Items (after_taking budget count 1 0) (λ room.
+  list_part ListFault.Items (nulls_at nodes 1 count) (λ child_nulls.
+  list_part ListFault.Parent (layer_sizes descriptors rows 0) (λ _.
+  list_part ListFault.Items (money_sizes descriptors count) (λ _.
+  list_part ListFault.Parent (next_validity rows parent_nulls left room) (λ bitmap.
+  list_part ListFault.Parent (next_buffer bitmap.1.0 bitmap.1.1) (λ raw.
+  list_part ListFault.Parent (list_parents rows bitmap.0 raw.0) (λ parents.
+  list_part ListFault.Items (next_column batch-DataType.Int64 count child_nulls raw.1.0 raw.1.1)
+    (λ child. cond (eqb (length child.1.0.1.0) 0 && ltb (length body - child.1.0.1.1.1) 8)
+      (list_part ListFault.Items (money_amounts element child.0) (λ values. money_wrap values parents))
+      (Err (ListFault.Framing arrow-Error.InvalidBuffer))))))))))))
+
+abbrev pub money_layout : DecimalType → List ℕ → Layout → BudgetNow → IpcListRead
+money_layout element body (rows, (nodes, (descriptors, arrow-Compression.None))) budget =
+  cond (eqb (length descriptors) 64) (money_buffers element body nodes descriptors rows budget)
+    (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+money_layout element _ _ _ = Err (ListFault.Framing arrow-Error.UnsupportedEncoding)
+
+abbrev pub money_batch : DecimalType → FlatTable → List ℕ → IpcListRead
+money_batch element meta body = list_part ListFault.Framing (layout_from meta 2 0 (16777216, (67108864, 268435456)))
+  (λ it. money_layout element body it.0 it.1)
+
+abbrev pub money_eos : DecimalType → List ℕ → MessageNow → (Option MessageNow × ℕ) → IpcListRead
+money_eos element bytes frameMessage (None, tail) = cond (eqb tail (length bytes))
+  (money_batch element frameMessage.1.0 frameMessage.1.1.0) (Err (ListFault.Framing arrow-Error.InvalidMetadata))
+money_eos element _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+-- The file index describes the actual message, including its eight-byte prefix.
+-- The stream case has no index. Both cases require EOS at the exact boundary.
+abbrev pub money_record : DecimalType → List ℕ → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+money_record element bytes file records (Some msg, at) =
+  let finish = list_part ListFault.Framing (message_at bytes at) (money_eos element bytes msg) in
+  cond (eqb msg.0 3)
+    (cond file (list_part ListFault.Framing (entries_after records msg.1.1.1) (λ rest.
+      cond (eqb (length rest) 0) finish (Err (ListFault.Framing arrow-Error.InvalidMetadata)))) finish)
+    (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))
+money_record element _ _ _ _ = Err (ListFault.Framing arrow-Error.InvalidMetadata)
+
+abbrev pub money_stream_first : DecimalType → (bytes name item : List ℕ) → Bool → List ℕ → (Option MessageNow × ℕ) → IpcListRead
+money_stream_first element bytes name item file records (Some first, next) = cond (eqb first.0 1 && eqb (length first.1.1.0) 0)
+  (list_part ListFault.Schema (money_schema element first.1.0 name item) (λ _.
+    list_part ListFault.Framing (message_at bytes next) (money_record element bytes file records)))
+  (Err (ListFault.Schema arrow-Error.MissingSchema))
+money_stream_first element _ _ _ _ _ _ = Err (ListFault.Schema arrow-Error.MissingSchema)
+
+abbrev pub money_messages : DecimalType → (bytes name item : List ℕ) → Bool → List ℕ → IpcListRead
+money_messages element bytes name item file records =
+  list_part ListFault.Framing (message_at bytes (cond file 8 0)) (money_stream_first element bytes name item file records)
+
+abbrev pub money_stream : DecimalType → (bytes name item : List ℕ) → IpcListRead
+money_stream element bytes name item =
+  cond (ltb 1048576 (length name) || ltb (1048576 - length name) (length item))
+    (Err (ListFault.Schema arrow-Error.LimitExceeded))
+    (money_messages element bytes name item false [])
+
+-- Check the repeated declaration independently and keep every message
+-- read inside the prefix ending at the beginning of the footer.
+abbrev pub money_indexed : DecimalType → (bytes name item : List ℕ) → FlatTable → IpcListRead
+money_indexed element bytes name item root =
+  list_part ListFault.Schema (on_ok (child_of root 1) (λ declared. money_schema element declared name item)) (λ _.
+  list_part ListFault.Framing (definitions_in root) (λ dictionaries.
+    cond (eqb (length dictionaries) 0)
+      (list_part ListFault.Framing (list_field root 3 24) (λ records.
+        cond (eqb (length records) 24) (money_messages element bytes name item true records)
+          (Err (ListFault.Framing arrow-Error.InvalidMetadata))))
+      (Err (ListFault.Framing arrow-Error.UnsupportedEncoding))))
+
+abbrev pub money_file : DecimalType → (bytes name item : List ℕ) → IpcListRead
+money_file element bytes name item =
+  cond (ltb 1048576 (length name) || ltb (1048576 - length name) (length item))
+    (Err (ListFault.Schema arrow-Error.LimitExceeded))
+    (list_part ListFault.Framing (footer_in bytes) (λ it. money_indexed element (take it.0 bytes) name item it.1))

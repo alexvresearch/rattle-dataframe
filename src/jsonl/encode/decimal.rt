@@ -1,0 +1,114 @@
+//! Decimal arrays retain trailing fractional zeroes in number tokens.
+use super::null;
+use super::string::quote;
+use crate::{BatchError, DecimalColumn, ListLevel, NestedColumn};
+use crate::jsonl::{Error, ListError, MAX_LINE_BYTES};
+
+fn unsupported(field: &str) -> ListError
+    ensures { result ≡ specs.list_unsupported field.now }
+{
+    ListError::Json(Error::UnsupportedType { field: field.to_string() })
+}
+
+fn emit(out: &mut Vec<u8>, items: &DecimalColumn, i: usize) -> bool
+    ensures { (result, out.new) ≡ specs.decimal_emit items.now i out.old }
+{
+    let Some(slot) = items.units().get(i) else { return false; };
+    let Some(units) = *slot else {
+        null(out);
+        return true;
+    };
+    let Ok(amount) = items.dtype().amount(units) else { return false; };
+    out.extend_from_slice(&amount.to_ascii());
+    true
+}
+
+fn child(out: &mut Vec<u8>, field: &str, items: &DecimalColumn, line: usize, start: usize, i: usize)
+    -> Result<(), ListError>
+    ensures { specs.DecimalChild field.now items.now line start i out.old result out.new }
+{
+    if i != start { out.push(b','); }
+    if !emit(out, items, i) {
+        return Err(ListError::Element { line, field: field.to_string(), index: i.saturating_sub(start) });
+    }
+    if out.len() >= MAX_LINE_BYTES { return Err(ListError::Json(Error::LineTooLarge { line })); }
+    Ok(())
+}
+
+fn children(out: &mut Vec<u8>, field: &str, items: &DecimalColumn, line: usize, start: usize, end: usize)
+    -> Result<(), ListError>
+    requires { start ≤ end }
+    ensures { specs.DecimalChildren field.now items.now line start end out.old result out.new }
+{
+    let mut i = start;
+    while i < end {
+        child(out, field, items, line, start, i)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn payload(out: &mut Vec<u8>, field: &str, items: &DecimalColumn, level: &ListLevel, row: usize)
+    -> Result<(), ListError>
+    ensures { specs.DecimalPayload field.now items.now level.now row out.old result out.new }
+{
+    let line = row.saturating_add(1);
+    match level.range(row) {
+        Err(error) => return Err(ListError::Layout(error)),
+        Ok(None) => {
+            let Some(start) = level.offsets().get(row) else { return Err(unsupported(field)); };
+            let Some(end) = level.offsets().get(line) else { return Err(unsupported(field)); };
+            if *start != *end { return Err(ListError::Masked { line }); }
+            null(out);
+        }
+        Ok(Some((start, end))) => {
+            if start > end || end > items.units().len() { return Err(unsupported(field)); }
+            out.push(b'[');
+            children(out, field, items, line, start, end)?;
+            out.push(b']');
+        }
+    }
+    Ok(())
+}
+
+fn line_bytes(field: &str, items: &DecimalColumn, level: &ListLevel, row: usize,
+              out: &mut Vec<u8>, bytes: &mut Vec<u8>, budget: usize) -> Result<(), ListError>
+    ensures { specs.DecimalLine field.now items.now level.now row bytes.old budget result bytes.new }
+{
+    let line = row.saturating_add(1);
+    out.clear();
+    out.push(b'{');
+    if !quote(out, field) { return Err(ListError::Json(Error::LineTooLarge { line })); }
+    out.push(b':');
+    payload(out, field, items, level, row)?;
+    out.push(b'}');
+    if out.len() > MAX_LINE_BYTES { return Err(ListError::Json(Error::LineTooLarge { line })); }
+    out.push(b'\n');
+    if out.len() > budget.saturating_sub(bytes.len()) { return Err(ListError::Bytes { line }); }
+    bytes.extend_from_slice(out);
+    Ok(())
+}
+
+fn encode(field: &str, items: &DecimalColumn, level: &ListLevel, budget: usize) -> Result<Vec<u8>, ListError>
+    ensures { specs.DecimalEncoded field.now items.now level.now budget result }
+{
+    let mut bytes = Vec::new();
+    let mut out = Vec::new();
+    let mut row = 0usize;
+    while row < level.validity().len() {
+        line_bytes(field, items, level, row, &mut out, &mut bytes, budget)?;
+        row += 1;
+    }
+    Ok(bytes)
+}
+
+/// Write one decimal list level using the declared scale. Each object
+/// ends with LF, counted in max_bytes. A null list cannot hide children.
+pub fn write_decimal_lists(field: &str, lists: &NestedColumn, max_bytes: usize) -> Result<Vec<u8>, ListError>
+    ensures { specs.DecimalListsWritten field.now lists.now max_bytes result }
+{
+    if field.is_empty() { return Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    if lists.depth() != 1 || lists.levels().len() != 1 { return Err(unsupported(field)); }
+    let Some(items) = lists.decimal_values() else { return Err(unsupported(field)); };
+    encode(field, items, &lists.levels()[0], max_bytes)
+}

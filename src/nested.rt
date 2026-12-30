@@ -1,5 +1,5 @@
 //! Checked list layers, ordered from their values to the outermost rows.
-use crate::{Column, RecordBatch};
+use crate::{Column, DecimalColumn, RecordBatch};
 
 ghost { from Prim.Native.Nat use ◌+◌ };
 ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
@@ -70,10 +70,11 @@ pub(crate) fn check_ends(ends: &[usize], rows: usize) -> Result<(), NestedError>
 #[derive(Debug, Drop)]
 enum Values {
     Flat(Column),
+    Decimal(DecimalColumn),
     Struct(RecordBatch, Vec<bool>),
 }
 
-/// Flat values or a record per row, optionally wrapped in list layers.
+/// A flat column, fixed-scale decimals or records, optionally wrapped in list layers.
 #[derive(Debug, Drop)]
 pub struct NestedColumn {
     values: Values,
@@ -89,6 +90,16 @@ impl NestedColumn {
     {
         let rows = values.len();
         Self { values: Values::Flat(values), levels: Vec::new(), rows, depth: 0 }
+    }
+
+    /// Keep a checked decimal column as the leaf, including its declaration
+    /// when empty or entirely null. No coefficient is rescaled.
+    pub fn decimal(values: DecimalColumn) -> Self
+        ensures { result ≡ specs.nested_decimal values }
+        ensures preserved { specs.nested_decimals result.values ≡ Some values }
+    {
+        let rows = values.units().len();
+        Self { values: Values::Decimal(values), levels: Vec::new(), rows, depth: 0 }
     }
 
     /// Take ordered, named flat fields from a checked batch. Its rows stay
@@ -130,12 +141,26 @@ impl NestedColumn {
         &self.levels
     }
 
-    /// Physical values, including those masked by a null list.
+    /// Physical flat values, including those masked by a null list.
+    /// For fixed-scale amounts use decimal_values instead.
     pub fn flat_values(&self) -> Option<&Column>
         ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.nested_cells self.now.values }
     {
         match &self.values {
             Values::Flat(values) => Some(values),
+            Values::Decimal(_) => None,
+            Values::Struct(_, _) => None,
+        }
+    }
+
+    /// Borrow the declaration and physical amounts, including children
+    /// hidden by null lists. Use each parent level's range for logical rows.
+    pub fn decimal_values(&self) -> Option<&DecimalColumn>
+        ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.nested_decimals self.now.values }
+    {
+        match &self.values {
+            Values::Flat(_) => None,
+            Values::Decimal(values) => Some(values),
             Values::Struct(_, _) => None,
         }
     }
@@ -147,6 +172,7 @@ impl NestedColumn {
     {
         match &self.values {
             Values::Flat(_) => None,
+            Values::Decimal(_) => None,
             Values::Struct(fields, validity) => Some((fields, validity.as_slice())),
         }
     }
@@ -154,6 +180,7 @@ impl NestedColumn {
     /// Enclose all current rows in one list layer. A failed check leaves them unchanged.
     pub fn wrap_list(&mut self, offsets: Vec<usize>, validity: Vec<bool>) -> Result<(), NestedError>
         ensures { (self.new, result) ≡ specs.nested_list self.old offsets validity }
+        ensures preserved { specs.nested_decimals self.new.values ≡ specs.nested_decimals self.old.values }
     {
         if self.depth >= 16 { return Err(NestedError::Depth); }
         let Some((first, ends)) = offsets.split_first() else { return Err(NestedError::Start); };

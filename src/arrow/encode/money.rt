@@ -1,0 +1,113 @@
+//! Nullable list of Arrow decimal amounts, with an explicit 64-bit width.
+use super::{blocks, emit, message};
+use super::build::{link, set, table, vector};
+use super::layers::parent;
+use super::lists::{append, describe, flags, offsets, prefix, values};
+use crate::arrow::{Block, Budget, Error, MAX_SCHEMA_NAMES, SCHEMA, VERSION};
+use crate::batch::count_nulls;
+use crate::{DecimalColumn, DecimalType, NestedColumn};
+
+fn field(bytes: &mut Vec<u8>, slot: usize, name: &str, element: DecimalType)
+    requires inside { slot + 4 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.money_field slot name.now element bytes.old }
+    ensures decimal_field_grows { length bytes.old ≤ length bytes.new }
+{
+    let at = table(bytes, &[4, 8, 9, 12], 16);
+    link(bytes, slot, at);
+    set(bytes, at + 8, &[1, 7]);
+    vector(bytes, at + 4, name.len());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let detail = table(bytes, &[4, 8, 12], 16);
+    // Precision and scale fit in u8. Write all three i32 fields little endian.
+    set(bytes, detail + 4, &[element.precision(), 0, 0, 0, element.scale(), 0, 0, 0, 64, 0, 0, 0]);
+    link(bytes, at + 12, detail);
+}
+
+fn schema(bytes: &mut Vec<u8>, name: &str, item: &str, element: DecimalType)
+    requires room { 28 ≤ length bytes.old }
+    ensures { bytes.new ≡ specs.money_declaration element name.now item.now bytes.old }
+    ensures decimal_schema_grows { length bytes.old ≤ length bytes.new }
+{
+    let root = table(bytes, &[0, 4], 8);
+    link(bytes, 24, root);
+    vector(bytes, root + 4, 1);
+    let slot = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    let middle = parent(bytes, slot, name);
+    field(bytes, middle, item, element);
+}
+
+fn finish(mut out: Vec<u8>, name: &str, item: &str, element: DecimalType, block: Block) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_footer element name.now item.now block out }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[16, 0, 0, 0, 12, 0, 16, 0, 4, 0, 8, 0, 0, 0, 12, 0, 12, 0, 0, 0, VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    schema(&mut bytes, name, item, element);
+    vector(&mut bytes, 28, 1);
+    blocks(&mut bytes, &[block]);
+    if bytes.len() > i32::MAX as usize { return Err(Error::LimitExceeded); }
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"ARROW1");
+    Ok(out)
+}
+
+fn frame(file: bool, name: &str, item: &str, element: DecimalType, metadata: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_frame element file name.now item.now metadata «data» }
+{
+    let mut out = Vec::new();
+    if file { out.extend_from_slice(b"ARROW1\0\0"); }
+    let mut header = message(SCHEMA, 0);
+    schema(&mut header, name, item, element);
+    emit(&mut out, header)?;
+    let offset = out.len();
+    emit(&mut out, metadata)?;
+    let long = out.len().saturating_sub(offset);
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]);
+    if !file { return Ok(out); }
+    finish(out, name, item, element, Block { offset, metadata: long, body: data.len() })
+}
+
+fn encode(file: bool, name: &str, item: &str, validity: &[bool], ends: &[usize], column: &DecimalColumn) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_encode file name.now item.now validity.now ends.now column.now }
+{
+    let units = column.units();
+    let mut budget = Budget::new();
+    budget.take(validity.len(), 2, 0)?;
+    budget.take(units.len(), 1, 0)?;
+    let parents = flags(validity);
+    let (mut data, mut buffers) = prefix(&parents, &offsets(ends)?, units);
+    append(&mut data, &mut buffers, &values(units));
+    let metadata = describe(validity.len(), count_nulls(&parents), units.len(), count_nulls(units), data.len(), &buffers);
+    frame(file, name, item, column.dtype(), metadata, data)
+}
+
+fn write(file: bool, lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_write file lists.now name.now item.now max_bytes }
+{
+    if name.len() > MAX_SCHEMA_NAMES || item.len() > MAX_SCHEMA_NAMES - name.len() {
+        return Err(Error::LimitExceeded);
+    }
+    if lists.levels().len() != 1 { return Err(Error::UnsupportedType); }
+    let level = &lists.levels()[0];
+    let Some(column) = lists.decimal_values() else { return Err(Error::UnsupportedType); };
+    let bytes = encode(file, name, item, level.validity(), level.offsets(), column)?;
+    if bytes.len() > max_bytes { return Err(Error::LimitExceeded); }
+    Ok(bytes)
+}
+
+/// Write a single nullable list of Decimal64 as a complete IPC V5 stream.
+pub fn write_decimal_list_stream(lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_write false lists.now name.now item.now max_bytes }
+{
+    write(false, lists, name, item, max_bytes)
+}
+
+/// Write a single nullable list of Decimal64 as a complete IPC V5 file.
+pub fn write_decimal_list_file(lists: &NestedColumn, name: &str, item: &str, max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.money_write true lists.now name.now item.now max_bytes }
+{
+    write(true, lists, name, item, max_bytes)
+}

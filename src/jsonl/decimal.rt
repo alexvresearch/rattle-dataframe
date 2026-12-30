@@ -1,0 +1,132 @@
+//! One nullable list of fixed-scale amounts per JSON object.
+use super::{Error, ListError};
+use super::lines::Lines;
+use super::lists::{field_name, syntax};
+use super::typed::{end, punctuation};
+use super::text::{comes, space};
+use super::value::{Value, value};
+use crate::{BatchError, DecimalColumn, DecimalType, NestedColumn};
+
+#[derive(Drop)]
+struct Rows {
+    items: DecimalColumn,
+    offsets: Vec<usize>,
+    flags: Vec<bool>,
+}
+
+// The scalar scanner has already validated JSON number syntax. Borrow
+// its original spelling so no intermediate numeric conversion can round it.
+fn append(items: &mut DecimalColumn, cell: Value<'_>) -> bool
+    ensures { specs.DecimalCell items.old (specs.value_of cell) result items.new }
+{
+    let text = match cell {
+        Value::Number(token) => Some(token),
+        Value::Null => None,
+        _ => return false,
+    };
+    match items.push_text(text) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+fn item(text: &str, pos: usize, line: usize, field: &str, index: usize,
+        items: &mut DecimalColumn, limit: usize) -> Result<usize, ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.DecimalItem text.now pos line field.now index items.old limit result items.new }
+    ensures decimal_inside { elim result [ Ok end ↦ end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let start = if index == 0 { pos } else { punctuation(text, pos, line, b',')? };
+    let (cell, next) = match value(text, start) {
+        Ok(found) => found,
+        Err(at) => return Err(syntax(line, at)),
+    };
+    if items.units().len() >= limit { return Err(ListError::Items { line, index }); }
+    if !append(items, cell) { return Err(ListError::Element { line, field: field.to_string(), index }); }
+    Ok(space(text.as_bytes(), next))
+}
+
+fn array(text: &str, start: usize, line: usize, field: &str,
+         items: &mut DecimalColumn, limit: usize) -> Result<usize, ListError>
+    requires { start ≤ length text.now }
+    ensures { specs.DecimalArray text.now start line field.now items.old limit result items.new }
+    ensures decimal_inside { elim result [ Ok end ↦ end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    let mut pos = start;
+    let mut index = 0usize;
+    while !comes(text.as_bytes(), pos, b']') {
+        pos = item(text, pos, line, field, index, items, limit)?;
+        index = index.saturating_add(1);
+    }
+    punctuation(text, pos, line, b']')
+}
+
+fn body(text: &str, pos: usize, line: usize, field: &str,
+        items: &mut DecimalColumn, limit: usize) -> Result<(bool, usize), ListError>
+    requires { pos ≤ length text.now }
+    ensures { specs.DecimalBody text.now pos line field.now items.old limit result items.new }
+    ensures decimal_inside { elim result [ Ok pair ↦ pair.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if comes(text.as_bytes(), pos, b'}') { return Ok((false, pos)); }
+    let at = field_name(text, pos, field, line, false)?;
+    if comes(text.as_bytes(), at, b'[') {
+        let start = punctuation(text, at, line, b'[')?;
+        return Ok((true, array(text, start, line, field, items, limit)?));
+    }
+    match value(text, at) {
+        Ok((Value::Null, next)) => Ok((false, space(text.as_bytes(), next))),
+        Ok(_) => Err(ListError::Json(Error::Conversion { line, field: field.to_string() })),
+        Err(bad) => Err(syntax(line, bad)),
+    }
+}
+
+fn record(text: &str, field: &str, rows: &mut Rows, count: usize, limit: usize) -> Result<(), ListError>
+    ensures { specs.DecimalRow text.now field.now rows.old count limit result rows.new }
+{
+    let line = rows.flags.len().saturating_add(1);
+    if rows.flags.len() >= count { return Err(ListError::Rows { line }); }
+    let pos = punctuation(text, 0, line, b'{')?;
+    let (present, after) = body(text, pos, line, field, &mut rows.items, limit)?;
+    end(text, after, line, field)?;
+    rows.flags.push(present);
+    rows.offsets.push(rows.items.units().len());
+    Ok(())
+}
+
+fn finish(rows: Rows) -> Result<NestedColumn, ListError>
+    ensures { result ≡ specs.decimal_finish rows }
+{
+    let mut column = NestedColumn::decimal(rows.items);
+    match column.wrap_list(rows.offsets, rows.flags) {
+        Ok(()) => Ok(column),
+        Err(error) => Err(ListError::Layout(error)),
+    }
+}
+
+fn decode(input: &[u8], field: &str, element: DecimalType, count: usize, limit: usize) -> Result<NestedColumn, ListError>
+    ensures { specs.DecimalDecoded input.now field.now element count limit result }
+{
+    let items = DecimalColumn::new(element);
+    let mut rows = Rows { items, offsets: vec![0usize], flags: Vec::new() };
+    let mut source = input;
+    let mut lines = Lines::new();
+    loop {
+        let line = rows.flags.len().saturating_add(1);
+        match lines.next(&mut source, line) {
+            Ok(Some(text)) => record(text, field, &mut rows, count, limit)?,
+            Ok(None) => return finish(rows),
+            Err(error) => return Err(ListError::Json(error)),
+        }
+    }
+}
+
+/// Read one nullable array of unquoted decimal numbers or nulls per line.
+/// A missing field becomes a null list. The item budget counts nulls across
+/// all rows. Exponents and excess fractional places are rejected.
+pub fn read_decimal_lists(input: &[u8], field: &str, element: DecimalType, max_rows: usize, max_items: usize)
+    -> Result<NestedColumn, ListError>
+    ensures { specs.DecimalListsRead input.now field.now element max_rows max_items result }
+{
+    if field.is_empty() { return Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))); }
+    decode(input, field, element, max_rows, max_items)
+}

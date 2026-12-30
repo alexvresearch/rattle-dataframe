@@ -117,3 +117,42 @@ an empty list. Reproduce both inputs with PyArrow 27.0.0.
 python3 tests/parquet_lists_dictionary_reference.py
 ./run tests/parquet_lists_dictionary.rt
 ```
+
+## Exact decimal lists
+
+Use the decimal entry points for amounts in minor units. The declared
+precision must be 10–18 and the scale can range from zero to that precision.
+Both the converted and logical DECIMAL annotations must match the requested
+type, even when every child is null. Ordinary integer lists are rejected.
+For two columns, both must share the declaration.
+
+```rust
+use dataframe::{DecimalColumn, DecimalType, NestedColumn, parquet};
+
+let cents = DecimalType::new(18, 2).unwrap();
+let mut fees = DecimalColumn::new(cents);
+fees.push_units(Some(-125)).unwrap();
+fees.push_units(None).unwrap();
+let mut rows = NestedColumn::decimal(fees);
+rows.wrap_list(vec![0, 2, 2, 2], vec![true, false, true]).unwrap();
+let bytes = parquet::write_decimal_lists("fees", &rows, 4).unwrap();
+let copy = parquet::read_decimal_lists(&bytes, "fees", cents, 4).unwrap();
+assert_eq!(copy.decimal_values().unwrap().units(), &[Some(-125), None]);
+```
+
+The reader checks each decoded coefficient against the precision. It uses
+the same pair, page and byte limits as typed lists. Conversion temporarily
+holds the decoded INT64 column and the checked decimal result, including
+their level arrays. The writer copies at most one nullable coefficient per
+allowed pair before collecting levels. It writes a single PLAIN V2 page.
+Neither direction rescales values or converts through floats or text.
+
+With PyArrow 27.0.0, set `store_decimal_as_integer=True` and
+`data_page_version="2.0"`. INT32 and byte-array decimals are unsupported.
+The exchange test reads a Snappy dictionary across two pages and sends the
+writer output to PyArrow for type and value checks.
+
+```sh
+python3 tests/parquet_lists_decimal_reference.py
+./run tests/parquet_lists_decimal.rt | python3 tests/parquet_lists_decimal_reference.py --check
+```

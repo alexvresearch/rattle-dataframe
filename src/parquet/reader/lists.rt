@@ -3,7 +3,7 @@
 
 use super::{footer, Budget};
 use super::schema::{is_unit, only, text};
-use crate::{Column, DataType, NestedColumn};
+use crate::{Column, DataType, DecimalColumn, DecimalType, NestedColumn};
 use crate::parquet::{Compression, Error, MAX_CELLS, INT64, DOUBLE, BYTE_ARRAY};
 use crate::parquet::compact::{Cursor, Value};
 use crate::parquet::levels::{hybrid, Levels};
@@ -69,6 +69,29 @@ fn leaf_kind(leaf: &Value<'_>, wanted: usize) -> usize
     let Some(logical) = leaf.get(10) else { return 0; };
     let Some((id, unit)) = only(logical) else { return 0; };
     if id == 1 && is_unit(unit) { BYTE_ARRAY } else { 0 }
+}
+
+// Require the converted and logical annotations to agree independently.
+// Without both the INT64 payload must not be interpreted as minor units.
+fn declared(leaf: &Value<'_>, dtype: DecimalType) -> usize
+    ensures { result ≡ specs.lp_declared leaf.now dtype }
+{
+    let scale = dtype.scale() as usize;
+    let precision = dtype.precision() as usize;
+    if !small(leaf, 1, INT64) || leaf.get(2).is_some() || !small(leaf, 6, 5)
+        || !small(leaf, 7, scale) || !small(leaf, 8, precision) { return 0; }
+    let Some(logical) = leaf.get(10) else { return 0; };
+    let Some((id, detail)) = only(logical) else { return 0; };
+    if id == 5 && small(detail, 1, scale) && small(detail, 2, precision) { INT64 } else { 0 }
+}
+
+fn physical(decimal: Option<DecimalType>, leaf: &Value<'_>, wanted: usize) -> usize
+    ensures { result ≡ specs.lp_physical decimal leaf.now wanted }
+{
+    match decimal {
+        Some(dtype) => declared(leaf, dtype),
+        None => leaf_kind(leaf, wanted),
+    }
 }
 
 fn name<'a>(outer: &Value<'a>, group: &Value<'_>, leaf: &Value<'_>, kind: usize) -> Result<&'a str, Error>
@@ -176,13 +199,13 @@ fn chunk(column: &Value<'_>, field: &str, rows: usize, start: usize, kind: usize
     Ok(Selected { prefix, codec, raw, start, size, rows, pairs })
 }
 
-fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, raw: usize, wanted: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_project nodes.now columns.now field.now rows size raw wanted }
+fn project(decimal: Option<DecimalType>, nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize, size: usize, raw: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_project decimal nodes.now columns.now field.now rows size raw wanted }
 {
     if let [node, outer, list, leaf] = nodes {
         root(node, 1)?;
         let [col] = columns else { return Err(InvalidMetadata); };
-        let kind = leaf_kind(leaf, wanted);
+        let kind = physical(decimal, leaf, wanted);
         let first = name(outer, list, leaf, kind)?;
         if wanted != 0 && wanted != kind { return Err(InvalidSchema); }
         if first != field { return Err(InvalidSchema); }
@@ -193,8 +216,8 @@ fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize,
     let [node, a, b, c, d, e, f] = nodes else { return Err(InvalidSchema); };
     root(node, 2)?;
     let [left, right] = columns else { return Err(InvalidMetadata); };
-    let one = leaf_kind(c, wanted);
-    let two = leaf_kind(f, wanted);
+    let one = physical(decimal, c, wanted);
+    let two = physical(decimal, f, wanted);
     let first = name(a, b, c, one)?;
     let second = name(d, e, f, two)?;
     if first == second { return Err(InvalidSchema); }
@@ -207,8 +230,8 @@ fn project(nodes: &[Value<'_>], columns: &[Value<'_>], field: &str, rows: usize,
     Err(InvalidSchema)
 }
 
-fn group(file: &Value<'_>, field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_group file.now field.now size wanted }
+fn group(decimal: Option<DecimalType>, file: &Value<'_>, field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_group decimal file.now field.now size wanted }
 {
     if file.get(8).is_some() || file.get(9).is_some() { return Err(UnsupportedFeature); }
     if !small(file, 1, 1) && !small(file, 1, 2) { return Err(UnsupportedFeature); }
@@ -220,16 +243,16 @@ fn group(file: &Value<'_>, field: &str, size: usize, wanted: usize) -> Result<Se
     if group.get(5).is_some() && !large(group, 5, 4) { return Err(InvalidMetadata); }
     let nodes = file.field(2)?.items(12)?;
     let columns = group.field(1)?.items(12)?;
-    project(nodes, columns, field, rows, size, raw, wanted)
+    project(decimal, nodes, columns, field, rows, size, raw, wanted)
 }
 
-fn metadata(bytes: &[u8], field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
-    ensures { result ≡ specs.lp_metadata bytes.now field.now size wanted }
+fn metadata(decimal: Option<DecimalType>, bytes: &[u8], field: &str, size: usize, wanted: usize) -> Result<Selected, Error>
+    ensures { result ≡ specs.lp_metadata decimal bytes.now field.now size wanted }
 {
     let mut input = Cursor { rest: bytes };
     let file = input.object(4096)?;
     if !input.rest.is_empty() { return Err(InvalidMetadata); }
-    group(&file, field, size, wanted)
+    group(decimal, &file, field, size, wanted)
 }
 
 #[derive(Drop)]
@@ -561,7 +584,7 @@ fn selected(kind: usize, data: &[u8], column: Selected, limit: usize) -> Result<
 pub fn read_i64_lists(bytes: &[u8], field: &str, max_pairs: usize) -> Result<NestedColumn, Error>
     ensures { result ≡ specs.lp_read bytes.now field.now max_pairs }
 {
-    read(bytes, field, 0, max_pairs)
+    read(None, bytes, field, 0, max_pairs)
 }
 
 /// Project a nullable list of nullable Int64, Float64 or Utf8 elements.
@@ -575,11 +598,11 @@ pub fn read_lists(bytes: &[u8], field: &str, element: DataType, max_pairs: usize
         DataType::Utf8 => BYTE_ARRAY,
         _ => return Err(Error::UnsupportedType),
     };
-    read(bytes, field, kind, max_pairs)
+    read(None, bytes, field, kind, max_pairs)
 }
 
-fn read(bytes: &[u8], field: &str, wanted: usize, max_pairs: usize) -> Result<NestedColumn, Error>
-    ensures { result ≡ specs.lp_file bytes.now field.now wanted max_pairs }
+fn read(decimal: Option<DecimalType>, bytes: &[u8], field: &str, wanted: usize, max_pairs: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_file decimal bytes.now field.now wanted max_pairs }
 {
     let len = bytes.len();
     if len < 12 { return Err(Truncated); }
@@ -587,6 +610,38 @@ fn read(bytes: &[u8], field: &str, wanted: usize, max_pairs: usize) -> Result<Ne
     let start = footer(len, &bytes[..4], &bytes[end..], Budget::File)?;
     if start < 4 { return Err(InvalidMetadata); }
     if end - start > 1048576 || start - 4 > 134217728 { return Err(Limit); }
-    let column = metadata(&bytes[start..end], field, start - 4, wanted)?;
+    let column = metadata(decimal, &bytes[start..end], field, start - 4, wanted)?;
     selected(wanted, &bytes[..start], column, max_pairs)
+}
+
+fn coefficients(dtype: DecimalType, units: &[Option<i64>]) -> Result<DecimalColumn, Error>
+    ensures { result ≡ specs.lp_coefficients dtype units.now }
+{
+    let mut amounts = DecimalColumn::new(dtype);
+    for unit in units {
+        if amounts.push_units(*unit).is_err() { return Err(InvalidPage); }
+    }
+    Ok(amounts)
+}
+
+fn amounts(dtype: DecimalType, lists: &NestedColumn) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_amounts dtype lists.now }
+{
+    let [level] = lists.levels() else { return Err(InvalidPage); };
+    let Some(Column::Int64(units)) = lists.flat_values() else { return Err(InvalidPage); };
+    let mut out = NestedColumn::decimal(coefficients(dtype, units)?);
+    match out.wrap_list(level.offsets().to_vec(), level.validity().to_vec()) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(InvalidPage),
+    }
+}
+
+/// Read an INT64-backed DECIMAL LIST with the requested precision and scale.
+/// Every leaf in the group must carry the same declaration.
+pub fn read_decimal_lists(bytes: &[u8], field: &str, dtype: DecimalType, max_pairs: usize) -> Result<NestedColumn, Error>
+    ensures { result ≡ specs.lp_decimal bytes.now field.now dtype max_pairs }
+{
+    if dtype.precision() < 10 { return Err(Error::UnsupportedType); }
+    let lists = read(Some(dtype), bytes, field, INT64, max_pairs)?;
+    amounts(dtype, &lists)
 }

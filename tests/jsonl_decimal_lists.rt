@@ -1,0 +1,102 @@
+use dataframe::{BatchError, Column, DecimalColumn, DecimalType, NestedColumn};
+use dataframe::jsonl::{Error, ListError, MAX_LINE_BYTES, read_decimal_lists, write_decimal_lists};
+
+fn ledger() {
+    let cents = DecimalType::new(18, 2).unwrap();
+    let wire = b"{}\r\n{\"x\":null}\n{\"x\":[]}\n{\"\\u0078\":[null,90071992547409.93,-0,2.5]}\n{\"x\":[-9999999999999999.99]}";
+    let expected = b"{\"x\":null}\n{\"x\":null}\n{\"x\":[]}\n{\"x\":[null,90071992547409.93,0.00,2.50]}\n{\"x\":[-9999999999999999.99]}\n";
+    let rows = read_decimal_lists(wire, "x", cents, 5, 5).unwrap();
+    assert_eq!(rows.levels()[0].validity(), &[false, false, true, true, true]);
+    assert_eq!(rows.levels()[0].offsets(), &[0, 0, 0, 0, 4, 5]);
+    let leaf = rows.decimal_values().unwrap();
+    assert_eq!(leaf.dtype(), cents);
+    assert_eq!(leaf.units(), &[None, Some(9007199254740993), Some(0), Some(250), Some(-999999999999999999)]);
+    let bytes = write_decimal_lists("x", &rows, expected.len()).unwrap();
+    assert_eq!(bytes.as_slice(), &expected[..]);
+    let copy = read_decimal_lists(&bytes, "x", cents, 5, 5).unwrap();
+    assert_eq!(copy.decimal_values().unwrap().units(), leaf.units());
+    assert_eq!(copy.levels()[0].validity(), rows.levels()[0].validity());
+    assert_eq!(copy.levels()[0].offsets(), rows.levels()[0].offsets());
+    assert_eq!(write_decimal_lists("x", &rows, expected.len() - 1), Err(ListError::Bytes { line: 5 }));
+    assert_eq!(read_decimal_lists(wire, "x", cents, 5, 4).unwrap_err(), ListError::Items { line: 5, index: 0 });
+    assert_eq!(read_decimal_lists(wire, "x", cents, 4, 5).unwrap_err(), ListError::Rows { line: 5 });
+}
+
+fn declarations() {
+    let scale = DecimalType::new(18, 18).unwrap();
+    let empty = read_decimal_lists(b"", "x", scale, 0, 0).unwrap();
+    assert_eq!(empty.decimal_values().unwrap().dtype(), scale);
+    assert!(write_decimal_lists("x", &empty, 0).unwrap().is_empty());
+    let missing = read_decimal_lists(b"{\"x\":[null]}", "x", scale, 1, 1).unwrap();
+    assert_eq!(missing.decimal_values().unwrap().dtype(), scale);
+    assert_eq!(missing.decimal_values().unwrap().units(), &[None]);
+    let wire = "{\"金\\\"\":[-0.000000000000000001]}\n";
+    let tiny = read_decimal_lists(wire.as_bytes(), "金\"", scale, 1, 1).unwrap();
+    assert_eq!(tiny.decimal_values().unwrap().units(), &[Some(-1)]);
+    assert_eq!(write_decimal_lists("金\"", &tiny, wire.len()).unwrap().as_slice(), wire.as_bytes());
+    let whole = DecimalType::new(18, 0).unwrap();
+    let n = b"{\"x\":[999999999999999999]}\n";
+    let rows = read_decimal_lists(n, "x", whole, 1, 1).unwrap();
+    assert_eq!(write_decimal_lists("x", &rows, n.len()).unwrap().as_slice(), &n[..]);
+}
+
+fn invalid() {
+    let t = DecimalType::new(4, 2).unwrap();
+    for bad in ["100", "-100", "1.000", "0e0", "true", "\"1.25\""] {
+        let input = format!("{{}}\n{{\"x\":[null,{}]}}", bad);
+        assert_eq!(read_decimal_lists(input.as_bytes(), "x", t, 2, 2).unwrap_err(),
+            ListError::Element { line: 2, field: "x".into(), index: 1 });
+    }
+    assert_eq!(read_decimal_lists(b"{\"x\":[01]}", "x", t, 1, 1).unwrap_err(),
+        ListError::Json(Error::Syntax { line: 1, column: 8 }));
+    assert_eq!(read_decimal_lists(b"{\"x\":[false]}", "x", t, 1, 0).unwrap_err(),
+        ListError::Items { line: 1, index: 0 });
+    for bad in ["1.", "1e", "+2", "null,", "[1]", "\"\\uD800\""] {
+        let input = format!("{{\"x\":[{}]}}", bad);
+        match read_decimal_lists(input.as_bytes(), "x", t, 1, 2) {
+            Err(ListError::Json(Error::Syntax { line: 1, column })) => assert!(column >= 7),
+            _ => panic!("malformed decimal array accepted"),
+        }
+    }
+    assert_eq!(read_decimal_lists(b"{\"y\":[]}", "x", t, 1, 0).unwrap_err(),
+        ListError::Json(Error::UnknownField { line: 1, field: "y".into() }));
+    assert_eq!(read_decimal_lists(b"{\"x\":[],\"\\u0078\":[]}", "x", t, 1, 0).unwrap_err(),
+        ListError::Json(Error::DuplicateField { line: 1, field: "x".into() }));
+    assert_eq!(read_decimal_lists(b"{\"x\":1}", "x", t, 1, 0).unwrap_err(),
+        ListError::Json(Error::Conversion { line: 1, field: "x".into() }));
+    assert_eq!(read_decimal_lists(b"{}\n\xff", "x", t, 2, 0).unwrap_err(),
+        ListError::Json(Error::InvalidUtf8 { line: 2 }));
+    let wrong = ListError::Json(Error::UnsupportedType { field: "x".into() });
+    let mut ints = NestedColumn::flat(Column::Int64(vec![]));
+    ints.wrap_list(vec![0], vec![]).unwrap();
+    assert_eq!(write_decimal_lists("x", &ints, 0), Err(wrong));
+    let mut leaf = DecimalColumn::new(t);
+    leaf.push_units(None).unwrap();
+    let mut masked = NestedColumn::decimal(leaf);
+    assert_eq!(write_decimal_lists("", &masked, 0), Err(ListError::Json(Error::Schema(BatchError::EmptyName(0)))));
+    masked.wrap_list(vec![0, 0, 1], vec![true, false]).unwrap();
+    assert_eq!(write_decimal_lists("x", &masked, 128), Err(ListError::Masked { line: 2 }));
+    masked.wrap_list(vec![0, 2], vec![true]).unwrap();
+    assert_eq!(write_decimal_lists("x", &masked, 128), Err(ListError::Json(Error::UnsupportedType { field: "x".into() })));
+}
+
+fn width() {
+    let t = DecimalType::new(1, 0).unwrap();
+    let rows = read_decimal_lists(b"{\"x\":[]}", "x", t, 1, 0).unwrap();
+    let field = "x".repeat(MAX_LINE_BYTES - 7);
+    let bytes = write_decimal_lists(&field, &rows, MAX_LINE_BYTES + 1).unwrap();
+    assert_eq!(bytes.len(), MAX_LINE_BYTES + 1);
+    assert_eq!(read_decimal_lists(&bytes, &field, t, 1, 0).unwrap().len(), 1);
+    assert_eq!(write_decimal_lists(&"x".repeat(MAX_LINE_BYTES - 6), &rows, usize::MAX),
+        Err(ListError::Json(Error::LineTooLarge { line: 1 })));
+    assert_eq!(read_decimal_lists(&vec![32; MAX_LINE_BYTES + 1], "x", t, 1, 0).unwrap_err(),
+        ListError::Json(Error::LineTooLarge { line: 1 }));
+}
+
+fn main() {
+    ledger();
+    declarations();
+    invalid();
+    width();
+    println!("ok exact JSON decimal lists, nullable layout, paths and budgets");
+}
