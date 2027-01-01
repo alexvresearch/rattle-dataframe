@@ -2128,6 +2128,11 @@ The [Zstandard crate](zstd/src/lib.rt) proves that in-memory frame encoding
 and decoding terminate. Its [loop measures](zstd/proofs/Invariants.antt)
 also cover malformed input. External dictionaries remain unsupported.
 
+The [Parquet byte codecs](dataframe_codecs/src/lib.rt) also prove
+termination for Snappy blocks, gzip members, DEFLATE and checksums.
+The [measures](dataframe_codecs/proofs/Invariants.antt) cover in-memory
+processing, including inputs that the decoder rejects.
+
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
