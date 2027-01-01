@@ -2209,20 +2209,25 @@ The [typed forward windows](dataframe_frame/src/forward.rt) and
 `DataFrame::rows` prove termination and panic freedom. The final
 window flush counts how many entries remain to be emitted.
 
-The typed frame also proves termination for `new`, `len`, [`head`,
-`tail` and `slice`](dataframe_frame/src/rows.rt), and
-[ungrouped `shift`](dataframe_frame/src/offset.rt). This includes
-negative periods. The offset helpers that compute integer differences
-terminate on their input slices. The public difference methods do not
-yet have termination proofs.
+The typed frame also proves termination for these operations.
 
-The typed frame proves termination for `into_rows`, `is_empty`, `select`,
-[equality joins](dataframe_frame/src/join.rt) and
-[as-of joins](dataframe_frame/src/asof.rt). For a concrete call, the
-selectors and the methods of the trait bounds must also finish. This
-includes key comparisons and dropping keys and captured values. The
-proof does not establish those properties for arbitrary user code.
-An equality join can still emit every pair of rows.
+- [Row operations](dataframe_frame/src/rows.rt) include slicing, concatenation,
+  deduplication, optional and fallible projections, and dropping or filling
+  missing values.
+- [Offsets](dataframe_frame/src/offset.rt) include grouped and ungrouped
+  shifts and integer differences, including negative periods. The proof also
+  covers `transform_by`.
+- [Keyed operations](dataframe_frame/src/lib.rt) include sorting, partitioning,
+  `left_join` and `group_sum`. Termination includes returning an error on
+  a duplicate right key or a sum overflow.
+- The proofs also cover construction, length and emptiness queries,
+  `into_rows`, `select`, `filter`, [equality joins](dataframe_frame/src/join.rt)
+  and [as-of joins](dataframe_frame/src/asof.rt).
+
+For a concrete call, your callbacks and the methods of the trait bounds
+must finish. This includes key comparisons, cloning values and dropping
+captured values. The proof does not establish those properties for
+arbitrary user code. An equality join can still emit every pair of rows.
 
 [Grouped fills](dataframe_frame/src/fill.rt) and
 [linear interpolation](dataframe_frame/src/interpolate.rt) prove
