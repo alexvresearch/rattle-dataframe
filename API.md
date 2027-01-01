@@ -2163,6 +2163,13 @@ The [typed forward windows](dataframe_frame/src/forward.rt) and
 `DataFrame::rows` prove termination and panic freedom. The final
 window flush counts how many entries remain to be emitted.
 
+The typed frame also proves termination for `new`, `len`, [`head`,
+`tail` and `slice`](dataframe_frame/src/rows.rt), and
+[ungrouped `shift`](dataframe_frame/src/offset.rt). This includes
+negative periods. The offset helpers that compute integer differences
+terminate on their input slices. The public difference methods still
+call a user-supplied projection.
+
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
