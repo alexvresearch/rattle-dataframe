@@ -44,10 +44,15 @@ sample, use `df.weighted_sample(&weights, &tickets)`.
 The [sampler](dataframe_frame/src/weighted.rt) returns `WeightError` for
 mismatched lengths, a total above `u64::MAX`, zero total weight or an
 out-of-range ticket. An invalid ticket reports its draw position and
-discards the partial result. The [proof](dataframe_frame/proofs/Weighted.antt)
-relates successful draws to their positive weights and ticket intervals.
-The [tests](tests/weighted_sample.rt) check the failure variants and the
-positions in their diagnostics.
+discards the partial result. The [contracts](dataframe_frame/src/weighted.rt)
+guarantee success when the lengths match, the weight sum is in
+`1..=u64::MAX` and every ticket is below that sum. Each draw selects a
+row with positive weight whose interval contains the ticket.
+
+The [error contracts](dataframe_frame/specs/Weighted.antt) identify the
+first row that makes the sum overflow or the first invalid ticket after
+the weights pass validation. The [tests](tests/weighted_sample.rt) cover
+both positions and check the order of repeated draws.
 
 ## Transformations
 

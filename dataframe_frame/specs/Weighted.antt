@@ -3,6 +3,8 @@ from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.dataframe_frame.specs.Joins use row_at
 from RattleOwnership.References use RefValue
 from native.List use get_elem?
+from Rattle.dataframe_frame.types use weighted-WeightError
+from std.Logic use ◌⊎◌
 
 -- The sum of all weights.
 abbrev pub mass : List ℕ → ℕ
@@ -15,6 +17,23 @@ abbrev pub mass_before : List ℕ → ℕ → ℕ
 mass_before _ zero = 0
 mass_before [] (suc _) = 0
 mass_before (weight ∷ rest) (suc i) = weight + mass_before rest i
+
+-- The prefix ending just before the reported row fits. Including that
+-- row crosses the limit, so no earlier prefix could have overflowed.
+abbrev pub FirstOverflow : List ℕ → ℕ → Type 0
+FirstOverflow weights row = (mass_before weights row < 18446744073709551616)
+  × (18446744073709551616 ≤ mass_before weights (suc row))
+
+-- Weight checks run before any tickets are read.
+abbrev pub WeightFault : ℕ → List ℕ → weighted-WeightError → Type 0
+WeightFault n weights error = elim error [
+    weighted-WeightError.Lengths rows count ↦
+      (rows ≡ n) × (count ≡ length weights) × (n ≡ length weights → ⊥)
+  | weighted-WeightError.Overflow row ↦
+      (n ≡ length weights) × (row < n) × (18446744073709551616 ≤ mass weights) × FirstOverflow weights row
+  | weighted-WeightError.ZeroTotal ↦ (n ≡ length weights) × (mass weights ≡ 0)
+  | weighted-WeightError.Ticket _ _ _ ↦ ⊥
+  ]
 
 mod _ {T : Type 0} where
   -- Each row after the total of the weights through it, starting from `past`.
@@ -33,7 +52,7 @@ mod _ {T : Type 0} where
   abbrev pub Cumulated : List T → List ℕ → Result (List (ℕ × RefValue T) × ℕ) ℕ → Type 0
   Cumulated rows weights result = elim result [
       Ok made ↦ (made.0 ≡ cumulative 0 weights rows) × (made.1 ≡ mass weights) × (mass weights < 18446744073709551616)
-    | Err row ↦ (row < length weights) × (18446744073709551616 ≤ mass weights)
+    | Err row ↦ (row < length weights) × (18446744073709551616 ≤ mass weights) × FirstOverflow weights row
     ]
 
   -- The ticket is below the end of entry i and not below the end of the one before it.
@@ -55,6 +74,36 @@ mod _ {T : Type 0} where
       None ↦ (0 < length entries → end_at entries (length entries - 1) ≤ ticket)
     | Some row ↦ Drew entries ticket row
     ]
+
+  -- Every ticket before the rejected position drew a row.
+  abbrev pub Accepted : List (ℕ × RefValue T) → List ℕ → ℕ → Type 0
+  Accepted _ _ zero = Unit
+  Accepted _ [] (suc _) = ⊥
+  Accepted entries (ticket ∷ rest) (suc i) =
+    (row : RefValue T) × Drew entries ticket row × Accepted entries rest i
+
+  abbrev pub Miss : List (ℕ × RefValue T) → List ℕ → ℕ → Type 0
+  Miss entries tickets i = Accepted entries tickets i ×
+    ((ticket : ℕ) → get_elem? tickets i ≡ Some ticket → Drawn entries ticket None)
+
+  abbrev pub EndsAt : List (ℕ × RefValue T) → ℕ → Type 0
+  EndsAt entries total = (0 < length entries) × (end_at entries (length entries - 1) ≡ total)
+
+  abbrev pub TicketFault : List (ℕ × RefValue T) → ℕ → List ℕ → weighted-WeightError → Type 0
+  TicketFault entries total tickets error = elim error [
+      weighted-WeightError.Lengths _ _ ↦ ⊥
+    | weighted-WeightError.Overflow _ ↦ ⊥
+    | weighted-WeightError.ZeroTotal ↦ ⊥
+    | weighted-WeightError.Ticket draw ticket limit ↦
+        (draw < length tickets) × (get_elem? tickets draw ≡ Some ticket) × (limit ≡ total)
+        × Accepted entries tickets draw × (EndsAt entries total → total ≤ ticket)
+    ]
+
+  abbrev pub SampleFault : List T → List ℕ → List ℕ → weighted-WeightError → Type 0
+  SampleFault rows weights tickets error = WeightFault (length rows) weights error ⊎
+    ((length rows ≡ length weights) × (0 < mass weights) × (mass weights < 18446744073709551616)
+     × TicketFault (cumulative 0 weights rows) (mass weights) tickets error
+     × EndsAt (cumulative 0 weights rows) (mass weights))
 
   -- One row after `done` for each ticket, in order.
   abbrev pub Draws : List (ℕ × RefValue T) → List ℕ → (done answer : List (RefValue T)) → Type 0
