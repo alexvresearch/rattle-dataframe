@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Align two batches](API.md#align-two-batches-on-both-axes) to the left
+  labels, the right labels or the labels shared by both. Each method
+  selects rows and payload columns together.
+
 - [Sample rows with replacement](API.md#weighted-sampling-with-replacement)
   using integer weights and caller-supplied tickets. Reuse the cumulative
   weights across samples without cloning rows. The contracts guarantee

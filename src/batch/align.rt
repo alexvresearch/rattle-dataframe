@@ -48,6 +48,17 @@ fn payload(keys: &[&str], table: &[(String, Column)]) -> Vec<(String, DataType)>
     out
 }
 
+// The left payload names that the right batch has too, in left order.
+fn shared(keys: &[&str], table: &[(String, Column)], other: &RecordBatch) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.axis_common keys.now table.now other.now.columns }
+{
+    let mut out = Vec::new();
+    for (name, column) in table {
+        if !among(keys, name) && other.column(name).is_some() { out.push((name.clone(), column.data_type())); }
+    }
+    out
+}
+
 fn same_names(a: &[(String, DataType)], b: &[(String, DataType)]) -> bool
     ensures { result ≡ specs.axis_names a.now b.now }
 {
@@ -150,6 +161,26 @@ fn paired(left: &RecordBatch, right: &RecordBatch, keys: &[&str]) -> Result<(boo
     Ok((false, (fill(a, &both)?, fill(b, &both)?)))
 }
 
+// Left and inner joins already emit rows in left order, so no sort follows.
+// `fields` names the payload that both results keep.
+fn matched(left: &RecordBatch, right: &RecordBatch, keys: &[&str], kind: NamedJoin, fields: Vec<(String, DataType)>)
+    -> Result<(RecordBatch, RecordBatch), JoinError>
+    ensures {
+        elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+          ≡ specs.axis_matched kind left.now.columns right.now.columns keys.now fields
+    }
+{
+    let lhs = left.project(keys).map_err(|error| JoinError::Batch(error))?;
+    let rhs = right.project(keys).map_err(|error| JoinError::Batch(error))?;
+    let both = layout(lhs.columns(), fields);
+    if identical(lhs.columns(), rhs.columns()) {
+        return Ok((fill(left.clone(), &both)?, fill(right.clone(), &both)?));
+    }
+    let a = left.join_on(&rhs, keys, kind)?;
+    let b = lhs.join_on(right, keys, kind)?;
+    Ok((fill(a, &both)?, fill(b, &both)?))
+}
+
 fn ascending<'a>(keys: &[&'a str]) -> Vec<SortKey<'a>>
     ensures { result ≡ specs.axis_order keys.now }
 {
@@ -174,5 +205,39 @@ impl RecordBatch {
         let first = a.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
         let second = b.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
         Ok((first, second))
+    }
+
+    /// Align both axes to this batch. Rows keep left order, with repeated
+    /// matches in right order, and the payload columns are the left ones.
+    pub fn align_left(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_left self.now.columns right.now.columns keys.now
+        }
+    {
+        matched(self, right, keys, NamedJoin::Left, payload(keys, self.columns()))
+    }
+
+    /// Align both axes to the right batch. This is `right.align_left(self)`
+    /// with the results returned in the original left, right order.
+    pub fn align_right(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_right self.now.columns right.now.columns keys.now
+        }
+    {
+        let (second, first) = right.align_left(self, keys)?;
+        Ok((first, second))
+    }
+
+    /// Keep matching rows and shared payload names, both in left order.
+    /// Repeated matches follow right order. Identical non-floating axes keep every row.
+    pub fn align_inner(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_inner self.now.columns right.now.columns keys.now
+        }
+    {
+        matched(self, right, keys, NamedJoin::Inner, shared(keys, self.columns(), right))
     }
 }

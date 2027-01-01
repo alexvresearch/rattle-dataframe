@@ -832,6 +832,34 @@ can precede the `JoinError::Batch` for an unsupported floating key.
 [The alignment test](tests/align.rt) shows two payloads on rows
 `b, a` and `c, b` aligned to `a, b, c`.
 
+`align_left`, `align_right` and `align_inner` take the same arguments and
+return the same pair of batches. Each mode selects rows and payload columns
+together, and none of them sorts.
+
+| Method | Row order when axes differ | Payload names and order |
+| --- | --- | --- |
+| `align_left` | Left rows, with repeated matches in right order | Left |
+| `align_right` | Right rows, with repeated matches in left order | Right |
+| `align_inner` | Matching left rows, with repeated matches in right order | Names on both sides, in left order |
+
+For rows `b, a` and `c, b`, these give `b, a`, then `c, b`, then `b`.
+Shared names keep each side's values and types. A column missing from one
+side has the other side's type and all nulls. An inner alignment with no
+shared payload returns just the keys.
+
+Identical non-floating axes keep every row in place in all three modes,
+including duplicates and null keys. On differing axes a null key never matches.
+`align_left` and `align_right` keep it as an unmatched row of the leading
+side, and `align_inner` drops it. pandas instead matches missing labels to
+each other.
+
+`align_right` is `right.align_left(&left, keys)` with the two results
+exchanged. Its keys therefore have the right batch's types, and it checks
+the right batch's key names first. For differing axes, key compatibility
+and the row limit follow `join_on`. These three methods always use join
+matching for floating keys. NaN matches nothing. Two copies of the same
+floating key on each side give four matches, even on identical inputs.
+
 ### Slice a named row index
 
 `with_index` takes ownership of a batch and records its level names in
