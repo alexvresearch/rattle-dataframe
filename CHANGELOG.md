@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Prove that every function in [`dataframe_calendar`](dataframe_calendar/src/lib.rt)
+  finishes, including parsers and paged calendar grids. The results and error
+  handling are unchanged.
+
 - Show how to [get the rows of a pandas merge](docs/named-joins.md#get-the-rows-of-a-pandas-merge),
   which matches missing keys with each other, and test the joins against its output.
 

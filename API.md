@@ -2052,6 +2052,12 @@ integer, not to shift too far and not to lose bits in a cast. The
 [dataframe_calendar](dataframe_calendar/src/lib.rt), [dataframe_floats](dataframe_floats/src/lib.rt) and
 [dataframe_texts](dataframe_texts/src/lib.rt) crates are proved not to panic.
 
+Every function in `dataframe_calendar` is also proved to finish. This covers
+date and timestamp parsing, zone names, calendar windows and paged grids.
+The [loop measures](dataframe_calendar/proofs/Invariants.antt) count the
+bytes left to read or the rows left on the page. A call can still return
+an error such as `InvalidDate`. The proof gives no time bound.
+
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
