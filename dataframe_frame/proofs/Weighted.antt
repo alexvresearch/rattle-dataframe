@@ -1,0 +1,78 @@
+-- The code searches running totals. Here those totals are related back to the
+-- weights: every drawn row has a positive weight, its interval holds the ticket,
+-- and it is the row of the input at the same position as that weight.
+mod Weighted where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dataframe_frame.specs use Bracket, Draws, Drew, Each, Lands, cumulative, end_at, held_row, mass_before, row_at
+from RattleGenerated.Prelude use Some
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+add-assoc : (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+add-assoc _ _ _ = omega
+
+one-less : (n : ℕ) → suc n - 1 ≡ n
+one-less _ = omega
+
+-- A position with a weight adds exactly that weight.
+pub mass-step : (weights : List ℕ) (i : ℕ) → i < length weights
+  → (weight : ℕ) × (get_elem? weights i ≡ Some weight) × (mass_before weights (suc i) ≡ mass_before weights i + weight)
+mass-step [] _ low = absurd (omega low)
+mass-step (weight ∷ _) zero _ = (weight, refl, omega)
+mass-step (_ ∷ rest) (suc i) low =
+  let (weight, at, grows) = mass-step rest i (omega low) in
+  (weight, at, omega only grows)
+
+mod _ {T : Type 0} where
+  length-cumulative : (weights : List ℕ) (rows : List T) (past : ℕ) → length rows ≡ length weights
+    → length (cumulative past weights rows) ≡ length weights
+  length-cumulative [] _ _ _ = refl
+  length-cumulative (_ ∷ _) [] _ same = absurd (omega same)
+  length-cumulative (weight ∷ weights) (_ ∷ rows) past same =
+    ap suc (length-cumulative weights rows (past + weight) (omega same))
+
+  end-at : (weights : List ℕ) (rows : List T) (past i : ℕ) → length rows ≡ length weights → i < length weights
+    → end_at (cumulative past weights rows) i ≡ past + mass_before weights (suc i)
+  end-at [] _ _ _ _ low = absurd (omega low)
+  end-at (_ ∷ _) [] _ _ same _ = absurd (omega same)
+  end-at (_ ∷ _) (_ ∷ _) _ zero _ _ = omega
+  end-at (weight ∷ weights) (_ ∷ rows) past (suc i) same low =
+    end-at weights rows (past + weight) i (omega same) (omega low)
+      ∙ add-assoc past weight (mass_before weights (suc i))
+
+  held-at : (weights : List ℕ) (rows : List T) (past i : ℕ) → length rows ≡ length weights
+    → held_row (cumulative past weights rows) i ≡ row_at rows i
+  held-at [] [] _ _ _ = refl
+  held-at [] (_ ∷ _) _ _ same = absurd (omega same)
+  held-at (_ ∷ _) [] _ _ same = absurd (omega same)
+  held-at (_ ∷ _) (_ ∷ _) _ zero _ = refl
+  held-at (weight ∷ weights) (_ ∷ rows) past (suc i) same = held-at weights rows (past + weight) i (omega same)
+
+  starts : (weights : List ℕ) (rows : List T) (ticket i : ℕ) → length rows ≡ length weights → i < length weights
+    → (0 < i → end_at (cumulative 0 weights rows) (i - 1) ≤ ticket) → mass_before weights i ≤ ticket
+  starts _ _ _ zero _ _ _ = omega
+  starts weights rows ticket (suc i) same low below =
+    let before : end_at (cumulative 0 weights rows) i ≤ ticket =
+      subst (λ at. end_at (cumulative 0 weights rows) at ≤ ticket) (one-less i) (below (omega)) in
+    omega only (before, end-at weights rows 0 i same (omega only low))
+
+  -- One draw from the table built for these weights and rows.
+  pub drew-lands : (weights : List ℕ) (rows : List T) (ticket : ℕ) (row : RefValue T)
+    → length rows ≡ length weights → Drew (cumulative 0 weights rows) ticket row → Lands weights rows ticket row
+  drew-lands weights rows ticket row same (i, (inside, below, above), found) =
+    let low : i < length weights = subst (λ n. i < n) (length-cumulative weights rows 0 same) inside in
+    let upper : ticket < mass_before weights (suc i) = omega only (above, end-at weights rows 0 i same low) in
+    let lower : mass_before weights i ≤ ticket = starts weights rows ticket i same low below in
+    let (weight, at, grows) = mass-step weights i low in
+    (i, weight, at, omega only (grows, lower, upper), lower, upper, sym (held-at weights rows 0 i same) ∙ found)
+
+  -- Every row of a sample, each for its own ticket.
+  pub draws-land : (weights : List ℕ) (rows : List T) → length rows ≡ length weights
+    → (tickets : List ℕ) (done answer : List (RefValue T)) → Draws (cumulative 0 weights rows) tickets done answer
+    → (tail : List (RefValue T)) × (answer ≡ done ++ tail) × Each (Lands weights rows) tickets tail
+  draws-land _ _ _ [] done _ (is, _) = ([], is ∙ sym (append-nil done), tt)
+  draws-land weights rows same (ticket ∷ rest) done answer (row, drew, more) =
+    let (tail, is, landed) = draws-land weights rows same rest (done ++ [ row ]) answer more in
+    (row ∷ tail, is ∙ append_assoc done [ row ] tail, (drew-lands weights rows ticket row same drew, landed))

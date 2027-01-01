@@ -1,0 +1,129 @@
+use dataframe::{DataFrame, WeightError};
+
+// Not Clone, so a sample can only borrow its rows.
+#[derive(Debug, PartialEq, Drop)]
+struct Item(i64);
+
+fn middle_row_with_replacement() {
+    let df = DataFrame::new(vec![Item(10), Item(20), Item(30)]);
+    let r = df.rows();
+    let table = df.weighted_rows(&[0, 1, 0]).unwrap();
+    assert_eq!(table.total(), 1);
+    let picked = table.sample(&[0, 0, 0]).unwrap();
+    assert_eq!(picked.rows(), &[&r[1], &r[1], &r[1]]);
+    let direct = df.weighted_sample(&[0, 1, 0], &[0, 0, 0]).unwrap();
+    assert_eq!(direct.rows(), &[&r[1], &r[1], &r[1]]);
+}
+
+fn interval_boundaries() {
+    let df = DataFrame::new(vec![Item(0), Item(1), Item(2), Item(3), Item(4), Item(5)]);
+    let r = df.rows();
+    // Zero weights before, between and after the positive ones.
+    let table = df.weighted_rows(&[0, 2, 0, 3, 1, 0]).unwrap();
+    assert_eq!(table.total(), 6);
+    let picked = table.sample(&[0, 1, 2, 4, 5, 0]).unwrap();
+    assert_eq!(picked.rows(), &[&r[1], &r[1], &r[3], &r[3], &r[4], &r[1]]);
+    // The table is reusable, and no tickets give no rows.
+    assert_eq!(table.sample(&[3]).unwrap().rows(), &[&r[3]]);
+    assert_eq!(table.sample(&[]).unwrap().len(), 0);
+}
+
+// Every ticket, for every small weight vector, against expanding each weight
+// into that many copies of its row number.
+fn every_small_distribution() {
+    for a in 0u64..4 {
+        for b in 0u64..4 {
+            for c in 0u64..4 {
+                for d in 0u64..4 {
+                    for e in 0u64..3 {
+                        let weights = [a, b, c, d, e];
+                        let df = DataFrame::new(vec![0usize, 1, 2, 3, 4]);
+                        let mut expected: Vec<usize> = Vec::new();
+                        let mut tickets: Vec<u64> = Vec::new();
+                        for row in 0usize..5 {
+                            for _copy in 0u64..weights[row] {
+                                tickets.push(expected.len() as u64);
+                                expected.push(row);
+                            }
+                        }
+                        if expected.len() == 0 {
+                            assert_eq!(df.weighted_rows(&weights).unwrap_err(), WeightError::ZeroTotal);
+                        } else {
+                            let table = df.weighted_rows(&weights).unwrap();
+                            assert_eq!(table.total(), expected.len() as u64);
+                            let picked = table.sample(&tickets).unwrap();
+                            assert_eq!(picked.len(), expected.len());
+                            for i in 0usize..expected.len() {
+                                assert_eq!(*picked.rows()[i], expected[i]);
+                            }
+                            let total = table.total();
+                            assert_eq!(
+                                table.sample(&[total]).unwrap_err(),
+                                WeightError::Ticket { draw: 0, ticket: total, total },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn largest_total() {
+    let df = DataFrame::new(vec![Item(1), Item(2)]);
+    let r = df.rows();
+    let table = df.weighted_rows(&[u64::MAX - 1, 1]).unwrap();
+    assert_eq!(table.total(), u64::MAX);
+    let picked = table.sample(&[0, u64::MAX - 2, u64::MAX - 1]).unwrap();
+    assert_eq!(picked.rows(), &[&r[0], &r[0], &r[1]]);
+    assert_eq!(
+        table.sample(&[u64::MAX]).unwrap_err(),
+        WeightError::Ticket { draw: 0, ticket: u64::MAX, total: u64::MAX },
+    );
+}
+
+fn failures() {
+    let df = DataFrame::new(vec![Item(1), Item(2), Item(3)]);
+    assert_eq!(
+        df.weighted_rows(&[1, 2]).unwrap_err(),
+        WeightError::Lengths { rows: 3, weights: 2 },
+    );
+    assert_eq!(
+        df.weighted_rows(&[1, 2, 3, 4]).unwrap_err(),
+        WeightError::Lengths { rows: 3, weights: 4 },
+    );
+    // Lengths are checked before the weights are added.
+    assert_eq!(
+        df.weighted_rows(&[u64::MAX, 1]).unwrap_err(),
+        WeightError::Lengths { rows: 3, weights: 2 },
+    );
+    assert_eq!(df.weighted_rows(&[u64::MAX, 1, 0]).unwrap_err(), WeightError::Overflow(1));
+    assert_eq!(df.weighted_rows(&[1, 0, u64::MAX]).unwrap_err(), WeightError::Overflow(2));
+    assert_eq!(df.weighted_rows(&[0, 0, 0]).unwrap_err(), WeightError::ZeroTotal);
+    // The first bad ticket is reported, and the good ones before it are dropped.
+    assert_eq!(
+        df.weighted_sample(&[1, 1, 1], &[2, 3, 9]).unwrap_err(),
+        WeightError::Ticket { draw: 1, ticket: 3, total: 3 },
+    );
+    assert_eq!(
+        df.weighted_sample(&[0, 1, 0], &[1]).unwrap_err(),
+        WeightError::Ticket { draw: 0, ticket: 1, total: 1 },
+    );
+    assert_eq!(df.weighted_sample(&[0, 0, 0], &[]).unwrap_err(), WeightError::ZeroTotal);
+
+    let empty: DataFrame<Item> = DataFrame::new(vec![]);
+    assert_eq!(empty.weighted_rows(&[]).unwrap_err(), WeightError::ZeroTotal);
+    assert_eq!(
+        empty.weighted_rows(&[1]).unwrap_err(),
+        WeightError::Lengths { rows: 0, weights: 1 },
+    );
+}
+
+fn main() {
+    middle_row_with_replacement();
+    interval_boundaries();
+    every_small_distribution();
+    largest_total();
+    failures();
+    println!("ok weighted sampling with replacement, interval boundaries and failures");
+}

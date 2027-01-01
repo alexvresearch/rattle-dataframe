@@ -1,0 +1,187 @@
+//! Weighted row sampling with replacement, driven by tickets from the caller.
+use crate::DataFrame;
+
+ghost { from std.List use [] };
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum WeightError {
+    /// There must be exactly one weight for each row.
+    Lengths { rows: usize, weights: usize },
+    /// The running total first leaves the range of a u64 at this row.
+    Overflow(usize),
+    /// No row has a positive weight. This includes an empty table.
+    ZeroTotal,
+    /// The first ticket outside of [0, total), at this position among the tickets.
+    Ticket { draw: usize, ticket: u64, total: u64 },
+}
+
+/// The cumulative distribution of one weight per row. It borrows the rows,
+/// copies what it needs of the weights and can be sampled any number of times.
+#[derive(Debug, Drop)]
+pub struct WeightedRows<'a, T> {
+    // Each row after the total of the weights through it.
+    entries: Vec<(u64, &'a T)>,
+    total: u64,
+}
+
+/// Pair each row with its running total. An error is the row that overflows.
+#[total]
+#[never_panics]
+fn cumulate<'a, T: Drop>(rows: &'a [T], weights: &[u64]) -> Result<(Vec<(u64, &'a T)>, u64), usize>
+    requires paired { length rows.now ≡ length weights.now }
+    ensures { specs.Cumulated rows.now weights.now result }
+{
+    let mut left = weights;
+    let mut rest = rows;
+    let mut total = 0u64;
+    let mut entries = Vec::new();
+    while let Some((weight, more)) = left.split_first() {
+        let Some((row, others)) = rest.split_first() else { break; };
+        if *weight > u64::MAX - total { return Err(entries.len()); }
+        total += *weight;
+        entries.push((total, row));
+        left = more;
+        rest = others;
+    }
+    Ok((entries, total))
+}
+
+#[total]
+#[never_panics]
+fn end_of<T: Drop>(entries: &[(u64, &T)], index: usize) -> u64
+    requires inside { index < length entries.now }
+    ensures { result ≡ specs.end_at entries.now index }
+{
+    entries[index].0
+}
+
+/// Binary search for the entry whose half-open interval holds the ticket.
+/// An entry of weight zero has an empty interval, so it is never the answer.
+#[total]
+#[never_panics]
+fn locate<T: Drop>(entries: &[(u64, &T)], ticket: u64) -> Option<usize>
+    ensures { specs.Located entries.now ticket result }
+{
+    let len = entries.len();
+    if len == 0 { return None; }
+    let mut low = 0usize;
+    let mut high = len - 1;
+    if ticket >= end_of(entries, high) { return None; }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if end_of(entries, middle) <= ticket {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Some(low)
+}
+
+#[total]
+#[never_panics]
+fn draw<'a, T: Drop>(entries: &[(u64, &'a T)], ticket: u64) -> Option<&'a T>
+    ensures { specs.Drawn entries.now ticket result }
+{
+    match locate(entries, ticket) {
+        Some(index) => Some(entries[index].1),
+        None => None,
+    }
+}
+
+/// One row for each ticket. An error is the position of the first bad ticket.
+#[total]
+#[never_panics]
+fn draw_all<'a, T: Drop>(entries: &[(u64, &'a T)], tickets: &[u64]) -> Result<Vec<&'a T>, usize>
+    ensures count { elim result [ Ok rows ↦ length rows ≡ length tickets.now | Err draw ↦ draw < length tickets.now ] }
+    ensures draws { elim result [ Ok rows ↦ specs.Draws entries.now tickets.now [] rows | Err _ ↦ ⊤ ] }
+{
+    let mut rows = Vec::new();
+    for ticket in tickets {
+        let Some(row) = draw(entries, *ticket) else { return Err(rows.len()); };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+impl<'a, T: Drop> WeightedRows<'a, T> {
+    /// The sum of the weights, which is positive. Valid tickets are below it.
+    #[total]
+    #[never_panics]
+    pub fn total(&self) -> u64
+        ensures { result ≡ self.now.total }
+    {
+        self.total
+    }
+
+    /// Borrow one row for each ticket, in ticket order. Rows can repeat.
+    ///
+    /// A row of weight w is chosen by exactly w of the tickets in [0, total).
+    /// Tickets drawn independently and uniformly from that range therefore
+    /// sample with replacement in proportion to the weights. Nothing here
+    /// generates random numbers. A ticket outside of the range is
+    /// an error, and no partial sample is returned.
+    #[total]
+    #[never_panics]
+    pub fn sample(&self, tickets: &[u64]) -> Result<DataFrame<&'a T>, WeightError>
+        ensures count { elim result [ Ok table ↦ length table.rows ≡ length tickets.now | Err _ ↦ ⊤ ] }
+        ensures draws {
+            elim result [ Ok table ↦ specs.Draws self.now.entries tickets.now [] table.rows | Err _ ↦ ⊤ ]
+        }
+    {
+        match draw_all(&self.entries, tickets) {
+            Ok(rows) => Ok(DataFrame::new(rows)),
+            Err(draw) => Err(WeightError::Ticket { draw, ticket: tickets[draw], total: self.total }),
+        }
+    }
+}
+
+impl<T: Drop> DataFrame<T> {
+    /// Accumulate one nonnegative weight per row, for repeated sampling.
+    /// Lengths are checked first, then overflow, then a zero total.
+    #[total]
+    #[never_panics]
+    pub fn weighted_rows<'a>(&'a self, weights: &[u64]) -> Result<WeightedRows<'a, T>, WeightError>
+        ensures ready {
+            elim result [
+              Ok table ↦ (table.entries ≡ specs.cumulative 0 weights.now self.now.rows)
+                × (table.total ≡ specs.mass weights.now)
+                × (length weights.now ≡ length self.now.rows)
+                × (0 < table.total)
+            | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let rows = self.rows();
+        if weights.len() != rows.len() {
+            return Err(WeightError::Lengths { rows: rows.len(), weights: weights.len() });
+        }
+        match cumulate(rows, weights) {
+            Err(row) => Err(WeightError::Overflow(row)),
+            Ok((entries, total)) => {
+                if total == 0 { return Err(WeightError::ZeroTotal); }
+                Ok(WeightedRows { entries, total })
+            }
+        }
+    }
+
+    /// Sample one borrowed row per ticket with replacement. Draw each
+    /// ticket uniformly from [0, total), where total is the sum of the weights.
+    /// Use weighted_rows to get the checked total or to sample more than once.
+    #[total]
+    #[never_panics]
+    pub fn weighted_sample<'a>(
+        &'a self, weights: &[u64], tickets: &[u64],
+    ) -> Result<DataFrame<&'a T>, WeightError>
+        ensures count { elim result [ Ok table ↦ length table.rows ≡ length tickets.now | Err _ ↦ ⊤ ] }
+        ensures draws {
+            elim result [
+              Ok table ↦ specs.Draws (specs.cumulative 0 weights.now self.now.rows) tickets.now [] table.rows
+            | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let table = self.weighted_rows(weights)?;
+        table.sample(tickets)
+    }
+}

@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Sample rows with replacement](API.md#weighted-sampling-with-replacement)
+  using integer weights and caller-supplied tickets. Reuse the cumulative
+  weights across samples without cloning rows.
+
 - Choose [missing markers by CSV column](API.md#missing-markers-in-csv-scans)
   with `Scan::visit_csv_with_markers` and `Scan::collect_csv_with_markers`.
   Existing scans keep their defaults. Proofs that unpack `batches_read`

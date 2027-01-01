@@ -17,6 +17,38 @@ Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of r
 | `df.slice(start, len)` | Borrow at most `len` rows starting at a zero-based offset. An offset past the end returns an empty slice. |
 | `df.into_rows()` | Consume the table and take back the vector without cloning. |
 
+## Weighted sampling with replacement
+
+Give each row a nonnegative `u64` weight. A ticket is an integer from zero
+up to the sum of the weights, excluding that sum. The first row gets the
+first block of tickets, the second gets the next block, and so on.
+A zero weight skips that row. For a random sample, supply independent
+uniform tickets from your own random number generator. Use a uniform
+range sampler. Taking a random integer modulo the total can favor some
+tickets when the total does not evenly divide the generator’s range.
+
+```rust
+use dataframe::DataFrame;
+
+let df = DataFrame::new(vec![10, 20, 30]);
+let table = df.weighted_rows(&[0, 2, 1]).unwrap();
+assert_eq!(table.total(), 3);
+let sample = table.sample(&[1, 2, 0]).unwrap();
+assert_eq!(sample.rows(), &[&20, &30, &20]);
+```
+
+Build the table once in O(n) time and space. Each ticket takes O(log n)
+time. Rows are borrowed in ticket order and can repeat. For a single
+sample, use `df.weighted_sample(&weights, &tickets)`.
+
+The [sampler](dataframe_frame/src/weighted.rt) returns `WeightError` for
+mismatched lengths, a total above `u64::MAX`, zero total weight or an
+out-of-range ticket. An invalid ticket reports its draw position and
+discards the partial result. The [proof](dataframe_frame/proofs/Weighted.antt)
+relates successful draws to their positive weights and ticket intervals.
+The [tests](tests/weighted_sample.rt) check the failure variants and the
+positions in their diagnostics.
+
 ## Transformations
 
 | Call | Behavior |
