@@ -2207,6 +2207,12 @@ negative periods. The offset helpers that compute integer differences
 terminate on their input slices. The public difference methods still
 call a user-supplied projection.
 
+[Grouped fills](dataframe_frame/src/fill.rt) and
+[linear interpolation](dataframe_frame/src/interpolate.rt) prove
+termination, both for whole tables and across batches. For your key and
+value types this assumes that their `Ord`, `Clone` and `Drop` methods
+finish.
+
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
