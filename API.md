@@ -687,7 +687,7 @@ assert_eq!(values.rows(), &[None, Some(19), None, Some(25)]);
 
 `Some(limit)` accepts distances up to and including `limit` as a `u64`. Use `Some(0)` for exact matches or `None` for unlimited distance. A missing candidate or one outside the limit gives `None`.
 
-Both inputs are checked, including unused tails. `AsOfError::UnsortedLeft(i)` or `AsOfError::UnsortedRight(i)` identifies a zero-based index where time decreases. The join takes linear time in the combined row counts and constant space apart from the output.
+The join checks the right timestamps first, then the left, including unused tails. It stops at the first decrease. `AsOfError::UnsortedRight(i)` or `AsOfError::UnsortedLeft(i)` gives its zero-based position. Apart from your selectors, the join takes linear time in the combined row counts. It stores both timestamp columns, so extra space is also linear.
 
 ### Named joins
 
@@ -839,9 +839,18 @@ the order given. The columns stay in their original positions. For
 the [sales table](examples/reindex.rt), select all West rows with
 
 ```rust
+use dataframe::{Column, RecordBatch};
+
+let sales = RecordBatch::new(vec![
+    ("store".into(), Column::Utf8(vec![Some("East".into()), Some("East".into()), Some("West".into())])),
+    ("month".into(), Column::Int32(vec![Some(1), Some(2), Some(1)])),
+    ("units".into(), Column::Int64(vec![Some(17), Some(21), Some(12)])),
+]).unwrap();
+
 let indexed = sales.with_index(&["store", "month"]).unwrap();
 let west = indexed.slice_level("store", Column::Utf8(vec![Some("West".into())])).unwrap();
 assert_eq!(west.levels(), &["month".to_string()]);
+assert_eq!(west.batch().int32("month").unwrap(), &[Some(1)]);
 assert_eq!(west.batch().int64("units").unwrap(), &[Some(12)]);
 ```
 
@@ -2204,8 +2213,16 @@ The typed frame also proves termination for `new`, `len`, [`head`,
 `tail` and `slice`](dataframe_frame/src/rows.rt), and
 [ungrouped `shift`](dataframe_frame/src/offset.rt). This includes
 negative periods. The offset helpers that compute integer differences
-terminate on their input slices. The public difference methods still
-call a user-supplied projection.
+terminate on their input slices. The public difference methods do not
+yet have termination proofs.
+
+The typed frame proves termination for `into_rows`, `is_empty`, `select`,
+[equality joins](dataframe_frame/src/join.rt) and
+[as-of joins](dataframe_frame/src/asof.rt). For a concrete call, the
+selectors and the methods of the trait bounds must also finish. This
+includes key comparisons and dropping keys and captured values. The
+proof does not establish those properties for arbitrary user code.
+An equality join can still emit every pair of rows.
 
 [Grouped fills](dataframe_frame/src/fill.rt) and
 [linear interpolation](dataframe_frame/src/interpolate.rt) prove

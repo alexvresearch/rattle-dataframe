@@ -81,9 +81,24 @@ gives eight rows by default for `Full`, and seven in pandas. To translate a
 | `"left_anti"` | `Anti` |
 
 ```rust
+use dataframe::{Column, JoinOptions, NamedJoin, Nulls, RecordBatch, SortKey};
+
+let a = RecordBatch::new(vec![
+    ("id".into(), Column::Int64(vec![Some(7), None, Some(2), Some(7)])),
+    ("x".into(), Column::Int64(vec![Some(0), Some(1), Some(2), Some(3)])),
+]).unwrap();
+let b = RecordBatch::new(vec![
+    ("id".into(), Column::Int64(vec![Some(7), Some(9), Some(7), None])),
+    ("y".into(), Column::Int64(vec![Some(0), Some(1), Some(2), Some(3)])),
+]).unwrap();
+assert_eq!(a.join_on(&b, &["id"], NamedJoin::Full).unwrap().len(), 8);
+
 let options = JoinOptions::new(NamedJoin::Full).nulls_equal(true);
-let out = a.join_with(&b, &[("id", "id")], options)?
-    .sort_by_many_with_nulls(&[(SortKey::Asc("id"), Nulls::Last)])?;
+let out = a.join_with(&b, &[("id", "id")], options).unwrap()
+    .sort_by_many_with_nulls(&[(SortKey::Asc("id"), Nulls::Last)]).unwrap();
+assert_eq!(out.int64("id").unwrap(), &[Some(2), Some(7), Some(7), Some(7), Some(7), Some(9), None]);
+assert_eq!(out.int64("x").unwrap(), &[Some(2), Some(0), Some(0), Some(3), Some(3), None, Some(1)]);
+assert_eq!(out.int64("y").unwrap(), &[None, Some(0), Some(2), Some(0), Some(2), Some(1), Some(3)]);
 ```
 
 [A test](../tests/named_join.rt) holds these against the output of pandas
