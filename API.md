@@ -2058,6 +2058,11 @@ The [loop measures](dataframe_calendar/proofs/Invariants.antt) count the
 bytes left to read or the rows left on the page. A call can still return
 an error such as `InvalidDate`. The proof gives no time bound.
 
+The [LZ4 crate](lz4/src/lib.rt) also proves termination for block and
+frame encoding, decoding and checksums. Its
+[loop measures](lz4/proofs/Invariants.antt) cover rejected inputs too.
+File reads and writes are outside this guarantee.
+
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
