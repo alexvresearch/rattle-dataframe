@@ -795,6 +795,37 @@ can precede the `JoinError::Batch` for an unsupported floating key.
 [The alignment test](tests/align.rt) shows two payloads on rows
 `b, a` and `c, b` aligned to `a, b, c`.
 
+### Slice a named row index
+
+`with_index` takes ownership of a batch and records its level names in
+the order given. The columns stay in their original positions. For
+the [sales table](examples/reindex.rt), select all West rows with
+
+```rust
+let indexed = sales.with_index(&["store", "month"]).unwrap();
+let west = indexed.slice_level("store", Column::Utf8(vec![Some("West".into())])).unwrap();
+assert_eq!(west.levels(), &["month".to_string()]);
+assert_eq!(west.batch().int64("units").unwrap(), &[Some(12)]);
+```
+
+`IndexedBatch::slice_level` borrows the indexed batch. It removes the
+selected column and its level name from the result. Any level can be
+selected, and the others keep their relative order. Use `batch()` to
+borrow the table or `into_batch()` to take it without index metadata.
+
+Pass one cell of the matching type. Text can match a categorical label.
+Null matches null and NaN never matches. Matching rows keep source order,
+including duplicates. An absent label yields an empty table with the
+remaining schema and level names.
+
+An empty index list, a repeated name or an unknown column fails at
+construction with `BatchError`. Selecting a non-index column returns
+`LevelError::UnknownLevel`. Invalid label counts return `LabelLength`
+and type mismatches return `Join`. Selecting the last level leaves an
+empty level list if any data columns remain. Removing the only column
+returns `LevelError::Batch(BatchError::NoColumns)`.
+[Tests](tests/levels.rt) cover chained selections and errors.
+
 ### Reindex by named keys
 
 `source.reindex(&requests, &["store", "month"])` borrows two

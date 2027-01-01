@@ -1,0 +1,119 @@
+//! Select rows by one component of an ordered, named index.
+
+use super::{same_name, BatchError, Column, RecordBatch};
+use crate::{JoinError, JoinOptions, NamedJoin};
+use std::collections::BTreeSet;
+
+ghost { from std.List use [], map };
+
+/// Level names refer to columns in the batch, in index order.
+#[derive(Debug, PartialEq, Drop)]
+pub struct IndexedBatch {
+    batch: RecordBatch,
+    levels: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum LevelError {
+    UnknownLevel(String),
+    LabelLength(usize),
+    Batch(BatchError),
+    Join(JoinError),
+}
+
+impl RecordBatch {
+    /// Designate existing columns as index levels. Row labels may repeat.
+    pub fn with_index(self, names: &[&str]) -> Result<IndexedBatch, BatchError>
+        ensures {
+            elim result [ Ok out ↦ Ok (out.batch.columns, out.levels) | Err error ↦ Err error ]
+              ≡ specs.indexed_table self.columns names.now
+        }
+    {
+        if names.is_empty() { return Err(BatchError::NoColumns); }
+        self.check_levels(names)?;
+        Ok(IndexedBatch { batch: self, levels: level_names(names) })
+    }
+
+    fn check_levels(&self, names: &[&str]) -> Result<(), BatchError>
+        ensures { result ≡ specs.level_check self.now.columns [] names.now }
+    {
+        let mut seen = BTreeSet::new();
+        for &name in names {
+            if !seen.insert(name) { return Err(BatchError::DuplicateName(name.to_string())); }
+            self.require(name)?;
+        }
+        Ok(())
+    }
+}
+
+fn level_names(names: &[&str]) -> Vec<String>
+    ensures { result ≡ map (λ name. name.now) names.now }
+{
+    let mut out = Vec::new();
+    for &name in names { out.push(name.to_string()); }
+    out
+}
+
+fn has_level(levels: &[String], name: &str) -> bool
+    ensures { result ≡ specs.has_level name.now levels.now }
+{
+    for level in levels {
+        if same_name(level, name) { return true; }
+    }
+    false
+}
+
+fn remaining_levels(levels: &[String], name: &str) -> Vec<String>
+    ensures { result ≡ specs.remaining_levels name.now levels.now }
+{
+    let mut out = Vec::new();
+    for level in levels {
+        if !same_name(level, name) { out.push(level.clone()); }
+    }
+    out
+}
+
+fn without_level(batch: RecordBatch, name: &str) -> Result<RecordBatch, BatchError>
+    ensures {
+        elim result [ Ok out ↦ Ok out.columns | Err error ↦ Err error ]
+          ≡ specs.checked (specs.without_level name.now batch.columns)
+    }
+{
+    let mut columns = Vec::new();
+    for (key, column) in batch.into_columns() {
+        if !same_name(&key, name) { columns.push((key, column)); }
+    }
+    RecordBatch::new(columns)
+}
+
+impl IndexedBatch {
+    pub fn levels(&self) -> &[String]
+        ensures { result.now ≡ self.now.levels }
+    { &self.levels }
+
+    pub fn batch(&self) -> &RecordBatch
+        ensures { result.now ≡ self.now.batch }
+    { &self.batch }
+
+    pub fn into_batch(self) -> RecordBatch
+        ensures { result ≡ self.batch }
+    { self.batch }
+
+    /// Keep all matches in source order and remove the fixed level.
+    /// Pass a one-cell column. Null matches null, and NaN never matches.
+    pub fn slice_level(&self, name: &str, label: Column) -> Result<Self, LevelError>
+        ensures {
+            elim result [ Ok out ↦ Ok (out.batch.columns, out.levels) | Err error ↦ Err error ]
+              ≡ specs.level_slice self.now.batch.columns self.now.levels name.now label
+        }
+    {
+        if !has_level(&self.levels, name) { return Err(LevelError::UnknownLevel(name.to_string())); }
+        if label.len() != 1 { return Err(LevelError::LabelLength(label.len())); }
+        let request = RecordBatch::new(vec![(name.to_string(), label)]).map_err(|error| LevelError::Batch(error))?;
+        let options = JoinOptions::new(NamedJoin::Semi).nulls_equal(true).max_output_rows(self.batch.len());
+        let keys = vec![(name, name)];
+        let rows = self.batch.join_with(&request, &keys, options).map_err(|error| LevelError::Join(error))?;
+        let batch = without_level(rows, name).map_err(|error| LevelError::Batch(error))?;
+        Ok(Self { batch, levels: remaining_levels(&self.levels, name) })
+    }
+}

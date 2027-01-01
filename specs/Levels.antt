@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use List, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, length, ℕ
+from Rattle.dataframe.specs.Assembly use joined_table, join_options
+from Rattle.dataframe.specs.Columns use Names, Table, cells, checked, column_of, height, is_used, same_name, using
+from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-levels-LevelError, named_join-JoinOptions, named_join-NamedJoin
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌||◌
+from std.List use map
+
+abbrev pub level_check : Table → Names → List (RefValue (List ℕ)) → Result (Unit {0}) batch-BatchError
+level_check _ _ [] = Ok tt
+level_check table seen (name ∷ rest) =
+  cond (is_used name.now seen) (Err (batch-BatchError.DuplicateName name.now))
+    (elim (column_of name.now table) [
+        None ↦ Err (batch-BatchError.UnknownColumn name.now)
+      | Some _ ↦ level_check table (using name.now seen) rest ])
+
+abbrev pub indexed_table : Table → List (RefValue (List ℕ)) → Result (Table × List (List ℕ)) batch-BatchError
+indexed_table table names =
+  cond (eqb (length names) 0) (Err batch-BatchError.NoColumns)
+    (elim (level_check table [] names) [
+        Err error ↦ Err error
+      | Ok _ ↦ Ok (table, map (λ name. name.now) names) ])
+
+abbrev pub has_level : List ℕ → List (List ℕ) → Bool
+has_level _ [] = false
+has_level name (level ∷ rest) = same_name level name || has_level name rest
+
+abbrev pub remaining_levels : List ℕ → List (List ℕ) → List (List ℕ)
+remaining_levels _ [] = []
+remaining_levels name (level ∷ rest) =
+  let more = remaining_levels name rest in cond (same_name level name) more (level ∷ more)
+
+abbrev pub without_level : List ℕ → Table → Table
+without_level _ [] = []
+without_level name (field ∷ rest) =
+  let more = without_level name rest in cond (same_name field.0 name) more (field ∷ more)
+
+-- Membership keeps duplicate rows and never expands the source.
+abbrev pub level_options : ℕ → named_join-JoinOptions
+level_options rows = record {
+  kind = named_join-NamedJoin.Semi; nulls_equal = true;
+  suffix = (join_options named_join-NamedJoin.Semi).suffix; max_rows = rows }
+
+abbrev pub level_slice : Table → List (List ℕ) → List ℕ → batch-Column → Result (Table × List (List ℕ)) batch-levels-LevelError
+level_slice table levels name label =
+  cond (has_level name levels)
+    (cond (eqb (cells label) 1)
+      (elim (checked [ (name, label) ]) [
+          Err error ↦ Err (batch-levels-LevelError.Batch error)
+        | Ok request ↦ elim (joined_table (level_options (height table)) [ (name, name) ] table request) [
+            Err error ↦ Err (batch-levels-LevelError.Join error)
+          | Ok rows ↦ elim (checked (without_level name rows)) [
+              Err error ↦ Err (batch-levels-LevelError.Batch error)
+            | Ok output ↦ Ok (output, remaining_levels name levels) ] ] ])
+      (Err (batch-levels-LevelError.LabelLength (cells label))))
+    (Err (batch-levels-LevelError.UnknownLevel name))

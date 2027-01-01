@@ -1,0 +1,57 @@
+use dataframe::{BatchError, Column, JoinError, LevelError, RecordBatch};
+
+fn sales() -> RecordBatch {
+    RecordBatch::new(vec![
+        ("units".into(), Column::Int64(vec![Some(12), Some(21), None, Some(8), Some(4)])),
+        ("month".into(), Column::Int32(vec![Some(2), Some(1), Some(1), Some(2), None])),
+        ("store".into(), Column::Utf8(vec![
+            Some("West".into()), Some("East".into()), Some("West".into()), Some("West".into()), None,
+        ])),
+    ]).unwrap()
+}
+
+fn store(name: &str) -> Column {
+    Column::Utf8(vec![Some(name.to_string())])
+}
+
+fn main() {
+    let source = sales().categorize("store").unwrap().with_index(&["store", "month"]).unwrap();
+    let west = source.slice_level("store", store("West")).unwrap();
+    assert_eq!(west.levels(), &["month".to_string()]);
+    assert_eq!(west.batch().columns(), &[
+        ("units".into(), Column::Int64(vec![Some(12), None, Some(8)])),
+        ("month".into(), Column::Int32(vec![Some(2), Some(1), Some(2)])),
+    ]);
+    let feb = west.slice_level("month", Column::Int32(vec![Some(2)])).unwrap();
+    assert!(feb.levels().is_empty());
+    assert_eq!(feb.into_batch().int64("units").unwrap(), &[Some(12), Some(8)]);
+    assert_eq!(source.levels(), &["store".to_string(), "month".to_string()]);
+    println!("ok West keeps the month index, repeated labels, null values and source order");
+
+    let empty = source.slice_level("store", store("North")).unwrap();
+    assert_eq!(empty.levels(), west.levels());
+    assert!(empty.batch().is_empty());
+    assert!(empty.batch().int32("month").unwrap().is_empty());
+    assert!(empty.batch().int64("units").unwrap().is_empty());
+    let missing = source.slice_level("store", Column::Utf8(vec![None])).unwrap();
+    assert_eq!(missing.batch().int64("units").unwrap(), &[Some(4)]);
+    assert_eq!(missing.batch().int32("month").unwrap(), &[None]);
+    let all = sales().with_index(&["month", "store", "units"]).unwrap();
+    let middle = all.slice_level("store", store("West")).unwrap();
+    assert_eq!(middle.levels(), &["month".to_string(), "units".to_string()]);
+    assert_eq!(middle.batch(), west.batch());
+    println!("ok absent and null labels, middle-level removal and independent index order");
+
+    assert_eq!(sales().with_index(&[]), Err(BatchError::NoColumns));
+    assert_eq!(sales().with_index(&["store", "store"]), Err(BatchError::DuplicateName("store".into())));
+    assert_eq!(sales().with_index(&["year"]), Err(BatchError::UnknownColumn("year".into())));
+    assert_eq!(source.slice_level("units", store("West")), Err(LevelError::UnknownLevel("units".into())));
+    assert_eq!(west.slice_level("store", store("West")), Err(LevelError::UnknownLevel("store".into())));
+    assert_eq!(source.slice_level("month", Column::Int32(vec![])), Err(LevelError::LabelLength(0)));
+    assert_eq!(source.slice_level("month", Column::Int32(vec![None, None])), Err(LevelError::LabelLength(2)));
+    assert_eq!(source.slice_level("month", store("West")),
+        Err(LevelError::Join(JoinError::TypeMismatch { left: "month".into(), right: "month".into() })));
+    let only = sales().project(&["store"]).unwrap().with_index(&["store"]).unwrap();
+    assert_eq!(only.slice_level("store", store("West")), Err(LevelError::Batch(BatchError::NoColumns)));
+    println!("ok invalid levels, label shape, type mismatch and zero-column result");
+}
