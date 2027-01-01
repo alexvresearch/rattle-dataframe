@@ -1650,6 +1650,7 @@ No SQL is issued.
 | Arrow IPC stream | `visit_arrow_stream`, `collect_arrow_stream` | `Read` |
 | JSON Lines | `visit_jsonl`, `collect_jsonl` | `Read`, then schema and batch size as in `jsonl::visit_batches` |
 | CSV | `visit_csv`, `collect_csv` | `Read`, then schema and batch size as in `csv::visit_batches` |
+| [CSV with missing markers](#missing-markers-in-csv-scans) | `visit_csv_with_markers`, `collect_csv_with_markers` | `Read`, then schema, positional markers and batch size |
 
 Pass a mutable reader first. A visit takes a final `FnMut(RecordBatch) -> bool`
 and returns the number of nonempty batches delivered, including the one
@@ -2006,6 +2007,31 @@ apply. Header name mismatches and cell conversion errors identify one-based
 field positions. Width errors report expected and actual field counts.
 Duplicate headers report the repeated name. Record 1 is the header.
 See the [CSV query example](docs/scans.md#process-results-as-they-arrive).
+
+### Missing markers in CSV scans
+
+Use `Scan::collect_csv_with_markers` or `Scan::visit_csv_with_markers`
+to give a non-text column one extra missing value. In this record
+the zone stays `"N/A"` and the rider count is null.
+
+```rust
+use dataframe::Scan;
+use dataframe::csv::CsvType;
+
+let schema = [("zone", CsvType::Utf8), ("riders", CsvType::Int64)];
+let markers = [None, Some("N/A")];
+let mut input = "zone,riders\nN/A,\"N/A\"\n".as_bytes();
+let batches = Scan::new().collect_csv_with_markers(&mut input, &schema, &markers, 1).unwrap();
+assert_eq!(batches[0].utf8("zone").unwrap(), &[Some(String::from("N/A"))]);
+assert_eq!(batches[0].int64("riders").unwrap(), &[None]);
+```
+
+Pass `&[Option<&str>]` between the schema and batch size, in input
+schema order. The visitor follows the batch size. `None` and omitted
+trailing entries keep the defaults. Extra entries and entries for
+`Utf8` columns are ignored. Empty cells still become null in non-text
+columns. Matching happens after CSV unquoting and before type conversion,
+filtering and projection. Case and whitespace matter.
 
 ### Typed rows
 

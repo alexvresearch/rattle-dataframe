@@ -4,10 +4,12 @@ mod CsvBatches {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.dataframe.crate.needs use csv-batches-append_row-loop-i-preserved-goal, csv-batches-append_row-returns-then-not-append-goal
+from Rattle.dataframe.crate.needs use csv-batches-append_row-returns-goal, csv-batches-field_text-returns-else-get-goal, csv-batches-field_text-returns-else-get-2-goal
+from Rattle.core.specs.Sequences.Slice use Gets, HasAt
+from Rattle.dataframe.crate.proofs.Batches use missing-none
 from Rattle.dataframe.crate.needs use csv-batches-check_header-loop-i-preserved-goal, csv-batches-check_header-returns-then-not-eq-goal, csv-batches-new_columns-loop-i-preserved-goal
 from Rattle.dataframe.crate.proofs.Assembling use opens
-from Rattle.dataframe.crate.proofs.Encoding use next-part
-from Rattle.dataframe.specs use CellAdded, CellRefused, CellResult, CellsAdded, Level, RefusedAt, Table, cells, checked, csv_column, csv_columns, fault, header_checked, is_used, misnamed, same_name, schema_checked, schema_fault, text_row, using
+from Rattle.dataframe.specs use CellAdded, CellRefused, CellResult, CellsAdded, CsvPolicy, CsvSchema, csv_text_at, csv_texts_from, Level, RefusedAt, Table, cells, checked, csv_column, csv_columns, fault, header_checked, is_used, misnamed, same_name, schema_checked, schema_fault, text_row, using
 from Rattle.dataframe.types use batch-BatchError, batch-Column, csv-CsvError, csv-batches-BatchReadError, csv-batches-CsvType
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleOwnership.References use RefValue
@@ -227,40 +229,161 @@ next-column old columns done i it long is found =
   let starts : drop i old ≡ it ∷ drop (suc i) columns = sym rest-is ∙ from-there in
   starts ∙ ap (λ rest. it ∷ rest) (left-of old i it (drop (suc i) columns) starts)
 
+-- ---- Fields that keep their text
+
+-- A position without a marker.
+unmarked : (schema : CsvSchema) (markers : List (Option (RefValue (List ℕ)))) (i : ℕ) (text : List ℕ)
+  → ((marker : RefValue (List ℕ)) → get_elem? markers i ≡ some (some marker) → ⊥)
+  → csv_text_at (schema, markers) i text ≡ text
+unmarked _ [] _ _ _ = refl
+unmarked _ (none ∷ _) zero _ _ = refl
+unmarked _ (some marker ∷ _) zero _ never = absurd (never marker refl)
+unmarked [] (_ ∷ markers) (suc i) text never = unmarked [] markers i text never
+unmarked (_ ∷ schema) (_ ∷ markers) (suc i) text never = unmarked schema markers i text never
+
+-- A position after the last field.
+past-schema : (schema : CsvSchema) (markers : List (Option (RefValue (List ℕ)))) (i : ℕ) (text : List ℕ)
+  → (i < length schema → ⊥) → csv_text_at (schema, markers) i text ≡ text
+past-schema _ [] _ _ _ = refl
+past-schema _ (none ∷ _) zero _ _ = refl
+past-schema [] (some _ ∷ _) zero _ _ = refl
+past-schema (_ ∷ _) (some _ ∷ _) zero _ never = absurd (never omega)
+past-schema [] (_ ∷ markers) (suc i) text never = past-schema [] markers i text (λ below. never (omega below))
+past-schema (_ ∷ schema) (_ ∷ markers) (suc i) text never = past-schema schema markers i text (λ below. never (omega below))
+
+-- Without markers a row is read as it is.
+pub unmarked-row : (schema : CsvSchema) (start : ℕ) (row : List (List ℕ)) → csv_texts_from (schema, []) start row ≡ row
+unmarked-row _ _ [] = refl
+unmarked-row schema start (text ∷ rest) = ap (λ others. text ∷ others) (unmarked-row schema (suc start) rest)
+
+stored : {A : Type 0} (list : List A) (i : ℕ) (got : Option (RefValue A)) (value : RefValue A) → got ≡ some value
+  → Gets (i < length list) (λ it. HasAt list i it.now) got → get_elem? list i ≡ some value.now
+stored _ _ none _ is _ = absurd (grind only is)
+stored _ _ (some _) _ is (_, has) = has ∙ ap (λ it. elim it [ none ↦ none | some x ↦ some x.now ]) is
+
+pub csv-batches-field_text-returns-else-get : csv-batches-field_text-returns-else-get-goal {𝓁}
+csv-batches-field_text-returns-else-get known =
+  let schema = known.args.schema.now in
+  let markers = known.args.markers.now in
+  let i = known.args.i in
+  let never : (marker : RefValue (List ℕ)) → get_elem? markers i ≡ some (some marker) → ⊥ = λ marker is.
+    elim known.not-in-Some.branch [
+      inl way ↦
+        let missing : get_elem? markers i ≡ none =
+              missing-none markers i (subst (λ got. Gets (i < length markers) (λ it. HasAt markers i it.now) got) way.in-None.is known.get-marker.ensures.value) in
+        absurd (grind only (missing, is))
+    | inr way ↦
+        let empty : get_elem? markers i ≡ some none =
+              stored markers i known.get-marker.result way.in-Some.field-0 way.in-Some.is known.get-marker.ensures.value ∙ ap some way.in-None-get.is in
+        absurd (grind only (empty, is))
+    ] in
+  sym (unmarked schema markers i known.args.text.now never)
+
+pub csv-batches-field_text-returns-else-get-2 : csv-batches-field_text-returns-else-get-2-goal {𝓁}
+csv-batches-field_text-returns-else-get-2 known =
+  let schema = known.args.schema.now in
+  let i = known.args.i in
+  let beyond : i < length schema → ⊥ =
+        subst (λ got. Gets (i < length schema) (λ it. HasAt schema i it.now) got) known.in-None-get-2.is known.get-field.ensures.value in
+  sym (past-schema schema known.args.markers.now i known.args.text.now beyond)
+
+-- ---- A row added to the columns
+
+-- Marking replaces texts and keeps their number.
+marked-width : (schema : CsvPolicy) (start : ℕ) (row : List (List ℕ)) → length (csv_texts_from schema start row) ≡ length row
+marked-width _ _ [] = refl
+marked-width schema start (_ ∷ rest) = ap suc (marked-width schema (suc start) rest)
+
+fields-width : (fields : List (RefValue (List ℕ))) → length (text_row fields) ≡ length fields
+fields-width [] = refl
+fields-width (_ ∷ rest) = ap suc (fields-width rest)
+
+nothing-left : {A : Type 0} (list : List A) (total i : ℕ) → total ≤ i → total ≡ i + length list → list ≡ []
+nothing-left [] _ _ _ _ = refl
+nothing-left (_ ∷ _) total i low is = absurd (grind only (low, is))
+
+-- A row as wide as the table ends where the columns end.
+row-ends : (old : Table) (row : List (List ℕ)) (i : ℕ) → length row ≡ length old → drop i old ≡ [] → drop i row ≡ []
+row-ends [] [] zero _ _ = refl
+row-ends [] [] (suc _) _ _ = refl
+row-ends [] (_ ∷ _) _ long _ = absurd (grind only long)
+row-ends (_ ∷ _) [] _ long _ = absurd (grind only long)
+row-ends (_ ∷ _) (_ ∷ _) zero _ is = absurd (grind only is)
+row-ends (_ ∷ old) (_ ∷ row) (suc i) long is = row-ends old row i (grind only long) is
+
+pub csv-batches-append_row-returns : csv-batches-append_row-returns-goal {𝓁}
+csv-batches-append_row-returns known =
+  let (_, long, (done, size, now-is, on, _)) = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let old = known.args.columns.old in
+  let policy : CsvPolicy = (known.args.schema.now, known.args.markers.now) in
+  let texts = text_row known.args.row.now in
+  let row = csv_texts_from policy 0 texts in
+  let wide : length texts ≡ length old = fields-width known.args.row.now ∙ long in
+  let low : length known.loop-i.columns ≤ i = subst (λ n. n ≤ i) known.len-3.ensures.value known.loop-i-test.is in
+  let total : length known.loop-i.columns ≡ i + length (drop i old) =
+        ap length now-is ∙ length-append done (drop i old) ∙ ap (λ n. n + length (drop i old)) size in
+  let columns-end : drop i old ≡ [] = nothing-left (drop i old) (length known.loop-i.columns) i low total in
+  let row-end : drop i row ≡ [] = row-ends old row i (marked-width policy 0 texts ∙ wide) columns-end in
+  let none-left : CellsAdded (drop i old) (drop i row) [] =
+        subst (λ it. CellsAdded it (drop i row) []) (sym columns-end) (subst (λ it. CellsAdded [] it []) (sym row-end) tt) in
+  let after : known.args.columns.new ≡ done ++ [] = known.end-columns ∙ now-is ∙ ap (λ rest. done ++ rest) columns-end in
+  (wide, subst (λ it. CellsAdded old row it) (sym after) (on [] none-left))
+
+marked-part : (schema : CsvPolicy) (start : ℕ) (fields : List (RefValue (List ℕ))) (i : ℕ) (it : RefValue (List ℕ))
+  → get_elem? fields i ≡ some it
+  → drop i (csv_texts_from schema start (text_row fields))
+    ≡ csv_text_at schema (i + start) it.now ∷ drop (suc i) (csv_texts_from schema start (text_row fields))
+marked-part _ _ [] _ _ is = absurd (grind only is)
+marked-part schema start (first ∷ rest) zero it is =
+  let same : first ≡ it = grind only is in
+  let plus : zero + start ≡ start = omega in
+  ap (λ text. text ∷ csv_texts_from schema (suc start) (text_row rest))
+    (ap (csv_text_at schema start) (ap (λ field. field.now) same) ∙ ap (λ n. csv_text_at schema n it.now) (sym plus))
+marked-part schema start (_ ∷ rest) (suc i) it is =
+  let plus : i + suc start ≡ suc i + start = omega in
+  subst (λ n. drop i (csv_texts_from schema (suc start) (text_row rest))
+    ≡ csv_text_at schema n it.now ∷ drop (suc i) (csv_texts_from schema (suc start) (text_row rest)))
+    plus (marked-part schema (suc start) rest i it is)
+
 pub csv-batches-append_row-returns-then-not-append : csv-batches-append_row-returns-then-not-append-goal {𝓁}
 csv-batches-append_row-returns-then-not-append known =
   let (_, long, (done, size, now-is, _, refuse)) = known.loop-i.invariant in
   let i = known.loop-i.i in
   let old = known.args.columns.old in
-  let row = text_row known.args.row.now in
+  let row = csv_texts_from (known.args.schema.now, known.args.markers.now) 0 (text_row known.args.row.now) in
   let lent : known.deref_mut.result.old ≡ known.loop-i.columns = grind (auto, known.deref_mut.ensures.before) in
   let here = next-column old known.loop-i.columns done i known.element-value.value size now-is (subst (λ it. get_elem? it i ≡ some known.element-value.value) lent known.element-value.is) in
-  let there = next-part (λ it. it.now) known.args.row.now i known.element-row.value known.element-row.is in
-  let refused : CellRefused known.element-value.value.1 known.element-row.value.now =
-        subst (λ it. CellResult known.element-value.value.1 known.element-row.value.now it known.borrow-append.new) known.if-not-append.is known.append.ensures.value in
+  let raw = marked-part (known.args.schema.now, known.args.markers.now) 0 known.args.row.now i known.element-row.value known.element-row.is in
+  let at-i : i + 0 ≡ i = omega in
+  let there : drop i row ≡ known.field_text.result.now ∷ drop (suc i) row =
+        raw ∙ ap (λ text. text ∷ drop (suc i) row)
+          (ap (λ n. csv_text_at (known.args.schema.now, known.args.markers.now) n known.element-row.value.now) at-i ∙ sym known.field_text.ensures.value) in
+  let refused : CellRefused known.element-value.value.1 known.field_text.result.now =
+        subst (λ it. CellResult known.element-value.value.1 known.field_text.result.now it known.borrow-append.new) known.if-not-append.is known.append.ensures.value in
   let first : RefusedAt 0 (drop i old) (drop i row) =
         subst (λ it. RefusedAt 0 it (drop i row)) (sym here) (subst (RefusedAt 0 (known.element-value.value ∷ drop (suc i) old)) (sym there) refused) in
-  let wide : length row ≡ length old = width known.args.row.now ∙ long in
+  let wide : length (text_row known.args.row.now) ≡ length old = fields-width known.args.row.now ∙ long in
   (refl, wide, (i, one-more i, subst (λ n. RefusedAt n old row) (let it : i + 0 ≡ i = omega in it) (refuse 0 first)))
-  where
-    width : (fields : List (RefValue (List ℕ))) → length (text_row fields) ≡ length fields
-    width [] = refl
-    width (_ ∷ rest) = ap suc (width rest)
 
 pub csv-batches-append_row-loop-i-preserved : csv-batches-append_row-loop-i-preserved-goal {𝓁}
 csv-batches-append_row-loop-i-preserved known =
   let (_, long, (done, size, now-is, on, refuse)) = known.loop-i.invariant in
   let i = known.loop-i.i in
   let old = known.args.columns.old in
-  let row = text_row known.args.row.now in
+  let row = csv_texts_from (known.args.schema.now, known.args.markers.now) 0 (text_row known.args.row.now) in
   let it = known.element-value.value in
   let made : List ℕ × batch-Column = (it.0, known.borrow-append.new) in
   let lent : known.deref_mut.result.old ≡ known.loop-i.columns = grind (auto, known.deref_mut.ensures.before) in
   let back : known.borrow-deref_mut.new ≡ known.deref_mut.result.new = grind (auto, known.deref_mut.ensures.after) in
   let here = next-column old known.loop-i.columns done i it size now-is (subst (λ list. get_elem? list i ≡ some it) lent known.element-value.is) in
-  let there = next-part (λ it. it.now) known.args.row.now i known.element-row.value known.element-row.is in
-  let added : CellAdded it.1 known.element-row.value.now known.borrow-append.new =
-        subst (λ b. CellResult it.1 known.element-row.value.now b known.borrow-append.new) known.if-not-append.is known.append.ensures.value in
+  let raw = marked-part (known.args.schema.now, known.args.markers.now) 0 known.args.row.now i known.element-row.value known.element-row.is in
+  let at-i : i + 0 ≡ i = omega in
+  let there : drop i row ≡ known.field_text.result.now ∷ drop (suc i) row =
+        raw ∙ ap (λ text. text ∷ drop (suc i) row)
+          (ap (λ n. csv_text_at (known.args.schema.now, known.args.markers.now) n known.element-row.value.now) at-i ∙ sym known.field_text.ensures.value) in
+  let added : CellAdded it.1 known.field_text.result.now known.borrow-append.new =
+        subst (λ b. CellResult it.1 known.field_text.result.now b known.borrow-append.new) known.if-not-append.is known.append.ensures.value in
   let up = known.i.is ∙ one-more i in
   let changed : known.borrow-deref_mut.new ≡ done ++ (made ∷ drop (suc i) old) =
         back ∙ known.end-value ∙ ap (λ list. set list i made) (lent ∙ now-is ∙ ap (λ rest. done ++ rest) here)
@@ -270,8 +393,8 @@ csv-batches-append_row-loop-i-preserved known =
     ( small, long
     , ( done ++ (made ∷ []), length-append done (made ∷ []) ∙ ap (λ n. n + 1) size ∙ one-more i
       , changed ∙ sym (append_assoc done (made ∷ []) (drop (suc i) old))
-      , onward old row i done it known.element-row.value.now known.borrow-append.new here there added on
-      , refusing old row i it known.element-row.value.now known.borrow-append.new here there added refuse ) )
+      , onward old row i done it known.field_text.result.now known.borrow-append.new here there added on
+      , refusing old row i it known.field_text.result.now known.borrow-append.new here there added refuse ) )
   where
     bounded : {A : Type 0} (list : List A) (i : ℕ) (it : A) (rest : List A) → drop i list ≡ it ∷ rest → i < length list
     bounded (_ ∷ _) zero _ _ _ = omega

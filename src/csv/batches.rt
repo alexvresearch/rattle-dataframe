@@ -239,11 +239,11 @@ pub fn visit_batches<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
           × F-Drop.dropped end
     }
 {
-    visit_typed(reader, schema, batch_rows, false, &mut visit)
+    visit_typed(reader, schema, &[], batch_rows, false, &mut visit)
 }
 
 pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
-    reader: &mut R, schema: &[(&str, CsvType)], batch_rows: usize, schema_only: bool, visit: &mut F,
+    reader: &mut R, schema: &[(&str, CsvType)], markers: &[Option<&str>], batch_rows: usize, schema_only: bool, visit: &mut F,
 ) -> Result<usize, BatchReadError>
     requires visit_fits { (state : _) (arguments : _) → F-FnMut.pre state arguments }
     ensures no_rows { batch_rows ≡ 0 → (result ≡ specs.no_size) × (reader.new ≡ reader.old) × (visit.new ≡ visit.old) }
@@ -254,7 +254,7 @@ pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
     ensures visits {
         (columns : _) → 0 < batch_rows → specs.schema_checked (specs.csv_columns schema.now) ≡ Ok columns
           → (end : F) × specs.Visited R-Read.read_gives
-              (λ broke. specs.VisitsBatches F-FnMut.post schema.now batch_rows (2 ^ usize_bits - 1) schema_only broke visit.old)
+              (λ broke. specs.VisitsMarkedBatches F-FnMut.post (schema.now, markers.now) batch_rows (2 ^ usize_bits - 1) schema_only broke visit.old)
               (specs.is_unread result) reader.old reader.new result end
           × (visit.new ≡ end)
     }
@@ -287,8 +287,8 @@ pub(crate) fn visit_typed<R: Drop + Read, F: Drop + FnMut(RecordBatch) -> bool>(
                 Err(field) => return Err(BatchReadError::Csv(CsvError::InvalidQuote { record, field })),
             };
             let added = match &decoded {
-                Some(row) => append_row(&mut columns, record, &borrowed(row)),
-                None => append_row(&mut columns, record, &fields),
+                Some(row) => append_row(schema, markers, &mut columns, record, &borrowed(row)),
+                None => append_row(schema, markers, &mut columns, record, &fields),
             };
             added?;
             record = record.saturating_add(1);
@@ -334,9 +334,24 @@ fn check_header(schema: &[(&str, CsvType)], names: &[String]) -> Result<(), Batc
     Ok(())
 }
 
+// Only non-text fields use the empty spelling for null.
+#[inline(always)]
+fn field_text<'a>(schema: &[(&str, CsvType)], markers: &[Option<&str>], i: usize, text: &'a str) -> &'a str
+    ensures { result.now ≡ specs.csv_text_at (schema.now, markers.now) i text.now }
+{
+    let Some(Some(marker)) = markers.get(i) else { return text; };
+    let Some(field) = schema.get(i) else { return text; };
+    if matches!(field.1, CsvType::Utf8) { return text; }
+    if crate::batch::same_name(text, *marker) { return ""; }
+    text
+}
+
 // One cell more for each column.
-fn append_row(columns: &mut Vec<(String, Column)>, number: usize, row: &[&str]) -> Result<(), BatchReadError>
-    ensures { specs.RowAdded number columns.old (specs.text_row row.now) (specs.append_fault result) columns.new }
+fn append_row(
+    schema: &[(&str, CsvType)], markers: &[Option<&str>],
+    columns: &mut Vec<(String, Column)>, number: usize, row: &[&str],
+) -> Result<(), BatchReadError>
+    ensures { specs.MarkedRowAdded (schema.now, markers.now) number columns.old (specs.text_row row.now) (specs.append_fault result) columns.new }
 {
     match check_width(number, columns.len(), row.len()) {
         Ok(_) => {}
@@ -344,7 +359,9 @@ fn append_row(columns: &mut Vec<(String, Column)>, number: usize, row: &[&str]) 
     }
     let mut i = 0usize;
     while i < columns.len() {
-        if !append(&mut columns[i].1, row[i]) { return Err(BatchReadError::Conversion { record: number, field: i + 1 }); }
+        if !append(&mut columns[i].1, field_text(schema, markers, i, row[i])) {
+            return Err(BatchReadError::Conversion { record: number, field: i + 1 });
+        }
         i += 1;
     }
     Ok(())

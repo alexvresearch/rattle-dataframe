@@ -9,6 +9,7 @@ from Rattle.dataframe.specs.Visits use Visits
 from Rattle.dataframe.types use batch-BatchError, batch-Column, batch-RecordBatch, csv-CsvError, csv-batches-BatchReadError, csv-batches-CsvType, csv-visit-VisitError
 from RattleOwnership.References use RefValue
 from native.Bool use eqb
+from native.List use get_elem?
 from std.Bool use Bool, cond, not
 from std.List use map
 
@@ -32,6 +33,30 @@ csv_column csv-batches-CsvType.Boolean = batch-Column.Boolean []
 csv_column csv-batches-CsvType.Utf8 = batch-Column.Utf8 []
 csv_column csv-batches-CsvType.Date32 = batch-Column.Date32 []
 csv_column (csv-batches-CsvType.Timestamp unit zone) = batch-Column.Timestamp unit zone []
+
+-- The schema and borrowed markers occupy the same positions.
+abbrev pub CsvPolicy : Type 0
+CsvPolicy = CsvSchema × List (Option (RefValue (List ℕ)))
+
+abbrev csv_if_marked : csv-batches-CsvType → List ℕ → List ℕ → List ℕ
+csv_if_marked csv-batches-CsvType.Utf8 _ text = text
+csv_if_marked _ marker text = cond (same_name text marker) [] text
+
+abbrev pub csv_text_at : CsvPolicy → ℕ → List ℕ → List ℕ
+csv_text_at policy i text = elim (get_elem? policy.1 i) as (λ _. List ℕ) [
+    None ↦ text
+  | Some entry ↦ elim entry as (λ _. List ℕ) [
+      None ↦ text
+    | Some marker ↦ elim (get_elem? policy.0 i) as (λ _. List ℕ) [
+        None ↦ text
+      | Some field ↦ csv_if_marked field.1 marker.now text
+      ]
+    ]
+  ]
+
+abbrev pub csv_texts_from : CsvPolicy → ℕ → Row → Row
+csv_texts_from _ _ [] = []
+csv_texts_from schema i (text ∷ rest) = csv_text_at schema i text ∷ csv_texts_from schema (suc i) rest
 
 -- The schema's columns without rows.
 abbrev pub csv_columns : CsvSchema → Table
@@ -82,6 +107,14 @@ RowAdded number columns row (Some (csv-batches-BatchReadError.Conversion at fiel
   (at ≡ number) × (length row ≡ length columns) × ((earlier : ℕ) × (field ≡ suc earlier) × RefusedAt earlier columns row)
 RowAdded _ _ _ (Some _) _ = ⊥
 
+abbrev pub MarkedRowAdded : CsvPolicy → (number : ℕ) → Table → Row → Option csv-batches-BatchReadError → Table → Type 0
+MarkedRowAdded schema _ columns row None after = (length row ≡ length columns) × CellsAdded columns (csv_texts_from schema 0 row) after
+MarkedRowAdded schema number columns row (Some (csv-batches-BatchReadError.Csv error)) _ =
+  (length row ≡ length columns → ⊥) × (error ≡ csv-CsvError.Width number (length columns) (length row))
+MarkedRowAdded schema number columns row (Some (csv-batches-BatchReadError.Conversion at field)) _ =
+  (at ≡ number) × (length row ≡ length columns) × ((earlier : ℕ) × (field ≡ suc earlier) × RefusedAt earlier columns (csv_texts_from schema 0 row))
+MarkedRowAdded _ _ _ _ (Some _) _ = ⊥
+
 -- The caller's function, the number of rows in the batch so far and its columns.
 abbrev pub Filling : Type 0 → Type 0
 Filling V = V × (ℕ × Table)
@@ -105,18 +138,37 @@ mod _ {𝓁} {V : Type 0} (shows : V → batch-RecordBatch → Bool → V → Ty
     Visits typed_next (λ before number row error after. Lift {0, 𝓁} (FillsRow before number row error after))
       (λ it. not (eqb it.1.0 0)) (λ it. eqb it.1.0 size) ShowsBatch limit csv-batches-BatchReadError.Io (Torn broke) start number delivered
 
+abbrev pub MarkedFillsRow : {V : Type 0} → CsvPolicy → Filling V → (number : ℕ) → Row → Option csv-batches-BatchReadError → Filling V → Type 0
+MarkedFillsRow schema (v, (count, columns)) number row None (w, (more, after)) = (w ≡ v) × (more ≡ suc count) × MarkedRowAdded schema number columns row None after
+MarkedFillsRow schema (v, (count, columns)) number row (Some error) after = (after ≡ (v, (count, columns))) × MarkedRowAdded schema number columns row (Some error) columns
+
+mod _ {𝓁} {V : Type 0} (shows : V → batch-RecordBatch → Bool → V → Type 𝓁) (schema : CsvPolicy) where
+  -- The caller sees the columns, and the next batch starts without rows.
+  abbrev pub MarkedShowsBatch : Filling V → Bool → Filling V → Type 𝓁
+  MarkedShowsBatch (v, (_, columns)) goes (w, (count, after)) =
+    (count ≡ 0) × (after ≡ csv_columns schema.0) × ((batch : batch-RecordBatch) × (batch.columns ≡ columns) × shows v batch goes w)
+
+  -- Every record after the header, in batches of `size` rows. The last batch may be smaller.
+  abbrev pub MarkedBatchVisits : (size limit : ℕ) (broke : Bool) → Filling V → (number delivered : ℕ) → List ℕ → Result ℕ csv-batches-BatchReadError → Filling V → Type 𝓁
+  MarkedBatchVisits size limit broke start number delivered =
+    Visits typed_next (λ before number row error after. Lift {0, 𝓁} (MarkedFillsRow schema before number row error after))
+      (λ it. not (eqb it.1.0 0)) (λ it. eqb it.1.0 size) MarkedShowsBatch limit csv-batches-BatchReadError.Io (Torn broke) start number delivered
+
   -- All that is made of a text. With `only_header`, no record is read.
-  pub data VisitsBatches (size limit : ℕ) (only_header broke : Bool) (visit : V) : List ℕ → Result ℕ csv-batches-BatchReadError → V → Type 𝓁 where
-    batches_unread : {text : List ℕ} → Torn broke (without_prefix order_mark text) → VisitsBatches size limit only_header broke visit text (Err csv-batches-BatchReadError.Io) visit
+  pub data VisitsMarkedBatches (size limit : ℕ) (only_header broke : Bool) (visit : V) : List ℕ → Result ℕ csv-batches-BatchReadError → V → Type 𝓁 where
+    batches_unread : {text : List ℕ} → Torn broke (without_prefix order_mark text) → VisitsMarkedBatches size limit only_header broke visit text (Err csv-batches-BatchReadError.Io) visit
     batches_wrong : {text : List ℕ} {error : csv-visit-VisitError csv-batches-BatchReadError} → stream_header text ≡ Err error
-      → VisitsBatches size limit only_header broke visit text (Err (batch_error error)) visit
+      → VisitsMarkedBatches size limit only_header broke visit text (Err (batch_error error)) visit
     batches_misnamed : {text rest : List ℕ} {names : Row} {error : csv-batches-BatchReadError}
-      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema names ≡ Some error
-      → VisitsBatches size limit only_header broke visit text (Err error) visit
+      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema.0 names ≡ Some error
+      → VisitsMarkedBatches size limit only_header broke visit text (Err error) visit
     batches_skipped : {text rest : List ℕ} {names : Row}
-      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema names ≡ None → only_header ≡ true
-      → VisitsBatches size limit only_header broke visit text (Ok 0) visit
+      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema.0 names ≡ None → only_header ≡ true
+      → VisitsMarkedBatches size limit only_header broke visit text (Ok 0) visit
     batches_read : {text rest : List ℕ} {names : Row} {result : Result ℕ csv-batches-BatchReadError} {end : Filling V}
-      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema names ≡ None → only_header ≡ false
-      → BatchVisits size limit broke (visit, (0, csv_columns schema)) 2 0 rest result end
-      → VisitsBatches size limit only_header broke visit text result end.0
+      → stream_header {E = csv-batches-BatchReadError} text ≡ Ok (names, rest) → schema_fault schema.0 names ≡ None → only_header ≡ false
+      → MarkedBatchVisits size limit broke (visit, (0, csv_columns schema.0)) 2 0 rest result end
+      → VisitsMarkedBatches size limit only_header broke visit text result end.0
+
+abbrev pub VisitsBatches {𝓁} : {V : Type 0} → (V → batch-RecordBatch → Bool → V → Type 𝓁) → CsvSchema → ℕ → ℕ → Bool → Bool → V → List ℕ → Result ℕ csv-batches-BatchReadError → V → Type 𝓁
+VisitsBatches shows schema = VisitsMarkedBatches shows (schema, [])

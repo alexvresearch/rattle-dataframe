@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- Choose [missing markers by CSV column](API.md#missing-markers-in-csv-scans)
+  with `Scan::visit_csv_with_markers` and `Scan::collect_csv_with_markers`.
+  Existing scans keep their defaults. Proofs that unpack `batches_read`
+  should use `MarkedBatchVisits` with `(schema, [])` in place of
+  `BatchVisits` for an unmarked scan.
+
 - Prove that every function in [`dataframe_calendar`](dataframe_calendar/src/lib.rt)
   finishes, including parsers and paged calendar grids. The results and error
   handling are unchanged.
