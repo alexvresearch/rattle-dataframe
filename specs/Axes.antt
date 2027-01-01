@@ -1,0 +1,102 @@
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, ◌≡◌, ℕ
+from Rattle.core.specs.Traits.Cmp use is_lt, text_cmp, list_eq
+from Rattle.dataframe.specs.Assembly use as_join, join_options, joined_table, same_keys
+from Rattle.dataframe.specs.Columns use Table, cells, checked, height, projection, same_name, type_of
+from Rattle.dataframe.specs.Picks use among_names, seated
+from Rattle.dataframe.specs.Schemas use Fields, header, same_type
+from Rattle.dataframe.specs.Sorting use SortedMany, sortable
+from Rattle.dataframe.types use batch-Column, batch-DataType, batch-sort-SortKey, named_join-JoinError, named_join-NamedJoin
+from RattleOwnership.References use RefValue
+from Prim.Native.Nat use zero, suc
+from native.Bool use eqb
+from Rattle.dataframe.specs.Joins use part_of
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use map, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- Merge one field into a lexicographically ordered set of payload names.
+abbrev pub axis_insert : (List ℕ × batch-DataType) → Fields → Fields
+axis_insert next [] = [ next ]
+axis_insert next (entry ∷ rest) = cond (same_name next.0 entry.0) (axis_insert next rest)
+  (cond (is_lt (Some (text_cmp next.0 entry.0))) (next ∷ axis_insert entry rest) (entry ∷ axis_insert next rest))
+
+abbrev pub axis_add : List (RefValue (List ℕ)) → Table → Fields → Fields
+axis_add _ [] fields = fields
+axis_add keys (entry ∷ rest) fields = axis_add keys rest
+  (cond (among_names entry.0 keys) fields (axis_insert (entry.0, type_of entry.1) fields))
+
+abbrev pub axis_fill : Table → Fields → Result Table named_join-JoinError
+axis_fill table fields = as_join (checked (seated (height table) fields table))
+
+abbrev pub axis_payload : List (RefValue (List ℕ)) → Table → Fields
+axis_payload _ [] = []
+axis_payload keys (entry ∷ rest) = cond (among_names entry.0 keys)
+  (axis_payload keys rest) ((entry.0, type_of entry.1) ∷ axis_payload keys rest)
+
+abbrev pub axis_names : Fields → Fields → Bool
+axis_names [] [] = true
+axis_names (x ∷ xs) (y ∷ ys) = same_name x.0 y.0 && axis_names xs ys
+axis_names _ _ = false
+
+abbrev pub axis_union : List (RefValue (List ℕ)) → Table → Table → Fields
+axis_union keys left right =
+  let fields = axis_payload keys left in
+  cond (axis_names fields (axis_payload keys right)) fields (axis_add keys right (axis_add keys left []))
+
+-- Matching null positions count only when the entire axis is identical.
+abbrev pub axis_cell : Option (Option (ℕ ⊎ List ℕ)) → Option (Option (ℕ ⊎ List ℕ)) → Bool
+axis_cell (Some None) (Some None) = true
+axis_cell (Some (Some (inl a))) (Some (Some (inl b))) = eqb a b
+axis_cell (Some (Some (inr a))) (Some (Some (inr b))) = list_eq eqb a b
+axis_cell _ _ = false
+
+abbrev pub axis_cells : batch-Column → batch-Column → ℕ → Bool
+axis_cells _ _ zero = true
+axis_cells a b (suc n) = axis_cell (part_of a n) (part_of b n) && axis_cells a b n
+
+abbrev pub axis_identical : Table → Table → Bool
+axis_identical [] [] = true
+axis_identical (x ∷ xs) (y ∷ ys) =
+  same_type (type_of x.1) (type_of y.1) && sortable x.1 && eqb (cells x.1) (cells y.1)
+  && axis_cells x.1 y.1 (cells x.1) && axis_identical xs ys
+axis_identical _ _ = false
+
+abbrev pub axis_filled : Bool → Fields → Table → Table → Result (Bool × (Table × Table)) named_join-JoinError
+axis_filled same fields a b = elim (axis_fill a fields) [
+    Err error ↦ Err error
+  | Ok first ↦ elim (axis_fill b fields) [
+      Err error ↦ Err error
+    | Ok second ↦ Ok (same, (first, second)) ] ]
+
+-- Different axes use a full join of the same keys, one retaining the
+-- left payload and one the right. Identical labels pair by position.
+abbrev pub axis_pair : Table → Table → List (RefValue (List ℕ)) → Result (Bool × (Table × Table)) named_join-JoinError
+axis_pair left right keys =
+  let join = joined_table (join_options named_join-NamedJoin.Full) (same_keys keys) in
+  elim (projection keys left) [
+    Err error ↦ Err (named_join-JoinError.Batch error)
+  | Ok lhs ↦ elim (projection keys right) [
+      Err error ↦ Err (named_join-JoinError.Batch error)
+    | Ok rhs ↦
+      let fields = header lhs ++ axis_union keys left right in
+      cond (axis_identical lhs rhs) (axis_filled true fields left right)
+        (elim (join left rhs) [
+          Err error ↦ Err error
+        | Ok a ↦ elim (join lhs right) [
+            Err error ↦ Err error
+          | Ok b ↦ axis_filled false fields a b ] ]) ] ]
+
+abbrev pub axis_order : List (RefValue (List ℕ)) → List batch-sort-SortKey
+axis_order = map batch-sort-SortKey.Asc
+
+abbrev pub AxisSorted : List batch-sort-SortKey → Table → Table → Result (Table × Table) named_join-JoinError → Type 0
+AxisSorted order a b (Ok pair) = SortedMany order a (Ok pair.0) × SortedMany order b (Ok pair.1)
+AxisSorted order a b (Err (named_join-JoinError.Batch error)) = SortedMany order a (Err error) ⊎ SortedMany order b (Err error)
+AxisSorted _ _ _ _ = ⊥
+
+abbrev pub AxisAligned : Table → Table → List (RefValue (List ℕ)) → Result (Table × Table) named_join-JoinError → Type 0
+AxisAligned left right keys out = elim (axis_pair left right keys) [
+    Err error ↦ out ≡ Err error
+  | Ok pair ↦ elim pair.0 [
+      true ↦ out ≡ Ok pair.1
+    | false ↦ AxisSorted (axis_order keys) pair.1.0 pair.1.1 out ] ]

@@ -765,6 +765,36 @@ separately for fixed state, allocator overhead or excess capacity, input
 and probe pages, I/O buffers, and any output vectors retained together.
 The caller owns file cleanup and must ensure each block is appended once.
 
+### Align two batches on both axes
+
+`left.align(&right, &["store", "month"])` returns
+`Result<(RecordBatch, RecordBatch), JoinError>`. Both batches start with
+the named keys in the supplied order and the left batch’s key types.
+If the remaining column names agree in order, that order stays intact.
+Otherwise the payload names form a union in ascending text order.
+Each side keeps its own values and types, even for shared payload names.
+A missing column gets the other side’s type and all nulls. Empty inputs
+still contribute columns.
+
+Identically typed, non-floating key sequences that agree position by
+position keep their order and row count, including duplicates and nulls.
+For example, two axes of `b, null, b` align to the same three rows.
+
+If the axes differ, `align` sorts both full-join results by key in ascending
+order with nulls first.
+A key containing a null never matches in this join, even if both sides
+have a null at the same position. Each matching left row pairs with every
+matching right row in input order. Absent rows have nulls in all payload
+columns on that side.
+
+Use distinct non-floating keys. Empty key lists, unknown names and repeated
+names return `JoinError::Batch` during projection, left before right.
+For differing axes, key compatibility and the 16,777,216-row output
+limit follow `join_on`. These checks precede sorting, so a join error
+can precede the `JoinError::Batch` for an unsupported floating key.
+[The alignment test](tests/align.rt) shows two payloads on rows
+`b, a` and `c, b` aligned to `a, b, c`.
+
 ### Reindex by named keys
 
 `source.reindex(&requests, &["store", "month"])` borrows two

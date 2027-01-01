@@ -1,0 +1,178 @@
+use super::{Column, DataType, RecordBatch, SortKey, same_name};
+use super::pick::among;
+use super::schema::seat;
+use crate::{JoinError, NamedJoin};
+use crate::named_join::{part, Part};
+use super::same_type;
+
+ghost { from std.List use [], ◌++◌ };
+
+// Carry the larger field forward. A shared name has one slot, but each
+// side keeps its own column and type when that slot is filled.
+fn insert(field: (String, DataType), fields: Vec<(String, DataType)>) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.axis_insert field fields }
+{
+    let mut out = Vec::new();
+    let mut next = field;
+    for entry in fields {
+        if same_name(&next.0, &entry.0) { continue; }
+        if PartialOrd::lt(&next.0.as_str(), &entry.0.as_str()) {
+            out.push(next);
+            next = entry;
+        } else {
+            out.push(entry);
+        }
+    }
+    out.push(next);
+    out
+}
+
+fn add(keys: &[&str], table: &[(String, Column)], mut fields: Vec<(String, DataType)>) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.axis_add keys.now table.now fields }
+{
+    for (name, column) in table {
+        if !among(keys, name) {
+            fields = insert((name.clone(), column.data_type()), fields);
+        }
+    }
+    fields
+}
+
+fn payload(keys: &[&str], table: &[(String, Column)]) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.axis_payload keys.now table.now }
+{
+    let mut out = Vec::new();
+    for (name, column) in table {
+        if !among(keys, name) { out.push((name.clone(), column.data_type())); }
+    }
+    out
+}
+
+fn same_names(a: &[(String, DataType)], b: &[(String, DataType)]) -> bool
+    ensures { result ≡ specs.axis_names a.now b.now }
+{
+    let mut left = a;
+    let mut right = b;
+    while let [(name, _), others @ ..] = left {
+        let [(key, _), more @ ..] = right else { return false; };
+        if !same_name(name, key) { return false; }
+        left = others;
+        right = more;
+    }
+    right.is_empty()
+}
+
+fn union(keys: &[&str], left: &RecordBatch, right: &RecordBatch) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.axis_union keys.now left.now.columns right.now.columns }
+{
+    let names = payload(keys, left.columns());
+    if same_names(&names, &payload(keys, right.columns())) { return names; }
+    let fields = add(keys, left.columns(), Vec::new());
+    add(keys, right.columns(), fields)
+}
+
+fn same_cell(x: Part<'_>, y: Part<'_>) -> bool
+    ensures { result ≡ specs.axis_cell (specs.shown_part x) (specs.shown_part y) }
+{
+    match (x, y) {
+        (Part::Null, Part::Null) => true,
+        (Part::Bits(a), Part::Bits(b)) => a == b,
+        (Part::Bytes(a), Part::Bytes(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn same_cells(a: &Column, b: &Column) -> bool
+    ensures { result ≡ specs.axis_cells a.now b.now (specs.cells a.now) }
+{
+    let mut end = a.len();
+    while end > 0 {
+        end -= 1;
+        if !same_cell(part(a, end), part(b, end)) { return false; }
+    }
+    true
+}
+
+fn identical(a: &[(String, Column)], b: &[(String, Column)]) -> bool
+    ensures { result ≡ specs.axis_identical a.now b.now }
+{
+    let mut left = a;
+    let mut right = b;
+    while let [(_, x), others @ ..] = left {
+        let [(_, y), more @ ..] = right else { return false; };
+        if !same_type(x.data_type(), y.data_type()) { return false; }
+        if matches!(x, Column::Float32(_) | Column::Float64(_)) { return false; }
+        if x.len() != y.len() { return false; }
+        if !same_cells(x, y) { return false; }
+        left = others;
+        right = more;
+    }
+    right.is_empty()
+}
+
+fn layout(labels: &[(String, Column)], mut fields: Vec<(String, DataType)>) -> Vec<(String, DataType)>
+    ensures { result ≡ specs.header labels.now ++ fields }
+{
+    let mut out = Vec::new();
+    for (name, column) in labels {
+        out.push((name.clone(), column.data_type()));
+    }
+    out.append(&mut fields);
+    out
+}
+
+fn fill(batch: RecordBatch, fields: &[(String, DataType)]) -> Result<RecordBatch, JoinError>
+    ensures {
+        elim result [ Ok it ↦ Ok it.columns | Err error ↦ Err error ]
+          ≡ specs.axis_fill batch.columns fields.now
+    }
+{
+    let rows = batch.len();
+    RecordBatch::new(seat(fields, batch.into_columns(), rows)).map_err(|error| JoinError::Batch(error))
+}
+
+// Project away the opposite payload before each full join. Both joins
+// then enumerate the same row pairs without any column-name collisions.
+fn paired(left: &RecordBatch, right: &RecordBatch, keys: &[&str]) -> Result<(bool, (RecordBatch, RecordBatch)), JoinError>
+    ensures {
+        elim result [ Ok it ↦ Ok (it.0, (it.1.0.columns, it.1.1.columns)) | Err error ↦ Err error ]
+          ≡ specs.axis_pair left.now.columns right.now.columns keys.now
+    }
+{
+    let lhs = left.project(keys).map_err(|error| JoinError::Batch(error))?;
+    let rhs = right.project(keys).map_err(|error| JoinError::Batch(error))?;
+    let both = layout(lhs.columns(), union(keys, left, right));
+    if identical(lhs.columns(), rhs.columns()) {
+        return Ok((true, (fill(left.clone(), &both)?, fill(right.clone(), &both)?)));
+    }
+    let a = left.join_on(&rhs, keys, NamedJoin::Full)?;
+    let b = lhs.join_on(right, keys, NamedJoin::Full)?;
+    Ok((false, (fill(a, &both)?, fill(b, &both)?)))
+}
+
+fn ascending<'a>(keys: &[&'a str]) -> Vec<SortKey<'a>>
+    ensures { result ≡ specs.axis_order keys.now }
+{
+    let mut order = Vec::with_capacity(keys.len());
+    for &key in keys { order.push(SortKey::Asc(key)); }
+    order
+}
+
+impl RecordBatch {
+    /// Outer-align both axes. Keep identical axes in their input order.
+    /// Equal axes preserve null positions. On differing axes nulls never
+    /// match and duplicate matches expand in left-major order.
+    pub fn align(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
+        ensures {
+            specs.AxisAligned self.now.columns right.now.columns keys.now
+              (elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ])
+        }
+    {
+        let (same, (a, b)) = paired(self, right, keys)?;
+        if same { return Ok((a, b)); }
+        let order = ascending(keys);
+        let first = a.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
+        let second = b.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
+        Ok((first, second))
+    }
+}

@@ -1,0 +1,136 @@
+use dataframe::{BatchError, Column, JoinError, RecordBatch};
+
+fn frame(labels: &[&str], name: &str, values: &[i64]) -> RecordBatch {
+    RecordBatch::new(vec![
+        (name.into(), Column::Int64(values.iter().copied().map(Some).collect())),
+        ("row".into(), Column::Utf8(labels.iter().map(|s| Some(s.to_string())).collect())),
+    ]).unwrap()
+}
+
+fn outer() {
+    let left = frame(&["b", "a"], "x", &[2, 1]);
+    let right = frame(&["c", "b"], "y", &[30, 20]);
+    let (a, b) = left.align(&right, &["row"]).unwrap();
+    let labels = Column::Utf8(vec![Some("a".into()), Some("b".into()), Some("c".into())]);
+    let missing = Column::Int64(vec![None, None, None]);
+    assert_eq!(a.columns(), &[
+        ("row".into(), labels.clone()),
+        ("x".into(), Column::Int64(vec![Some(1), Some(2), None])),
+        ("y".into(), missing.clone()),
+    ]);
+    assert_eq!(b.columns(), &[
+        ("row".into(), labels),
+        ("x".into(), missing),
+        ("y".into(), Column::Int64(vec![None, Some(20), Some(30)])),
+    ]);
+    assert_eq!(right.align(&left, &["row"]).unwrap(), (b, a));
+}
+
+fn duplicates() {
+    let left = frame(&["b", "a", "b"], "v", &[1, 0, 2]);
+    let right = frame(&["b", "b", "c"], "v", &[8, 9, 10]);
+    let (a, b) = left.align(&right, &["row"]).unwrap();
+    assert_eq!(a.utf8("row").unwrap(), b.utf8("row").unwrap());
+    assert_eq!(a.int64("v").unwrap(), &[Some(0), Some(1), Some(1), Some(2), Some(2), None]);
+    assert_eq!(b.int64("v").unwrap(), &[None, Some(8), Some(9), Some(8), Some(9), Some(10)]);
+}
+
+fn edges() {
+    let empty = frame(&[], "z", &[]);
+    let one = frame(&["b"], "a", &[4]);
+    let (a, b) = empty.align(&one, &["row"]).unwrap();
+    assert_eq!(a.int64("a").unwrap(), &[None]);
+    assert_eq!(b.int64("z").unwrap(), &[None]);
+    assert_eq!(b.int64("a").unwrap(), &[Some(4)]);
+    let (x, y) = empty.align(&empty, &["row"]).unwrap();
+    assert_eq!(x.len(), 0);
+    assert_eq!(x, y);
+    assert_eq!(x.int64("z").unwrap(), &[]);
+    assert_eq!(empty.align(&one, &[]), Err(JoinError::Batch(BatchError::NoColumns)));
+    assert_eq!(one.align(&empty, &["a"]), Err(JoinError::Batch(BatchError::UnknownColumn("a".into()))));
+    assert_eq!(one.align(&empty, &["row", "row"]), Err(JoinError::Batch(BatchError::DuplicateName("row".into()))));
+    let other = RecordBatch::new(vec![("row".into(), Column::Int64(vec![None]))]).unwrap();
+    assert_eq!(one.align(&other, &["row"]), Err(JoinError::TypeMismatch { left: "row".into(), right: "row".into() }));
+    let floating = RecordBatch::new(vec![("row".into(), Column::Float64(vec![]))]).unwrap();
+    assert_eq!(floating.align(&floating, &["row"]), Err(JoinError::Batch(BatchError::TypeMismatch {
+        name: "row".into(), expected: "non-floating key",
+    })));
+}
+
+fn compound() {
+    let left = RecordBatch::new(vec![
+        ("z".into(), Column::Boolean(vec![Some(true), Some(false), None])),
+        ("id".into(), Column::Int64(vec![Some(1), None, Some(1)])),
+        ("part".into(), Column::Int32(vec![Some(2), Some(0), Some(1)])),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("part".into(), Column::Int32(vec![Some(0), Some(1)])),
+        ("id".into(), Column::Int64(vec![None, Some(1)])),
+        ("a".into(), Column::Int64(vec![Some(8), Some(9)])),
+    ]).unwrap();
+    let (a, b) = left.align(&right, &["id", "part"]).unwrap();
+    assert_eq!(a.columns(), &[
+        ("id".into(), Column::Int64(vec![None, None, Some(1), Some(1)])),
+        ("part".into(), Column::Int32(vec![Some(0), Some(0), Some(1), Some(2)])),
+        ("a".into(), Column::Int64(vec![None; 4])),
+        ("z".into(), Column::Boolean(vec![Some(false), None, None, Some(true)])),
+    ]);
+    assert_eq!(b.int64("id").unwrap(), a.int64("id").unwrap());
+    assert_eq!(b.int32("part").unwrap(), a.int32("part").unwrap());
+    assert_eq!(b.int64("a").unwrap(), &[None, Some(8), Some(9), None]);
+    assert_eq!(b.boolean("z").unwrap(), &[None; 4]);
+}
+
+fn unchanged_axes() {
+    let ids = Column::Utf8(vec![Some("b".into()), Some("a".into()), Some("b".into())]);
+    let left = RecordBatch::new(vec![
+        ("row".into(), ids.clone()),
+        ("z".into(), Column::Boolean(vec![Some(true), None, Some(false)])),
+        ("a".into(), Column::Int32(vec![Some(4), Some(5), Some(6)])),
+    ]).unwrap();
+    let right = RecordBatch::new(vec![
+        ("row".into(), ids),
+        ("z".into(), Column::Int64(vec![Some(8), Some(9), Some(10)])),
+        ("a".into(), Column::Int32(vec![Some(1), Some(2), Some(3)])),
+    ]).unwrap();
+    assert_eq!(left.align(&right, &["row"]).unwrap(), (left.clone(), right.clone()));
+    let narrow = right.project(&["row", "a"]).unwrap();
+    let (a, b) = left.align(&narrow, &["row"]).unwrap();
+    assert_eq!(a, left.project(&["row", "a", "z"]).unwrap());
+    assert_eq!(b.boolean("z").unwrap(), &[None; 3]);
+    let (a, b) = left.align(&right.slice(1, 1), &["row"]).unwrap();
+    assert_eq!(a.columns()[1].0, "z");
+    assert_eq!(b.columns()[1].0, "z");
+    assert_eq!(a.boolean("z").unwrap(), &[None, Some(true), Some(false)]);
+    assert_eq!(b.int64("z").unwrap(), &[Some(9), None, None]);
+}
+
+fn nullable_axes() {
+    let labels = [None, Some(-1), Some(2)];
+    for &x in &labels {
+        for &y in &labels {
+            for &z in &labels {
+                let ids = Column::Int64(vec![x, y, z]);
+                let left = RecordBatch::new(vec![
+                    ("id".into(), ids.clone()),
+                    ("v".into(), Column::Boolean(vec![Some(false), Some(true), None])),
+                ]).unwrap();
+                let right = RecordBatch::new(vec![
+                    ("id".into(), ids),
+                    ("v".into(), Column::Int32(vec![Some(8), Some(9), Some(10)])),
+                ]).unwrap();
+                assert_eq!(left.align(&right, &["id"]).unwrap(), (left, right));
+            }
+        }
+    }
+}
+
+fn main() {
+    outer();
+    duplicates();
+    edges();
+    compound();
+    unchanged_axes();
+    nullable_axes();
+    println!("ok paired outer alignment");
+}
