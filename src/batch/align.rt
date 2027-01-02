@@ -1,8 +1,8 @@
-use super::{Column, DataType, RecordBatch, SortKey, same_name};
+use super::{Column, DataType, Nulls, RecordBatch, SortKey, same_name};
 use super::pick::among;
 use super::schema::seat;
-use crate::{JoinError, NamedJoin};
-use crate::named_join::{part, Part};
+use crate::{JoinError, JoinOptions, NamedJoin};
+use crate::named_join::{part, Part, same_keys};
 use super::same_type;
 
 ghost { from std.List use [], ◌++◌ };
@@ -142,12 +142,18 @@ fn fill(batch: RecordBatch, fields: &[(String, DataType)]) -> Result<RecordBatch
     RecordBatch::new(seat(fields, batch.into_columns(), rows)).map_err(|error| JoinError::Batch(error))
 }
 
+fn axis_options(kind: NamedJoin, nulls_equal: bool) -> JoinOptions
+    ensures { result ≡ specs.axis_options kind nulls_equal }
+{
+    JoinOptions::new(kind).nulls_equal(nulls_equal)
+}
+
 // Project away the opposite payload before each full join. Both joins
 // then enumerate the same row pairs without any column-name collisions.
-fn paired(left: &RecordBatch, right: &RecordBatch, keys: &[&str]) -> Result<(bool, (RecordBatch, RecordBatch)), JoinError>
+fn paired(left: &RecordBatch, right: &RecordBatch, keys: &[&str], nulls_equal: bool) -> Result<(bool, (RecordBatch, RecordBatch)), JoinError>
     ensures {
         elim result [ Ok it ↦ Ok (it.0, (it.1.0.columns, it.1.1.columns)) | Err error ↦ Err error ]
-          ≡ specs.axis_pair left.now.columns right.now.columns keys.now
+          ≡ specs.axis_pair nulls_equal left.now.columns right.now.columns keys.now
     }
 {
     let lhs = left.project(keys).map_err(|error| JoinError::Batch(error))?;
@@ -156,18 +162,19 @@ fn paired(left: &RecordBatch, right: &RecordBatch, keys: &[&str]) -> Result<(boo
     if identical(lhs.columns(), rhs.columns()) {
         return Ok((true, (fill(left.clone(), &both)?, fill(right.clone(), &both)?)));
     }
-    let a = left.join_on(&rhs, keys, NamedJoin::Full)?;
-    let b = lhs.join_on(right, keys, NamedJoin::Full)?;
+    let pairs = same_keys(keys);
+    let a = left.join_with(&rhs, &pairs, axis_options(NamedJoin::Full, nulls_equal))?;
+    let b = lhs.join_with(right, &pairs, axis_options(NamedJoin::Full, nulls_equal))?;
     Ok((false, (fill(a, &both)?, fill(b, &both)?)))
 }
 
 // Left and inner joins already emit rows in left order, so no sort follows.
 // `fields` names the payload that both results keep.
-fn matched(left: &RecordBatch, right: &RecordBatch, keys: &[&str], kind: NamedJoin, fields: Vec<(String, DataType)>)
+fn matched(left: &RecordBatch, right: &RecordBatch, keys: &[&str], nulls_equal: bool, kind: NamedJoin, fields: Vec<(String, DataType)>)
     -> Result<(RecordBatch, RecordBatch), JoinError>
     ensures {
         elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
-          ≡ specs.axis_matched kind left.now.columns right.now.columns keys.now fields
+          ≡ specs.axis_matched nulls_equal kind left.now.columns right.now.columns keys.now fields
     }
 {
     let lhs = left.project(keys).map_err(|error| JoinError::Batch(error))?;
@@ -176,16 +183,17 @@ fn matched(left: &RecordBatch, right: &RecordBatch, keys: &[&str], kind: NamedJo
     if identical(lhs.columns(), rhs.columns()) {
         return Ok((fill(left.clone(), &both)?, fill(right.clone(), &both)?));
     }
-    let a = left.join_on(&rhs, keys, kind)?;
-    let b = lhs.join_on(right, keys, kind)?;
+    let pairs = same_keys(keys);
+    let a = left.join_with(&rhs, &pairs, axis_options(kind, nulls_equal))?;
+    let b = lhs.join_with(right, &pairs, axis_options(kind, nulls_equal))?;
     Ok((fill(a, &both)?, fill(b, &both)?))
 }
 
-fn ascending<'a>(keys: &[&'a str]) -> Vec<SortKey<'a>>
-    ensures { result ≡ specs.axis_order keys.now }
+fn ascending<'a>(keys: &[&'a str], nulls: Nulls) -> Vec<(SortKey<'a>, Nulls)>
+    ensures { result ≡ specs.axis_order nulls keys.now }
 {
     let mut order = Vec::with_capacity(keys.len());
-    for &key in keys { order.push(SortKey::Asc(key)); }
+    for &key in keys { order.push((SortKey::Asc(key), nulls)); }
     order
 }
 
@@ -195,15 +203,26 @@ impl RecordBatch {
     /// match and duplicate matches expand in left-major order.
     pub fn align(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
         ensures {
-            specs.AxisAligned self.now.columns right.now.columns keys.now
+            specs.AxisAligned false self.now.columns right.now.columns keys.now
               (elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ])
         }
     {
-        let (same, (a, b)) = paired(self, right, keys)?;
+        self.align_with_nulls(right, keys, false)
+    }
+
+    /// When enabled, match nulls in corresponding key components and sort
+    /// them last on differing axes. Identical axes keep their original order.
+    pub fn align_with_nulls(&self, right: &Self, keys: &[&str], nulls_equal: bool) -> Result<(Self, Self), JoinError>
+        ensures {
+            specs.AxisAligned nulls_equal self.now.columns right.now.columns keys.now
+              (elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ])
+        }
+    {
+        let (same, (a, b)) = paired(self, right, keys, nulls_equal)?;
         if same { return Ok((a, b)); }
-        let order = ascending(keys);
-        let first = a.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
-        let second = b.sort_by_many(&order).map_err(|error| JoinError::Batch(error))?;
+        let order = ascending(keys, if nulls_equal { Nulls::Last } else { Nulls::First });
+        let first = a.sort_by_many_with_nulls(&order).map_err(|error| JoinError::Batch(error))?;
+        let second = b.sort_by_many_with_nulls(&order).map_err(|error| JoinError::Batch(error))?;
         Ok((first, second))
     }
 
@@ -212,10 +231,20 @@ impl RecordBatch {
     pub fn align_left(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
         ensures {
             elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
-              ≡ specs.axis_left self.now.columns right.now.columns keys.now
+              ≡ specs.axis_left false self.now.columns right.now.columns keys.now
         }
     {
-        matched(self, right, keys, NamedJoin::Left, payload(keys, self.columns()))
+        self.align_left_with_nulls(right, keys, false)
+    }
+
+    /// Like `align_left`, with optional matching of nulls in corresponding key components.
+    pub fn align_left_with_nulls(&self, right: &Self, keys: &[&str], nulls_equal: bool) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_left nulls_equal self.now.columns right.now.columns keys.now
+        }
+    {
+        matched(self, right, keys, nulls_equal, NamedJoin::Left, payload(keys, self.columns()))
     }
 
     /// Align both axes to the right batch. This is `right.align_left(self)`
@@ -223,10 +252,20 @@ impl RecordBatch {
     pub fn align_right(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
         ensures {
             elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
-              ≡ specs.axis_right self.now.columns right.now.columns keys.now
+              ≡ specs.axis_right false self.now.columns right.now.columns keys.now
         }
     {
-        let (second, first) = right.align_left(self, keys)?;
+        self.align_right_with_nulls(right, keys, false)
+    }
+
+    /// Like `align_right`, with optional matching of nulls in corresponding key components.
+    pub fn align_right_with_nulls(&self, right: &Self, keys: &[&str], nulls_equal: bool) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_right nulls_equal self.now.columns right.now.columns keys.now
+        }
+    {
+        let (second, first) = right.align_left_with_nulls(self, keys, nulls_equal)?;
         Ok((first, second))
     }
 
@@ -235,9 +274,19 @@ impl RecordBatch {
     pub fn align_inner(&self, right: &Self, keys: &[&str]) -> Result<(Self, Self), JoinError>
         ensures {
             elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
-              ≡ specs.axis_inner self.now.columns right.now.columns keys.now
+              ≡ specs.axis_inner false self.now.columns right.now.columns keys.now
         }
     {
-        matched(self, right, keys, NamedJoin::Inner, shared(keys, self.columns(), right))
+        self.align_inner_with_nulls(right, keys, false)
+    }
+
+    /// Like `align_inner`, with optional matching of nulls in corresponding key components.
+    pub fn align_inner_with_nulls(&self, right: &Self, keys: &[&str], nulls_equal: bool) -> Result<(Self, Self), JoinError>
+        ensures {
+            elim result [ Ok it ↦ Ok (it.0.columns, it.1.columns) | Err error ↦ Err error ]
+              ≡ specs.axis_inner nulls_equal self.now.columns right.now.columns keys.now
+        }
+    {
+        matched(self, right, keys, nulls_equal, NamedJoin::Inner, shared(keys, self.columns(), right))
     }
 }

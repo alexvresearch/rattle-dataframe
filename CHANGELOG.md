@@ -6,7 +6,10 @@
 
 - [Align two batches](API.md#align-two-batches-on-both-axes) to the left
   labels, the right labels or the labels shared by both. Each method
-  selects rows and payload columns together.
+  selects rows and payload columns together. All four alignment modes
+  now offer a `_with_nulls` variant that can match missing labels,
+  including null components of multi-column keys. Outer alignment with
+  matching enabled sorts nulls last on differing axes.
 
 - [Sample rows with replacement](API.md#weighted-sampling-with-replacement)
   using integer weights and caller-supplied tickets. Reuse the cumulative

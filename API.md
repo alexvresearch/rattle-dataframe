@@ -819,8 +819,8 @@ For example, two axes of `b, null, b` align to the same three rows.
 
 If the axes differ, `align` sorts both full-join results by key in ascending
 order with nulls first.
-A key containing a null never matches in this join, even if both sides
-have a null at the same position. Each matching left row pairs with every
+By default a key containing a null never matches in this join, even if
+both sides have a null at the same position. Each matching left row pairs with every
 matching right row in input order. Absent rows have nulls in all payload
 columns on that side.
 
@@ -848,10 +848,21 @@ side has the other side's type and all nulls. An inner alignment with no
 shared payload returns just the keys.
 
 Identical non-floating axes keep every row in place in all three modes,
-including duplicates and null keys. On differing axes a null key never matches.
-`align_left` and `align_right` keep it as an unmatched row of the leading
-side, and `align_inner` drops it. pandas instead matches missing labels to
-each other.
+including duplicates and null keys. On differing axes a null key is unmatched
+by default. `align_left` and `align_right` keep it on the leading side,
+and `align_inner` drops it.
+
+To match null labels, pass `true` as the final
+`nulls_equal` argument to `align_with_nulls`, `align_left_with_nulls`,
+`align_right_with_nulls` or `align_inner_with_nulls`. Passing `false`
+gives the corresponding default behavior. For example,
+`left.align_inner_with_nulls(&right, &["id", "part"], true)` pairs
+`(null, 2)` with `(null, 2)` but skips `(null, 1)` for that match.
+On differing axes, two null labels on each side produce four pairs.
+Identical non-floating axes still pair by position. On differing axes,
+outer alignment puts nulls last when matching is enabled and first
+otherwise. Floating-point NaN is not a null label. Floating keys remain
+unsupported for sorted output.
 
 `align_right` is `right.align_left(&left, keys)` with the two results
 exchanged. Its keys therefore have the right batch's types, and it checks

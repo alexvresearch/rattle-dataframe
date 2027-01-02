@@ -255,12 +255,101 @@ fn null_key_modes() {
     assert_eq!(a, table(&[("id", ints(&[Some(1)])), ("v", small(&[Some(3)]))]));
     assert_eq!(b, table(&[("id", ints(&[Some(1)])), ("v", small(&[Some(4)]))]));
 
+    let paired = (left.clone(), table(&[("id", ints(&[None, Some(1)])), ("v", small(&[Some(5), Some(4)]))]));
+    assert_eq!(left.align_with_nulls(&right, &["id"], true).unwrap(), (
+        table(&[("id", ints(&[Some(1), None])), ("v", small(&[Some(3), Some(2)]))]), right.clone(),
+    ));
+    assert_eq!(left.align_left_with_nulls(&right, &["id"], true).unwrap(), paired.clone());
+    assert_eq!(left.align_inner_with_nulls(&right, &["id"], true).unwrap(), paired);
+    assert_eq!(left.align_right_with_nulls(&right, &["id"], true).unwrap(), (
+        table(&[("id", ints(&[Some(1), None])), ("v", small(&[Some(3), Some(2)]))]), right.clone(),
+    ));
+    let unmatched = (
+        table(&[("id", ints(&[None, None, Some(1)])), ("v", small(&[Some(2), None, Some(3)]))]),
+        table(&[("id", ints(&[None, None, Some(1)])), ("v", small(&[None, Some(5), Some(4)]))]),
+    );
+    assert_eq!(left.align_with_nulls(&right, &["id"], false).unwrap(), unmatched.clone());
+    assert_eq!(left.align(&right, &["id"]).unwrap(), unmatched);
+
     // Identical axes pair by position, so a null keeps its row.
     let same = table(&[("id", ints(&[None, Some(1)])), ("v", small(&[Some(6), Some(7)]))]);
     let unchanged = (left.clone(), same.clone());
     assert_eq!(left.align_left(&same, &["id"]).unwrap(), unchanged.clone());
     assert_eq!(left.align_right(&same, &["id"]).unwrap(), unchanged.clone());
     assert_eq!(left.align_inner(&same, &["id"]).unwrap(), unchanged);
+}
+
+fn nullable_rows(ids: &[Option<i64>], values: &[Option<i64>]) -> RecordBatch {
+    table(&[("id", ints(ids)), ("v", ints(values))])
+}
+
+fn duplicate_nulls() {
+    let left = nullable_rows(&[None, None, Some(1)], &[Some(2), Some(3), Some(4)]);
+    let right = nullable_rows(&[None, None], &[Some(5), Some(6)]);
+    let ids = [None, None, None, None, Some(1)];
+    let kept = (
+        nullable_rows(&ids, &[Some(2), Some(2), Some(3), Some(3), Some(4)]),
+        nullable_rows(&ids, &[Some(5), Some(6), Some(5), Some(6), None]),
+    );
+    let sorted = [Some(1), None, None, None, None];
+    assert_eq!(left.align_with_nulls(&right, &["id"], true).unwrap(), (
+        nullable_rows(&sorted, &[Some(4), Some(2), Some(2), Some(3), Some(3)]),
+        nullable_rows(&sorted, &[None, Some(5), Some(6), Some(5), Some(6)]),
+    ));
+    assert_eq!(left.align_left_with_nulls(&right, &["id"], true).unwrap(), kept);
+    assert_eq!(left.align_inner_with_nulls(&right, &["id"], true).unwrap(), (
+        nullable_rows(&[None; 4], &[Some(2), Some(2), Some(3), Some(3)]),
+        nullable_rows(&[None; 4], &[Some(5), Some(6), Some(5), Some(6)]),
+    ));
+    assert_eq!(left.align_right_with_nulls(&right, &["id"], true).unwrap(), (
+        nullable_rows(&[None; 4], &[Some(2), Some(3), Some(2), Some(3)]),
+        nullable_rows(&[None; 4], &[Some(5), Some(5), Some(6), Some(6)]),
+    ));
+
+    let same = left.slice(0, 2);
+    let positional = (same.clone(), right.clone());
+    assert_eq!(same.align_with_nulls(&right, &["id"], true).unwrap(), positional.clone());
+    assert_eq!(same.align_left_with_nulls(&right, &["id"], true).unwrap(), positional.clone());
+    assert_eq!(same.align_inner_with_nulls(&right, &["id"], true).unwrap(), positional.clone());
+    assert_eq!(same.align_right_with_nulls(&right, &["id"], true).unwrap(), positional);
+}
+
+fn composite_nulls() {
+    let keys = ["id", "part"];
+    let left = table(&[
+        ("id", ints(&[None, None, Some(1)])),
+        ("part", small(&[Some(1), Some(2), None])),
+        ("v", ints(&[Some(10), Some(20), Some(30)])),
+    ]);
+    let right = table(&[
+        ("id", ints(&[Some(1), None])),
+        ("part", small(&[None, Some(2)])),
+        ("v", ints(&[Some(40), Some(50)])),
+    ]);
+    let kept = (left.clone(), table(&[
+        ("id", ints(&[None, None, Some(1)])),
+        ("part", small(&[Some(1), Some(2), None])),
+        ("v", ints(&[None, Some(50), Some(40)])),
+    ]));
+    let outer = |values: &[Option<i64>]| table(&[
+        ("id", ints(&[Some(1), None, None])),
+        ("part", small(&[None, Some(1), Some(2)])),
+        ("v", ints(values)),
+    ]);
+    assert_eq!(left.align_with_nulls(&right, &keys, true).unwrap(), (
+        outer(&[Some(30), Some(10), Some(20)]), outer(&[Some(40), None, Some(50)]),
+    ));
+    assert_eq!(left.align_left_with_nulls(&right, &keys, true).unwrap(), kept);
+    assert_eq!(left.align_right_with_nulls(&right, &keys, true).unwrap(), (table(&[
+        ("id", ints(&[Some(1), None])),
+        ("part", small(&[None, Some(2)])),
+        ("v", ints(&[Some(30), Some(20)])),
+    ]), right.clone()));
+    assert_eq!(left.align_inner_with_nulls(&right, &keys, true).unwrap(), (left.slice(1, 2), table(&[
+        ("id", ints(&[None, Some(1)])),
+        ("part", small(&[Some(2), None])),
+        ("v", ints(&[Some(50), Some(40)])),
+    ])));
 }
 
 fn empty_modes() {
@@ -314,6 +403,8 @@ fn main() {
     duplicate_identity();
     payload_modes();
     null_key_modes();
+    duplicate_nulls();
+    composite_nulls();
     empty_modes();
     mode_errors();
     outer();
