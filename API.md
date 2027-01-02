@@ -174,7 +174,7 @@ both positions and check the order of repeated draws.
 | `df.unique_by(key)` | Consume the table and keep only the first row for each key, in input order. |
 | `df.concat(other)` | Consume two tables of the same row type. Append the second table after the first. |
 
-The [optional parcel example](examples/parallel/README.md) on main
+The [optional parcel example](examples/parallel/README.md)
 compares `try_select` with independent projections on a Parallel pool.
 It checks a row budget before dispatch and reports the earliest invalid
 row. The library keeps serial execution by default.
@@ -249,7 +249,7 @@ for irregular sample times and a two-minute limit.
 
 ### Interpolate across batches
 
-On main, `GroupInterpolation::new(max_span)` accepts the same typed rows
+`GroupInterpolation::new(max_span)` accepts the same typed rows
 and span as `interpolate_i32`. Keys must implement `Ord` and clone without
 changing their value. Push each batch in source order. Each successful
 `push` takes ownership of that batch and returns the updated state.
@@ -479,7 +479,7 @@ For a named CSV scan with one nullable Int64 key and a checked Int64
 sum, [set a group budget in bytes](docs/spilling-groups.md) with
 `Scan::sum_csv_spilling`. The scan manages its own scratch file.
 
-On main, use `SpillRun` for nonnegative `u64` amounts grouped by a
+Use `SpillRun` for nonnegative `u64` amounts grouped by a
 `u64` key. Supply rows individually, for example from a typed batch.
 The [warehouse example](examples/spill.rt) totals shipments with room
 for two groups. Run it with `./run examples/spill.rt`.
@@ -541,7 +541,7 @@ assert_eq!(counts.rows(), &[2, 1, 2]);
 
 ### Forward windows across batches
 
-On main, use `ForwardWindow` with `DataFrame<(i64, i64, Option<i64>)>`
+Use `ForwardWindow` with `DataFrame<(i64, i64, Option<i64>)>`
 batches of group, order and reading. Keep the entire stream sorted by
 `(group, order)`. Ties retain arrival order. Drive the state directly
 outside a `Scan` plan.
@@ -622,7 +622,7 @@ The key is `()` for an ungrouped frame. A failure returns no partial table. The 
 
 ### Exponentially weighted mean
 
-On unreleased main, use `EwmMean` for one ordered stream of nullable
+Use `EwmMean` for one ordered stream of nullable
 `Float64` measurements. Carry the returned state into the next batch.
 Use a separate state for each independent stream.
 
@@ -834,7 +834,7 @@ left, semi and anti joins can spill automatically. The method returns
 
 ### Reconcile indexes on disk
 
-On main, `SpillJoin::full(parts, rows, limit)` and
+`SpillJoin::full(parts, rows, limit)` and
 `SpillJoin::right(parts, rows, limit)` return
 `Result<SpillJoin, SpillJoinError>`. Use one non-null `u64` key
 and a strictly increasing `u64` row position per input. Each result
@@ -1194,7 +1194,7 @@ Flat columns store a `Vec<Option<T>>` and expose a borrowed slice. A categorical
 
 ### Fixed-scale decimals
 
-Available on `main` after 0.4.0. Use `DecimalType::new(precision, scale)`
+Use `DecimalType::new(precision, scale)`
 to declare the total number of digits (1 to 18) and the number of
 fractional digits (0 to precision). At scale two, 125 minor units mean
 1.25. Both signs allow magnitudes strictly below ten to the power of
@@ -1253,7 +1253,7 @@ For standalone amounts see the [ledger example](tests/decimal.rt).
 
 ### Lists and structs
 
-For exchange on `main`, a list with nullable Int64, Float64 or Utf8 items
+For exchange, a list with nullable Int64, Float64 or Utf8 items
 can travel through [JSON Lines](docs/jsonl_list_types.md),
 [Arrow IPC](docs/arrow_list_types.md) or [Parquet](docs/parquet_list_types.md).
 The typed readers require the element type. The writers use the flat
@@ -1272,7 +1272,7 @@ rows. IPC preserves child values hidden by a null record. JSON refuses
 to discard them and Parquet omits them. See the format guides for
 the corresponding list rules and limits.
 
-Available on `main` after 0.4.0. Use `NestedColumn` alongside a batch when
+Use `NestedColumn` alongside a batch when
 each row holds a list or a record. Start with `NestedColumn::flat(column)`
 for one expanded `Column`, or `NestedColumn::structure(fields, validity)`
 for a struct. Build the fields with `RecordBatch::new` so names are
@@ -1322,7 +1322,7 @@ To import a single list field from an IPC stream or file, see
 
 ### Correlation matrices
 
-On unreleased main, use `RecordBatch::correlations(names)` to compare
+Use `RecordBatch::correlations(names)` to compare
 nullable numeric columns. The matrix follows the requested order. Repeating
 a name repeats its position. Each entry uses only rows in which **both**
 coordinates are present, so two entries can have different sample sizes.
@@ -1376,7 +1376,7 @@ triangle require O(np + p²) storage. See the
 
 ### Sorting a batch
 
-On `main` after 0.4.0, use `batch.sort_by("customer")` for ascending
+Use `batch.sort_by("customer")` for ascending
 order with nulls first, or `batch.sort_by_descending("total")` for
 descending order with nulls last. Both return
 `Result<RecordBatch, BatchError>` and leave the input unchanged.
@@ -1418,7 +1418,7 @@ See the [ranked report](docs/reports.md#break-ties-with-another-column).
 
 ### Group ranks within a batch
 
-On `main` after 0.4.0, pass a group column and an order column. Positions
+Pass a group column and an order column. Positions
 start at one within each group. Results follow input row order and the
 batch stays unchanged. Minimum and dense ranks return
 `Result<Vec<usize>, BatchError>`. Average ranks return
@@ -1447,7 +1447,7 @@ A valid empty batch returns an empty vector.
 
 ### Group ranks across batches
 
-On main after 0.4.0, use `GroupRanks::new(key, order, max_rows)` when
+Use `GroupRanks::new(key, order, max_rows)` when
 a group can recur in later batches. Pass each owned `RecordBatch` to
 `update` in input order. The state keeps the two named columns, or one
 when they coincide. Other columns can change. The selected types must
@@ -1566,7 +1566,7 @@ Both signs of floating-point zero count as zero divisors.
 | `a.not()` | Reverse true and false, preserving null |
 | `condition.if_else(yes, no)` | Take `yes` for true and `no` for false or null |
 
-On `main`, [compound predicates](docs/expressions.md#combine-conditions)
+[Compound predicates](docs/expressions.md#combine-conditions)
 accept Boolean operands. Both sides of `and` and `or` evaluate in order.
 A filter keeps only true results.
 
@@ -1621,11 +1621,11 @@ Floating inputs use compensated summation and can return `BatchError::Float`.
 
 For a slice of batches, call
 [`GroupReport::aggregate_batches(batches, keys, aggs, filter)`](docs/reports.md#group-in-memory-batches)
-on `main` after 0.4.0. It takes `&[RecordBatch]`, `&[&str]`, `&[Agg]` and
+in 0.5.0. It takes `&[RecordBatch]`, `&[&str]`, `&[Agg]` and
 `Option<&Expr>` and returns `Result<RecordBatch, ScanError>`. Pass `None`
 to keep all rows. With `Some(&expr)`, only true rows reach the report.
 
-On main, [`GroupReport::aggregate_expr_batches(batches, keys, aggs, name, expr, filter, limit)`](docs/reports.md#share-a-calculated-column)
+[`GroupReport::aggregate_expr_batches(batches, keys, aggs, name, expr, filter, limit)`](docs/reports.md#share-a-calculated-column)
 takes a `Vec<RecordBatch>` and shares the column computed by `expr: &Expr`
 under `name: &str` with the filter, keys and aggregates. The `usize` limit
 counts rows after filtering across batches. The return type and remaining
@@ -1827,7 +1827,7 @@ keys to one [grouped report](docs/dates.md#group-utc-events-by-local-day).
 
 ### Local window clock
 
-On main, `temporal::local_window_clock(&column, step, resolve)` returns
+`temporal::local_window_clock(&column, step, resolve)` returns
 `Result<Column, temporal::ZoneError<E>>`. Supply `CalendarStep::Day` or
 `CalendarStep::Month` from `dataframe::temporal`. It takes the same UTC or
 named inputs and resolver as `local_buckets`, with the same null positions,
@@ -1841,7 +1841,7 @@ represents one calendar period. Keep the original timestamps for output,
 file storage and elapsed-time calculations. Use the same step and zone rules
 across every batch. The temporary column does not record either choice.
 
-### Calendar grid (unreleased)
+### Calendar grid
 
 `temporal::calendar_grid(first: i32, stop: i32, unit: CalendarUnit, limit: usize)`
 returns `(Vec<Option<i64>>, i64)`. The first value goes directly into
@@ -1898,12 +1898,12 @@ rows, `with_expr(name, expr)` appends or replaces a column, `select(names)`
 projects in order and `limit(n)` counts rows at that point across batches.
 Cloning a plan lets you create independent branches.
 
-On main, [`with_expr_filtered(name, expr, predicate)`](docs/scans.md#reuse-a-difference)
+[`with_expr_filtered(name, expr, predicate)`](docs/scans.md#reuse-a-difference)
 projects a column and then filters. A matching subtraction at the start of
 the predicate can read the projected column. The projection still runs
 on the entire batch before the filter starts.
 
-On main, [`scan.explain_named(&schema, "margin")`](docs/scans.md#inspect-a-saved-column)
+[`scan.explain_named(&schema, "margin")`](docs/scans.md#inspect-a-saved-column)
 returns a `NamedPlan` without opening a reader. `Scan` and `GroupedScan`
 report saved reads, remaining subtraction rewrites and a possible Int64
 source condition. A grouped plan also identifies aggregate outputs that
@@ -1933,7 +1933,7 @@ earlier rows on that window.
 `read_columns`, `output_columns`, zero-based `candidate_groups`, `limits`
 and an optional inclusive `range`. Parquet can project columns, prune
 groups for leading `eq`, `gt`, `ge`, `lt` and `le` comparisons on one
-integer column and stop at group boundaries. On `main`, a pair of these
+integer column and stop at group boundaries. A pair of these
 comparisons on the same column can use `and` or `or`. The [scan guide](docs/scans.md#inspect-a-parquet-query)
 covers residual filtering and which errors skipped groups can hide.
 Arrow, CSV and JSON Lines apply the
@@ -1997,7 +1997,7 @@ including the last one. Errors leave completed callbacks in effect.
 | `parquet::visit_file(reader, visit)` | `Read + Seek` | `RecordBatch` |
 | `parquet::visit_columns(reader, names, visit)` | `Read + Seek` | Projected row group |
 | `parquet::visit_columns_i32_range(reader, names, column, low, high, visit)` or `visit_columns_i64_range` | `Read + Seek` | Projected candidate group using inclusive integer bounds |
-| `parquet::visit_filtered_i64(reader, key, low, high, payload, visit)` (on `main`) | `Read + Seek` | Matching `Vec<(i64, Option<i64>)>` pairs from one nonempty result group |
+| `parquet::visit_filtered_i64(reader, key, low, high, payload, visit)` | `Read + Seek` | Matching `Vec<(i64, Option<i64>)>` pairs from one nonempty result group |
 
 - **JSON Lines** accepts up to 1 MiB per line with 8 KiB of read-ahead. See [JSON Lines](#json-lines).
 - **CSV** with `visit_with` uses the same converter as `parse_with`. The 8 KiB buffer can read ahead. `MAX_RECORD_BYTES` is 1 MiB per encoded record including the header, excluding its final line terminator. `VisitError<E>` distinguishes `ZeroBatchSize`, `Io`, `InvalidUtf8`, `RecordTooLarge`, `Csv` and `Conversion`. Record numbers start at 1 for the header. Errors discard a partial block.
@@ -2033,7 +2033,7 @@ item buffers and invalid list boundaries. The [PyArrow stream test](tests/list_i
 shows how to read the output. The flat APIs below still accept only
 flat schemas.
 
-On main, use `arrow::write_list_i64_stream(&lists, "items", "item", max_bytes)`
+Use `arrow::write_list_i64_stream(&lists, "items", "item", max_bytes)`
 or `arrow::write_list_i64_file` with the same arguments. Both write one
 uncompressed V5 batch and preserve the original offsets and children,
 including those hidden by a missing parent. The file adds the Arrow
@@ -2200,7 +2200,7 @@ The reader validates the whole schema, chunk metadata and size limits.
 It skips decoding and checksum checks for pages it does not need.
 For these slice functions the input is a complete file in memory. Use [bounded reads](#bounded-reads) to fetch only the selected chunks.
 
-On `main`, [visit matching pairs](docs/reading.md#read-integer-pairs-by-key)
+[Visit matching pairs](docs/reading.md#read-integer-pairs-by-key)
 with `visit_filtered_i64`. Give two distinct `Int64` columns and an inclusive
 key range. Missing keys never match. Missing payload values remain null.
 Reversed bounds give `InvalidMetadata`, missing or repeated names give
@@ -2367,10 +2367,10 @@ assert_eq!(numbers.rows(), &[7, 3]);
 
 [Learn how to read a contract](docs/verification.md) using a left join as an example.
 
-The library is plain Rattle, and `./run prove` checks every crate and the
-public [dataframe target](BUILD.bazel). Every public function has a proved
-contract for what it returns. For a function that can fail, the contract
-also says when it fails and with which error.
+On main, `./run prove` checks the public [dataframe target](BUILD.bazel), its local
+dependencies and the optional [regex crate](dataframe_regex/BUILD.bazel).
+The table describes individual guarantees. In particular, filtered visits
+and temporary files have the narrower contracts described below.
 
 | Area | What the contracts say |
 | --- | --- |
@@ -2459,6 +2459,8 @@ finish.
 The contracts rest on these limits:
 
 - A callback has to accept every row. What a method returns is stated in terms of what your callback returns, and a panic in a callback reaches the caller. The same goes for your own `Clone`, `Eq` and `Ord`.
+- `parquet::visit_filtered_i64` proves the reversed-bounds error and a returned count of at most 16,384 on success. The runtime limits callbacks, but the proof does not track calls or establish which rows they receive.
+- [Grouped CSV sums](docs/spilling-groups.md) and [budgeted joins](docs/budget-join.md) need an unused path in a private directory. The contracts of `Scan::sum_csv_spilling` and `RecordBatch::join_with_budget` do not establish the values read back from the temporary file. These two operations and the filtered Parquet visitor can panic.
 - A reader's results are stated for the bytes that the source gave. The proofs don't cover the operating system, the disk or a source behind `dyn`.
 - `CompactBatch::to_batch`, `Categorical::encode` and `JoinView::into_batch` can panic in principle. The first and last one re-check a table that is already valid, and `encode` stops at more than 2^32 labels.
 - `IntegerTable::buffer_capacity` is only proved to be at least the size of the data, because the allocator picks the rest.

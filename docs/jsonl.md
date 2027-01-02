@@ -34,7 +34,7 @@ in the schema even if a later projection will drop it.
 
 ## Read and write nullable integer lists
 
-On unreleased main, use `jsonl::read_i64_lists` for a byte slice of
+Use `jsonl::read_i64_lists` for a byte slice of
 one-field objects. Supply the field name, the maximum number of rows
 and the maximum total number of items. Each object may omit the field.
 An omitted field and an explicit `null` both give a null list. An empty

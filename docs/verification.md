@@ -48,8 +48,13 @@ sh tests/interop/run.sh
 
 ## Where the guarantees apply
 
-Every public function has a proved contract. The [coverage table](../API.md#proofs)
-lists what the contracts say for each area, and the limits they rest on.
+The [coverage table](../API.md#proofs) lists the guarantees for each area.
+For example, the filtered Parquet visitor proves the reversed-bounds
+error and an upper bound of 16,384 on the count returned on success.
+The code limits callbacks, but the proof does not track the calls or
+their rows. Spill operations depend on the file system preserving the
+written values. On main, `./run prove` also checks the optional regex
+crate even when the application does not import it.
 
 A contract is only as good as what it says, so two more things matter.
 The specifications are written to be read: each `specs` folder defines a

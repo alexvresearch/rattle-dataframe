@@ -83,7 +83,10 @@ check these choices against a small known answer.
   rejects unexpected columns and fills absent fields with typed nulls.
 - **Memory.** A visitor can discard each batch after use. Collecting
   batches retains them. A Parquet row group, a large lookup or many
-  groups can still dominate memory. There is no automatic disk spill.
+  groups can still dominate memory. To spill explicitly, use
+  [`Scan::sum_csv_spilling`](spilling-groups.md) or
+  [`RecordBatch::join_with_budget`](budget-join.md). Supply an unused path
+  in a private directory. Other operations can still exceed available memory.
 
 The [workflow comparison](../ROADMAP.md#comparison-with-pandas-and-polars)
 lists remaining gaps. [Formal verification](verification.md) describes

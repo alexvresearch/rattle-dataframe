@@ -55,7 +55,7 @@ assert_eq!(rows.int64("prior").unwrap(), &[None, None, Some(10)]);
 
 ## Roll by local day or month
 
-On main, use [`local_window_clock`](../API.md#local-window-clock) to count
+Use [`local_window_clock`](../API.md#local-window-clock) to count
 civil periods across files. For each batch, convert the original timestamp
 column using your zone resolver. Add the clock under a fresh name such as
 `month` with `with_column` and pass the batch to one shared

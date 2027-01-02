@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Include `dataframe_regex` in `./run prove` and check the target list in
+  `./run check`. Document the limits of spill and filtered Parquet proofs.
+
 - [Select Series rows](API.md#select-series-rows) by label or signed position. Repeated keys retain all matching rows in their original order.
 
 ## 0.5.0

@@ -23,7 +23,7 @@ over nullable `RecordBatch` columns. A [lazy query](docs/scans.md) can
 skip Parquet row groups and [join a lookup table](docs/file-joins.md)
 as each batch arrives.
 
-[Version 0.5.0](CHANGELOG.md) includes the features marked as available on main.
+See the [changelog](CHANGELOG.md) for changes since 0.5.0.
 
 ## Installation
 
@@ -40,9 +40,18 @@ cd rattle-dataframe
 ./run
 ```
 
-The library is written in plain Rattle. Every public function has a
-[proved contract](API.md#proofs) for what it returns. `./run prove` checks
-them. `./run` compiles examples with `--unproved`.
+The library is written in plain Rattle. On main, `./run prove` checks the
+[contracts](API.md#proofs) of every library crate, including the optional
+regex crate. Version 0.5.0 omits that optional target. `./run` compiles
+examples with `--unproved`.
+
+Three operations have narrower guarantees. For `parquet::visit_filtered_i64`,
+the proof covers the reversed-bounds error. On success the returned count
+is at most 16,384. The code caps callbacks at that number, but the proof
+does not track the calls or which rows they receive. `Scan::sum_csv_spilling` and
+`RecordBatch::join_with_budget` require an unused path in a private directory.
+Their proofs do not guarantee the values read back from the temporary file.
+All three operations can panic.
 
 ## Quick start
 

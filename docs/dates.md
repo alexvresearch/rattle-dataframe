@@ -131,7 +131,7 @@ elapsed-time calculations and [fixed-width windows](time-windows.md).
 
 ## Resample with empty periods
 
-On main, [`calendar_grid`](../API.md#calendar-grid-unreleased) supplies
+[`calendar_grid`](../API.md#calendar-grid) supplies
 the local dates for a report even when an entire month has no readings.
 For example, request February through April with
 `calendar_grid(feb_1, may_1, CalendarUnit::Month, 3)` using dates from

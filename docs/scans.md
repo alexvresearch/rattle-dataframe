@@ -21,7 +21,7 @@ right table across batches and files.
 
 ## Reuse a difference
 
-On main, compute each sale's margin, retain profitable sales and sum
+Compute each sale's margin, retain profitable sales and sum
 their margins by team. The filter and the aggregate read the same
 projected column.
 
@@ -58,7 +58,7 @@ for reuse. This local substitution adds no SQL pushdown or Parquet range.
 
 ## Inspect a saved column
 
-On main, use `explain_named` to check how a proposed plan reads one
+Use `explain_named` to check how a proposed plan reads one
 projection. Here the direct filter still subtracts two columns. Switching
 to `with_expr_filtered` saves that subtraction, and both aggregates
 read the resulting margin.

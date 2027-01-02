@@ -1,4 +1,4 @@
-# Typed Parquet lists (main, unreleased)
+# Typed Parquet lists
 
 Use `parquet::read_lists(bytes, field, element, max_pairs)` for a named
 column containing nullable lists of nullable `DataType::Int64`,

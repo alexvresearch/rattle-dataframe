@@ -1,6 +1,6 @@
 # Join with a bounded right index
 
-On main, use `RecordBatch::join_with_budget` for an inner, left, semi or
+Use `RecordBatch::join_with_budget` for an inner, left, semi or
 anti join on a single nullable Int64 key. It takes the same left and right
 name pairs and options as `join_with`, plus the index allowance in bytes and
 an unused filename in a private directory.

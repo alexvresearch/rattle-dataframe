@@ -1,6 +1,6 @@
 # Nullable arrays in JSON Lines
 
-On main, use `jsonl::read_lists` to read one named array per object.
+Use `jsonl::read_lists` to read one named array per object.
 Choose `DataType::Utf8`, `DataType::Float64` or `DataType::Int64` for the
 elements. The writer uses the actual type of the flat child column.
 

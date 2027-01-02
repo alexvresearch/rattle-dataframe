@@ -134,7 +134,7 @@ file metadata before the first callback.
 
 ## Read integer pairs by key
 
-On `main`, use `parquet::visit_filtered_i64` to fetch readings by time
+Use `parquet::visit_filtered_i64` to fetch readings by time
 without retaining the whole file. Both column names must identify distinct
 `Int64` fields. This example keeps timestamps 10 through 12, including a
 missing measurement at time 12.
@@ -159,9 +159,10 @@ The visitor receives matching pairs in input order, one vector per group
 with matches. Return `false` to stop. The count includes the last callback.
 A later error leaves earlier callbacks in effect.
 
-The public contract covers reversed bounds and the 16,384 callback limit,
-while the [visitor tests](../tests/parquet_selective.rt) check the pairs,
-their order and early stopping.
+The public contract covers reversed bounds and limits the returned count
+to 16,384 on success. The code enforces a callback limit, but the proof
+does not track calls. The [visitor tests](../tests/parquet_selective.rt)
+check the pairs, their order and early stopping.
 
 The reader decodes every key in a visited group. It uses these positions
 directly, so key and payload page boundaries can differ. It does not use

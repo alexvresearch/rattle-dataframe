@@ -28,7 +28,7 @@ Filters preserve the original text. To store the cleaned values, use
 that row. An empty string is a present value. It matches an empty pattern.
 
 For patterns such as `^North.*Pier$`, use the optional
-[bounded regular expression filter](../examples/regex/README.md) on main.
+[bounded regular expression filter](../examples/regex/README.md).
 Compile once and pass the nullable mask to `RecordBatch::filter`.
 The expression methods above keep their literal behavior.
 

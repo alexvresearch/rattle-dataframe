@@ -45,7 +45,7 @@ All three operations work directly on columns.
 
 ## Combine conditions
 
-On `main`, use `and`, `or` and `not` with Boolean expressions. This scan keeps
+Use `and`, `or` and `not` with Boolean expressions. This scan keeps
 urgent shipments even when the delay is unknown. It also keeps shipments
 delayed by at least 15 minutes when cancellation is explicitly false.
 

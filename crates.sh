@@ -11,6 +11,13 @@ dataframe_frame dataframe_floats'
 names=$(echo "$crates" | cut -d' ' -f1)
 all=$(echo $names | tr ' ' ,)
 
+# The optional regex crate has its own target and is not a dependency of DataFrame.
+proof_names="$names dataframe_regex"
+proof_targets() {
+    for name in $proof_names; do echo "//$name:$name"; done
+    echo //:dataframe
+}
+
 # Print the compiler's argument for each crate, and for the public one.
 links() {
     echo "$crates" | while read -r name uses; do

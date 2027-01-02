@@ -4,7 +4,7 @@
 
 ## Group in-memory batches
 
-Run `./run examples/shipments.rt` on `main` after 0.4.0. The
+Run `./run examples/shipments.rt` in 0.5.0. The
 [shipment example](../examples/shipments.rt) combines the morning and
 afternoon dispatches in one report. The equivalent SQL is
 
@@ -37,7 +37,7 @@ all four shipments. Depot 3 had one shipment with no quantity.
 
 ## Share a calculated column
 
-Run `./run tests/aggregate_expr.rt` on main. For batches with `team`,
+Run `./run tests/aggregate_expr.rt`. For batches with `team`,
 `sales` and `cost` columns, compute each margin once. Use it to choose
 rows and to calculate both the total and the smallest profit per team.
 
@@ -106,7 +106,7 @@ arrival order.
 It keeps the first three rows. `GroupReport` produces Ben's total first
 because the group arrived first. Calling
 `report.finish().unwrap().sort_by("customer").unwrap()` puts Ada first.
-Run `./run examples/ordered.rt` on `main` after 0.4.0.
+Run `./run examples/ordered.rt` in 0.5.0.
 
 ```text
 Ada  750
@@ -131,7 +131,7 @@ puts Ada first within that tie.
 Import `dataframe::SortKey` and call
 `totals.sort_by_many(&[SortKey::Desc("total"), SortKey::Asc("customer")])`.
 This gives the order of `ORDER BY total DESC, customer ASC`. Run
-`./run examples/ranked.rt` on `main` after 0.4.0.
+`./run examples/ranked.rt` in 0.5.0.
 
 ```text
 Ben  900
@@ -141,7 +141,7 @@ Zoe  500
 
 ## Choose where nulls go
 
-Run `./run examples/tickets.rt` on `main` after 0.4.0. The
+Run `./run examples/tickets.rt` in 0.5.0. The
 [ticket queue](../examples/tickets.rt) puts the nearest deadlines
 first and leaves unscheduled tickets at the end. Within each deadline,
 review tickets without a priority first, then work from high to low

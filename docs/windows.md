@@ -69,7 +69,7 @@ visitor to process output one batch at a time.
 
 ## Rank lap times within each heat
 
-On `main` after 0.4.0, use [group ranks](../API.md#group-ranks-within-a-batch)
+Use [group ranks](../API.md#group-ranks-within-a-batch)
 to assign race places or rank distinct lap times. A later lap can change an earlier
 runner's rank. For laps split across files, use
 [GroupRanks](../API.md#group-ranks-across-batches) with a total row

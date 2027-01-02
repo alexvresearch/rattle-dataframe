@@ -1,6 +1,6 @@
 # Read and write one nullable JSON Lines record field
 
-On unreleased main, declare the parent name and the ordered child schema.
+Declare the parent name and the ordered child schema.
 Each line holds one object. Missing parents and explicit nulls become
 null records. An empty record is present, with nulls for every child.
 Missing children of a present record also become nulls.
