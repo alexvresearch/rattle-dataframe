@@ -952,6 +952,38 @@ and the row limit follow `join_on`. These three methods always use join
 matching for floating keys. NaN matches nothing. Two copies of the same
 floating key on each side give four matches, even on identical inputs.
 
+### Labeled series
+
+`Series::new(values, index, name)` takes two typed columns. Labels stay in
+order and may repeat or be null. A length mismatch returns
+`SeriesError::LengthMismatch`, even when the value column has one row.
+To use one value at every position, broadcast a typed scalar.
+
+```rust
+use dataframe::{Column, Scalar, Series, SeriesError};
+
+let labels = Column::Utf8(vec![Some("b".into()), Some("a".into())]);
+let scores = Series::broadcast(Scalar::Int64(Some(7)), labels, Some("score".into()));
+assert_eq!(scores.get(0), Some(Scalar::Int64(Some(7))));
+assert_eq!(scores.get(2), None);
+assert_eq!(scores.item(), Err(SeriesError::NotSingleton(2)));
+
+let frame = scores.into_frame("id").unwrap();
+assert_eq!(frame.levels(), &["id".to_string()]);
+assert_eq!(frame.batch().int64("score").unwrap(), &[Some(7), Some(7)]);
+```
+
+Use `index()`, `values()` and `name()` to borrow the original data.
+For positions in `0..len()`, `get` returns a scalar even for a null.
+For example, `item()` on a single missing Int64 returns
+`Ok(Scalar::Int64(None))`. Empty and longer series return
+`SeriesError::NotSingleton` with their length. Scalar access copies text
+and binary values and decodes categories as UTF-8 labels.
+
+`into_frame(index_name)` moves the original columns into an `IndexedBatch`
+with the index first. The value column uses the series name or `"0"` when
+unnamed. Empty or colliding column names return the usual `BatchError`.
+
 ### Arithmetic row labels
 
 `RangeIndex` stores three signed 64-bit numbers. Use `until(stop)` for

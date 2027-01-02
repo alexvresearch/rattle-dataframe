@@ -1,0 +1,76 @@
+use dataframe::{BatchError, Column, Scalar, Series, SeriesError};
+
+fn labels(names: &[&str]) -> Column {
+    Column::Utf8(names.iter().map(|name| Some(name.to_string())).collect())
+}
+
+fn broadcast() -> Series {
+    let s = Series::broadcast(Scalar::Int64(Some(7)), labels(&["b", "a"]), Some("score".into()));
+    assert_eq!(s.values(), &Column::Int64(vec![Some(7), Some(7)]));
+    assert_eq!(s.index(), &labels(&["b", "a"]));
+    assert_eq!(s.item(), Err(SeriesError::NotSingleton(2)));
+    s
+}
+
+fn show(value: Scalar) {
+    match value {
+        Scalar::Int64(Some(n)) => print!(" {n}"),
+        Scalar::Int64(None) => print!(" NA"),
+        Scalar::Utf8(Some(s)) => print!(" {s}"),
+        Scalar::Boolean(Some(b)) => print!(" {b}"),
+        _ => panic!("unexpected scalar"),
+    }
+}
+
+fn case(id: &str, s: Series) {
+    assert_eq!(s.is_empty(), s.len() == 0);
+    assert_eq!(s.get(s.len()), None);
+    print!("series {id} {}", s.name().unwrap_or("-"));
+    match s.item() {
+        Ok(value) => {
+            assert_eq!(s.len(), 1);
+            show(value);
+        }
+        Err(error) => {
+            assert_ne!(s.len(), 1);
+            assert_eq!(error, SeriesError::NotSingleton(s.len()));
+            print!(" ERR");
+        }
+    }
+    let Column::Utf8(keys) = s.index() else { panic!("expected text labels"); };
+    for i in 0..s.len() {
+        print!(" {}", keys[i].as_ref().unwrap());
+        show(s.get(i).unwrap());
+    }
+    println!("");
+    let columns = vec![
+        ("index".to_string(), s.index().clone()),
+        (s.name().unwrap_or("0").to_string(), s.values().clone()),
+    ];
+    let out = s.into_frame("index").unwrap();
+    assert_eq!(out.levels(), &["index".to_string()]);
+    assert_eq!(out.batch().columns(), columns.as_slice());
+}
+
+fn main() {
+    case("broadcast", broadcast());
+    let dup = Series::new(Column::Int64(vec![Some(3), None, Some(5)]),
+        labels(&["b", "a", "b"]), Some("score".into())).unwrap();
+    assert_eq!(dup.get(1), Some(Scalar::Int64(None)));
+    case("duplicates", dup);
+    case("empty", Series::new(Column::Int64(vec![]), labels(&[]), None).unwrap());
+    case("singleton", Series::new(Column::Int64(vec![Some(9)]), labels(&["a"]), None).unwrap());
+    let null = Series::broadcast(Scalar::Int64(None), labels(&["b"]), Some("score".into()));
+    assert_eq!(null.item(), Ok(Scalar::Int64(None)));
+    case("null", null);
+    assert_eq!(Series::new(Column::Int64(vec![Some(1)]), labels(&["b", "a"]), Some("score".into())),
+        Err(SeriesError::LengthMismatch { expected: 2, actual: 1 }));
+    println!("series mismatch ERR");
+    case("text", Series::new(labels(&["red", "blue"]), labels(&["b", "a"]), Some("tag".into())).unwrap());
+    case("bool", Series::broadcast(Scalar::Boolean(Some(true)), labels(&["b"]), Some("flag".into())));
+    assert_eq!(broadcast().into_frame("score"), Err(BatchError::DuplicateName("score".into())));
+    assert_eq!(broadcast().into_frame(""), Err(BatchError::EmptyName(0)));
+    let empty = Series::broadcast(Scalar::Utf8(Some("x".into())), Column::Int32(vec![]), None);
+    assert_eq!(empty.values(), &Column::Utf8(vec![]));
+    println!("ok series");
+}

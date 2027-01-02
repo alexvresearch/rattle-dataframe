@@ -1,0 +1,189 @@
+//! An ordered pair of equally long columns. Index labels need not be unique.
+
+use crate::{BatchError, Column, IndexedBatch, RecordBatch, TimeUnit, TimeZone};
+use crate::batch::cell;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from native.Bool use eqb, ltb };
+ghost { from native.List use get_or, length, replicate };
+ghost { from std.Bool use cond, false, true };
+ghost { from std.Path use ◌≡◌ };
+
+/// A typed nullable value. Categories read back as their text labels.
+#[derive(Debug, PartialEq, Drop)]
+pub enum Scalar {
+    Int32(Option<i32>),
+    Int64(Option<i64>),
+    Date32(Option<i32>),
+    Timestamp(TimeUnit, TimeZone, Option<i64>),
+    Float32(Option<f32>),
+    Float64(Option<f64>),
+    Boolean(Option<bool>),
+    Binary(Option<Vec<u8>>),
+    Utf8(Option<String>),
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum SeriesError {
+    LengthMismatch { expected: usize, actual: usize },
+    NotSingleton(usize),
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub struct Series {
+    values: Column,
+    index: Column,
+    name: Option<String>,
+    ghost aligned: { specs.cells values ≡ specs.cells index },
+}
+
+impl Scalar {
+    #[total]
+    fn repeated(self, n: usize) -> Column
+        ensures exactly { result ≡ specs.repeated_scalar self n }
+        ensures size { specs.cells result ≡ n }
+    {
+        match self {
+            Scalar::Int32(value) => Column::Int32(repeat_cell(value, n)),
+            Scalar::Int64(value) => Column::Int64(repeat_cell(value, n)),
+            Scalar::Date32(value) => Column::Date32(repeat_cell(value, n)),
+            Scalar::Timestamp(unit, zone, value) => Column::Timestamp(unit, zone, repeat_cell(value, n)),
+            Scalar::Float32(value) => Column::Float32(repeat_cell(value, n)),
+            Scalar::Float64(value) => Column::Float64(repeat_cell(value, n)),
+            Scalar::Boolean(value) => Column::Boolean(repeat_cell(value, n)),
+            Scalar::Binary(value) => Column::Binary(repeat_cell(value, n)),
+            Scalar::Utf8(value) => Column::Utf8(repeat_cell(value, n)),
+        }
+    }
+}
+
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+
+#[total]
+fn repeat_cell<T: Drop + Clone>(value: Option<T>, n: usize) -> Vec<Option<T>>
+    requires { IsEquality T-Clone.is_clone }
+    ensures exactly { result ≡ replicate n value }
+    ensures size { length result ≡ n }
+{
+    vec![value; n]
+}
+
+#[total]
+fn owned_cell<T: Drop + Clone>(values: &[Option<T>], row: usize) -> Option<T>
+    requires { IsEquality T-Clone.is_clone }
+    ensures { result ≡ get_or values.now row None }
+{
+    if row < values.len() { values[row].clone() } else { None }
+}
+
+#[total]
+fn scalar_at(values: &Column, row: usize) -> Scalar
+    ensures { result ≡ specs.series_cell values.now row }
+{
+    match values {
+        Column::Int32(v) => Scalar::Int32(cell(v, row)),
+        Column::Int64(v) => Scalar::Int64(cell(v, row)),
+        Column::Date32(v) => Scalar::Date32(cell(v, row)),
+        Column::Timestamp(unit, zone, v) => Scalar::Timestamp(*unit, *zone, cell(v, row)),
+        Column::Float32(v) => Scalar::Float32(cell(v, row)),
+        Column::Float64(v) => Scalar::Float64(cell(v, row)),
+        Column::Boolean(v) => Scalar::Boolean(cell(v, row)),
+        Column::Binary(v) => Scalar::Binary(owned_cell(v, row)),
+        Column::Utf8(v) => Scalar::Utf8(owned_cell(v, row)),
+        Column::Categorical(v) => Scalar::Utf8(match v.get(row) {
+            Some(label) => Some(label.to_string()),
+            None => None,
+        }),
+    }
+}
+
+impl Series {
+    /// Pair existing values and labels without reordering or copying them.
+    #[total]
+    pub fn new(values: Column, index: Column, name: Option<String>) -> Result<Self, SeriesError>
+        ensures {
+            elim result [
+              Ok s ↦ (eqb (specs.cells values) (specs.cells index) ≡ true)
+                × (s.values ≡ values) × (s.index ≡ index) × (s.name ≡ name)
+            | Err e ↦ (eqb (specs.cells values) (specs.cells index) ≡ false)
+                × (let expected = specs.cells index in let actual = specs.cells values in
+                   e ≡ types.series-SeriesError.LengthMismatch expected actual)
+            ]
+        }
+    {
+        if values.len() != index.len() {
+            return Err(SeriesError::LengthMismatch { expected: index.len(), actual: values.len() });
+        }
+        Ok(Self { values, index, name })
+    }
+
+    #[total]
+    pub fn broadcast(value: Scalar, index: Column, name: Option<String>) -> Self
+        ensures {
+            (result.values ≡ specs.repeated_scalar value (specs.cells index))
+              × (result.index ≡ index) × (result.name ≡ name)
+        }
+    {
+        Self { values: value.repeated(index.len()), index, name }
+    }
+
+    #[total]
+    pub fn values(&self) -> &Column
+        ensures { result.now ≡ self.now.values }
+    { &self.values }
+
+    #[total]
+    pub fn index(&self) -> &Column
+        ensures { result.now ≡ self.now.index }
+    { &self.index }
+
+    #[total]
+    pub fn name(&self) -> Option<&str>
+        ensures { specs.text_in result ≡ self.now.name }
+    { match &self.name { Some(name) => Some(name.as_str()), None => None } }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.cells self.now.values }
+    { self.values.len() }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.cells self.now.values) 0 }
+    { self.len() == 0 }
+
+    /// Only an out-of-bounds position gives None. A null keeps its type.
+    #[total]
+    pub fn get(&self, row: usize) -> Option<Scalar>
+        ensures {
+            result ≡ cond (ltb row (specs.cells self.now.values))
+              (Some (specs.series_cell self.now.values row)) None
+        }
+    {
+        if row < self.len() { Some(scalar_at(&self.values, row)) } else { None }
+    }
+
+    #[total]
+    pub fn item(&self) -> Result<Scalar, SeriesError>
+        ensures {
+            result ≡ cond (eqb (specs.cells self.now.values) 1)
+              (Ok (specs.series_cell self.now.values 0))
+              (Err (types.series-SeriesError.NotSingleton (specs.cells self.now.values)))
+        }
+    {
+        if self.len() != 1 { return Err(SeriesError::NotSingleton(self.len())); }
+        Ok(scalar_at(&self.values, 0))
+    }
+
+    /// Move both columns into a frame. An unnamed value column becomes "0".
+    pub fn into_frame(self, index_name: &str) -> Result<IndexedBatch, BatchError>
+        ensures {
+            elim result [ Ok out ↦ Ok (out.batch.columns, out.levels) | Err error ↦ Err error ]
+              ≡ specs.series_frame index_name.now self.index self.name self.values
+        }
+    {
+        let name = match self.name { Some(name) => name, None => "0".to_string() };
+        let batch = RecordBatch::new(vec![(index_name.to_string(), self.index), (name, self.values)])?;
+        batch.with_index(&[index_name])
+    }
+}

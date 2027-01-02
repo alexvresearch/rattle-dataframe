@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Labeled series](API.md#labeled-series) pair values with ordered labels.
+  Broadcast a nullable scalar, read a singleton with `item()` or move both
+  columns into an indexed batch.
+
 - [`RangeIndex`](API.md#arithmetic-row-labels) stores integer labels as a
   start, exclusive stop and signed step. Look up labels and positions or
   slice in either direction without allocating a label array.
