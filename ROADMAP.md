@@ -2,7 +2,7 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
-## On main after 0.4.0
+## In 0.5.0
 
 [Pair a typed column with row labels](API.md#labeled-series) and preserve
 duplicate labels when exporting a named series to an indexed batch.

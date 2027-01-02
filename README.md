@@ -23,6 +23,8 @@ over nullable `RecordBatch` columns. A [lazy query](docs/scans.md) can
 skip Parquet row groups and [join a lookup table](docs/file-joins.md)
 as each batch arrives.
 
+[Version 0.5.0](CHANGELOG.md) includes the features marked as available on main.
+
 ## Installation
 
 [Add the library to a Rattle project](docs/getting-started.md#add-the-library-to-a-rattle-project)
@@ -33,7 +35,7 @@ You can also [use a compiler that you built](docs/getting-started.md#use-a-compi
 from Anthropic's source, without Docker.
 
 ```sh
-git clone --branch v0.4.0 https://github.com/alexvresearch/rattle-dataframe.git
+git clone --branch v0.5.0 https://github.com/alexvresearch/rattle-dataframe.git
 cd rattle-dataframe
 ./run
 ```

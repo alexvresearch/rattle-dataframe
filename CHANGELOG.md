@@ -2,7 +2,7 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
-## Unreleased
+## 0.5.0
 
 - [Labeled series](API.md#labeled-series) pair values with ordered labels.
   Broadcast a nullable scalar, read a singleton with `item()` or move both
