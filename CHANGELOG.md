@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [Build integer intervals](API.md#intervals) with open or closed ends.
+  Check whether a point falls inside, compare overlapping intervals or
+  construct a nullable array from breaks, tuples or paired bounds.
+
 - [Align two batches](API.md#align-two-batches-on-both-axes) to the left
   labels, the right labels or the labels shared by both. Each method
   selects rows and payload columns together. All four alignment modes

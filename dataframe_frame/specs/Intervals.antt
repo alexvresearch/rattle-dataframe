@@ -1,0 +1,140 @@
+from Prim.Native.Nat use ◌+◌
+-- Intervals with i64 ends. Each end is included or excluded on its own, and an
+-- interval with equal ends holds its point only when both are included.
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌++◌, length, ℕ
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ
+from Rattle.dataframe_frame.types use interval-Interval, interval-IntervalClosed, interval-IntervalError, interval-IntervalArray
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, ◌&&◌
+
+abbrev pub interval_closes_left : interval-IntervalClosed → Bool
+interval_closes_left kind = elim kind [
+    interval-IntervalClosed.Left ↦ true
+  | interval-IntervalClosed.Right ↦ false
+  | interval-IntervalClosed.Both ↦ true
+  | interval-IntervalClosed.Neither ↦ false
+  ]
+
+abbrev pub interval_closes_right : interval-IntervalClosed → Bool
+interval_closes_right kind = elim kind [
+    interval-IntervalClosed.Left ↦ false
+  | interval-IntervalClosed.Right ↦ true
+  | interval-IntervalClosed.Both ↦ true
+  | interval-IntervalClosed.Neither ↦ false
+  ]
+
+-- `low` lies before `high`. Equal values count only if `through`.
+abbrev pub interval_meets : (through : Bool) → (low high : ℤ) → Bool
+interval_meets through low high = cond through (leb_ℤ low high) (ltb_ℤ low high)
+
+abbrev pub interval_contains : interval-Interval → ℤ → Bool
+interval_contains it point =
+  interval_meets (interval_closes_left it.closed) it.left point
+    && interval_meets (interval_closes_right it.closed) point it.right
+
+abbrev pub interval_is_empty : interval-Interval → Bool
+interval_is_empty it =
+  eqb_ℤ it.left it.right && not (interval_closes_left it.closed && interval_closes_right it.closed)
+
+-- Nonempty intervals intersect when each starts before the other ends,
+-- counting equality only if both include that boundary.
+abbrev pub interval_overlaps : interval-Interval → interval-Interval → Bool
+interval_overlaps one other =
+  not (interval_is_empty one) && not (interval_is_empty other)
+    && interval_meets (interval_closes_left one.closed && interval_closes_right other.closed) one.left other.right
+    && interval_meets (interval_closes_left other.closed && interval_closes_right one.closed) other.left one.right
+
+-- The element at position `at`, made from its two ends.
+abbrev pub interval_element : interval-IntervalClosed → Option ℤ → Option ℤ → (at : ℕ)
+    → Result (Option interval-Interval) interval-IntervalError
+interval_element kind low high at = elim low [
+    None ↦ elim high [
+        None ↦ Ok None
+      | Some _ ↦ Err (interval-IntervalError.MissingSide at)
+      ]
+  | Some first ↦ elim high [
+        None ↦ Err (interval-IntervalError.MissingSide at)
+      | Some last ↦ cond (leb_ℤ first last)
+          (Ok (Some (record { left = first; right = last; closed = kind; })))
+          (Err (interval-IntervalError.Reversed at))
+      ]
+  ]
+
+-- The builders below add to `done` in order and stop at the first bad element.
+
+abbrev pub interval_pairs : interval-IntervalClosed → List (Option ℤ) → List (Option ℤ)
+    → List (Option interval-Interval) → Result (List (Option interval-Interval)) interval-IntervalError
+interval_pairs _ [] _ done = Ok done
+interval_pairs _ (_ ∷ _) [] done = Ok done
+interval_pairs kind (low ∷ lows) (high ∷ highs) done =
+  elim (interval_element kind low high (length done)) [
+      Ok made ↦ interval_pairs kind lows highs (done ++ [ made ])
+    | Err error ↦ Err error
+    ]
+
+-- `last` is the break before the remaining ones.
+abbrev pub interval_chain : interval-IntervalClosed → (last : Option ℤ) → List (Option ℤ)
+    → List (Option interval-Interval) → Result (List (Option interval-Interval)) interval-IntervalError
+interval_chain _ _ [] done = Ok done
+interval_chain kind last (next ∷ rest) done =
+  elim (interval_element kind last next (length done)) [
+      Ok made ↦ interval_chain kind next rest (done ++ [ made ])
+    | Err error ↦ Err error
+    ]
+
+abbrev pub interval_breaks : interval-IntervalClosed → List (Option ℤ)
+    → Result (List (Option interval-Interval)) interval-IntervalError
+interval_breaks _ [] = Ok []
+interval_breaks kind (first ∷ rest) = interval_chain kind first rest []
+
+abbrev pub interval_low : Option (ℤ × ℤ) → Option ℤ
+interval_low row = elim row [ None ↦ None | Some ends ↦ Some ends.0 ]
+
+abbrev pub interval_high : Option (ℤ × ℤ) → Option ℤ
+interval_high row = elim row [ None ↦ None | Some ends ↦ Some ends.1 ]
+
+abbrev pub interval_tuples : interval-IntervalClosed → List (Option (ℤ × ℤ))
+    → List (Option interval-Interval) → Result (List (Option interval-Interval)) interval-IntervalError
+interval_tuples _ [] done = Ok done
+interval_tuples kind (row ∷ rest) done =
+  elim (interval_element kind (interval_low row) (interval_high row) (length done)) [
+      Ok made ↦ interval_tuples kind rest (done ++ [ made ])
+    | Err error ↦ Err error
+    ]
+
+abbrev pub interval_new : ℤ → ℤ → interval-IntervalClosed → Result interval-Interval interval-IntervalError
+interval_new low high kind = cond (leb_ℤ low high)
+  (Ok (record { left = low; right = high; closed = kind; }))
+  (Err (interval-IntervalError.Reversed 0))
+
+abbrev pub interval_array : interval-IntervalClosed → Result (List (Option interval-Interval)) interval-IntervalError
+    → Result interval-IntervalArray interval-IntervalError
+interval_array kind (Ok rows) = Ok (record { values = rows; closed = kind; })
+interval_array _ (Err error) = Err error
+
+-- Validate missing endpoints across the whole input before considering order.
+abbrev pub interval_missing : List (Option ℤ) → List (Option ℤ) → ℕ → Option ℕ
+interval_missing [] _ _ = None
+interval_missing (_ ∷ _) [] _ = None
+interval_missing (None ∷ ends) (None ∷ starts) at = interval_missing ends starts (at + 1)
+interval_missing (Some _ ∷ ends) (Some _ ∷ starts) at = interval_missing ends starts (at + 1)
+interval_missing (Some _ ∷ _) (None ∷ _) at = Some at
+interval_missing (None ∷ _) (Some _ ∷ _) at = Some at
+
+abbrev pub interval_boundaries : interval-IntervalClosed → List (Option ℤ)
+    → Result interval-IntervalArray interval-IntervalError
+interval_boundaries kind [] = interval_array kind (Ok [])
+interval_boundaries kind (first ∷ rest) =
+  elim (interval_missing rest (first ∷ rest) 0) [
+      Some at ↦ Err (interval-IntervalError.MissingSide at)
+    | None ↦ interval_array kind (interval_breaks kind (first ∷ rest))
+    ]
+
+abbrev pub interval_arrays : interval-IntervalClosed → List (Option ℤ) → List (Option ℤ)
+    → Result interval-IntervalArray interval-IntervalError
+interval_arrays kind lows highs = cond (eqb (length lows) (length highs))
+  (elim (interval_missing highs lows 0) [
+      Some at ↦ Err (interval-IntervalError.MissingSide at)
+    | None ↦ interval_array kind (interval_pairs kind lows highs [])
+    ])
+  (Err (interval-IntervalError.Lengths (length lows) (length highs)))

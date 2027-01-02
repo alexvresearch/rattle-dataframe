@@ -4,7 +4,7 @@
 
 Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of rows of one type `T`. Methods run immediately unless you start a [lazy pipeline](#lazy-execution). A selector is a function that reads a row, such as `|row| row.city` for a struct or `|(city, _)| *city` for a tuple.
 
-[Rows](#rows) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Named joins](#named-joins) · [Multi-file scans](#multi-file-scans) · [Time windows](#time-based-windows) · [Typed columns](#typed-columns) · [Expressions](#named-column-expressions) · [Dates](#dates-and-timestamps) · [Bounded reads](#bounded-reads) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
+[Rows](#rows) · [Intervals](#intervals) · [Transformations](#transformations) · [Ranking](#ranking-and-frequency) · [Lazy execution](#lazy-execution) · [Groups](#groups) · [Windows](#windows) · [Time series](#fixed-width-time-series) · [Reshaping](#reshaping) · [Joins](#joins) · [Named joins](#named-joins) · [Multi-file scans](#multi-file-scans) · [Time windows](#time-based-windows) · [Typed columns](#typed-columns) · [Expressions](#named-column-expressions) · [Dates](#dates-and-timestamps) · [Bounded reads](#bounded-reads) · [Arrow IPC](#arrow-ipc) · [Parquet](#parquet) · [CSV](#csv) · [Proofs](#proofs)
 
 ## Rows
 
@@ -16,6 +16,22 @@ Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of r
 | `df.head(n)`, `df.tail(n)` | Borrow up to `n` rows from either end. |
 | `df.slice(start, len)` | Borrow at most `len` rows starting at a zero-based offset. An offset past the end returns an empty slice. |
 | `df.into_rows()` | Consume the table and take back the vector without cloning. |
+
+## Intervals
+
+`Interval::new(left, right, closed)` takes ordered `i64` bounds and an `IntervalClosed` value
+(`Left`, `Right`, `Both` or `Neither`). For example, `(2, 5]` uses `Right` and contains 5.
+`length()` and `midpoint_twice()` return exact `i128` values, here 3 and 7.
+Equal bounds give an empty interval unless both ends are closed.
+`overlaps` returns false if either interval is empty. A shared boundary counts
+when both intervals include it. For example, `[2, 2]` overlaps `[2, 5)` but
+does not overlap `(2, 5]`.
+
+`IntervalArray::from_tuples` accepts optional endpoint pairs, `from_breaks` uses consecutive
+optional boundaries and `from_arrays` pairs two equally long slices of optional bounds.
+Pass the closure last. `intervals()` borrows the results in input order, including missing
+rows. Both ends must be missing together. After the length check, validation reports the first
+one-sided pair before any reversed pair. `IntervalError` uses zero-based positions.
 
 ## Weighted sampling with replacement
 

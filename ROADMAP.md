@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Compare integer intervals](API.md#intervals) with four choices of endpoint
+inclusion. Interval arrays accept missing pairs and validate all bounds.
+Lookup by interval and binning remain open.
+
 [Move exact fees between formats](docs/columnar.md#move-exact-fees-between-formats)
 as decimal lists with two fractional digits. Compare the [supported list and record
 layouts](API.md#lists-and-structs) before choosing a reader. For example,

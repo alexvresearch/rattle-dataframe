@@ -1,0 +1,348 @@
+//! Intervals with integer ends, and nullable arrays of them that share a closure.
+
+ghost { from std.List use [] };
+ghost { from RattleIntegers.Integer use ◌+ℤ◌, ◌-ℤ◌ };
+
+/// Which ends belong to an interval.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum IntervalClosed { Left, Right, Both, Neither }
+
+/// Report lengths first, then the first missing side, then the first reversed pair.
+/// Positions are zero-based. A single interval is at position 0.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum IntervalError {
+    /// The left end is above the right end.
+    Reversed(usize),
+    /// One end is present and the other is missing.
+    MissingSide(usize),
+    /// Paired ends have different lengths.
+    Lengths { left: usize, right: usize },
+}
+
+/// An interval whose left end is not above its right end.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct Interval {
+    left: i64,
+    right: i64,
+    closed: IntervalClosed,
+}
+
+/// Intervals with one closure between them. Any of them can be missing.
+#[derive(Debug, PartialEq, Drop)]
+pub struct IntervalArray {
+    values: Vec<Option<Interval>>,
+    closed: IntervalClosed,
+}
+
+#[total]
+#[never_panics]
+fn closes_left(closed: IntervalClosed) -> bool
+    ensures { result ≡ specs.interval_closes_left closed }
+{
+    match closed {
+        IntervalClosed::Left => true,
+        IntervalClosed::Right => false,
+        IntervalClosed::Both => true,
+        IntervalClosed::Neither => false,
+    }
+}
+
+#[total]
+#[never_panics]
+fn closes_right(closed: IntervalClosed) -> bool
+    ensures { result ≡ specs.interval_closes_right closed }
+{
+    match closed {
+        IntervalClosed::Left => false,
+        IntervalClosed::Right => true,
+        IntervalClosed::Both => true,
+        IntervalClosed::Neither => false,
+    }
+}
+
+#[total]
+#[never_panics]
+fn meets(low: i64, high: i64, through: bool) -> bool
+    ensures { result ≡ specs.interval_meets through low high }
+{
+    if through { low <= high } else { low < high }
+}
+
+#[total]
+#[never_panics]
+fn element(
+    closed: IntervalClosed, left: Option<i64>, right: Option<i64>, at: usize,
+) -> Result<Option<Interval>, IntervalError>
+    ensures { result ≡ specs.interval_element closed left right at }
+{
+    match left {
+        None => match right {
+            None => Ok(None),
+            Some(_) => Err(IntervalError::MissingSide(at)),
+        },
+        Some(first) => match right {
+            None => Err(IntervalError::MissingSide(at)),
+            Some(last) => {
+                if first <= last {
+                    Ok(Some(Interval { left: first, right: last, closed }))
+                } else {
+                    Err(IntervalError::Reversed(at))
+                }
+            }
+        },
+    }
+}
+
+// Compare paired positions only. For adjacent boundaries the second slice
+// has an extra element at the end, which has no successor.
+#[total]
+#[never_panics]
+fn missing_side(ends: &[Option<i64>], starts: &[Option<i64>]) -> Option<usize>
+    ensures { result ≡ specs.interval_missing ends.now starts.now 0 }
+{
+    let mut remaining = starts;
+    let mut at = 0usize;
+    for end in ends {
+        let Some((start, rest)) = remaining.split_first() else { return None; };
+        match *end {
+            None => if let Some(_) = *start { return Some(at); },
+            Some(_) => if let None = *start { return Some(at); },
+        }
+        remaining = rest;
+        at += 1;
+    }
+    None
+}
+
+#[total]
+#[never_panics]
+fn pairs(
+    closed: IntervalClosed, left: &[Option<i64>], right: &[Option<i64>],
+) -> Result<Vec<Option<Interval>>, IntervalError>
+    ensures { result ≡ specs.interval_pairs closed left.now right.now [] }
+{
+    let mut done = Vec::with_capacity(left.len());
+    let mut highs = right;
+    for low in left {
+        let Some((high, rest)) = highs.split_first() else { return Ok(done); };
+        highs = rest;
+        match element(closed, *low, *high, done.len()) {
+            Ok(made) => done.push(made),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(done)
+}
+
+#[total]
+#[never_panics]
+fn chain(closed: IntervalClosed, breaks: &[Option<i64>]) -> Result<Vec<Option<Interval>>, IntervalError>
+    ensures { result ≡ specs.interval_breaks closed breaks.now }
+{
+    let mut done = Vec::new();
+    let Some((first, rest)) = breaks.split_first() else { return Ok(done); };
+    let mut last = *first;
+    for next in rest {
+        match element(closed, last, *next, done.len()) {
+            Ok(made) => done.push(made),
+            Err(error) => return Err(error),
+        }
+        last = *next;
+    }
+    Ok(done)
+}
+
+#[total]
+#[never_panics]
+fn tuples(closed: IntervalClosed, rows: &[Option<(i64, i64)>]) -> Result<Vec<Option<Interval>>, IntervalError>
+    ensures { result ≡ specs.interval_tuples closed rows.now [] }
+{
+    let mut done = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (low, high) = match row {
+            Some((first, last)) => (Some(*first), Some(*last)),
+            None => (None, None),
+        };
+        match element(closed, low, high, done.len()) {
+            Ok(made) => done.push(made),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(done)
+}
+
+impl Interval {
+    /// Fails if left is above right. Equal ends are allowed with every closure.
+    #[total]
+    #[never_panics]
+    pub fn new(left: i64, right: i64, closed: IntervalClosed) -> Result<Self, IntervalError>
+        ensures { result ≡ specs.interval_new left right closed }
+    {
+        if left <= right {
+            Ok(Self { left, right, closed })
+        } else {
+            Err(IntervalError::Reversed(0))
+        }
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn left(&self) -> i64
+        ensures { result ≡ self.now.left }
+    {
+        self.left
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn right(&self) -> i64
+        ensures { result ≡ self.now.right }
+    {
+        self.right
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn closed(&self) -> IntervalClosed
+        ensures { result ≡ self.now.closed }
+    {
+        self.closed
+    }
+
+    /// True for equal ends unless both are included. An open interval between
+    /// adjacent integers is not empty, although it holds no integer.
+    #[total]
+    #[never_panics]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ specs.interval_is_empty self.now }
+    {
+        self.left == self.right && !(closes_left(self.closed) && closes_right(self.closed))
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn contains(&self, point: i64) -> bool
+        ensures { result ≡ specs.interval_contains self.now point }
+    {
+        meets(self.left, point, closes_left(self.closed))
+            && meets(point, self.right, closes_right(self.closed))
+    }
+
+    /// Empty intervals overlap nothing. When intervals meet only at a boundary,
+    /// both must include that point to overlap.
+    #[total]
+    #[never_panics]
+    pub fn overlaps(&self, other: &Interval) -> bool
+        ensures { result ≡ specs.interval_overlaps self.now other.now }
+    {
+        !self.is_empty() && !other.is_empty()
+            && meets(self.left, other.right, closes_left(self.closed) && closes_right(other.closed))
+            && meets(other.left, self.right, closes_left(other.closed) && closes_right(self.closed))
+    }
+
+    /// The right end less the left, exact for every pair of i64 ends.
+    #[total]
+    #[never_panics]
+    pub fn length(&self) -> i128
+        ensures { result ≡ self.now.right -ℤ self.now.left }
+    {
+        self.right as i128 - self.left as i128
+    }
+
+    /// Twice the midpoint, which is exact: an odd value is halfway between integers.
+    #[total]
+    #[never_panics]
+    pub fn midpoint_twice(&self) -> i128
+        ensures { result ≡ self.now.left +ℤ self.now.right }
+    {
+        self.left as i128 + self.right as i128
+    }
+}
+
+impl IntervalArray {
+    /// Make one interval from each adjacent pair of breaks. Fewer than two
+    /// breaks give no intervals. Two adjacent missing breaks give a missing
+    /// interval, and one missing break beside a present one is an error.
+    #[total]
+    #[never_panics]
+    pub fn from_breaks(breaks: &[Option<i64>], closed: IntervalClosed) -> Result<Self, IntervalError>
+        ensures { result ≡ specs.interval_boundaries closed breaks.now }
+    {
+        if let Some((_, rest)) = breaks.split_first() {
+            if let Some(at) = missing_side(rest, breaks) {
+                return Err(IntervalError::MissingSide(at));
+            }
+        }
+        match chain(closed, breaks) {
+            Ok(values) => Ok(Self { values, closed }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Each row is a (left, right) pair or a missing interval.
+    #[total]
+    #[never_panics]
+    pub fn from_tuples(rows: &[Option<(i64, i64)>], closed: IntervalClosed) -> Result<Self, IntervalError>
+        ensures { result ≡ specs.interval_array closed (specs.interval_tuples closed rows.now []) }
+    {
+        match tuples(closed, rows) {
+            Ok(values) => Ok(Self { values, closed }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pair left and right ends by position. Lengths are checked first. An
+    /// interval is missing when both of its ends are.
+    #[total]
+    #[never_panics]
+    pub fn from_arrays(
+        left: &[Option<i64>], right: &[Option<i64>], closed: IntervalClosed,
+    ) -> Result<Self, IntervalError>
+        ensures { result ≡ specs.interval_arrays closed left.now right.now }
+    {
+        if left.len() != right.len() {
+            return Err(IntervalError::Lengths { left: left.len(), right: right.len() });
+        }
+        if let Some(at) = missing_side(right, left) {
+            return Err(IntervalError::MissingSide(at));
+        }
+        match pairs(closed, left, right) {
+            Ok(values) => Ok(Self { values, closed }),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn intervals(&self) -> &[Option<Interval>]
+        ensures { result.now ≡ self.now.values }
+    {
+        &self.values
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn closed(&self) -> IntervalClosed
+        ensures { result ≡ self.now.closed }
+    {
+        self.closed
+    }
+
+    /// The number of elements, including missing ones.
+    #[total]
+    #[never_panics]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.values }
+    {
+        self.values.len()
+    }
+
+    /// Whether there are no elements.
+    #[total]
+    #[never_panics]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.values) 0 }
+    {
+        self.values.is_empty()
+    }
+}
