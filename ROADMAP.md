@@ -2,6 +2,10 @@
 
 [User guide](docs/README.md) · [API reference](API.md) · [Benchmarks](benches/README.md) · [Project history](docs/history.md)
 
+## On main after 0.5.0
+
+- [Select Series rows](API.md#select-series-rows) by label or signed position. Repeated keys retain all matching rows in their original order. Label slices and Boolean masks remain open.
+
 ## In 0.5.0
 
 [Pair a typed column with row labels](API.md#labeled-series) and preserve

@@ -1,0 +1,99 @@
+use dataframe::{Column, Located, Scalar, SelectionError, Series};
+
+fn int(value: i64) -> Scalar { Scalar::Int64(Some(value)) }
+fn text(value: &str) -> Scalar { Scalar::Utf8(Some(value.to_string())) }
+
+fn number(n: Option<i64>) {
+    match n { Some(x) => print!(" {x}"), None => print!(" NA") }
+}
+
+fn positional(id: &str, result: Result<Scalar, SelectionError>) {
+    match result {
+        Ok(Scalar::Int64(value)) => {
+            print!("select {id} scalar");
+            number(value);
+            println!("");
+        }
+        Err(_) => println!("select {id} ERR"),
+        _ => panic!("expected Int64"),
+    }
+}
+
+fn rows(id: &str, result: Result<Series, SelectionError>) {
+    match result {
+        Ok(s) => {
+            let Column::Int64(values) = s.values() else { panic!("expected Int64"); };
+            print!("select {id} series {}", s.name().unwrap_or("-"));
+            for i in 0..s.len() {
+                match s.index() {
+                    Column::Utf8(v) => print!(" {}", v[i].as_deref().unwrap_or("NA")),
+                    Column::Int64(v) => number(v[i]),
+                    _ => panic!("unexpected index"),
+                }
+                number(values[i]);
+            }
+            println!("");
+        }
+        Err(_) => println!("select {id} ERR"),
+    }
+}
+
+fn located(id: &str, result: Result<Located, SelectionError>) {
+    match result {
+        Ok(Located::Series(s)) => rows(id, Ok(s)),
+        Ok(Located::Scalar(v)) => positional(id, Ok(v)),
+        Err(_) => println!("select {id} ERR"),
+    }
+}
+
+fn main() {
+    let score = Series::new(Column::Int64(vec![Some(3), None, Some(5), Some(7)]),
+        Column::Utf8(vec![Some("b".into()), Some("a".into()), Some("b".into()), None]),
+        Some("score".into())).unwrap();
+    assert_eq!(score.positions(&text("b")), vec![0usize, 2]);
+    assert_eq!(score.positions(&text("x")), Vec::<usize>::new());
+    assert_eq!(score.loc(&text("a")), Ok(Located::Scalar(Scalar::Int64(None))));
+    located("unique", score.loc(&text("a")));
+    located("dup", score.loc(&text("b")));
+    located("null", score.loc(&Scalar::Utf8(None)));
+    rows("repeat", score.loc_many(&[text("b"), text("a"), text("b")]));
+    rows("empty", score.loc_many(&[]));
+    assert_eq!(score.loc(&text("x")), Err(SelectionError::MissingLabel));
+    located("missing", score.loc(&text("x")));
+    assert_eq!(score.loc_many(&[text("b"), text("x")]), Err(SelectionError::MissingLabel));
+    rows("partial", score.loc_many(&[text("b"), text("x")]));
+    positional("last", score.iloc(&int(-1)));
+    positional("first", score.iloc(&int(-4)));
+    positional("low", score.iloc(&int(-5)));
+    positional("high", score.iloc(&int(4)));
+    positional("min", score.iloc(&int(i64::MIN)));
+    positional("nonint", score.iloc(&text("a")));
+    assert_eq!(score.iloc(&int(i64::MIN)), Err(SelectionError::OutOfBounds));
+    assert_eq!(score.iloc(&int(i64::MAX)), Err(SelectionError::OutOfBounds));
+    assert_eq!(score.iloc(&Scalar::Int64(None)), Err(SelectionError::InvalidPosition));
+    assert_eq!(score.iloc(&Scalar::Float64(Some(1.0))), Err(SelectionError::InvalidPosition));
+    assert_eq!(score.iloc(&Scalar::Int32(Some(-3))), Ok(Scalar::Int64(None)));
+    let numbers = Series::new(Column::Int64(vec![Some(4), Some(8), Some(9)]),
+        Column::Int64(vec![Some(1), Some(-1), Some(0)]), None).unwrap();
+    located("integer", numbers.loc(&int(-1)));
+    positional("position", numbers.iloc(&int(-1)));
+    rows("ordered", numbers.loc_many(&[int(0), int(1), int(-1)]));
+    located("wrong", numbers.loc(&text("1")));
+    located("zero_label", score.loc(&int(0)));
+    positional("zero_position", score.iloc(&int(0)));
+    let empty = score.loc_many(&[]).unwrap();
+    assert_eq!(empty.index(), &Column::Utf8(vec![]));
+    assert_eq!(empty.values(), &Column::Int64(vec![]));
+    assert_eq!(empty.iloc(&int(-1)), Err(SelectionError::OutOfBounds));
+    assert_eq!(empty.loc(&Scalar::Utf8(None)), Err(SelectionError::MissingLabel));
+    let keys = dataframe::Categorical::encode(&[None, Some("x".into()), None]);
+    let tagged = Series::new(Column::Boolean(vec![Some(true), None, Some(false)]),
+        Column::Categorical(keys), Some("tag".into())).unwrap();
+    let chosen = tagged.loc_many(&[Scalar::Utf8(None), text("x")]).unwrap();
+    assert_eq!(chosen.name(), Some("tag"));
+    assert_eq!(chosen.values(), &Column::Boolean(vec![Some(true), Some(false), None]));
+    let Column::Categorical(index) = chosen.index() else { panic!("lost dictionary"); };
+    assert_eq!(index.labels(), &["x".to_string()]);
+    assert_eq!(index.codes(), &[None, None, Some(0)]);
+    println!("ok series_selection");
+}

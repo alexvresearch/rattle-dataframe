@@ -1,0 +1,88 @@
+from Prim.Native.Nat use suc, zero, ◌-◌
+from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], ◌∷◌, length, ℕ
+from Rattle.core.specs.Traits.Cmp use float_eq, text_eq, list_eq
+from Rattle.dataframe.specs.Columns use cells, gathered, on_cells
+from Rattle.dataframe.specs.Expressions use same_bool
+from Rattle.dataframe.specs.Schemas use same_type
+from Rattle.dataframe.specs.Series use series_cell
+from Rattle.dataframe.types use batch-Column, batch-DataType, series-Scalar, series-Series, series_selection-Located, series_selection-SelectionError
+from RattleIntegers.Integer use ℤ, eqb_ℤ, ltb_ℤ, magnitude, pos, ◌-ℤ◌
+from native.List use get_or
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use ◌++◌
+
+abbrev pub series_offset : ℕ → ℤ → Option ℕ
+series_offset n i =
+  let d = magnitude (i -ℤ pos 0) in
+  cond (ltb_ℤ i (pos 0)) (cond (ltb n d) None (Some (n - d))) (cond (ltb d n) (Some d) None)
+
+abbrev checked_offset : ℕ → ℤ → Result ℕ series_selection-SelectionError
+checked_offset n i = elim (series_offset n i) [
+    None ↦ Err series_selection-SelectionError.OutOfBounds
+  | Some row ↦ Ok row ]
+
+abbrev pub series_position : ℕ → series-Scalar → Result ℕ series_selection-SelectionError
+series_position n (series-Scalar.Int32 (Some i)) = checked_offset n i
+series_position n (series-Scalar.Int64 (Some i)) = checked_offset n i
+series_position _ _ = Err series_selection-SelectionError.InvalidPosition
+
+abbrev pub series_iloc : series-Series → series-Scalar → Result series-Scalar series_selection-SelectionError
+series_iloc s key = elim (series_position (cells s.values) key) [
+    Err e ↦ Err e
+  | Ok row ↦ Ok (series_cell s.values row) ]
+
+abbrev pub series_equal : {A : Type 0} → (A → A → Bool) → Option A → Option A → Bool
+series_equal _ None None = true
+series_equal eq (Some x) (Some y) = eq x y
+series_equal _ _ _ = false
+
+abbrev pub series_matches : series-Scalar → series-Scalar → Bool
+series_matches (series-Scalar.Int32 a) (series-Scalar.Int32 b) = series_equal eqb_ℤ a b
+series_matches (series-Scalar.Int64 a) (series-Scalar.Int64 b) = series_equal eqb_ℤ a b
+series_matches (series-Scalar.Date32 a) (series-Scalar.Date32 b) = series_equal eqb_ℤ a b
+series_matches (series-Scalar.Timestamp u z a) (series-Scalar.Timestamp v w b) =
+  same_type (batch-DataType.Timestamp u z) (batch-DataType.Timestamp v w) && series_equal eqb_ℤ a b
+series_matches (series-Scalar.Float32 a) (series-Scalar.Float32 b) = series_equal float_eq a b
+series_matches (series-Scalar.Float64 a) (series-Scalar.Float64 b) = series_equal float_eq a b
+series_matches (series-Scalar.Boolean a) (series-Scalar.Boolean b) = series_equal same_bool a b
+series_matches (series-Scalar.Binary a) (series-Scalar.Binary b) = series_equal (list_eq eqb) a b
+series_matches (series-Scalar.Utf8 a) (series-Scalar.Utf8 b) = series_equal text_eq a b
+series_matches _ _ = false
+
+-- Visit each source row once, keeping the preceding requests in hits.
+abbrev pub series_hits : batch-Column → series-Scalar → ℕ → List ℕ → List ℕ
+series_hits _ _ zero hits = hits
+series_hits index key (suc n) hits =
+  let row = cells index - suc n in
+  series_hits index key n (cond (series_matches (series_cell index row) key) (hits ++ [ row ]) hits)
+
+abbrev pub series_positions : batch-Column → series-Scalar → List ℕ
+series_positions index key = series_hits index key (cells index) []
+
+abbrev pub series_taken : series-Series → List ℕ → Result series-Series series_selection-SelectionError
+series_taken s rows =
+  let values = on_cells (λ _. gathered rows) s.values in
+  let index = on_cells (λ _. gathered rows) s.index in
+  cond (eqb (cells values) (cells index)) (Ok (record { values = values; index = index; name = s.name }))
+    (Err series_selection-SelectionError.LengthMismatch)
+
+
+abbrev pub series_loc : series-Series → series-Scalar → Result series_selection-Located series_selection-SelectionError
+series_loc s key =
+  let rows = series_positions s.index key in
+  cond (eqb (length rows) 0) (Err series_selection-SelectionError.MissingLabel)
+    (cond (eqb (length rows) 1) (Ok (series_selection-Located.Scalar (series_cell s.values (get_or rows 0 0))))
+      (elim (series_taken s rows) [ Err e ↦ Err e | Ok out ↦ Ok (series_selection-Located.Series out) ]))
+
+abbrev pub series_requested : batch-Column → List series-Scalar → List ℕ → Result (List ℕ) series_selection-SelectionError
+series_requested _ [] rows = Ok rows
+series_requested index (key ∷ keys) rows =
+  let next = series_hits index key (cells index) rows in
+  cond (eqb (length next) (length rows)) (Err series_selection-SelectionError.MissingLabel)
+    (series_requested index keys next)
+
+abbrev pub series_many : series-Series → List series-Scalar → Result series-Series series_selection-SelectionError
+series_many s keys = elim (series_requested s.index keys []) [
+    Err e ↦ Err e
+  | Ok rows ↦ series_taken s rows ]

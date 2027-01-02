@@ -17,6 +17,32 @@ Import `dataframe::DataFrame` in a Rattle program. Each table owns a vector of r
 | `df.slice(start, len)` | Borrow at most `len` rows starting at a zero-based offset. An offset past the end returns an empty slice. |
 | `df.into_rows()` | Consume the table and take back the vector without cloning. |
 
+## Select Series rows
+
+For a series with integer labels `[1, -1, 0]` and values `[4, 8, 9]`,
+`s.loc(&Scalar::Int64(Some(-1)))` finds the label `-1` and returns
+`Ok(Located::Scalar(Scalar::Int64(Some(8))))`.
+`s.iloc(&Scalar::Int64(Some(-1)))` reads the final row and returns
+`Ok(Scalar::Int64(Some(9)))`.
+
+| Call | Result |
+| --- | --- |
+| `s.positions(&key)` | Every matching zero-based row in source order, or an empty vector. |
+| `s.loc(&key)` | One match gives `Located::Scalar`, including a typed null. Multiple matches give `Located::Series`. A miss returns `SelectionError::MissingLabel`. |
+| `s.loc_many(&keys)` | A series in request order. Each key contributes all of its rows, even on repeated requests. Any missing label fails the whole call with `MissingLabel`. |
+| `s.iloc(&key)` | A scalar at a signed position. Accepts non-null `Int32` and `Int64`. Other keys give `InvalidPosition`. Positions below `-len` or at least `len` give `OutOfBounds`. |
+
+Labels require matching scalar types. Categories use their UTF-8 labels.
+A typed null key matches null labels of the same type. Floating labels use
+ordinary floating-point equality, so NaN never matches. Timestamps must
+agree on unit and zone. Each requested label scans the index once.
+
+For labels `[b, a, b]`, asking for `[b, a, b]` selects rows
+`[0, 2, 1, 0, 2]`. Series results keep the name, label and value types,
+and category dictionaries, even for an empty request. Both columns use
+the same row positions. The constructor checks their lengths again and
+reports `SelectionError::LengthMismatch` if they disagree.
+
 ## Intervals
 
 `Interval::new(left, right, closed)` takes ordered `i64` bounds and an `IntervalClosed` value

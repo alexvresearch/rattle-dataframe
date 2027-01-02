@@ -1,0 +1,174 @@
+//! Exact labels and signed positions use separate entry points.
+
+use crate::{Column, DataType, Scalar, Series};
+use crate::batch::{gathered, same_type};
+use crate::series::scalar_at;
+
+ghost { from RattleGenerated.Prelude use Err, None, Ok, Some };
+ghost { from std.Path use ◌≡◌ };
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum Located {
+    Scalar(Scalar),
+    Series(Series),
+}
+
+#[derive(Debug, PartialEq, Drop)]
+pub enum SelectionError {
+    MissingLabel,
+    InvalidPosition,
+    OutOfBounds,
+    LengthMismatch,
+}
+
+#[total]
+#[never_panics]
+fn offset(n: usize, i: i64) -> Option<usize>
+    ensures { result ≡ specs.series_offset n i }
+{
+    let distance = i.abs_diff(0) as usize;
+    if i < 0 {
+        if distance > n { None } else { Some(n - distance) }
+    } else if distance < n {
+        Some(distance)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn position(n: usize, key: &Scalar) -> Result<usize, SelectionError>
+    ensures { result ≡ specs.series_position n key.now }
+{
+    let i = match key {
+        Scalar::Int32(Some(i)) => *i as i64,
+        Scalar::Int64(Some(i)) => *i,
+        _ => return Err(SelectionError::InvalidPosition),
+    };
+    match offset(n, i) {
+        Some(row) => Ok(row),
+        None => Err(SelectionError::OutOfBounds),
+    }
+}
+
+impl Series {
+    /// Non-null integers only. Negative positions count from the end.
+    #[total]
+    pub fn iloc(&self, key: &Scalar) -> Result<Scalar, SelectionError>
+        ensures { result ≡ specs.series_iloc self.now key.now }
+    {
+        let row = position(self.len(), key)?;
+        Ok(scalar_at(self.values(), row))
+    }
+}
+
+fn same<T: Drop + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool
+    ensures { result ≡ specs.series_equal T-PartialEq.eq a.now b.now }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => PartialEq::eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn matches_key(label: &Scalar, key: &Scalar) -> bool
+    ensures { result ≡ specs.series_matches label.now key.now }
+{
+    match (label, key) {
+        (Scalar::Int32(a), Scalar::Int32(b)) => same(a, b),
+        (Scalar::Int64(a), Scalar::Int64(b)) => same(a, b),
+        (Scalar::Date32(a), Scalar::Date32(b)) => same(a, b),
+        (Scalar::Timestamp(u, z, a), Scalar::Timestamp(v, w, b)) =>
+            same_type(DataType::Timestamp(*u, *z), DataType::Timestamp(*v, *w)) && same(a, b),
+        (Scalar::Float32(a), Scalar::Float32(b)) => same(a, b),
+        (Scalar::Float64(a), Scalar::Float64(b)) => same(a, b),
+        (Scalar::Boolean(a), Scalar::Boolean(b)) => same(a, b),
+        (Scalar::Binary(a), Scalar::Binary(b)) => same(a, b),
+        (Scalar::Utf8(a), Scalar::Utf8(b)) => same(a, b),
+        _ => false,
+    }
+}
+
+fn append_hits(index: &Column, key: &Scalar, mut rows: Vec<usize>) -> Vec<usize>
+    ensures { result ≡ specs.series_hits index.now key.now (specs.cells index.now) rows }
+{
+    let n = index.len();
+    let mut left = n;
+    while left > 0 {
+        let row = n - left;
+        if matches_key(&scalar_at(index, row), key) { rows.push(row); }
+        left -= 1;
+    }
+    rows
+}
+
+fn take_column(column: &Column, rows: &[usize]) -> Column
+    ensures { result ≡ specs.on_cells (λ _. specs.gathered rows.now) column.now }
+{
+    match column {
+        Column::Int32(v) => Column::Int32(gathered(v, rows)),
+        Column::Int64(v) => Column::Int64(gathered(v, rows)),
+        Column::Date32(v) => Column::Date32(gathered(v, rows)),
+        Column::Timestamp(u, z, v) => Column::Timestamp(*u, *z, gathered(v, rows)),
+        Column::Float32(v) => Column::Float32(gathered(v, rows)),
+        Column::Float64(v) => Column::Float64(gathered(v, rows)),
+        Column::Boolean(v) => Column::Boolean(gathered(v, rows)),
+        Column::Binary(v) => Column::Binary(gathered(v, rows)),
+        Column::Utf8(v) => Column::Utf8(gathered(v, rows)),
+        Column::Categorical(v) => Column::Categorical(v.with_codes(gathered(v.codes(), rows))),
+    }
+}
+
+fn selected(s: &Series, rows: &[usize]) -> Result<Series, SelectionError>
+    ensures { result ≡ specs.series_taken s.now rows.now }
+{
+    let values = take_column(s.values(), rows);
+    let index = take_column(s.index(), rows);
+    let name = match s.name() { Some(name) => Some(name.to_string()), None => None };
+    match Series::new(values, index, name) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(SelectionError::LengthMismatch),
+    }
+}
+
+impl Series {
+    /// Find every occurrence of a typed label in source order.
+    pub fn positions(&self, key: &Scalar) -> Vec<usize>
+        ensures { result ≡ specs.series_positions self.now.index key.now }
+    {
+        append_hits(self.index(), key, Vec::new())
+    }
+
+    /// A unique label returns its cell. Duplicate labels keep all their rows.
+    pub fn loc(&self, key: &Scalar) -> Result<Located, SelectionError>
+        ensures { result ≡ specs.series_loc self.now key.now }
+    {
+        let rows = self.positions(key);
+        if rows.is_empty() { return Err(SelectionError::MissingLabel); }
+        if rows.len() == 1 { return Ok(Located::Scalar(scalar_at(self.values(), rows[0]))); }
+        Ok(Located::Series(selected(self, &rows)?))
+    }
+}
+
+fn requested(index: &Column, keys: &[Scalar]) -> Result<Vec<usize>, SelectionError>
+    ensures { result ≡ specs.series_requested index.now keys.now [] }
+{
+    let mut rows = Vec::new();
+    for key in keys {
+        let before = rows.len();
+        rows = append_hits(index, key, rows);
+        if rows.len() == before { return Err(SelectionError::MissingLabel); }
+    }
+    Ok(rows)
+}
+
+impl Series {
+    /// Keep request order and repeat each label's complete group. A miss fails the request.
+    pub fn loc_many(&self, keys: &[Scalar]) -> Result<Series, SelectionError>
+        ensures { result ≡ specs.series_many self.now keys.now }
+    {
+        let rows = requested(self.index(), keys)?;
+        selected(self, &rows)
+    }
+}

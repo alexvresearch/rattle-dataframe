@@ -2,6 +2,10 @@
 
 [Installation](docs/getting-started.md) · [Compatibility policy](docs/compatibility.md) · [Development history](docs/history.md)
 
+## Unreleased
+
+- [Select Series rows](API.md#select-series-rows) by label or signed position. Repeated keys retain all matching rows in their original order.
+
 ## 0.5.0
 
 - [Labeled series](API.md#labeled-series) pair values with ordered labels.
