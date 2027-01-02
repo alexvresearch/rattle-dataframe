@@ -4,6 +4,10 @@
 
 ## On main after 0.4.0
 
+[Look up and reverse arithmetic row labels](API.md#arithmetic-row-labels)
+without storing a column of integers. Slices keep their signed step and
+exclusive stop.
+
 [Compare integer intervals](API.md#intervals) with four choices of endpoint
 inclusion. Interval arrays accept missing pairs and validate all bounds.
 Lookup by interval and binning remain open.

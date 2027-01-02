@@ -887,6 +887,49 @@ and the row limit follow `join_on`. These three methods always use join
 matching for floating keys. NaN matches nothing. Two copies of the same
 floating key on each side give four matches, even on identical inputs.
 
+### Arithmetic row labels
+
+`RangeIndex` stores three signed 64-bit numbers. Use `until(stop)` for
+labels starting at zero with step one, or `new(start, stop, step)` for
+either direction. The stop is exclusive. A step pointing away from the
+stop gives an empty index.
+
+```rust
+use dataframe::RangeIndex;
+
+let labels = RangeIndex::new(5, -1, -2).unwrap();
+assert_eq!(labels.len(), 3);
+assert_eq!(labels.position(3), Some(1));
+assert_eq!(labels.position(4), None);
+
+let ascending = labels.slice(None, None, -1).unwrap();
+assert_eq!(ascending.get(0), Some(1));
+assert_eq!(ascending.get(1), Some(3));
+assert_eq!(ascending.get(2), Some(5));
+assert_eq!(ascending.get(3), None);
+```
+
+`get(usize)` reads a label by position. `position(i64)` finds the
+zero-based position of an exact label. Both return `None` for a miss.
+The index stands alone. For a named batch, use a position with
+[`take`](#editing-batches-and-handling-nulls) or
+[create an index from its columns](#slice-a-named-row-index).
+
+`slice(start, stop, step)` accepts optional signed positions. Negative
+positions count from the end and out-of-range positions are clipped.
+Omitting both bounds selects the full extent in the requested direction.
+On a reverse slice, `None` as the stop goes past the first row, while
+`Some(-1)` stops before the last row. Inspect `start()`, `stop()` and
+`step()` on the result. The exclusive stop is computed on the original
+grid, so slicing `0, 2, 4` from `new(0, 5, 2)` with step one yields a
+stop of 6.
+
+A zero step returns `RangeIndexError::ZeroStep`. If any sliced boundary
+or the new step falls outside `i64`, slicing returns
+`RangeIndexError::Overflow` even if all selected labels fit. Counting,
+lookup and slicing use constant space and time. The [caller](tests/range_index.rt)
+checks an index with `usize::MAX` labels without collecting them.
+
 ### Slice a named row index
 
 `with_index` takes ownership of a batch and records its level names in

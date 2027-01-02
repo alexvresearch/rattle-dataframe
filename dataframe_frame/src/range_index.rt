@@ -1,0 +1,194 @@
+//! Arithmetic row labels. The exclusive stop need not fall on the grid.
+
+ghost { from RattleIntegers.Integer use magnitude };
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum RangeIndexError {
+    ZeroStep,
+    /// An exact slice boundary or its step cannot be stored as i64.
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub struct RangeIndex {
+    start: i64,
+    stop: i64,
+    step: i64,
+}
+
+impl RangeIndex {
+    /// The labels 0, 1, ..., stop - 1. Empty for nonpositive stops.
+    #[total]
+    #[never_panics]
+    pub fn until(stop: i64) -> Self
+        ensures { result ≡ specs.range_of (pos 0) stop (pos 1) }
+    {
+        Self { start: 0, stop, step: 1 }
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn new(start: i64, stop: i64, step: i64) -> Result<Self, RangeIndexError>
+        ensures { result ≡ specs.make_range start stop step }
+    {
+        if step == 0 { return Err(RangeIndexError::ZeroStep); }
+        Ok(Self { start, stop, step })
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn start(&self) -> i64
+        ensures { result ≡ self.now.start }
+    {
+        self.start
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn stop(&self) -> i64
+        ensures { result ≡ self.now.stop }
+    {
+        self.stop
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn step(&self) -> i64
+        ensures { result ≡ self.now.step }
+    {
+        self.step
+    }
+
+    /// Count steps to the last included integer, then count the first label.
+    #[total]
+    #[never_panics]
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.range_count self.now }
+    {
+        if self.step > 0 {
+            if self.start >= self.stop { return 0; }
+        } else if self.step == 0 || self.start <= self.stop {
+            return 0;
+        }
+        let span = self.stop.abs_diff(self.start);
+        let stride = self.step.abs_diff(0);
+        ((span - 1) / stride + 1) as usize
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.range_count self.now) 0 }
+    {
+        self.len() == 0
+    }
+}
+
+/// The magnitude is at most 2^63 * (2^64 - 1). Even after adding
+/// an arbitrary i64 start, both signs fit in i128.
+#[total]
+#[never_panics]
+fn product(d: i64, i: i128) -> i128
+    requires bounded { magnitude i ≤ 18446744073709551615 }
+    ensures exact { result ≡ specs.range_product d i }
+    ensures room { magnitude result ≤ 170141183460469231722463931679029329920 }
+{
+    let n = (d.abs_diff(0) as u128 * i.abs_diff(0)) as i128;
+    if d < 0 {
+        if i < 0 { n } else { -n }
+    } else {
+        if i < 0 { -n } else { n }
+    }
+}
+
+#[total]
+#[never_panics]
+fn fits(n: i128) -> bool
+    ensures { result ≡ specs.range_word n }
+{
+    n >= i64::MIN as i128 && n <= i64::MAX as i128
+}
+
+impl RangeIndex {
+    /// Extend the progression to arbitrary slice boundaries, including -1.
+    #[total]
+    #[never_panics]
+    fn point(&self, i: i128) -> i128
+        requires bounded { magnitude i ≤ 18446744073709551615 }
+        ensures { result ≡ specs.range_point self.now i }
+    {
+        self.start as i128 + product(self.step, i)
+    }
+
+    /// Label at a zero-based position, or None past the last position.
+    #[total]
+    #[never_panics]
+    pub fn get(&self, i: usize) -> Option<i64>
+        ensures { result ≡ specs.range_label self.now i }
+    {
+        if i >= self.len() { return None; }
+        let label = self.point(i as i128);
+        if fits(label) { Some(label as i64) } else { None }
+    }
+
+    /// Zero-based position of this exact label, or None for a gap.
+    #[total]
+    #[never_panics]
+    pub fn position(&self, label: i64) -> Option<usize>
+        ensures { result ≡ specs.range_position self.now label }
+    {
+        if self.step > 0 {
+            if label < self.start || label >= self.stop { return None; }
+        } else if self.step == 0 || label > self.start || label <= self.stop {
+            return None;
+        }
+        let offset = label.abs_diff(self.start);
+        let stride = self.step.abs_diff(0);
+        if offset % stride != 0 { return None; }
+        Some((offset / stride) as usize)
+    }
+}
+
+/// For reverse slices the lower sentinel is just before the first row.
+/// An explicit -1 still counts from the end.
+#[total]
+#[never_panics]
+fn bound(n: usize, value: Option<i64>, reverse: bool, first: bool) -> i128
+    ensures normalized { result ≡ specs.range_bound n value reverse first }
+    ensures bounded { magnitude result ≤ 18446744073709551615 }
+{
+    let size = n as i128;
+    let low = if reverse { -1i128 } else { 0i128 };
+    let high = size + low;
+    let Some(given) = value else {
+        return if first == reverse { high } else { low };
+    };
+    let i = if given < 0 { size + given as i128 } else { given as i128 };
+    if i < low { low } else if i > high { high } else { i }
+}
+
+/// Preserve the exact exclusive stop even when it lies past the last label.
+#[total]
+#[never_panics]
+fn narrow(a: i128, b: i128, d: i128) -> Result<RangeIndex, RangeIndexError>
+    ensures { result ≡ specs.narrow_range a b d }
+{
+    if !fits(a) || !fits(b) || !fits(d) { return Err(RangeIndexError::Overflow); }
+    RangeIndex::new(a as i64, b as i64, d as i64)
+}
+
+impl RangeIndex {
+    /// Slice positions using an exclusive end and a nonzero signed stride.
+    /// Neither slicing nor lookup allocates a label buffer.
+    #[total]
+    #[never_panics]
+    pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: i64) -> Result<Self, RangeIndexError>
+        ensures { result ≡ specs.range_slice self.now start stop step }
+    {
+        if step == 0 { return Err(RangeIndexError::ZeroStep); }
+        let n = self.len();
+        let a = bound(n, start, step < 0, true);
+        let b = bound(n, stop, step < 0, false);
+        narrow(self.point(a), self.point(b), product(self.step, step as i128))
+    }
+}

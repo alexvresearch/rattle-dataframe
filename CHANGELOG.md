@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- [`RangeIndex`](API.md#arithmetic-row-labels) stores integer labels as a
+  start, exclusive stop and signed step. Look up labels and positions or
+  slice in either direction without allocating a label array.
+
 - [Build integer intervals](API.md#intervals) with open or closed ends.
   Check whether a point falls inside, compare overlapping intervals or
   construct a nullable array from breaks, tuples or paired bounds.
