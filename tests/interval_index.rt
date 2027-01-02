@@ -1,0 +1,174 @@
+use dataframe::{cut, CutClosed, CutError, DuplicateEdges};
+use dataframe::{Interval, IntervalArray, IntervalClosed, IntervalIndex};
+use dataframe::IntervalClosed::{Both, Left, Neither, Right};
+use dataframe::IntervalQuery::{Exact, Overlap, Point};
+
+fn positions(found: &[usize]) {
+    for i in found { print!(" {}", *i); }
+    println!();
+}
+
+fn lookups(kind: IntervalClosed, name: &str) {
+    let rows = [Some((2, 5)), None, Some((-3, 2)), Some((2, 5)), Some((0, 0)), Some((-1, 4))];
+    let index = IntervalIndex::new(IntervalArray::from_tuples(&rows, kind).unwrap());
+    assert_eq!(index.labels().closed(), kind);
+    assert_eq!(index.labels().len(), 6);
+    for x in [-4, -3, 0, 2, 4, 5, 6] {
+        print!("point {name} {x}");
+        let hits = index.positions(Point(x));
+        let mut expected = Vec::new();
+        for (i, row) in index.labels().intervals().iter().enumerate() {
+            if let Some(it) = row {
+                if it.contains(x) { expected.push(i); }
+            }
+        }
+        assert_eq!(hits, expected);
+        positions(&hits);
+    }
+    for (other, query) in [(Left, "left"), (Right, "right"), (Both, "both"), (Neither, "neither")] {
+        let exact = index.positions(Exact(Some(Interval::new(2, 5, other).unwrap())));
+        assert_eq!(exact, if kind == other { vec![0, 3] } else { vec![] });
+        print!("exact {name} {query}");
+        positions(&exact);
+        let touching = index.positions(Overlap(Interval::new(5, 7, other).unwrap()));
+        if (kind == Right || kind == Both) && (other == Left || other == Both) {
+            assert_eq!(touching, vec![0, 3]);
+        } else {
+            assert!(touching.is_empty());
+        }
+        print!("overlap {name} {query}");
+        positions(&touching);
+    }
+    let missing = index.positions(Exact(None));
+    assert_eq!(missing, vec![1]);
+    print!("missing {name}");
+    positions(&missing);
+    let inside = index.positions(Overlap(Interval::new(-1, 1, Both).unwrap()));
+    assert_eq!(inside, if kind == Both { vec![2, 4, 5] } else { vec![2, 5] });
+    print!("inside {name}");
+    positions(&inside);
+
+    let single = Interval::new(0, 0, kind).unwrap();
+    assert_eq!(index.positions(Exact(Some(single))), vec![4]);
+    let hits = index.positions(Overlap(single));
+    if kind == Both { assert_eq!(hits, vec![2, 4, 5]); } else { assert!(hits.is_empty()); }
+}
+
+fn extremes() {
+    let rows = [Some((i64::MIN, i64::MIN + 1)), Some((i64::MAX - 1, i64::MAX))];
+    let index = IntervalIndex::new(IntervalArray::from_tuples(&rows, Both).unwrap());
+    for x in [i64::MIN, i64::MIN + 1, i64::MIN + 2, i64::MAX - 2, i64::MAX - 1, i64::MAX] {
+        let hits = index.positions(Point(x));
+        if x < i64::MIN + 2 { assert_eq!(hits, vec![0]); }
+        else if x > i64::MAX - 2 { assert_eq!(hits, vec![1]); }
+        else { assert!(hits.is_empty()); }
+        print!("wide {x}");
+        positions(&hits);
+    }
+}
+
+fn codes(bins: &[Option<usize>]) {
+    for bin in bins {
+        match bin {
+            Some(code) => print!(" {}", *code),
+            None => print!(" -1"),
+        }
+    }
+    println!();
+}
+
+fn repeated_edges(n: usize) {
+    let xs = [Some(-1), Some(0), Some(1), None];
+    let edges = vec![0; n];
+    for (side, name) in [(CutClosed::Left, "left"), (CutClosed::Right, "right")] {
+        for (include, flag) in [(false, 0), (true, 1)] {
+            for (policy, mode) in [(DuplicateEdges::Reject, "raise"), (DuplicateEdges::Drop, "drop")] {
+                print!("cut degenerate {n} {name} {flag} {mode}");
+                let result = cut(&xs, &edges, side, include, policy);
+                if n > 2 && policy == DuplicateEdges::Reject {
+                    assert_eq!(result, Err(CutError::Duplicate(1)));
+                    println!(" ERR");
+                } else {
+                    let found = result.unwrap();
+                    let at_edge = if n == 2 && include { Some(0) } else { None };
+                    assert_eq!(found, vec![None, at_edge, None, None]);
+                    codes(&found);
+                }
+            }
+        }
+    }
+}
+
+fn cuts() {
+    let xs = [None, Some(-4), Some(-3), Some(-2), Some(0), Some(1), Some(5), Some(6)];
+    let edges = [-3, 0, 0, 5];
+    for (side, name) in [(CutClosed::Left, "left"), (CutClosed::Right, "right")] {
+        for include in [false, true] {
+            let bins = cut(&xs, &edges, side, include, DuplicateEdges::Drop).unwrap();
+            assert_eq!(bins, cut(&xs, &[-3, 0, 5], side, include, DuplicateEdges::Reject).unwrap());
+            if side == CutClosed::Left {
+                assert_eq!(bins, vec![None, None, Some(0), Some(0), Some(1), Some(1), None, None]);
+            } else {
+                let first = if include { Some(0) } else { None };
+                assert_eq!(bins, vec![None, None, first, Some(0), Some(0), Some(1), Some(1), None]);
+            }
+            print!("cut {name} {}", if include { 1 } else { 0 });
+            codes(&bins);
+        }
+    }
+    let right = CutClosed::Right;
+    let reject = DuplicateEdges::Reject;
+    let wide = cut(&[Some(i64::MIN), Some(i64::MIN + 1), Some(i64::MIN + 2), Some(i64::MAX - 1), Some(i64::MAX)],
+        &[i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX], right, true, reject).unwrap();
+    assert_eq!(wide, vec![Some(0), Some(0), Some(1), Some(1), Some(2)]);
+    print!("cut wide");
+    codes(&wide);
+
+    assert_eq!(cut(&xs, &edges, right, false, reject), Err(CutError::Duplicate(2)));
+    println!("cut duplicate ERR");
+    assert_eq!(cut(&xs, &[-3, 5, 0], right, false, reject), Err(CutError::Descending(2)));
+    println!("cut descending ERR");
+    let pair = cut(&[Some(0)], &[0, 0], right, true, reject).unwrap();
+    assert_eq!(pair, vec![Some(0)]);
+    print!("cut pair");
+    codes(&pair);
+    let singleton = cut(&[Some(0)], &[0], right, true, DuplicateEdges::Drop).unwrap();
+    assert_eq!(singleton, vec![None]);
+    print!("cut singleton");
+    codes(&singleton);
+    for n in [1, 2, 3] { repeated_edges(n); }
+
+    assert_eq!(cut(&[], &[], right, true, reject), Err(CutError::TooFewEdges));
+    assert_eq!(cut(&[Some(2), None], &[2, 2, 2, 2], right, true, DuplicateEdges::Drop),
+        Ok(vec![None, None]));
+    assert_eq!(cut(&[Some(i64::MAX), Some(i64::MAX - 1)], &[i64::MAX, i64::MAX], CutClosed::Left, true, reject),
+        Ok(vec![Some(0), None]));
+    assert_eq!(cut(&[], &[2, 1], right, true, reject), Err(CutError::Descending(1)));
+    assert!(cut(&[], &[2, 2, 2], right, true, DuplicateEdges::Drop).unwrap().is_empty());
+    assert_eq!(cut(&[], &[2, 2, 2, 1], right, true, DuplicateEdges::Drop), Err(CutError::Descending(3)));
+    assert_eq!(cut(&[], &[2, 2, 2, 1], right, true, reject), Err(CutError::Duplicate(1)));
+    assert!(cut(&[], &[0, 1], right, false, reject).unwrap().is_empty());
+    let xs = [Some(0), Some(1), Some(2), Some(3)];
+    let example = cut(&xs, &[0, 1, 2], right, false, reject).unwrap();
+    assert_eq!(example, vec![None, Some(0), Some(1), None]);
+    assert_ne!(example, cut(&xs, &[0, 1, 2], CutClosed::Left, false, reject).unwrap());
+    assert_eq!(example, cut(&xs, &[0, 0, 1, 1, 1, 2, 2], right, false, DuplicateEdges::Drop).unwrap());
+    print!("cut example");
+    codes(&example);
+}
+
+fn main() {
+    let empty = IntervalIndex::new(IntervalArray::from_tuples(&[], Left).unwrap());
+    assert!(empty.positions(Point(0)).is_empty());
+    assert!(empty.positions(Exact(None)).is_empty());
+    let absent = IntervalIndex::new(IntervalArray::from_tuples(&[None, None], Both).unwrap());
+    assert_eq!(absent.positions(Exact(None)), vec![0, 1]);
+    assert!(absent.positions(Overlap(Interval::new(-2, 4, Both).unwrap())).is_empty());
+    lookups(Left, "left");
+    lookups(Right, "right");
+    lookups(Both, "both");
+    lookups(Neither, "neither");
+    extremes();
+    cuts();
+    println!("ok interval index");
+}

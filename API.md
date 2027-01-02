@@ -33,6 +33,71 @@ Pass the closure last. `intervals()` borrows the results in input order, includi
 rows. Both ends must be missing together. After the length check, validation reports the first
 one-sided pair before any reversed pair. `IntervalError` uses zero-based positions.
 
+### Look up interval labels
+
+Move a validated array into `IntervalIndex::new`. Use `labels()` to borrow the array.
+Each call to `positions` scans the labels once and returns a `Vec<usize>` of zero-based
+positions in input order. Repeated labels keep their original positions. A miss
+gives an empty vector.
+
+```rust
+use dataframe::{Interval, IntervalArray, IntervalClosed, IntervalIndex, IntervalQuery};
+
+let labels = IntervalArray::from_tuples(
+    &[Some((2, 5)), None, Some((-3, 2)), Some((2, 5))],
+    IntervalClosed::Right,
+).unwrap();
+let index = IntervalIndex::new(labels);
+assert_eq!(index.positions(IntervalQuery::Point(2)), vec![2]);
+assert_eq!(index.positions(IntervalQuery::Exact(None)), vec![1]);
+let query = Interval::new(2, 5, IntervalClosed::Right).unwrap();
+assert_eq!(index.positions(IntervalQuery::Exact(Some(query))), vec![0, 3]);
+let touching = Interval::new(5, 7, IntervalClosed::Left).unwrap();
+assert_eq!(index.positions(IntervalQuery::Overlap(touching)), vec![0, 3]);
+```
+
+`Exact` compares both ends and the closure, even for an empty interval.
+Only `Exact(None)` matches a missing label. Empty intervals contain no point
+and never overlap another interval.
+
+### Cut values into bins
+
+`cut(values, edges, closed, include_lowest, duplicates)` accepts nullable
+`i64` values and explicit `i64` edges. It returns one `Option<usize>` per
+value in input order. A code is the zero-based bin number after handling
+duplicate edges. Missing values and points outside every bin receive `None`.
+
+```rust
+use dataframe::{cut, CutClosed, DuplicateEdges};
+
+let xs = [Some(0), Some(1), Some(2), Some(3)];
+let bins = cut(&xs, &[0, 1, 2], CutClosed::Right, false, DuplicateEdges::Reject).unwrap();
+assert_eq!(bins, vec![None, Some(0), Some(1), None]);
+```
+
+Here the bins are (0, 1] and (1, 2]. Setting `include_lowest` to true also
+assigns 0 to the first bin. `CutClosed::Left` gives [0, 1) and [1, 2)
+regardless of that flag. All comparisons use signed integers directly.
+
+Edges are checked from left to right even when the values slice is empty.
+`CutError::Descending(i)` reports a decrease. For three or more edges,
+`DuplicateEdges::Reject` reports `CutError::Duplicate(i)` on a repeat and
+`DuplicateEdges::Drop` collapses each equal run. Both errors refer to the
+first offending edge in the original slice, starting at zero.
+
+- An empty edge slice gives `CutError::TooFewEdges`.
+- A single edge defines no bins, so every code is missing. This also applies
+  when dropping duplicates from three or more equal edges leaves one edge.
+- Exactly two equal edges define one zero-width bin under either duplicate
+  policy. For either closure, the bin contains just the edge value when
+  `include_lowest` is true and is empty otherwise.
+
+The implementation checks the edges once and scans up to all bins per value.
+It does not infer equal-width or quantile bins, generate categorical labels
+or support floating-point, datetime or duration bounds. The
+[contracts](dataframe_frame/specs/Intervals.antt) specify ordered positions,
+edge errors and codes. See the [caller examples](tests/interval_index.rt).
+
 ## Weighted sampling with replacement
 
 Give each row a nonnegative `u64` weight. A ticket is an integer from zero

@@ -3,9 +3,10 @@ from Prim.Native.Nat use ◌+◌
 -- interval with equal ends holds its point only when both are included.
 from RattleGenerated.Prelude use List, Option, Result, Ok, Err, Some, None, [], true, false, ◌∷◌, ◌++◌, length, ℕ
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ
-from Rattle.dataframe_frame.types use interval-Interval, interval-IntervalClosed, interval-IntervalError, interval-IntervalArray
+from Rattle.dataframe_frame.types use interval-Interval, interval-IntervalClosed, interval-IntervalError, interval-IntervalArray, interval-IntervalQuery
+from Rattle.dataframe_frame.types use interval-CutClosed, interval-CutError, interval-DuplicateEdges
 from native.Bool use eqb
-from std.Bool use Bool, cond, not, ◌&&◌
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 
 abbrev pub interval_closes_left : interval-IntervalClosed → Bool
 interval_closes_left kind = elim kind [
@@ -138,3 +139,81 @@ interval_arrays kind lows highs = cond (eqb (length lows) (length highs))
     | None ↦ interval_array kind (interval_pairs kind lows highs [])
     ])
   (Err (interval-IntervalError.Lengths (length lows) (length highs)))
+
+-- Comparing both end flags distinguishes all four closures, even on empty labels.
+abbrev pub interval_same : interval-Interval → interval-Interval → Bool
+interval_same a b =
+  eqb_ℤ a.left b.left && eqb_ℤ a.right b.right
+    && cond (interval_closes_left a.closed) (interval_closes_left b.closed) (not (interval_closes_left b.closed))
+    && cond (interval_closes_right a.closed) (interval_closes_right b.closed) (not (interval_closes_right b.closed))
+
+abbrev pub interval_accepts : interval-IntervalQuery → Option interval-Interval → Bool
+interval_accepts query None = elim query [
+    interval-IntervalQuery.Point _ ↦ false
+  | interval-IntervalQuery.Exact label ↦ elim label [ None ↦ true | Some _ ↦ false ]
+  | interval-IntervalQuery.Overlap _ ↦ false
+  ]
+interval_accepts query (Some it) = elim query [
+    interval-IntervalQuery.Point x ↦ interval_contains it x
+  | interval-IntervalQuery.Exact label ↦ elim label [ None ↦ false | Some other ↦ interval_same it other ]
+  | interval-IntervalQuery.Overlap other ↦ interval_overlaps it other
+  ]
+
+-- Advance even for a missing or unmatched label. Never renumber hits.
+abbrev pub interval_positions : interval-IntervalQuery → List (Option interval-Interval) → ℕ → List ℕ → List ℕ
+interval_positions _ [] _ hits = hits
+interval_positions query (row ∷ rows) at hits =
+  interval_positions query rows (at + 1) (cond (interval_accepts query row) (hits ++ [ at ]) hits)
+
+-- Only a pair in the original input can create a zero-width bin.
+abbrev pub cut_equal_pair : List ℤ → Bool
+cut_equal_pair [] = false
+cut_equal_pair (_ ∷ []) = false
+cut_equal_pair (first ∷ last ∷ tail) = eqb (length tail) 0 && eqb_ℤ first last
+
+-- Report the first offending edge at its source position. Under Drop, adjacent
+-- equal edges contribute only the first occurrence to the ordered sequence.
+abbrev pub cut_keep : Option ℤ → ℤ → ℕ → Bool → Result Bool interval-CutError
+cut_keep None _ _ _ = Ok true
+cut_keep (Some last) edge at drop_equal =
+  cond (ltb_ℤ edge last) (Err (interval-CutError.Descending at))
+    (cond (eqb_ℤ edge last)
+      (cond drop_equal (Ok false) (Err (interval-CutError.Duplicate at)))
+      (Ok true))
+
+abbrev pub cut_distinct : List ℤ → Bool → Option ℤ → ℕ → List ℤ → Result (List ℤ) interval-CutError
+cut_distinct [] _ _ _ kept = cond (eqb (length kept) 0) (Err interval-CutError.TooFewEdges) (Ok kept)
+cut_distinct (edge ∷ edges) drop_equal previous at kept =
+  elim (cut_keep previous edge at drop_equal) [
+      Err error ↦ Err error
+    | Ok keep ↦ cut_distinct edges drop_equal (Some edge) (at + 1) (cond keep (kept ++ [ edge ]) kept)
+    ]
+
+-- A code counts upper bounds passed before the first one containing the point.
+abbrev pub cut_upper : List ℤ → ℤ → Bool → ℕ → Option ℕ
+cut_upper [] _ _ _ = None
+cut_upper (edge ∷ edges) point right at =
+  cond (interval_meets right point edge) (Some at) (cut_upper edges point right (at + 1))
+
+abbrev pub cut_code : Option ℤ → List ℤ → Bool → Bool → Option ℕ
+cut_code None _ _ _ = None
+cut_code (Some _) [] _ _ = None
+cut_code (Some point) (first ∷ rest) right include_lowest =
+  cond (interval_meets (not right || include_lowest) first point) (cut_upper rest point right 0) None
+
+abbrev pub cut_codes : List (Option ℤ) → List ℤ → Bool → Bool → List (Option ℕ) → List (Option ℕ)
+cut_codes [] _ _ _ done = done
+cut_codes (value ∷ rest) edges right include_lowest done =
+  cut_codes rest edges right include_lowest (done ++ [ cut_code value edges right include_lowest ])
+
+abbrev pub cut : List (Option ℤ) → List ℤ → interval-CutClosed → Bool → interval-DuplicateEdges
+    → Result (List (Option ℕ)) interval-CutError
+cut values edges closed include_lowest duplicates =
+  let drop_equal : Bool = elim duplicates [ interval-DuplicateEdges.Reject ↦ false | interval-DuplicateEdges.Drop ↦ true ] in
+  let right : Bool = elim closed [ interval-CutClosed.Left ↦ false | interval-CutClosed.Right ↦ true ] in
+  cond (cut_equal_pair edges)
+    (Ok (cut_codes values edges true include_lowest []))
+    (elim (cut_distinct edges drop_equal None 0 []) [
+        Err error ↦ Err error
+      | Ok unique ↦ Ok (cut_codes values unique right include_lowest [])
+      ])

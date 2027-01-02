@@ -10,7 +10,11 @@ exclusive stop.
 
 [Compare integer intervals](API.md#intervals) with four choices of endpoint
 inclusion. Interval arrays accept missing pairs and validate all bounds.
-Lookup by interval and binning remain open.
+[Interval indexes](API.md#look-up-interval-labels) return ordered positions
+for points, exact labels and overlaps. [Cut](API.md#cut-values-into-bins)
+assigns nullable codes from integer edges. Quantile cuts, inferred equal-width
+bins, categorical labels and floating-point, datetime and duration bounds
+remain open.
 
 [Move exact fees between formats](docs/columnar.md#move-exact-fees-between-formats)
 as decimal lists with two fractional digits. Compare the [supported list and record

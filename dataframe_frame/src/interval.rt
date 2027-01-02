@@ -1,5 +1,6 @@
 //! Intervals with integer ends, and nullable arrays of them that share a closure.
 
+ghost { from RattleGenerated.Prelude use None };
 ghost { from std.List use [] };
 ghost { from RattleIntegers.Integer use ◌+ℤ◌, ◌-ℤ◌ };
 
@@ -344,5 +345,212 @@ impl IntervalArray {
         ensures { result ≡ eqb (length self.now.values) 0 }
     {
         self.values.is_empty()
+    }
+}
+
+/// Labels in their original order. A lookup scans all labels once.
+#[derive(Debug, PartialEq, Drop)]
+pub struct IntervalIndex {
+    labels: IntervalArray,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum IntervalQuery {
+    /// Match every label that contains this point.
+    Point(i64),
+    /// Match both bounds and the closure, or look up a missing label.
+    Exact(Option<Interval>),
+    /// Match every label sharing at least one point with the query.
+    Overlap(Interval),
+}
+
+#[total]
+#[never_panics]
+fn same_label(one: Interval, other: Interval) -> bool
+    ensures { result ≡ specs.interval_same one other }
+{
+    one.left == other.left && one.right == other.right
+        && closes_left(one.closed) == closes_left(other.closed)
+        && closes_right(one.closed) == closes_right(other.closed)
+}
+
+#[total]
+#[never_panics]
+fn accepts(query: IntervalQuery, label: Option<Interval>) -> bool
+    ensures { result ≡ specs.interval_accepts query label }
+{
+    match label {
+        None => match query {
+            IntervalQuery::Exact(None) => true,
+            _ => false,
+        },
+        Some(it) => match query {
+            IntervalQuery::Point(point) => it.contains(point),
+            IntervalQuery::Exact(None) => false,
+            IntervalQuery::Exact(Some(other)) => same_label(it, other),
+            IntervalQuery::Overlap(other) => it.overlaps(&other),
+        },
+    }
+}
+
+impl IntervalIndex {
+    /// Take ownership of a validated array without sorting or copying it.
+    #[total]
+    #[never_panics]
+    pub fn new(labels: IntervalArray) -> Self
+        ensures { result.labels ≡ labels }
+    {
+        Self { labels }
+    }
+
+    #[total]
+    #[never_panics]
+    pub fn labels(&self) -> &IntervalArray
+        ensures { result.now ≡ self.now.labels }
+    {
+        &self.labels
+    }
+
+    /// Return every matching zero-based position in ascending order.
+    #[total]
+    #[never_panics]
+    pub fn positions(&self, query: IntervalQuery) -> Vec<usize>
+        ensures { result ≡ specs.interval_positions query self.now.labels.values 0 [] }
+    {
+        let mut hits = Vec::new();
+        let mut at = 0usize;
+        for label in self.labels.intervals() {
+            if accepts(query, *label) { hits.push(at); }
+            at += 1;
+        }
+        hits
+    }
+}
+
+/// The side included in each bin.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum CutClosed { Left, Right }
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum DuplicateEdges { Reject, Drop }
+
+/// Positions refer to the original edge sequence, starting at zero.
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+pub enum CutError {
+    /// The edge slice is empty.
+    TooFewEdges,
+    /// This edge is smaller than the preceding edge.
+    Descending(usize),
+    /// This edge repeats the preceding one.
+    Duplicate(usize),
+}
+
+// A single zero-width bin is permitted under either duplicate policy.
+#[total]
+#[never_panics]
+fn equal_pair(edges: &[i64]) -> bool
+    ensures { result ≡ specs.cut_equal_pair edges.now }
+{
+    let Some((first, rest)) = edges.split_first() else { return false; };
+    let Some((last, tail)) = rest.split_first() else { return false; };
+    tail.is_empty() && *first == *last
+}
+
+#[total]
+#[never_panics]
+fn keep_edge(previous: Option<i64>, edge: i64, at: usize, drop_equal: bool) -> Result<bool, CutError>
+    ensures { result ≡ specs.cut_keep previous edge at drop_equal }
+{
+    let Some(last) = previous else { return Ok(true); };
+    if edge < last { return Err(CutError::Descending(at)); }
+    if edge == last {
+        if drop_equal { Ok(false) } else { Err(CutError::Duplicate(at)) }
+    } else {
+        Ok(true)
+    }
+}
+
+#[total]
+#[never_panics]
+fn cut_edges(edges: &[i64], drop_equal: bool) -> Result<Vec<i64>, CutError>
+    ensures { result ≡ specs.cut_distinct edges.now drop_equal None 0 [] }
+{
+    let mut unique = Vec::with_capacity(edges.len());
+    let mut previous = None;
+    let mut at = 0usize;
+    for edge in edges {
+        match keep_edge(previous, *edge, at, drop_equal) {
+            Ok(keep) => if keep { unique.push(*edge); },
+            Err(error) => return Err(error),
+        }
+        previous = Some(*edge);
+        at += 1;
+    }
+    if unique.is_empty() { return Err(CutError::TooFewEdges); }
+    Ok(unique)
+}
+
+// Count the upper bounds passed before the first one that admits the point.
+#[total]
+#[never_panics]
+fn cut_upper(edges: &[i64], point: i64, right: bool) -> Option<usize>
+    ensures { result ≡ specs.cut_upper edges.now point right 0 }
+{
+    let mut at = 0usize;
+    for edge in edges {
+        if meets(point, *edge, right) { return Some(at); }
+        at += 1;
+    }
+    None
+}
+
+#[total]
+#[never_panics]
+fn cut_code(value: Option<i64>, edges: &[i64], right: bool, include_lowest: bool) -> Option<usize>
+    ensures { result ≡ specs.cut_code value edges.now right include_lowest }
+{
+    let Some(point) = value else { return None; };
+    let Some((first, rest)) = edges.split_first() else { return None; };
+    if !meets(*first, point, !right || include_lowest) { return None; }
+    cut_upper(rest, point, right)
+}
+
+#[total]
+#[never_panics]
+fn cut_codes(values: &[Option<i64>], edges: &[i64], right: bool, include_lowest: bool) -> Vec<Option<usize>>
+    ensures { result ≡ specs.cut_codes values.now edges.now right include_lowest [] }
+{
+    let mut codes = Vec::with_capacity(values.len());
+    for value in values {
+        codes.push(cut_code(*value, edges, right, include_lowest));
+    }
+    codes
+}
+
+/// Assign a zero-based bin to each value using explicit, nondecreasing edges.
+/// Right-closed bins exclude the lowest edge unless include_lowest is true.
+/// A lone edge defines no bins. Exactly two equal edges define a single bin
+/// holding just that point when include_lowest is true, empty otherwise.
+/// Missing values and points outside every bin receive None.
+#[total]
+#[never_panics]
+pub fn cut(
+    values: &[Option<i64>], edges: &[i64], closed: CutClosed, include_lowest: bool, duplicates: DuplicateEdges,
+) -> Result<Vec<Option<usize>>, CutError>
+    ensures { result ≡ specs.cut values.now edges.now closed include_lowest duplicates }
+{
+    let drop_equal = match duplicates {
+        DuplicateEdges::Reject => false,
+        DuplicateEdges::Drop => true,
+    };
+    let right = match closed {
+        CutClosed::Left => false,
+        CutClosed::Right => true,
+    };
+    // For [x, x], the right-closed rule gives either [x, x] or (x, x].
+    if equal_pair(edges) { return Ok(cut_codes(values, edges, true, include_lowest)); }
+    match cut_edges(edges, drop_equal) {
+        Ok(unique) => Ok(cut_codes(values, &unique, right, include_lowest)),
+        Err(error) => Err(error),
     }
 }
